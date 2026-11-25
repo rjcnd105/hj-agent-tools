@@ -8,4 +8,8 @@ dt: number, dx: number, dy: number,
 /**
  * Legacy `wheelDeltaX`/`wheelDeltaY`. Absent outside Chromium and WebKit.
  */
-wdx: number | null, wdy: number | null, mode: number, shift: boolean, ctrl: boolean, cancelable: boolean, };
+wdx: number | null, wdy: number | null, mode: number, shift: boolean, ctrl: boolean, 
+/**
+ * Absent in recordings made before Alt and Meta were kept.
+ */
+alt: boolean, meta: boolean, cancelable: boolean, };

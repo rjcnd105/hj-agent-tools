@@ -1,6 +1,7 @@
 //! Native messaging protocol. The extension's TypeScript is generated from these types.
 
 use crate::flow::{FieldKind, Storage};
+use crate::runner::RunStatus;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -93,13 +94,30 @@ pub struct NetEvent {
     pub failed: Option<String>,
 }
 
-/// One wheel gesture: the events until input pauses. Kept to study input devices, never a step.
+/// Where a gesture began: the pointer's viewport point, and that point inside the target's box.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct Anchor {
+    /// CSS pixels from the top frame's viewport corner. A frame below a cross-origin one cannot
+    /// place its point there, so it records no gesture.
+    pub x: f64,
+    pub y: f64,
+    /// The point inside the target's box, 0 to 1 each way. Only the top frame has it, since replay
+    /// finds targets there; a gesture in a frame replays at `x`, `y`.
+    pub fx: Option<f64>,
+    pub fy: Option<f64>,
+}
+
+/// One wheel gesture: the events until input pauses. Each one with an anchor becomes a step.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct WheelGesture {
     pub t: f64,
     pub tab: i32,
     pub target: Target,
+    /// Absent in recordings made before wheel steps.
+    #[serde(default)]
+    pub at: Option<Anchor>,
     pub samples: Vec<WheelSample>,
 }
 
@@ -116,7 +134,89 @@ pub struct WheelSample {
     pub mode: u32,
     pub shift: bool,
     pub ctrl: bool,
+    /// Absent in recordings made before Alt and Meta were kept.
+    #[serde(default)]
+    pub alt: bool,
+    #[serde(default)]
+    pub meta: bool,
     pub cancelable: bool,
+}
+
+/// The left mouse button from press to release, once the pointer moved while held.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DragGesture {
+    pub t: f64,
+    pub tab: i32,
+    pub target: Target,
+    pub at: Anchor,
+    /// The last sample is the release.
+    pub samples: Vec<PointerSample>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PointerSample {
+    /// Milliseconds since the gesture's first event, from `event.timeStamp`.
+    pub dt: f64,
+    /// CSS pixels from the start point.
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Touches from the first finger down to the last one up. A tap is one only when no click
+/// followed it, since the click is then the step.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TouchGesture {
+    pub t: f64,
+    pub tab: i32,
+    pub target: Target,
+    pub at: Anchor,
+    /// The last sample, with no fingers down, is the final lift.
+    pub samples: Vec<TouchSample>,
+    /// The browser ended the touches with `touchcancel` rather than a lift.
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TouchSample {
+    pub dt: f64,
+    /// Every finger still down after the event, offset from the start point. `id` counts from 0.
+    pub points: Vec<TouchPoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TouchPoint {
+    pub id: u32,
+    pub x: f64,
+    pub y: f64,
+}
+
+/// The top frame's viewport as the page saw it, when recording reaches the page and when it resizes.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ViewportEvent {
+    pub t: f64,
+    pub tab: i32,
+    /// Under device emulation the emulated screen size, which the content script recognizes when the
+    /// window fills the screen; else `innerWidth` and `innerHeight`.
+    pub width: u32,
+    pub height: u32,
+    pub screen_width: u32,
+    pub screen_height: u32,
+    pub dpr: f64,
+    /// `navigator.maxTouchPoints`.
+    pub touch: u32,
+    /// `navigator.userAgentData.mobile`, which DevTools sets for a mobile device type and not for
+    /// "Desktop (touch)". Absent outside secure contexts and in older recordings.
+    #[serde(default)]
+    pub mobile: Option<bool>,
+    /// Only when it differs from the browser's own, as under DevTools device emulation.
+    pub user_agent: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -127,6 +227,9 @@ pub enum CaptureEvent {
     Nav(NavEvent),
     Net(NetEvent),
     Wheel(WheelGesture),
+    Drag(DragGesture),
+    Touch(TouchGesture),
+    Viewport(ViewportEvent),
     Shot {
         t: f64,
         tab: i32,
@@ -164,6 +267,12 @@ pub enum Request {
         value: String,
         persist: bool,
     },
+    /// Starts `ego-rec run` on the recording's script in the background. `speed` as in `--speed`.
+    Run {
+        rec: String,
+        again: bool,
+        speed: Option<f64>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -188,10 +297,42 @@ pub struct InputField {
 pub struct RecordingSummary {
     pub id: String,
     pub title: String,
+    /// Host the recording started on, empty when it began off the web.
+    pub scope: String,
+    /// The registrable domain of `scope`, so every subdomain shares one popup folder. A bare
+    /// host such as `localhost` or an IP address stands for itself.
+    pub site: String,
     pub created_at: f64,
     pub steps: u32,
     pub recording: bool,
     pub inputs: Vec<InputField>,
+    /// The script `ego-rec compile` linked. Without one, a run compiles the recording as is.
+    pub script: Option<String>,
+    pub effect: Effect,
+    pub run: Option<RunState>,
+}
+
+/// The most a run can do: what the popup asks to confirm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum Effect {
+    None,
+    Changes,
+    Pays,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RunState {
+    pub status: RunStatus,
+    /// `started` without `running` means the run was cut off.
+    pub running: bool,
+    pub t: f64,
+    /// Why the last run stopped, from its log.
+    pub note: Option<String>,
+    /// Where the last run's scrubbed output is.
+    pub log: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

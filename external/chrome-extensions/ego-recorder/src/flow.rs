@@ -1,10 +1,22 @@
 //! Agent-facing recording model, and the events it derives from.
 
-use crate::wire::{ActionEvent, NavEvent, WheelGesture};
+use crate::wire::{
+    ActionEvent, Anchor, DragGesture, NavEvent, TouchGesture, ViewportEvent, WheelGesture,
+};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 pub const SCHEMA: u32 = 1;
+/// Version of the derived `flow.json`. An older one is rebuilt from the events.
+pub const FLOW_SCHEMA: u32 = 7;
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Meta {
@@ -70,6 +82,67 @@ pub enum StepKind {
     Fill,
     Select,
     Press,
+    Gesture,
+}
+
+/// Recorded pointer input. Replay keeps its recorded pace whatever `--speed` says, because a
+/// faster swipe flings further.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Gesture {
+    #[serde(flatten)]
+    pub at: Anchor,
+    pub input: GestureInput,
+    /// Touches the browser cancelled end in `touchCancel` instead of a lift.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cancelled: bool,
+}
+
+/// `[id, x, y]` of one finger.
+pub type Finger = (u32, f64, f64);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum GestureInput {
+    /// `[ms, dx, dy, modifiers]`: CSS pixels the wheel turned, and CDP modifier bits. One gesture
+    /// keeps one pointer position; the recorder starts another where the pointer moved.
+    Wheel(Vec<(f64, f64, f64, u8)>),
+    /// `[ms, x, y]`: the held left button's offset from the start point. The last one releases it.
+    Drag(Vec<(f64, f64, f64)>),
+    /// `[ms, [[id, x, y], ...]]`: every finger down after the event, offset from the start point.
+    /// The last one, empty, lifts them all.
+    Touch(Vec<(f64, Vec<Finger>)>),
+}
+
+impl GestureInput {
+    pub fn name(&self) -> &'static str {
+        match self {
+            GestureInput::Wheel(_) => "wheel",
+            GestureInput::Drag(_) => "drag",
+            GestureInput::Touch(_) => "touch",
+        }
+    }
+
+    /// Event count and milliseconds from the first event to the last.
+    pub fn span(&self) -> (usize, f64) {
+        match self {
+            GestureInput::Wheel(s) => (s.len(), s.last().map_or(0.0, |e| e.0)),
+            GestureInput::Drag(s) => (s.len(), s.last().map_or(0.0, |e| e.0)),
+            GestureInput::Touch(s) => (s.len(), s.last().map_or(0.0, |e| e.0)),
+        }
+    }
+}
+
+/// The device DevTools emulated while recording, which replay emulates again. A recording made
+/// in a plain window has none and replays in the window it gets.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Viewport {
+    pub width: u32,
+    pub height: u32,
+    pub dpr: f64,
+    pub mobile: bool,
+    pub touch: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -105,6 +178,15 @@ pub struct Step {
     pub at_most_once: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shot: Option<u64>,
+    /// Recorded milliseconds from the previous step's start to this one's. `--speed` replays it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub gap_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gesture: Option<Gesture>,
+    /// A goto no recorded step explains, such as Back or a link the page followed by itself.
+    /// Replay waits for the step before it to land there and loads the page only if it does not.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub follows: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -153,6 +235,8 @@ pub struct Flow {
     pub steps: Vec<Step>,
     pub api: Vec<ApiCall>,
     pub login: Option<LoginBlock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport: Option<Viewport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -186,6 +270,9 @@ pub enum Stored {
     Nav { seq: u64, event: NavEvent },
     Net(StoredNet),
     Wheel { seq: u64, event: WheelGesture },
+    Drag { seq: u64, event: DragGesture },
+    Touch { seq: u64, event: TouchGesture },
+    Viewport { seq: u64, event: ViewportEvent },
 }
 
 impl Stored {
@@ -195,6 +282,21 @@ impl Stored {
             Stored::Nav { event, .. } => event.t,
             Stored::Net(net) => net.t,
             Stored::Wheel { event, .. } => event.t,
+            Stored::Drag { event, .. } => event.t,
+            Stored::Touch { event, .. } => event.t,
+            Stored::Viewport { event, .. } => event.t,
+        }
+    }
+
+    pub fn tab(&self) -> i32 {
+        match self {
+            Stored::Action { event, .. } => event.tab,
+            Stored::Nav { event, .. } => event.tab,
+            Stored::Net(net) => net.tab,
+            Stored::Wheel { event, .. } => event.tab,
+            Stored::Drag { event, .. } => event.tab,
+            Stored::Touch { event, .. } => event.tab,
+            Stored::Viewport { event, .. } => event.tab,
         }
     }
 }

@@ -1,15 +1,19 @@
 //! On-disk layout of recordings and run ledgers. Directories 0700, files 0600.
 
 use crate::derive::derive;
-use crate::flow::{Flow, Meta, Stored};
+use crate::flow::{FLOW_SCHEMA, Flow, Meta, Stored};
 use anyhow::{Context, Result, bail};
+use std::ffi::OsString;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SPOOL: &str = "spool.ndjson";
+/// Holds the absolute path of the script `ego-rec compile` last wrote for the recording.
+const SCRIPT_LINK: &str = "script";
 
 pub fn now_ms() -> f64 {
     SystemTime::now()
@@ -89,12 +93,15 @@ impl Store {
         Ok(self.rec_dir(id)?.join(SPOOL).exists())
     }
 
-    /// `flow.json` is derived, so a missing one is rebuilt from the events.
+    /// `flow.json` is derived, so a missing or older one is rebuilt from the events.
     pub fn flow(&self, id: &str) -> Result<Flow> {
         let path = self.existing_dir(id)?.join("flow.json");
-        match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| format!("flow of {id}")),
-            Err(_) => self.derive_flow(id),
+        let saved = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Flow>(&bytes).ok());
+        match saved {
+            Some(flow) if flow.schema >= FLOW_SCHEMA => Ok(flow),
+            _ => self.derive_flow(id),
         }
     }
 
@@ -117,6 +124,21 @@ impl Store {
             serde_json::to_string_pretty(&flow)?.as_bytes(),
         )?;
         Ok(flow)
+    }
+
+    pub fn link_script(&self, id: &str, script: &Path) -> Result<()> {
+        write_private(
+            &self.existing_dir(id)?.join(SCRIPT_LINK),
+            script.as_os_str().as_bytes(),
+        )
+    }
+
+    /// The script `link_script` last named, whatever became of it since.
+    pub fn script_link(&self, id: &str) -> Result<Option<PathBuf>> {
+        let Ok(bytes) = fs::read(self.existing_dir(id)?.join(SCRIPT_LINK)) else {
+            return Ok(None);
+        };
+        Ok(Some(PathBuf::from(OsString::from_vec(bytes))))
     }
 
     pub fn shots(&self, id: &str) -> Result<Vec<u64>> {

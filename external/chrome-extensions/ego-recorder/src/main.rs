@@ -45,7 +45,7 @@ enum Command {
         /// Print the path of the screenshot taken at this step
         #[arg(long)]
         shot: Option<u32>,
-        /// Wheel gestures with every sample. They never become steps
+        /// Raw wheel gestures with every sample, as the page saw them. Their steps replay them
         #[arg(long)]
         wheel: bool,
     },
@@ -60,8 +60,12 @@ enum Command {
         file: PathBuf,
         #[arg(long = "param", value_name = "K=V")]
         params: Vec<String>,
+        /// Keep the recorded pauses between steps, N times faster. Without it, no pauses
+        #[arg(long, value_name = "N", value_parser = parse_speed)]
+        speed: Option<f64>,
     },
-    /// Run a script for real, including the payment
+    /// Run a script for real, including the payment. Its output also goes to a log that
+    /// `ego-rec list` names
     Run {
         file: PathBuf,
         #[arg(long = "param", value_name = "K=V")]
@@ -69,6 +73,9 @@ enum Command {
         /// Run even though the last run's outcome is unknown
         #[arg(long)]
         again: bool,
+        /// Keep the recorded pauses between steps, N times faster. Without it, no pauses
+        #[arg(long, value_name = "N", value_parser = parse_speed)]
+        speed: Option<f64>,
     },
     /// Check or read a recording's input values
     Input {
@@ -90,6 +97,13 @@ enum InputCommand {
     Missing { rec: String, keys: Vec<String> },
     /// Print a JSON object of values. Once-only values are consumed
     Get { rec: String, keys: Vec<String> },
+}
+
+fn parse_speed(text: &str) -> Result<f64, String> {
+    match text.parse::<f64>() {
+        Ok(speed) if speed.is_finite() && speed > 0.0 => Ok(speed),
+        _ => Err("expected a positive number, such as 1 or 2.5".into()),
+    }
 }
 
 fn main() {
@@ -127,7 +141,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
     let vault = Keychain::from_env();
     match cli.command {
         Command::List => print!("{}", view::list_text(&store, &vault)?),
-        Command::Prompt { id } => print!("{}", view::prompt(&store.meta(&id)?)),
+        Command::Prompt { id } => print!("{}", view::prompt(&store, &store.meta(&id)?)?),
         Command::Show {
             id,
             step,
@@ -151,16 +165,23 @@ fn run_cli(cli: Cli) -> Result<i32> {
         }
         Command::Compile { id, output } => {
             runner::compile_to(&store, &id, &output)?;
+            // The popup's run button and `ego-rec list` follow the script compiled last.
+            store.link_script(&id, &std::fs::canonicalize(&output)?)?;
             println!("{}", output.display());
         }
-        Command::Test { file, params } => {
-            return runner::execute(&store, &vault, &file, &params, true);
+        Command::Test {
+            file,
+            params,
+            speed,
+        } => {
+            return runner::execute(&store, &vault, &file, &params, true, speed, None);
         }
         Command::Run {
             file,
             params,
             again,
-        } => return runner::run(&store, &vault, &file, &params, again),
+            speed,
+        } => return runner::run(&store, &vault, &file, &params, again, speed),
         Command::Input { command } => print!("{}", input_command(&store, &vault, command)?),
         Command::Install { dry_run } => {
             let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);

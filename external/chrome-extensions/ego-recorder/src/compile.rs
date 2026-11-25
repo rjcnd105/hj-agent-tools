@@ -42,7 +42,9 @@ pub fn header(meta: &Meta, flow: &Flow) -> Result<String> {
     )?;
     writeln!(
         out,
-        "// Run with `ego-rec test <file>` (stops before payment) or `ego-rec run <file>` (real payment)."
+        "// Run with `ego-rec test <file>` (stops before payment) or `ego-rec run <file>` (real payment).\n\
+         // With `--speed N`, each step first waits out its recorded pause (`gap`, ms) divided by N.\n\
+         // A gesture step plays its recorded wheel, drag, or touch input at the recorded pace."
     )?;
     writeln!(out, "const REC = {};", json(&flow.rec)?)?;
     writeln!(out, "const SCRIPT = {};", json(&slug(meta))?)?;
@@ -75,6 +77,12 @@ pub fn header(meta: &Meta, flow: &Flow) -> Result<String> {
         "const TEST_STOP_STEP = {};",
         json(&test_stop_step(flow))?
     )?;
+    writeln!(
+        out,
+        "// The device DevTools emulated while recording; the run emulates it again.\n\
+         const VIEWPORT = {};",
+        json(&flow.viewport)?
+    )?;
     writeln!(out, "const STEPS = [")?;
     for step in &flow.steps {
         writeln!(out, "  {},", step_json(step)?)?;
@@ -101,6 +109,15 @@ fn step_json(step: &Step) -> Result<String> {
     }
     if step.at_most_once {
         object.insert("at_most_once".into(), true.into());
+    }
+    if step.gap_ms > 0 {
+        object.insert("gap".into(), step.gap_ms.into());
+    }
+    if let Some(gesture) = &step.gesture {
+        object.insert("gesture".into(), serde_json::to_value(gesture)?);
+    }
+    if step.follows {
+        object.insert("follows".into(), true.into());
     }
     Ok(serde_json::Value::Object(object).to_string())
 }
@@ -143,6 +160,9 @@ mod tests {
             api: vec![],
             at_most_once: false,
             shot: None,
+            gap_ms: 0,
+            gesture: None,
+            follows: false,
         };
         let mut pay = step(
             5,
@@ -151,6 +171,7 @@ mod tests {
             None,
         );
         pay.at_most_once = true;
+        pay.gap_ms = 3400;
         pay.api = vec!["n9".into()];
         pay.expect = Some(Expect::Response {
             id: "n9".into(),
@@ -159,6 +180,23 @@ mod tests {
         });
         let mut login = step(3, StepKind::Click, &["loc=role:button[name='Login']"], None);
         login.expect = Some(Expect::Url("https://shop.test/checkout".into()));
+        login.gap_ms = 1200;
+        let mut swipe = step(6, StepKind::Gesture, &["loc=css:.reviews"], None);
+        swipe.gap_ms = 900;
+        swipe.gesture = Some(Gesture {
+            at: crate::wire::Anchor {
+                x: 195.0,
+                y: 600.0,
+                fx: Some(0.5),
+                fy: Some(0.4),
+            },
+            input: GestureInput::Touch(vec![
+                (0.0, vec![(0, 0.0, 0.0)]),
+                (16.7, vec![(0, -80.5, 2.0)]),
+                (33.4, vec![]),
+            ]),
+            cancelled: false,
+        });
         let flow = Flow {
             schema: SCHEMA,
             rec: meta.id.clone(),
@@ -199,12 +237,21 @@ mod tests {
                     Some(StepValue::Param("qty".into())),
                 ),
                 pay,
+                swipe,
             ],
             api: vec![],
             login: Some(LoginBlock {
                 from: 2,
                 to: 3,
                 post_url: Some("https://shop.test/checkout".into()),
+            }),
+            viewport: Some(Viewport {
+                width: 390,
+                height: 844,
+                dpr: 3.0,
+                mobile: true,
+                touch: 1,
+                user_agent: None,
             }),
         };
         (meta, flow)

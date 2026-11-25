@@ -1,9 +1,11 @@
 //! What people and agents read about a recording: list, prompt, and compact `show` text.
 
+use crate::compile::test_stop_step;
 use crate::flow::*;
 use crate::keychain::{self, Vault};
-use crate::store::Store;
-use crate::wire::{InputField, RecordingSummary};
+use crate::runner::{self, Ledger, RunStatus};
+use crate::store::{Store, now_ms};
+use crate::wire::{Effect, InputField, RecordingSummary, RunState};
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 use std::fmt::Write;
@@ -22,16 +24,49 @@ pub fn slug(meta: &Meta) -> String {
     format!("{scope}-{}", &meta.id[start..])
 }
 
-pub fn prompt(meta: &Meta) -> String {
-    let render = |goal: &str| {
-        let (id, slug) = (&meta.id, slug(meta));
-        format!(
-            "Build the automation from ego-rec recording {id}. Goal: {goal}.\n\
-             1. ego-rec compile {id} -o automations/{slug}.mjs\n\
-             2. Change only TODOs. For detail: ego-rec show {id} --step N [--net]\n\
-             3. Verify: ego-rec test automations/{slug}.mjs (stops before payment)\n\
-             Never read recording files directly. Never run `ego-rec run` unless the user asks: it makes the real payment. Secrets resolve at runtime; you don't need them.\n"
-        )
+/// What the popup's copy button copies. Once a script is linked, it asks for changes to that file.
+pub fn prompt(store: &Store, meta: &Meta) -> Result<String> {
+    let id = &meta.id;
+    let linked = runner::linked_script(store, id)?;
+    let gone = match runner::broken_link(store, id)? {
+        Some(path) => format!(
+            "The script linked before, {}, is gone or no longer this recording's; compiling links the new one.\n",
+            path.display()
+        ),
+        None => String::new(),
+    };
+    let ledger = runner::recording_ledger(store, meta, linked.as_deref())?;
+    let last_run = match run_state(&ledger) {
+        Some(run) if !run.running && run.status != RunStatus::Ok => {
+            format!("Last run: {}. Its output: {}\n", status_text(&run), run.log)
+        }
+        _ => String::new(),
+    };
+    let render = |goal: &str| match &linked {
+        None => {
+            let slug = slug(meta);
+            format!(
+                "Build the automation from ego-rec recording {id}. Goal: {goal}.\n\
+                 1. ego-rec compile {id} -o automations/{slug}.mjs\n\
+                 2. Change only TODOs. For detail: ego-rec show {id} --step N [--net]\n\
+                 3. Verify: ego-rec test automations/{slug}.mjs (stops before payment)\n\
+                 Compiling links the script to the recording: the extension's run button runs it, and `ego-rec list` shows it.\n\
+                 {gone}{last_run}\
+                 Never read recording files directly. Never run `ego-rec run` unless the user asks: it makes the real payment. Secrets resolve at runtime; you don't need them.\n"
+            )
+        }
+        Some(script) => {
+            let script = script.display();
+            format!(
+                "Update the automation linked to ego-rec recording {id}. Goal: {goal}.\n\
+                 The linked script is {script}; the extension's run button runs it.\n\
+                 1. Edit that file in place. For detail: ego-rec show {id} --step N [--net]\n\
+                 2. Verify: ego-rec test {script} (stops before payment)\n\
+                 `ego-rec compile {id} -o {script}` regenerates it from the recording and drops the edits.\n\
+                 {last_run}\
+                 Never read recording files directly. Never run `ego-rec run` unless the user asks: it makes the real payment. Secrets resolve at runtime; you don't need them.\n"
+            )
+        }
     };
     let goal = meta
         .goal
@@ -43,7 +78,42 @@ pub fn prompt(meta: &Meta) -> String {
         .rev()
         .find(|i| goal.is_char_boundary(*i))
         .unwrap_or(0);
-    render(&goal[..cut])
+    Ok(render(&goal[..cut]))
+}
+
+fn effect(flow: &Flow) -> Effect {
+    if flow.steps.iter().any(|s| s.at_most_once) {
+        Effect::Pays
+    } else if test_stop_step(flow).is_some() {
+        Effect::Changes
+    } else {
+        Effect::None
+    }
+}
+
+fn run_state(ledger: &Ledger) -> Option<RunState> {
+    let running = ledger.running();
+    // A run holds its lock a moment before it writes `started`.
+    let (t, status) = ledger
+        .last_entry()
+        .or(running.then(|| (now_ms(), RunStatus::Started)))?;
+    Some(RunState {
+        status,
+        running,
+        t,
+        note: (status != RunStatus::Ok).then(|| ledger.note()).flatten(),
+        log: ledger.log.display().to_string(),
+    })
+}
+
+fn status_text(run: &RunState) -> &'static str {
+    match (run.status, run.running) {
+        (_, true) => "running",
+        (RunStatus::Started, false) => "cut off, payment outcome unknown",
+        (RunStatus::Unknown, false) => "payment outcome unknown",
+        (RunStatus::Failed, false) => "failed",
+        (RunStatus::Ok, false) => "ok",
+    }
 }
 
 pub fn input_fields(flow: &Flow, vault: &dyn Vault) -> Result<Vec<InputField>> {
@@ -77,16 +147,38 @@ pub fn summaries(store: &Store, vault: &dyn Vault) -> Result<Vec<RecordingSummar
         let inputs = flow
             .as_ref()
             .map_or(Ok(Vec::new()), |f| input_fields(f, vault))?;
+        let (script, run) = if recording {
+            (None, None)
+        } else {
+            let linked = runner::linked_script(store, &id)?;
+            let ledger = runner::recording_ledger(store, &meta, linked.as_deref())?;
+            (linked.map(|p| p.display().to_string()), run_state(&ledger))
+        };
         items.push(RecordingSummary {
             id,
             title: meta.title,
+            site: site(&meta.scope),
+            scope: meta.scope,
             created_at: meta.created_at,
-            steps: flow.map_or(0, |f| f.steps.len() as u32),
+            steps: flow.as_ref().map_or(0, |f| f.steps.len() as u32),
             recording,
             inputs,
+            script,
+            effect: flow.as_ref().map_or(Effect::None, effect),
+            run,
         });
     }
     Ok(items)
+}
+
+/// The registrable domain that groups a host's recordings, so `local.shop.com` and
+/// `www.shop.com` share `shop.com`. An IP address or a bare name such as `localhost` has none.
+pub fn site(scope: &str) -> String {
+    let unbracketed = scope.trim_start_matches('[').trim_end_matches(']');
+    if unbracketed.parse::<std::net::IpAddr>().is_ok() {
+        return scope.to_string();
+    }
+    psl::domain_str(scope).unwrap_or(scope).to_string()
 }
 
 pub fn delete(store: &Store, vault: &dyn Vault, rec: &str) -> Result<()> {
@@ -128,6 +220,16 @@ pub fn list_text(store: &Store, vault: &dyn Vault) -> Result<String> {
             state,
             item.title.replace('\n', " ")
         )?;
+        if let Some(script) = &item.script {
+            writeln!(out, "  script {script}")?;
+        }
+        if let Some(run) = &item.run {
+            write!(out, "  last run: {}", status_text(run))?;
+            if let Some(note) = &run.note {
+                write!(out, ": {note}")?;
+            }
+            writeln!(out, " (log {})", run.log)?;
+        }
     }
     Ok(out)
 }
@@ -154,13 +256,24 @@ fn kind_text(kind: StepKind) -> &'static str {
         StepKind::Fill => "fill",
         StepKind::Select => "select",
         StepKind::Press => "press",
+        StepKind::Gesture => "gesture",
     }
 }
 
 fn step_line(step: &Step) -> String {
     let mut line = format!("{:>3} {}", step.n, kind_text(step.kind));
+    if step.follows {
+        line.push_str(" (follows)");
+    }
     if step.tab > 0 {
         write!(line, " tab{}", step.tab).unwrap();
+    }
+    if let Some(gesture) = &step.gesture {
+        let (events, ms) = gesture.input.span();
+        write!(line, " {} {events} events {ms:.0}ms", gesture.input.name()).unwrap();
+        if step.locators.is_empty() {
+            write!(line, " at {},{}", gesture.at.x, gesture.at.y).unwrap();
+        }
     }
     if let Some(locator) = step.locators.first() {
         write!(line, " {locator}").unwrap();
@@ -226,6 +339,16 @@ pub fn show_flow(flow: &Flow) -> String {
     }
     if let Some(login) = &flow.login {
         writeln!(out, "login steps {}-{}", login.from, login.to).unwrap();
+    }
+    if let Some(v) = &flow.viewport {
+        write!(out, "viewport {}x{} dpr {}", v.width, v.height, v.dpr).unwrap();
+        if v.mobile {
+            out.push_str(" mobile");
+        }
+        if v.touch > 0 {
+            write!(out, " touch {}", v.touch).unwrap();
+        }
+        out.push('\n');
     }
     for step in &flow.steps {
         writeln!(out, "{}", step_line(step)).unwrap();
@@ -333,6 +456,13 @@ pub fn start_keys(flow: &Flow) -> Vec<&str> {
 mod tests {
     use super::*;
 
+    fn store() -> (tempfile::TempDir, Store) {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::at(tmp.path().join("home")).unwrap();
+        crate::store::mkdir_private(&store.rec_dir("6a1b2c3d").unwrap()).unwrap();
+        (tmp, store)
+    }
+
     fn meta(goal: Option<String>) -> Meta {
         Meta {
             id: "6a1b2c3d".into(),
@@ -347,16 +477,48 @@ mod tests {
 
     #[test]
     fn prompt_names_the_commands_and_stays_in_budget() {
-        let short = prompt(&meta(None));
+        let (_tmp, store) = store();
+        let short = prompt(&store, &meta(None)).unwrap();
         assert!(short.contains("ego-rec compile 6a1b2c3d -o automations/a-test-2c3d.mjs"));
         assert!(short.contains("Goal: replay the recording."));
         assert!(short.len() <= PROMPT_BUDGET);
-        let long = prompt(&meta(Some("결제".repeat(2000))));
+        let long = prompt(&store, &meta(Some("결제".repeat(2000)))).unwrap();
         assert!(
             long.len() <= PROMPT_BUDGET,
             "long goal yields {} bytes",
             long.len()
         );
         assert!(long.is_char_boundary(long.len()));
+    }
+
+    #[test]
+    fn prompt_points_at_the_linked_script_only_while_it_belongs_to_the_recording() {
+        let (tmp, store) = store();
+        let script = tmp.path().join("pay.mjs");
+        fs::write(&script, "const REC = \"6a1b2c3d\";\n").unwrap();
+        store.link_script("6a1b2c3d", &script).unwrap();
+        let text = prompt(&store, &meta(None)).unwrap();
+        assert!(text.contains(&format!("ego-rec test {}", script.display())));
+        assert!(!text.contains("Change only TODOs"));
+
+        fs::write(&script, "const REC = \"ffff0000\";\n").unwrap();
+        let text = prompt(&store, &meta(None)).unwrap();
+        assert!(text.contains("ego-rec compile 6a1b2c3d -o automations/a-test-2c3d.mjs"));
+    }
+
+    #[test]
+    fn every_subdomain_shares_its_registrable_domain() {
+        for host in [
+            "www.gentlemonster.com",
+            "renewal-dev.gentlemonster.com",
+            "local.gentlemonster.com",
+            "gentlemonster.com",
+        ] {
+            assert_eq!(site(host), "gentlemonster.com", "{host}");
+        }
+        assert_eq!(site("shop.example.co.kr"), "example.co.kr");
+        for bare in ["localhost", "127.0.0.1", "[::1]", ""] {
+            assert_eq!(site(bare), bare);
+        }
     }
 }

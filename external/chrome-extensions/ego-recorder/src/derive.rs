@@ -2,8 +2,19 @@
 
 use crate::classify::spec_for_key;
 use crate::flow::*;
-use crate::wire::{ActionEvent, ActionKind, Target};
+use crate::wire::{ActionEvent, ActionKind, NavEvent, Target, WheelSample};
 use url::Url;
+
+/// CSS pixels one wheel line or page stands for, as Chromium scrolls them.
+const WHEEL_LINE_PX: f64 = 40.0;
+const WHEEL_PAGE_PX: f64 = 800.0;
+/// CDP `Input` modifier bits.
+const MODIFIER_ALT: u8 = 1;
+const MODIFIER_CTRL: u8 = 2;
+const MODIFIER_META: u8 = 4;
+const MODIFIER_SHIFT: u8 = 8;
+/// A click this soon before a paying drag or swipe may have sent its request instead.
+const CAUSE_WINDOW_MS: f64 = 1000.0;
 
 const ANALYTICS_HOSTS: &[&str] = &[
     "google-analytics.com",
@@ -50,9 +61,24 @@ struct Draft {
     target: Option<Target>,
     value: Option<String>,
     expect_url: Option<String>,
+    gesture: Option<Gesture>,
+    follows: bool,
 }
 
 impl Draft {
+    /// When the step can start sending requests: a drag or swipe once released, a wheel never,
+    /// since it only scrolls.
+    fn acts_at(&self) -> Option<f64> {
+        match &self.gesture {
+            Some(Gesture {
+                input: GestureInput::Wheel(_),
+                ..
+            }) => None,
+            Some(gesture) => Some(self.t + gesture.input.span().1),
+            None => Some(self.t),
+        }
+    }
+
     fn is_same_field(&self, target: &Target) -> bool {
         self.target
             .as_ref()
@@ -72,7 +98,15 @@ pub fn derive(meta: &Meta, events: &[Stored], shots: &[u64]) -> Flow {
         if let Stored::Net(net) = event
             && is_significant(net)
         {
-            let index = drafts.iter().rposition(|d| d.t <= net.t).unwrap_or(0);
+            // A request belongs to the last step in its tab that could have sent it, so one during
+            // a scroll or swipe stays on the click before it, and one after a slide-to-pay release
+            // is the slide's. A popup's first requests fall back to the step that opened it.
+            let sent_after = |d: &Draft| d.acts_at().is_some_and(|t| t <= net.t);
+            let index = drafts
+                .iter()
+                .rposition(|d| d.tab == net.tab && sent_after(d))
+                .or_else(|| drafts.iter().rposition(sent_after))
+                .unwrap_or(0);
             step_api[index].push(api.len());
             api.push(ApiCall {
                 id: net.id.clone(),
@@ -92,6 +126,14 @@ pub fn derive(meta: &Meta, events: &[Stored], shots: &[u64]) -> Flow {
     let mut params: Vec<Param> = Vec::new();
     let mut inputs: Vec<InputSpec> = Vec::new();
     let mut steps = Vec::with_capacity(drafts.len());
+    // The start page has no event of its own; it was open when recording began.
+    let started = |d: &Draft| {
+        if d.t.is_finite() {
+            d.t
+        } else {
+            meta.created_at
+        }
+    };
     for (i, draft) in drafts.iter().enumerate() {
         if !tab_index.contains(&draft.tab) {
             tab_index.push(draft.tab);
@@ -103,7 +145,12 @@ pub fn derive(meta: &Meta, events: &[Stored], shots: &[u64]) -> Flow {
                 .then(|| payment_response(&step_api[i], &api))
                 .flatten()
         });
-        let next_seq = drafts.get(i + 1).map_or(u64::MAX, |d| d.seq);
+        // A screenshot follows the click it shows, even when a gesture came between them.
+        let next_seq = drafts[i + 1..]
+            .iter()
+            .find(|d| d.kind != StepKind::Gesture)
+            .map_or(u64::MAX, |d| d.seq);
+        let is_gesture = draft.kind == StepKind::Gesture;
         steps.push(Step {
             n: i as u32 + 1,
             kind: draft.kind,
@@ -116,13 +163,20 @@ pub fn derive(meta: &Meta, events: &[Stored], shots: &[u64]) -> Flow {
             shot: shots
                 .iter()
                 .copied()
-                .find(|s| *s > draft.seq && *s < next_seq),
+                .find(|s| !is_gesture && *s > draft.seq && *s < next_seq),
+            gap_ms: i
+                .checked_sub(1)
+                .map_or(0.0, |prev| started(draft) - started(&drafts[prev]))
+                .max(0.0) as u64,
+            gesture: draft.gesture.clone(),
+            follows: draft.follows,
         });
     }
     let login = login_block(&steps);
+    let viewport = emulated_viewport(&ordered, &drafts);
 
     Flow {
-        schema: SCHEMA,
+        schema: FLOW_SCHEMA,
         rec: meta.id.clone(),
         title: meta.title.clone(),
         goal: meta.goal.clone(),
@@ -133,17 +187,50 @@ pub fn derive(meta: &Meta, events: &[Stored], shots: &[u64]) -> Flow {
         steps,
         api,
         login,
+        viewport,
     }
+}
+
+/// The viewport the first tab had when the user first acted, if DevTools was emulating a
+/// device then: under device emulation the screen is exactly the viewport.
+fn emulated_viewport(ordered: &[&Stored], drafts: &[Draft]) -> Option<Viewport> {
+    let tab = drafts.first()?.tab;
+    let first_act = drafts
+        .iter()
+        .find(|d| d.kind != StepKind::Goto)
+        .map_or(f64::INFINITY, |d| d.t);
+    let seen: Vec<_> = ordered
+        .iter()
+        .filter_map(|e| match e {
+            Stored::Viewport { event, .. } if event.tab == tab => Some(event),
+            _ => None,
+        })
+        .collect();
+    let event = seen
+        .iter()
+        .rev()
+        .find(|v| v.t <= first_act)
+        .or(seen.first())?;
+    let emulated = event.screen_width == event.width && event.screen_height == event.height;
+    emulated.then(|| Viewport {
+        width: event.width,
+        height: event.height,
+        dpr: event.dpr,
+        // Touch alone is DevTools' "Desktop (touch)", which keeps the desktop layout.
+        mobile: event.mobile.unwrap_or_else(|| {
+            event
+                .user_agent
+                .as_deref()
+                .is_some_and(|ua| ua.contains("Mobile"))
+        }),
+        touch: event.touch,
+        user_agent: event.user_agent.clone(),
+    })
 }
 
 fn draft_steps(meta: &Meta, ordered: &[&Stored]) -> Vec<Draft> {
     let mut drafts: Vec<Draft> = Vec::new();
-    let first_tab = ordered.first().map(|e| match e {
-        Stored::Action { event, .. } => event.tab,
-        Stored::Nav { event, .. } => event.tab,
-        Stored::Net(net) => net.tab,
-        Stored::Wheel { event, .. } => event.tab,
-    });
+    let first_tab = ordered.first().map(|e| e.tab());
     if meta.start_url.starts_with("http") {
         drafts.push(goto_draft(
             f64::NEG_INFINITY,
@@ -161,27 +248,123 @@ fn draft_steps(meta: &Meta, ordered: &[&Stored]) -> Vec<Draft> {
                     if !repeats {
                         drafts.push(goto_draft(event.t, *seq, event.tab, &event.url));
                     }
-                } else if event.transition != "reload"
-                    && let Some(last) = drafts.iter_mut().rev().find(|d| d.tab == event.tab)
-                    && matches!(
-                        last.kind,
-                        StepKind::Click | StepKind::Press | StepKind::Select
-                    )
-                {
-                    last.expect_url = Some(
-                        url_template(&event.url)
-                            .split('?')
-                            .next()
-                            .unwrap_or("")
-                            .to_string(),
-                    );
+                } else if event.transition != "reload" {
+                    follow_navigation(&mut drafts, *seq, event);
                 }
             }
-            Stored::Net(_) | Stored::Wheel { .. } => {}
+            // A wheel gesture recorded before wheel steps existed has no anchor to replay at.
+            Stored::Wheel { seq, event } => {
+                if let Some(at) = event.at {
+                    let samples = wheel_samples(&event.samples);
+                    if !samples.is_empty() {
+                        let input = GestureInput::Wheel(samples);
+                        drafts.push(gesture_draft(
+                            event.t,
+                            *seq,
+                            event.tab,
+                            &event.target,
+                            Gesture {
+                                at,
+                                input,
+                                cancelled: false,
+                            },
+                        ));
+                    }
+                }
+            }
+            Stored::Drag { seq, event } => {
+                let input = GestureInput::Drag(
+                    event
+                        .samples
+                        .iter()
+                        .map(|s| (round1(s.dt), round1(s.x), round1(s.y)))
+                        .collect(),
+                );
+                drafts.push(gesture_draft(
+                    event.t,
+                    *seq,
+                    event.tab,
+                    &event.target,
+                    Gesture {
+                        at: event.at,
+                        input,
+                        cancelled: false,
+                    },
+                ));
+            }
+            Stored::Touch { seq, event } => {
+                let input = GestureInput::Touch(
+                    event
+                        .samples
+                        .iter()
+                        .map(|s| {
+                            let points = s
+                                .points
+                                .iter()
+                                .map(|p| (p.id, round1(p.x), round1(p.y)))
+                                .collect();
+                            (round1(s.dt), points)
+                        })
+                        .collect(),
+                );
+                drafts.push(gesture_draft(
+                    event.t,
+                    *seq,
+                    event.tab,
+                    &event.target,
+                    Gesture {
+                        at: event.at,
+                        input,
+                        cancelled: event.cancelled,
+                    },
+                ));
+            }
+            Stored::Net(_) | Stored::Viewport { .. } => {}
         }
     }
     drop_tabs_that_only_move_focus(&mut drafts);
     drafts
+}
+
+/// A navigation the page made: the last click, key press, or choice in its tab caused it, else a
+/// goto that follows. A tab with no step yet is a popup, which the step that opened it covers.
+fn follow_navigation(drafts: &mut Vec<Draft>, seq: u64, event: &NavEvent) {
+    let Some(last) = drafts
+        .iter_mut()
+        .rev()
+        .find(|d| d.tab == event.tab && d.kind != StepKind::Gesture)
+    else {
+        return;
+    };
+    if matches!(
+        last.kind,
+        StepKind::Click | StepKind::Press | StepKind::Select
+    ) {
+        last.expect_url = Some(
+            url_template(&event.url)
+                .split('?')
+                .next()
+                .unwrap_or("")
+                .to_string(),
+        );
+        return;
+    }
+    // A redirect or address rewrite right after a following goto moves it; the address the goto
+    // already loads adds nothing.
+    if let Some(last) = drafts.last_mut()
+        && last.tab == event.tab
+        && last.kind == StepKind::Goto
+    {
+        if last.follows {
+            last.value = Some(event.url.clone());
+        }
+        if last.value.as_deref() == Some(&event.url) {
+            return;
+        }
+    }
+    let mut draft = goto_draft(event.t, seq, event.tab, &event.url);
+    draft.follows = true;
+    drafts.push(draft);
 }
 
 fn goto_draft(t: f64, seq: u64, tab: i32, url: &str) -> Draft {
@@ -193,7 +376,57 @@ fn goto_draft(t: f64, seq: u64, tab: i32, url: &str) -> Draft {
         target: None,
         value: Some(url.to_string()),
         expect_url: None,
+        gesture: None,
+        follows: false,
     }
+}
+
+/// Replay finds the target in the top frame only, so a gesture inside a frame keeps no target
+/// and plays at its recorded point.
+fn gesture_draft(t: f64, seq: u64, tab: i32, target: &Target, gesture: Gesture) -> Draft {
+    Draft {
+        t,
+        seq,
+        tab,
+        kind: StepKind::Gesture,
+        target: gesture.at.fx.is_some().then(|| target.clone()),
+        value: None,
+        expect_url: None,
+        gesture: Some(gesture),
+        follows: false,
+    }
+}
+
+fn wheel_samples(samples: &[WheelSample]) -> Vec<(f64, f64, f64, u8)> {
+    samples
+        .iter()
+        .map(|s| {
+            let unit = match s.mode {
+                1 => WHEEL_LINE_PX,
+                2 => WHEEL_PAGE_PX,
+                _ => 1.0,
+            };
+            let modifiers = [
+                (s.alt, MODIFIER_ALT),
+                (s.ctrl, MODIFIER_CTRL),
+                (s.meta, MODIFIER_META),
+                (s.shift, MODIFIER_SHIFT),
+            ]
+            .iter()
+            .filter(|(held, _)| *held)
+            .fold(0, |bits, (_, bit)| bits | bit);
+            (
+                round1(s.dt),
+                round1(s.dx * unit),
+                round1(s.dy * unit),
+                modifiers,
+            )
+        })
+        .collect()
+}
+
+fn round1(value: f64) -> f64 {
+    (value * 10.0).round() / 10.0
 }
 
 fn is_user_navigation(transition: &str) -> bool {
@@ -228,11 +461,18 @@ fn apply_action(drafts: &mut Vec<Draft>, seq: u64, event: &ActionEvent) {
             } else {
                 StepKind::Fill
             };
+            // Scrolling between keystrokes still types into the same field. A gesture over the
+            // field is passed over, never written into.
             let earlier = drafts
                 .iter_mut()
                 .rev()
-                .take_while(|d| matches!(d.kind, StepKind::Fill | StepKind::Select))
-                .find(|d| d.is_same_field(target));
+                .take_while(|d| {
+                    matches!(
+                        d.kind,
+                        StepKind::Fill | StepKind::Select | StepKind::Gesture
+                    )
+                })
+                .find(|d| d.kind != StepKind::Gesture && d.is_same_field(target));
             match earlier {
                 Some(draft) => draft.value = event.value.clone(),
                 None => drafts.push(action_draft(event, seq, kind, event.value.clone())),
@@ -260,6 +500,8 @@ fn action_draft(event: &ActionEvent, seq: u64, kind: StepKind, value: Option<Str
         target: Some(event.target.clone()),
         value,
         expect_url: None,
+        gesture: None,
+        follows: false,
     }
 }
 
@@ -316,7 +558,10 @@ fn is_significant(net: &StoredNet) -> bool {
 fn at_most_once_steps(drafts: &[Draft], step_api: &[Vec<usize>], api: &[ApiCall]) -> Vec<usize> {
     let mut matches: Vec<(usize, Vec<String>)> = Vec::new();
     for (i, draft) in drafts.iter().enumerate() {
-        if !matches!(draft.kind, StepKind::Click | StepKind::Press) {
+        if !matches!(
+            draft.kind,
+            StepKind::Click | StepKind::Press | StepKind::Gesture
+        ) {
             continue;
         }
         let posts: Vec<&ApiCall> = step_api[i]
@@ -345,11 +590,27 @@ fn at_most_once_steps(drafts: &[Draft], step_api: &[Vec<usize>], api: &[ApiCall]
             distinct.push(post);
         }
     }
-    if distinct.len() > 1 {
+    let mut once: Vec<usize> = if distinct.len() > 1 {
         matches.iter().map(|(i, _)| *i).collect()
     } else {
         matches.last().map(|(i, _)| *i).into_iter().collect()
-    }
+    };
+    // Which of the two sent the request is unclear, so test stops before the click as well.
+    let causes: Vec<usize> = once
+        .iter()
+        .filter(|g| drafts[**g].kind == StepKind::Gesture)
+        .filter_map(|g| {
+            let gesture = &drafts[*g];
+            let click = drafts[..*g].iter().rposition(|d| {
+                d.tab == gesture.tab && matches!(d.kind, StepKind::Click | StepKind::Press)
+            })?;
+            (gesture.t - drafts[click].t <= CAUSE_WINDOW_MS).then_some(click)
+        })
+        .collect();
+    once.extend(causes);
+    once.sort_unstable();
+    once.dedup();
+    once
 }
 
 fn button_text(target: &Target) -> String {
@@ -620,7 +881,7 @@ pub fn json_shape(value: &serde_json::Value) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::{NavEvent, Unique};
+    use crate::wire::{Anchor, Unique};
 
     fn meta() -> Meta {
         Meta {
@@ -726,6 +987,23 @@ mod tests {
     }
 
     #[test]
+    fn steps_keep_the_recorded_pauses_between_them() {
+        let qty = target("#q", |t| t.name_attr = Some("qty".into()));
+        let events = vec![
+            action(1, 1500.0, ActionKind::Input, qty.clone(), Some("1")),
+            action(2, 2500.0, ActionKind::Input, qty, Some("12")),
+            action(3, 4000.0, ActionKind::Click, button("#go", "Next"), None),
+        ];
+        let flow = derive(&meta(), &events, &[]);
+        let gaps: Vec<u64> = flow.steps.iter().map(|s| s.gap_ms).collect();
+        assert_eq!(
+            gaps,
+            vec![0, 1500, 2500],
+            "the start page counts from the recording's start, a merged fill from its first keystroke"
+        );
+    }
+
+    #[test]
     fn navigation_attaches_to_its_causing_click_as_expect() {
         let events = vec![
             action(1, 1.0, ActionKind::Click, button("#go", "Next"), None),
@@ -737,6 +1015,41 @@ mod tests {
         assert_eq!(
             flow.steps[1].expect,
             Some(Expect::Url("https://shop.test/b/{}".into()))
+        );
+    }
+
+    #[test]
+    fn navigation_no_step_explains_becomes_one_following_goto() {
+        let events = vec![
+            nav(1, 1.0, "https://shop.test/a", "link"),
+            nav(2, 1.5, "https://shop.test/a?tab=2", "history"),
+            nav(3, 2.0, "https://shop.test/a?tab=2", "link"),
+            action(4, 3.0, ActionKind::Click, button("#go", "Next"), None),
+            nav(5, 4.0, "https://shop.test/done", "link"),
+        ];
+        let flow = derive(&meta(), &events, &[]);
+        let gotos: Vec<(Option<&StepValue>, bool)> = flow
+            .steps
+            .iter()
+            .filter(|s| s.kind == StepKind::Goto)
+            .map(|s| (s.value.as_ref(), s.follows))
+            .collect();
+        assert_eq!(
+            gotos,
+            vec![
+                (
+                    Some(&StepValue::Literal("https://shop.test/login".into())),
+                    false
+                ),
+                (
+                    Some(&StepValue::Literal("https://shop.test/a?tab=2".into())),
+                    true
+                ),
+            ]
+        );
+        assert_eq!(
+            flow.steps.last().unwrap().expect,
+            Some(Expect::Url("https://shop.test/done".into()))
         );
     }
 
@@ -1003,6 +1316,292 @@ mod tests {
         ];
         let flow = derive(&meta(), &events, &[]);
         assert!(flow.steps.iter().all(|s| s.kind != StepKind::Press));
+    }
+
+    fn drag(seq: u64, t: f64, css: &str) -> Stored {
+        Stored::Drag {
+            seq,
+            event: crate::wire::DragGesture {
+                t,
+                tab: 1,
+                target: target(css, |_| {}),
+                at: Anchor {
+                    x: 10.0,
+                    y: 20.0,
+                    fx: Some(0.5),
+                    fy: Some(0.5),
+                },
+                samples: vec![crate::wire::PointerSample {
+                    dt: 120.0,
+                    x: 90.0,
+                    y: 0.0,
+                }],
+            },
+        }
+    }
+
+    #[test]
+    fn gestures_never_take_a_clicks_request_navigation_or_shot() {
+        let events = vec![
+            action(1, 1.0, ActionKind::Click, button("#pay", "결제하기"), None),
+            drag(2, 1.2, ".slider"),
+            net(3, 1.5, "POST", "https://shop.test/api/charge"),
+            nav(4, 1.8, "https://shop.test/done", "link"),
+        ];
+        let flow = derive(&meta(), &events, &[5]);
+        let kinds: Vec<StepKind> = flow.steps.iter().map(|s| s.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![StepKind::Goto, StepKind::Click, StepKind::Gesture]
+        );
+        let pay = &flow.steps[1];
+        assert!(
+            pay.at_most_once,
+            "the POST during the drag still belongs to the click"
+        );
+        assert_eq!(pay.api, vec!["n3"]);
+        assert_eq!(
+            pay.expect,
+            Some(Expect::Url("https://shop.test/done".into()))
+        );
+        assert_eq!(pay.shot, Some(5));
+        let gesture = &flow.steps[2];
+        assert!(gesture.api.is_empty() && gesture.shot.is_none() && !gesture.at_most_once);
+        assert_eq!(
+            gesture.gesture.as_ref().map(|g| &g.input),
+            Some(&GestureInput::Drag(vec![(120.0, 90.0, 0.0)]))
+        );
+    }
+
+    #[test]
+    fn a_gesture_between_keystrokes_keeps_one_fill() {
+        let qty = target("#q", |t| t.name_attr = Some("qty".into()));
+        let events = vec![
+            action(1, 1.0, ActionKind::Input, qty.clone(), Some("1")),
+            drag(2, 2.0, ".list"),
+            action(3, 3.0, ActionKind::Input, qty, Some("12")),
+        ];
+        let flow = derive(&meta(), &events, &[]);
+        let kinds: Vec<StepKind> = flow.steps.iter().map(|s| s.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![StepKind::Goto, StepKind::Fill, StepKind::Gesture]
+        );
+        assert_eq!(flow.params[0].recorded_value, "12");
+    }
+
+    #[test]
+    fn a_gesture_in_a_frame_plays_at_its_point_without_locators() {
+        let mut framed = drag(1, 1.0, ".map");
+        if let Stored::Drag { event, .. } = &mut framed {
+            event.at.fx = None;
+            event.at.fy = None;
+        }
+        let flow = derive(&meta(), &[framed], &[]);
+        assert!(flow.steps[1].locators.is_empty());
+    }
+
+    #[test]
+    fn only_an_emulated_viewport_is_replayed() {
+        let viewport = |seq: u64, t: f64, width: u32, screen_width: u32| Stored::Viewport {
+            seq,
+            event: crate::wire::ViewportEvent {
+                t,
+                tab: 1,
+                width,
+                height: 800,
+                screen_width,
+                screen_height: if width == screen_width { 800 } else { 1117 },
+                dpr: 2.0,
+                touch: 0,
+                mobile: None,
+                user_agent: None,
+            },
+        };
+        let click = action(3, 3.0, ActionKind::Click, button("#go", "Go"), None);
+        let plain = derive(&meta(), &[viewport(1, 1.0, 1200, 1728), click.clone()], &[]);
+        assert_eq!(plain.viewport, None);
+        let flow = derive(
+            &meta(),
+            &[
+                viewport(1, 1.0, 1200, 1728),
+                viewport(2, 2.0, 768, 768),
+                click,
+            ],
+            &[],
+        );
+        let v = flow
+            .viewport
+            .expect("DevTools was emulating when the user clicked");
+        assert_eq!((v.width, v.height, v.mobile), (768, 800, false));
+    }
+
+    #[test]
+    fn touch_alone_is_desktop_layout_and_mobile_follows_the_device_type() {
+        let viewport = |mobile: Option<bool>, user_agent: Option<&str>| Stored::Viewport {
+            seq: 1,
+            event: crate::wire::ViewportEvent {
+                t: 1.0,
+                tab: 1,
+                width: 800,
+                height: 600,
+                screen_width: 800,
+                screen_height: 600,
+                dpr: 1.0,
+                touch: 1,
+                mobile,
+                user_agent: user_agent.map(Into::into),
+            },
+        };
+        let click = action(2, 2.0, ActionKind::Click, button("#go", "Go"), None);
+        let mobile = |events: &[Stored]| derive(&meta(), events, &[]).viewport.map(|v| v.mobile);
+        assert_eq!(mobile(&[viewport(None, None), click.clone()]), Some(false));
+        assert_eq!(
+            mobile(&[viewport(Some(false), Some("X Mobile Y")), click.clone()]),
+            Some(false)
+        );
+        assert_eq!(
+            mobile(&[viewport(None, Some("X Mobile Y")), click.clone()]),
+            Some(true)
+        );
+        assert_eq!(mobile(&[viewport(Some(true), None), click]), Some(true));
+    }
+
+    #[test]
+    fn a_slide_to_pay_release_takes_its_payment_and_test_stops_before_it() {
+        let events = vec![
+            drag(1, 1000.0, ".slide-to-pay"),
+            net(2, 1150.0, "POST", "https://shop.test/api/payments"),
+            action(
+                3,
+                5000.0,
+                ActionKind::Click,
+                button("#save", "Save receipt"),
+                None,
+            ),
+            net(4, 5050.0, "POST", "https://shop.test/api/preferences"),
+        ];
+        let flow = derive(&meta(), &events, &[]);
+        let slide = &flow.steps[1];
+        assert_eq!(slide.kind, StepKind::Gesture);
+        assert_eq!(slide.api, vec!["n2"]);
+        assert!(slide.at_most_once);
+        assert!(
+            matches!(&slide.expect, Some(Expect::Response { url, .. }) if url.ends_with("/api/payments"))
+        );
+        assert!(!flow.steps[2].at_most_once);
+        assert_eq!(crate::compile::test_stop_step(&flow), Some(2));
+    }
+
+    #[test]
+    fn a_click_just_before_a_paying_slide_is_at_most_once_too() {
+        let flow = |click_t: f64| {
+            let events = vec![
+                action(
+                    1,
+                    click_t,
+                    ActionKind::Click,
+                    button("#agree", "Agree"),
+                    None,
+                ),
+                drag(2, 3000.0, ".slide"),
+                net(3, 3200.0, "POST", "https://shop.test/api/payments"),
+            ];
+            derive(&meta(), &events, &[])
+        };
+        let close = flow(2500.0);
+        assert!(close.steps[1].at_most_once && close.steps[2].at_most_once);
+        assert_eq!(crate::compile::test_stop_step(&close), Some(2));
+        let apart = flow(1000.0);
+        assert!(!apart.steps[1].at_most_once && apart.steps[2].at_most_once);
+    }
+
+    #[test]
+    fn a_wheel_never_takes_a_request() {
+        let events = vec![
+            action(
+                1,
+                1000.0,
+                ActionKind::Click,
+                button("#pay", "결제하기"),
+                None,
+            ),
+            wheel_over(2, 1100.0, button(".list", "List"), false),
+            net(3, 1500.0, "POST", "https://shop.test/api/charge"),
+        ];
+        let flow = derive(&meta(), &events, &[]);
+        assert_eq!(flow.steps[1].api, vec!["n3"]);
+        assert!(flow.steps[1].at_most_once && !flow.steps[2].at_most_once);
+    }
+
+    fn wheel_over(seq: u64, t: f64, target: Target, modified: bool) -> Stored {
+        Stored::Wheel {
+            seq,
+            event: crate::wire::WheelGesture {
+                t,
+                tab: 1,
+                target,
+                at: Some(Anchor {
+                    x: 10.0,
+                    y: 20.0,
+                    fx: Some(0.5),
+                    fy: Some(0.5),
+                }),
+                samples: vec![WheelSample {
+                    dt: 0.0,
+                    dx: 0.0,
+                    dy: 40.0,
+                    wdx: None,
+                    wdy: None,
+                    mode: 0,
+                    shift: false,
+                    ctrl: false,
+                    alt: modified,
+                    meta: modified,
+                    cancelable: true,
+                }],
+            },
+        }
+    }
+
+    #[test]
+    fn typing_after_a_wheel_over_the_field_is_a_fill() {
+        let qty = target("#q", |t| t.name_attr = Some("qty".into()));
+        let flow = derive(
+            &meta(),
+            &[
+                wheel_over(1, 1.0, qty.clone(), true),
+                action(2, 2.0, ActionKind::Input, qty.clone(), Some("5")),
+            ],
+            &[],
+        );
+        let kinds: Vec<StepKind> = flow.steps.iter().map(|s| s.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![StepKind::Goto, StepKind::Gesture, StepKind::Fill]
+        );
+        assert_eq!(flow.params[0].recorded_value, "5");
+        assert_eq!(
+            flow.steps[1].gesture.as_ref().map(|g| &g.input),
+            Some(&GestureInput::Wheel(vec![(0.0, 0.0, 40.0, 5)])),
+            "Alt and Meta are CDP bits 1 and 4"
+        );
+
+        let flow = derive(
+            &meta(),
+            &[
+                action(1, 1.0, ActionKind::Input, qty.clone(), Some("1")),
+                wheel_over(2, 2.0, qty.clone(), false),
+                action(3, 3.0, ActionKind::Input, qty, Some("12")),
+            ],
+            &[],
+        );
+        let kinds: Vec<StepKind> = flow.steps.iter().map(|s| s.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![StepKind::Goto, StepKind::Fill, StepKind::Gesture]
+        );
+        assert_eq!(flow.params[0].recorded_value, "12");
     }
 
     #[test]

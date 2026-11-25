@@ -3,7 +3,7 @@ import type { NetEvent } from "./generated/NetEvent";
 import type { Reply } from "./generated/Reply";
 import type { ReplyBody } from "./generated/ReplyBody";
 import type { Request } from "./generated/Request";
-import { type ContentMessage, type PageAnswer, type PageMessage, RECORDING_KEY } from "./messages";
+import { type ContentMessage, isContentMessage, type PageAnswer, type PageMessage, RECORDING_KEY } from "./messages";
 
 const HOST = "com.hj.ego_recorder";
 const BODY_CAP = 2 * 1024 * 1024;
@@ -11,6 +11,8 @@ const NO_BODY_TYPES = new Set(["Image", "Media", "Font", "Stylesheet", "Script"]
 const FLUSH_MS = 250;
 const SHOT_DELAY_MS = 150;
 const STOP_BODY_WAIT_MS = 1500;
+// How long stopping waits for frames to hand over the input they still hold.
+const STOP_FLUSH_WAIT_MS = 1000;
 const IDLE_DISCONNECT_MS = 3000;
 const AUTO_ATTACH = { autoAttach: true, waitForDebuggerOnStart: true, flatten: true };
 
@@ -28,6 +30,8 @@ interface Recording {
   requests: Map<string, Inflight>;
   bodyWaits: number;
   queue: CaptureEvent[];
+  /** The last viewport each tab reported, so a resize that changes nothing is not stored. */
+  viewports: Map<number, string>;
   flushTimer: ReturnType<typeof setTimeout> | null;
   shooting: boolean;
   stopping: boolean;
@@ -284,6 +288,7 @@ async function startRecording(tabId: number): Promise<RecorderStateValue> {
     requests: new Map(),
     bodyWaits: 0,
     queue: [],
+    viewports: new Map(),
     flushTimer: null,
     shooting: false,
     stopping: false,
@@ -316,6 +321,7 @@ async function releaseTabs(current: Recording): Promise<void> {
 async function stopRecording(goal: string | null): Promise<ReplyBody> {
   const current = recording;
   if (!current) throw new Error("녹화 중이 아닙니다");
+  await flushFrames(current);
   current.stopping = true;
   const deadline = Date.now() + STOP_BODY_WAIT_MS;
   while (current.bodyWaits > 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
@@ -326,17 +332,42 @@ async function stopRecording(goal: string | null): Promise<ReplyBody> {
   return hostCall({ type: "stop", goal });
 }
 
+/** A field still debouncing, a wheel still rolling, or a gesture waiting on its click reaches the recording before it ends. */
+async function flushFrames(current: Recording): Promise<void> {
+  const acks = await Promise.all(
+    [...current.tabs].map(async (tabId) => {
+      const frames = (await chrome.webNavigation.getAllFrames({ tabId }).catch(() => null)) ?? [];
+      return frames.map(({ frameId }) => chrome.tabs.sendMessage(tabId, { to: "flush" }, { frameId }).catch(ignore));
+    }),
+  );
+  await Promise.race([Promise.all(acks.flat()), new Promise((resolve) => setTimeout(resolve, STOP_FLUSH_WAIT_MS))]);
+}
+
 function captureFrom(sender: chrome.runtime.MessageSender, message: ContentMessage): void {
   const current = recording;
   const tab = sender.tab?.id;
   if (!current || current.stopping || tab === undefined || !current.tabs.has(tab)) return;
-  if (message.to === "wheel") {
-    enqueue(current, { type: "wheel", ...message.wheel, tab });
-    return;
-  }
-  enqueue(current, { type: "action", ...message.action, tab });
-  if (message.action.kind === "click" || message.action.kind === "submit") {
-    setTimeout(() => void shoot(current, tab), SHOT_DELAY_MS);
+  switch (message.to) {
+    case "wheel":
+      return enqueue(current, { type: "wheel", ...message.wheel, tab });
+    case "drag":
+      return enqueue(current, { type: "drag", ...message.drag, tab });
+    case "touch":
+      return enqueue(current, { type: "touch", ...message.touch, tab });
+    case "viewport": {
+      // The worker runs outside device emulation, so its user agent is the browser's own.
+      const { t, ...size } = message.viewport;
+      if (size.user_agent === navigator.userAgent) size.user_agent = null;
+      const key = JSON.stringify(size);
+      if (current.viewports.get(tab) === key) return;
+      current.viewports.set(tab, key);
+      return enqueue(current, { type: "viewport", t, ...size, tab });
+    }
+    case "capture":
+      enqueue(current, { type: "action", ...message.action, tab });
+      if (message.action.kind === "click" || message.action.kind === "submit") {
+        setTimeout(() => void shoot(current, tab), SHOT_DELAY_MS);
+      }
   }
 }
 
@@ -354,7 +385,7 @@ async function answerPage(message: PageMessage): Promise<PageAnswer> {
 }
 
 chrome.runtime.onMessage.addListener((message: PageMessage | ContentMessage, sender, respond) => {
-  if (message.to === "capture" || message.to === "wheel") {
+  if (isContentMessage(message)) {
     captureFrom(sender, message);
     return false;
   }

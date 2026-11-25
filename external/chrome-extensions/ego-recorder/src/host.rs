@@ -5,6 +5,7 @@ use crate::derive::json_shape;
 use crate::flow::*;
 use crate::keychain::{self, Vault};
 use crate::provenance::{self, Spooled, net_id};
+use crate::runner::{self, Ledger};
 use crate::scrub::{Scrubber, SecretTable, secret_token};
 use crate::store::{SPOOL, Store, mkdir_private, now_ms, write_private};
 use crate::view;
@@ -17,11 +18,16 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use url::Url;
 
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const MIN_PARTIAL_LEN: usize = 4;
+/// How long a run request waits for the run to take its lock, so the reply reflects it.
+const RUN_START_WAIT: Duration = Duration::from_secs(3);
 
 pub fn read_frame(input: &mut impl Read) -> Result<Option<Vec<u8>>> {
     let mut len = [0u8; 4];
@@ -129,9 +135,11 @@ impl Host<'_> {
             Request::List => {
                 view::summaries(self.store, self.vault).map(|items| ReplyBody::Recordings { items })
             }
-            Request::Prompt { rec } => self.store.meta(&rec).map(|meta| ReplyBody::Prompt {
-                text: view::prompt(&meta),
-            }),
+            Request::Prompt { rec } => self
+                .store
+                .meta(&rec)
+                .and_then(|meta| view::prompt(self.store, &meta))
+                .map(|text| ReplyBody::Prompt { text }),
             Request::Delete { rec } => self.delete(&rec).map(|()| ReplyBody::Ok),
             Request::InputStatus { rec } => self
                 .input_status(&rec)
@@ -144,6 +152,9 @@ impl Host<'_> {
             } => self
                 .set_input(&rec, &key, &value, persist)
                 .map(|()| ReplyBody::Ok),
+            Request::Run { rec, again, speed } => {
+                self.run(&rec, again, speed).map(|()| ReplyBody::Ok)
+            }
         };
         outcome.unwrap_or_else(|e| ReplyBody::Error {
             message: format!("{e:#}"),
@@ -220,7 +231,11 @@ impl Host<'_> {
                     }
                     continue;
                 }
-                kept @ (CaptureEvent::Net(_) | CaptureEvent::Wheel(_)) => kept,
+                kept @ (CaptureEvent::Net(_)
+                | CaptureEvent::Wheel(_)
+                | CaptureEvent::Drag(_)
+                | CaptureEvent::Touch(_)
+                | CaptureEvent::Viewport(_)) => kept,
             };
             let mut line = serde_json::to_vec(&Spooled { seq, event })?;
             line.push(b'\n');
@@ -240,6 +255,54 @@ impl Host<'_> {
             bail!("recording {rec} is still running");
         }
         view::delete(self.store, self.vault, rec)
+    }
+
+    /// Starts `ego-rec run` detached: the browser ends this host once the popup goes idle.
+    fn run(&self, rec: &str, again: bool, speed: Option<f64>) -> Result<()> {
+        if self.active.as_ref().is_some_and(|a| a.meta.id == rec) {
+            bail!("recording {rec} is still running");
+        }
+        if speed.is_some_and(|s| !(s.is_finite() && s > 0.0)) {
+            bail!("speed must be a positive number");
+        }
+        let script = runner::script_for(self.store, rec)?;
+        let ledger = Ledger::for_script(self.store, &script)?;
+        if ledger.running() {
+            bail!("{} is already running", script.display());
+        }
+        if let Some(message) = ledger.refusal(again) {
+            bail!(message);
+        }
+        let mut command = Command::new(std::env::current_exe()?);
+        command.arg("run").arg(&script);
+        if again {
+            command.arg("--again");
+        }
+        if let Some(speed) = speed {
+            command.arg("--speed").arg(speed.to_string());
+        }
+        // A host started by the browser has launchd's PATH, which lacks where ego-browser installs.
+        let mut path: Vec<PathBuf> =
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+        if let Some(home) = std::env::var_os("HOME") {
+            path.push(PathBuf::from(home).join(".local/bin"));
+        }
+        let mut child = command
+            .env("PATH", std::env::join_paths(path)?)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .context("starting ego-rec run")?;
+        let deadline = Instant::now() + RUN_START_WAIT;
+        while !ledger.running() && Instant::now() < deadline {
+            if child.try_wait()?.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
     }
 
     fn input_status(&self, rec: &str) -> Result<Vec<InputField>> {
@@ -407,6 +470,18 @@ impl Active {
                     seq: line.seq,
                     event: scrub_as_json(&scrubber, &event)?,
                 },
+                CaptureEvent::Drag(event) => Stored::Drag {
+                    seq: line.seq,
+                    event: scrub_as_json(&scrubber, &event)?,
+                },
+                CaptureEvent::Touch(event) => Stored::Touch {
+                    seq: line.seq,
+                    event: scrub_as_json(&scrubber, &event)?,
+                },
+                CaptureEvent::Viewport(event) => Stored::Viewport {
+                    seq: line.seq,
+                    event: scrub_as_json(&scrubber, &event)?,
+                },
                 CaptureEvent::Shot { .. } => continue,
             };
             serde_json::to_writer(&mut out, &stored)?;
@@ -437,6 +512,9 @@ fn event_time(event: &CaptureEvent) -> f64 {
         CaptureEvent::Nav(e) => e.t,
         CaptureEvent::Net(e) => e.t,
         CaptureEvent::Wheel(e) => e.t,
+        CaptureEvent::Drag(e) => e.t,
+        CaptureEvent::Touch(e) => e.t,
+        CaptureEvent::Viewport(e) => e.t,
         CaptureEvent::Shot { t, .. } => *t,
     }
 }
@@ -807,7 +885,123 @@ mod tests {
     }
 
     #[test]
-    fn wheel_gestures_are_kept_and_never_become_steps() {
+    fn gestures_and_the_emulated_viewport_reach_the_flow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::at(tmp.path().join("home")).unwrap();
+        let vault = MemoryVault::default();
+        let mut host = Host {
+            store: &store,
+            vault: &vault,
+            active: None,
+        };
+        let rec = host.start("https://a.test/", "A").unwrap();
+        let at = Anchor {
+            x: 200.0,
+            y: 120.0,
+            fx: Some(0.5),
+            fy: Some(0.25),
+        };
+        host.ingest(vec![
+            CaptureEvent::Viewport(ViewportEvent {
+                t: 1000.0,
+                tab: 1,
+                width: 390,
+                height: 844,
+                screen_width: 390,
+                screen_height: 844,
+                dpr: 3.0,
+                touch: 1,
+                mobile: None,
+                user_agent: Some("Mozilla/5.0 (iPhone) Mobile/15E148".into()),
+            }),
+            CaptureEvent::Wheel(WheelGesture {
+                t: 2000.0,
+                tab: 1,
+                target: field(".track", |_| {}),
+                at: Some(at),
+                samples: vec![WheelSample {
+                    dt: 0.0,
+                    dx: 3.0,
+                    dy: 0.0,
+                    wdx: None,
+                    wdy: None,
+                    mode: 1,
+                    shift: true,
+                    ctrl: false,
+                    alt: false,
+                    meta: false,
+                    cancelable: true,
+                }],
+            }),
+            CaptureEvent::Touch(TouchGesture {
+                t: 3000.0,
+                tab: 1,
+                target: field(".track", |_| {}),
+                at,
+                samples: vec![
+                    TouchSample {
+                        dt: 0.0,
+                        points: vec![TouchPoint {
+                            id: 0,
+                            x: 0.0,
+                            y: 0.0,
+                        }],
+                    },
+                    TouchSample {
+                        dt: 16.04,
+                        points: vec![TouchPoint {
+                            id: 0,
+                            x: -40.26,
+                            y: 1.0,
+                        }],
+                    },
+                    TouchSample {
+                        dt: 30.0,
+                        points: vec![],
+                    },
+                ],
+                cancelled: false,
+            }),
+        ])
+        .unwrap();
+        host.stop(None).unwrap();
+
+        let flow = store.flow(&rec).unwrap();
+        let gestures: Vec<&Gesture> = flow
+            .steps
+            .iter()
+            .filter_map(|s| s.gesture.as_ref())
+            .collect();
+        assert_eq!(gestures.len(), 2);
+        assert_eq!(
+            gestures[0].input,
+            GestureInput::Wheel(vec![(0.0, 120.0, 0.0, 8)]),
+            "lines become pixels and shift its modifier bit"
+        );
+        assert_eq!(
+            gestures[1].input,
+            GestureInput::Touch(vec![
+                (0.0, vec![(0, 0.0, 0.0)]),
+                (16.0, vec![(0, -40.3, 1.0)]),
+                (30.0, vec![]),
+            ])
+        );
+        assert_eq!(flow.steps[1].locators, vec!["loc=css:.track"]);
+        assert_eq!(
+            flow.viewport,
+            Some(Viewport {
+                width: 390,
+                height: 844,
+                dpr: 3.0,
+                mobile: true,
+                touch: 1,
+                user_agent: Some("Mozilla/5.0 (iPhone) Mobile/15E148".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn wheel_gestures_without_an_anchor_are_kept_and_never_become_steps() {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::at(tmp.path().join("home")).unwrap();
         let vault = MemoryVault::default();
@@ -826,12 +1020,15 @@ mod tests {
             mode: 0,
             shift: false,
             ctrl: false,
+            alt: false,
+            meta: false,
             cancelable,
         };
         host.ingest(vec![CaptureEvent::Wheel(WheelGesture {
             t: 2000.0,
             tab: 1,
             target: field(".list", |_| {}),
+            at: None,
             samples: vec![
                 sample(0.0, 4.0, -12.0, true),
                 sample(16.5, 9.0, -27.0, false),

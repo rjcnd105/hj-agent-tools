@@ -62,6 +62,59 @@ addEventListener("message", async (event) => {
 });
 </script>`);
 
+// Each control reports what the input did to it, so a replay can be compared with its recording.
+const galleryPage = `<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>갤러리</title>
+<style>
+body { margin: 0; font: 16px sans-serif; }
+#scroller { display: flex; overflow-x: auto; height: 120px; }
+#scroller div { flex: 0 0 200px; height: 100px; margin: 10px; background: #ddd; }
+#track { position: relative; height: 40px; margin: 20px 10px; background: #eee; touch-action: none; }
+#knob { position: absolute; left: 0; top: 0; width: 40px; height: 40px; background: #555; }
+#swipe { height: 160px; margin: 10px; background: #cde; touch-action: none; }
+</style></head><body>
+<div id="scroller">${Array.from({ length: 8 }, (_, i) => `<div>${i + 1}</div>`).join("")}</div>
+<div id="track"><div id="knob"></div></div>
+<div id="swipe"></div>
+<button id="done" type="button">완료</button>
+<script>
+// Besides where each control ends, the trace keeps how the input got there: the farthest point,
+// the direction changes, and how long it lasted by the page's own clock.
+const stats = { scroll: 0, drag: 0, swipe: 0, dragMax: 0, swipeMin: 0, dragTurns: 0, swipeTurns: 0, wheelMs: 0, dragMs: 0, swipeMs: 0 };
+const turns = () => { let sign = 0; return (dx) => { const next = Math.sign(dx); const turned = next !== 0 && sign !== 0 && next !== sign; if (next !== 0) sign = next; return turned ? 1 : 0; }; };
+const scroller = document.getElementById("scroller");
+let firstWheel = null;
+scroller.addEventListener("wheel", (e) => { firstWheel ??= e.timeStamp; stats.wheelMs = e.timeStamp - firstWheel; });
+scroller.addEventListener("scroll", () => { stats.scroll = scroller.scrollLeft; });
+const knob = document.getElementById("knob");
+let grab = null;
+knob.addEventListener("pointerdown", (e) => { grab = { x: e.clientX, left: stats.drag, t: e.timeStamp, turn: turns(), prev: stats.drag }; knob.setPointerCapture(e.pointerId); });
+knob.addEventListener("pointermove", (e) => {
+  if (!grab) return;
+  stats.drag = grab.left + e.clientX - grab.x;
+  stats.dragTurns += grab.turn(stats.drag - grab.prev);
+  grab.prev = stats.drag;
+  stats.dragMax = Math.max(stats.dragMax, stats.drag);
+  knob.style.left = stats.drag + "px";
+});
+knob.addEventListener("pointerup", (e) => { stats.dragMs = e.timeStamp - grab.t; grab = null; });
+const swipe = document.getElementById("swipe");
+let touch = null;
+swipe.addEventListener("touchstart", (e) => { touch = { x: e.touches[0].clientX, t: e.timeStamp, turn: turns() }; });
+swipe.addEventListener("touchmove", (e) => {
+  const x = e.touches[0].clientX;
+  stats.swipe += x - touch.x;
+  stats.swipeTurns += touch.turn(x - touch.x);
+  stats.swipeMin = Math.min(stats.swipeMin, stats.swipe);
+  touch.x = x;
+});
+swipe.addEventListener("touchend", (e) => { stats.swipeMs = e.timeStamp - touch.t; });
+document.getElementById("done").addEventListener("click", () => {
+  const q = new URLSearchParams(Object.entries(stats).map(([k, v]) => [k, String(Math.round(v))]));
+  for (const [k, v] of Object.entries({ w: innerWidth, sw: screen.width, dpr: devicePixelRatio, touch: navigator.maxTouchPoints })) q.set(k, v);
+  fetch("/api/gallery?" + q);
+});
+</script></body></html>`;
+
 function readBody(req) {
   return new Promise((resolve) => {
     const chunks = [];
@@ -71,7 +124,7 @@ function readBody(req) {
 }
 
 export async function startMock() {
-  const state = { charges: 0, attempts: 0, logins: 0, tokenized: 0, hang: false, lastCharge: null };
+  const state = { charges: 0, attempts: 0, logins: 0, tokenized: 0, hang: false, lastCharge: null, gallery: [] };
   const sessions = new Set();
   const hanging = new Set();
   let csrf = "";
@@ -104,6 +157,9 @@ export async function startMock() {
         state.logins += 1;
         return json(200, { ok: true, email }, { "set-cookie": `ego_rec_e2e_session=${session}; HttpOnly; Max-Age=86400; Path=/; SameSite=Lax` });
       }
+      case "GET /logout":
+        res.writeHead(200, { "content-type": "text/plain", "set-cookie": "ego_rec_e2e_session=; Max-Age=0; Path=/" });
+        return res.end("logged out");
       case "GET /api/track":
         return json(200, { ok: true });
       case "GET /checkout":
@@ -130,6 +186,11 @@ export async function startMock() {
         state.lastCharge = { qty: body.qty, delivery: body.delivery };
         return json(200, { receipt: `R${state.charges}` });
       }
+      case "GET /gallery":
+        return html(galleryPage);
+      case "GET /api/gallery":
+        state.gallery.push(Object.fromEntries([...url.searchParams].map(([k, v]) => [k, Number(v)])));
+        return json(200, { ok: true });
       case "GET /favicon.ico":
         res.writeHead(204);
         return res.end();

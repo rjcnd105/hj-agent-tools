@@ -1,6 +1,9 @@
 import type { ActionEvent } from "./generated/ActionEvent";
+import type { DragGesture } from "./generated/DragGesture";
 import type { ReplyBody } from "./generated/ReplyBody";
 import type { Request } from "./generated/Request";
+import type { TouchGesture } from "./generated/TouchGesture";
+import type { ViewportEvent } from "./generated/ViewportEvent";
 import type { WheelGesture } from "./generated/WheelGesture";
 
 /** Everything the content script knows about an action. The worker adds the tab. */
@@ -19,7 +22,18 @@ export type PageAnswer =
   | { ok: true; state: RecorderState; reply?: undefined }
   | { ok: false; error: string };
 
-export type ContentMessage = { to: "capture"; action: CapturedAction } | { to: "wheel"; wheel: Omit<WheelGesture, "tab"> };
+export type ContentMessage =
+  | { to: "capture"; action: CapturedAction }
+  | { to: "wheel"; wheel: Omit<WheelGesture, "tab"> }
+  | { to: "drag"; drag: Omit<DragGesture, "tab"> }
+  | { to: "touch"; touch: Omit<TouchGesture, "tab"> }
+  | { to: "viewport"; viewport: Omit<ViewportEvent, "tab"> };
+
+const CONTENT_KINDS = new Set<string>(["capture", "wheel", "drag", "touch", "viewport"]);
+
+export function isContentMessage(message: PageMessage | ContentMessage): message is ContentMessage {
+  return CONTENT_KINDS.has(message.to);
+}
 
 export const RECORDING_KEY = "recording";
 

@@ -90,6 +90,8 @@ let mock;
 let recordedTabId;
 let scriptPath;
 let scriptSpace;
+let galleryScript;
+let galleryScriptSpace;
 let scope;
 let recording = false;
 
@@ -160,13 +162,34 @@ async function openPopup() {
   return page;
 }
 
+/**
+ * Starts recording the test tab and returns the ID the recorder gives this recording. Every later step
+ * names that ID, so a recording made elsewhere during the suite can never be compiled or replayed.
+ */
+async function startOwnRecording(label) {
+  const popup = await openPopup();
+  await click(popup, "#start");
+  await until(() => popup.evaluate(() => document.querySelector("#stop") !== null), `recording state for ${label}`);
+  recording = true;
+  const answer = await popup.evaluate(() => chrome.runtime.sendMessage({ to: "state" }));
+  await popup.close();
+  const rec = answer?.ok && answer.state?.tabId === recordedTabId ? answer.state.rec : undefined;
+  if (!rec || recordingsBefore.has(rec)) throw new Error(`${label}: the recorder is not recording the test tab: ${JSON.stringify(answer)}`);
+  return rec;
+}
+
+/** Throws unless `rec` is the stopped recording this suite started on the mock origin. */
+async function ownRecording(popup, rec, label) {
+  await until(() => popup.evaluate((id) => document.querySelector(`li[data-rec="${id}"]`) !== null, rec), `${label} in the popup list`, 20_000);
+  const meta = JSON.parse(fs.readFileSync(path.join(REC_HOME, "recordings", rec, "meta.json"), "utf8"));
+  if (meta.id !== rec || !meta.start_url.startsWith(`${mock.origin}/`)) throw new Error(`${label}: recording ${rec} starts at ${meta.start_url}, not on ${mock.origin}`);
+}
+
 const badge = (popup) => popup.evaluate(() => chrome.action.getBadgeText({}));
 
+/** ego lite refuses CDP cookie reads, so the mock clears its own session cookie. */
 async function deleteMockCookie() {
-  const { cookies } = await tab.cdp("Network.getCookies", { urls: [mock.origin] });
-  for (const c of cookies.filter((cookie) => cookie.name === "ego_rec_e2e_session")) {
-    await tab.cdp("Network.deleteCookies", { name: c.name, domain: c.domain, path: c.path });
-  }
+  await tab.goto(`${mock.origin}/logout`);
 }
 
 /** Types into a form and reports what it showed. A running script closes the form once it sees the flag. */
@@ -184,13 +207,17 @@ async function answerForm(page, values) {
   return shown;
 }
 
+/** A run finished with kept pages hands its space to the user, so later runs number theirs. */
+const isSpaceOf = (name, space) => name !== undefined && (space.name === name || space.name.startsWith(`${name} (`));
+const isScriptSpace = (space) => isSpaceOf(scriptSpace, space);
+const keptSpaces = async () => (await listTaskSpaces()).filter((s) => isScriptSpace(s) && s.ownership === "user");
+
 /** `ego-rec run` works in its own TaskSpace, so the form is reached through that space. */
 async function formInScriptSpace(finished) {
   const deadline = Date.now() + 60_000;
   while (Date.now() < deadline) {
     if (finished()) throw new Error("the command ended without opening a form");
-    const space = (await listTaskSpaces()).find((s) => s.name === scriptSpace);
-    if (space) {
+    for (const space of (await listTaskSpaces()).filter((s) => isScriptSpace(s) && s.ownership === "agent")) {
       const form = (await (await taskSpace(space.id)).tabs()).find((t) => t.url.includes("/input.html"));
       if (form) return form.page;
     }
@@ -285,11 +312,7 @@ async function main() {
   await lookup.close();
   if (recordedTabId === undefined) throw new Error("chrome.tabs cannot see the TaskSpace tab");
 
-  let popup = await openPopup();
-  await click(popup, "#start");
-  await until(() => popup.evaluate(() => document.querySelector("#stop") !== null), "recording state in the popup");
-  recording = true;
-  await popup.close();
+  const rec = await startOwnRecording("the checkout recording");
   const recordingStarted = Date.now();
 
   await clickAndType(tab, "#email", CANARY.email);
@@ -326,18 +349,14 @@ async function main() {
   check(mock.state.charges === 1, "recorded session charged once", mock.state.charges);
   measured.recordingSeconds = Math.round((Date.now() - recordingStarted) / 1000);
 
-  popup = await openPopup();
+  let popup = await openPopup();
   check((await badge(popup)) === "REC", "the toolbar badge reads REC while recording");
   await click(popup, "#goal");
   await popup.keyboard.insertText("E2E 결제 자동화");
   await click(popup, "#stop");
   await until(() => popup.evaluate(() => document.querySelector("#start") !== null), "idle state in the popup", 20_000);
   recording = false;
-  const rec = await until(
-    async () => (await popup.evaluate(() => [...document.querySelectorAll("li[data-rec]")].map((li) => li.dataset.rec))).find((id) => !recordingsBefore.has(id)),
-    "the new recording in the popup list",
-    20_000,
-  );
+  await ownRecording(popup, rec, "the checkout recording");
   const item = `li[data-rec="${rec}"]`;
   // The popup renders its idle state before the refreshed list arrives, so the row can still read as recording.
   const row = await until(
@@ -350,6 +369,11 @@ async function main() {
   );
   check(/E2E|주문|로그인/.test(row) && /단계/.test(row), "assertion 1: recording appears in the popup list with title, time and step count", row);
   check((await badge(popup)) === "", "the badge clears after stop");
+  const folder = await popup.evaluate((sel) => {
+    const site = document.querySelector(sel).closest("li.site");
+    return { site: site?.dataset.site, open: site?.querySelector("details").open };
+  }, item);
+  check(folder.site === new URL(mock.origin).hostname && folder.open, "the recording sits in its site's folder, open for the current tab", JSON.stringify(folder));
 
   const dir = path.join(REC_HOME, "recordings", rec);
   check(!fs.existsSync(path.join(dir, "spool.ndjson")), "the spool is gone after stop");
@@ -424,6 +448,8 @@ async function main() {
   const loggedIn = await runWithForm(["run", scriptPath], { "card.cvc": CANARY.cvc });
   check(loggedIn.code === 0 && charges() === 2 && loggedIn.output.includes("already logged in"), "assertion 5: run in the logged-in state charges exactly once", `code ${loggedIn.code} charges ${charges()}\n${loggedIn.output}\n${JSON.stringify(loggedIn.form)}`);
   check(mock.state.lastCharge?.qty === "3" && mock.state.lastCharge?.delivery === "fast", "the replayed charge carries the recorded qty and delivery", JSON.stringify(mock.state.lastCharge));
+  const kept = await keptSpaces();
+  check(kept.length === 1 && loggedIn.output.includes("kept 1 page(s)"), "a real run hands its pages to the user, where a test left none", JSON.stringify(kept));
   check(
     JSON.stringify(loggedIn.form.names) === '["card.cvc"]' && loggedIn.form.boxes === 0 && loggedIn.form.focused === "card.cvc" && loggedIn.form.text?.includes("이번 실행에만 사용") && loggedIn.form.done,
     "assertion 6: the form shows only the CVC, focused, with no save box, and completes",
@@ -448,8 +474,53 @@ async function main() {
   check(again.code === 0 && charges() === chargesBefore + 1, "assertion 7: --again runs and charges", `code ${again.code} charges ${charges()}\n${again.output}\n${JSON.stringify(again.form)}`);
   check(mock.state.lastCharge?.qty === "5", "--param overrides the recorded qty", JSON.stringify(mock.state.lastCharge));
 
-  const ledger = path.join(REC_HOME, "runs", `${path.parse(scriptPath).name}.jsonl`);
-  const sources = [...walk(dir), ledger].map((file) => [path.relative(REC_HOME, file), fs.readFileSync(file)]);
+  const linked = fs.realpathSync(scriptPath);
+  check(egoRecSync("list").includes(`script ${linked}`), "ego-rec list names the script compile linked");
+  const linkedPrompt = egoRecSync("prompt", rec);
+  check(linkedPrompt.includes(linked) && Buffer.byteLength(linkedPrompt) <= 1200, "the prompt points an agent at the linked script, within 1200 bytes", linkedPrompt);
+
+  // The popup replays the linked script at 4x: each step waits out a quarter of its recorded pause, capped at 30s.
+  const SPEED = 4;
+  const skipped = (n) => flow.login && n >= flow.login.from && n <= flow.login.to;
+  const paced = flow.steps.filter((s) => !skipped(s.n)).reduce((sum, s) => sum + Math.min(s.gap_ms ?? 0, 30_000), 0) / SPEED;
+  popup = await openPopup();
+  const runButton = `${item} .run`;
+  const rowText = () => popup.evaluate((sel) => document.querySelector(sel).innerText, item);
+  check((await rowText()).includes(path.basename(scriptPath)), "the popup row names the linked script", await rowText());
+  await popup.evaluate((sel) => {
+    const select = document.querySelector(sel);
+    select.value = "4";
+    select.dispatchEvent(new Event("change"));
+  }, `${item} select.speed`);
+  await click(popup, runButton);
+  check((await popup.evaluate((sel) => document.querySelector(sel).textContent, runButton)) === "결제 포함 · 다시 눌러 실행" && charges() === chargesBefore + 1, "run asks in-page before a paying replay");
+  const popupStart = Date.now();
+  await click(popup, runButton);
+  const runningShown = await until(() => popup.evaluate((sel) => document.querySelector(sel).disabled, runButton), "the run button while running").catch(() => false);
+  check(runningShown, "the run button is disabled while the replay runs");
+  const popupForm = await formInScriptSpace(() => false)
+    .then((page) => answerForm(page, { "card.cvc": CANARY.cvc }))
+    .catch((error) => ({ error: error.message }));
+  await until(() => charges() === chargesBefore + 2, "the popup replay's charge", 120_000).catch(() => {});
+  measured.popupRunMs = Date.now() - popupStart;
+  measured.pacedMs = Math.round(paced);
+  check(charges() === chargesBefore + 2 && popupForm.done, "assertion 9: the popup run button replays the linked script and charges once", `charges ${charges()} form ${JSON.stringify(popupForm)}`);
+  check(measured.popupRunMs >= paced, `assertion 9: at ${SPEED}x the replay took ${measured.popupRunMs}ms, at least the paced ${measured.pacedMs}ms`);
+  const finished = await until(
+    async () => {
+      const text = await rowText();
+      return /실행 성공/.test(text) && text;
+    },
+    "the popup's run status",
+    30_000,
+  ).catch(() => rowText());
+  check(/실행 성공/.test(finished), "the popup reports the finished run", finished);
+  const runLog = path.join(REC_HOME, "runs", `${scriptSpace}.log`);
+  check(fs.existsSync(runLog) && fs.readFileSync(runLog, "utf8").includes(`OK ${scriptSpace}`), "the popup run leaves its output in the run log");
+  await popup.close();
+
+  const ledger = path.join(REC_HOME, "runs", `${scriptSpace}.jsonl`);
+  const sources = [...walk(dir), ledger, runLog].map((file) => [path.relative(REC_HOME, file), fs.readFileSync(file)]);
   sources.push(["compiled script", fs.readFileSync(scriptPath)], ["cli and run output", Buffer.from(transcript.join("\n"))]);
   const hits = canaryHits(sources);
   check(hits.length === 0, `assertion 3: no canary in ${sources.length} sources (prompt, show, flow, events, blobs, script, run output)`, hits.join("\n"));
@@ -468,6 +539,125 @@ async function main() {
   check(!fs.existsSync(dir), "assertion 8: delete removes the recording directory");
   check(!keychainHasItems(), "assertion 8: delete removes the Keychain items");
   await popup.close();
+
+  await gestures();
+}
+
+const near = (a, b, tolerance = 2) => typeof a === "number" && typeof b === "number" && Math.abs(a - b) <= tolerance;
+
+/**
+ * Records wheel, drag and touch input on a page under mobile device emulation, as DevTools sets it,
+ * then replays the script on an unemulated page: the page must report the same size and the same effects.
+ */
+async function gestures() {
+  const send = (method, params) => tab.cdp(method, params, { timeout: 5000 });
+  const mouse = (params) => send("Input.dispatchMouseEvent", params);
+  const touch = (type, points) => send("Input.dispatchTouchEvent", { type, touchPoints: points });
+  const MOBILE = { width: 390, height: 844, deviceScaleFactor: 3, mobile: true, screenWidth: 390, screenHeight: 844 };
+  await send("Emulation.setDeviceMetricsOverride", MOBILE);
+  await send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+  // Picking a phone in DevTools also swaps the user agent; the recorder reads mobile from it.
+  await send("Emulation.setUserAgentOverride", {
+    userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36",
+    userAgentMetadata: { platform: "Android", platformVersion: "14", architecture: "", model: "Pixel 8", mobile: true },
+  });
+  await tab.goto(`${mock.origin}/gallery`);
+
+  const rec = await startOwnRecording("the gallery recording");
+
+  const center = async (selector) => {
+    const r = await rectOf(tab, selector);
+    return { x: r.x + r.w / 2, y: r.y + r.h / 2 };
+  };
+  const wheelAt = await center("#scroller");
+  await mouse({ type: "mouseMoved", ...wheelAt });
+  for (let i = 0; i < 6; i += 1) {
+    await mouse({ type: "mouseWheel", ...wheelAt, deltaX: 100, deltaY: 0 });
+    await sleep(16);
+  }
+  await sleep(800);
+
+  const knob = await center("#knob");
+  await mouse({ type: "mouseMoved", ...knob });
+  await mouse({ type: "mousePressed", ...knob, button: "left", buttons: 1, clickCount: 1 });
+  // Out 150 px and back 60, with a held pause at the turn, so dropped moves or a flattened pace show.
+  const dragPath = [...Array.from({ length: 10 }, (_, i) => 15 * (i + 1)), ...Array.from({ length: 4 }, (_, i) => 150 - 15 * (i + 1))];
+  for (const [i, dx] of dragPath.entries()) {
+    await mouse({ type: "mouseMoved", x: knob.x + dx, y: knob.y, button: "left", buttons: 1 });
+    await sleep(i === 9 ? 200 : 16);
+  }
+  await mouse({ type: "mouseReleased", x: knob.x + 90, y: knob.y, button: "left", buttons: 0, clickCount: 1 });
+  await sleep(800);
+
+  const swipe = await center("#swipe");
+  await touch("touchStart", [swipe]);
+  const swipePath = [...Array.from({ length: 8 }, (_, i) => -20 * (i + 1)), ...Array.from({ length: 3 }, (_, i) => -160 + 20 * (i + 1))];
+  for (const [i, dx] of swipePath.entries()) {
+    await touch("touchMove", [{ x: swipe.x + dx, y: swipe.y }]);
+    await sleep(i === 7 ? 200 : 16);
+  }
+  await touch("touchEnd", []);
+  await sleep(800);
+
+  await click(tab, "#done");
+  await until(() => mock.state.gallery.length === 1, "the recorded gallery report");
+  const recorded = mock.state.gallery[0];
+  measured.galleryRecorded = recorded;
+  check(
+    recorded.scroll > 0 && near(recorded.drag, 90) && near(recorded.dragMax, 150) && recorded.dragTurns === 1 && near(recorded.swipe, -100) && near(recorded.swipeMin, -160) && recorded.swipeTurns === 1 && recorded.w === 390,
+    "the gallery input took effect while recording, turns included",
+    JSON.stringify(recorded),
+  );
+
+  const popup = await openPopup();
+  await click(popup, "#stop");
+  await until(() => popup.evaluate(() => document.querySelector("#start") !== null), "idle state after the gallery", 20_000);
+  recording = false;
+  await ownRecording(popup, rec, "the gallery recording");
+  await popup.close();
+  await send("Emulation.clearDeviceMetricsOverride", {});
+  await send("Emulation.setTouchEmulationEnabled", { enabled: false });
+
+  const flow = JSON.parse(fs.readFileSync(path.join(REC_HOME, "recordings", rec, "flow.json"), "utf8"));
+  const inputs = flow.steps.filter((s) => s.kind === "gesture").map((s) => Object.keys(s.gesture.input)[0]);
+  check(JSON.stringify(inputs) === '["wheel","drag","touch"]', "wheel, drag and touch each became a gesture step", JSON.stringify(flow.steps));
+  const done = flow.steps.at(-1);
+  check(done?.kind === "click" && done.locators.some((l) => l.includes("done")), "the button after the gestures is still a click step", JSON.stringify(done));
+  const viewport = flow.viewport;
+  check(viewport?.width === 390 && viewport.height === 844 && viewport.dpr === 3 && viewport.mobile === true && viewport.touch === 1, "the flow keeps the emulated device", JSON.stringify(viewport));
+  const show = egoRecSync("show", rec);
+  console.log(`--- gallery show\n${show}---`);
+
+  galleryScript = path.join(tmp, "automations", `ego-rec-e2e-gallery-${new URL(mock.origin).port}.mjs`);
+  egoRecSync("compile", rec, "-o", galleryScript);
+  galleryScriptSpace = JSON.parse(/const SCRIPT = ("[^"]+");/.exec(fs.readFileSync(galleryScript, "utf8"))[1]);
+  for (const speed of [[], ["--speed", "1"]]) {
+    const before = mock.state.gallery.length;
+    const tested = await egoRec(["test", galleryScript, ...speed]);
+    const replayed = mock.state.gallery[before];
+    const label = speed.length ? "at 1x" : "at full speed";
+    measured[`galleryReplayed ${label}`] = replayed;
+    check(tested.code === 0 && replayed, `the gallery replay ${label} exits 0 and reports`, `code ${tested.code}\n${tested.output}`);
+    check(replayed?.w === 390 && replayed.sw === 390 && replayed.dpr === 3 && replayed.touch === 1, `the replay ${label} runs under the recorded device emulation`, JSON.stringify(replayed));
+    const both = `recorded ${JSON.stringify(recorded)} replayed ${JSON.stringify(replayed)}`;
+    check(
+      near(replayed?.scroll, recorded.scroll) && near(replayed?.drag, recorded.drag) && near(replayed?.swipe, recorded.swipe),
+      `the replay ${label} scrolls, drags and swipes as recorded`,
+      both,
+    );
+    check(
+      near(replayed?.dragMax, recorded.dragMax) && near(replayed?.swipeMin, recorded.swipeMin) && replayed?.dragTurns === recorded.dragTurns && replayed?.swipeTurns === recorded.swipeTurns,
+      `the replay ${label} reaches the same extremes and turns back where the recording did`,
+      both,
+    );
+    // Gestures play at the recorded pace at any --speed; the tolerance covers CDP dispatch latency.
+    const PACE_MS = 150;
+    check(
+      ["wheelMs", "dragMs", "swipeMs"].every((key) => near(replayed?.[key], recorded[key], PACE_MS)),
+      `the replay ${label} keeps each gesture's duration within ${PACE_MS}ms`,
+      `${both}\n${tested.output}`,
+    );
+  }
 }
 
 /** Each step stands alone, so one failure cannot leave the rest of the test's state behind. */
@@ -494,7 +684,10 @@ async function cleanup() {
       if (meta.includes(mock.origin)) await attempt(`remove recording ${id}`, () => egoRecSync("rm", id));
     }
   }
-  if (scriptPath) fs.rmSync(path.join(REC_HOME, "runs", `${path.parse(scriptPath).name}.jsonl`), { force: true });
+  // A recording's run history is named by its slug, the SCRIPT its compiled script declares.
+  for (const name of [scriptSpace, galleryScriptSpace].filter(Boolean)) {
+    for (const ext of ["jsonl", "log", "lock"]) fs.rmSync(path.join(REC_HOME, "runs", `${name}.${ext}`), { force: true });
+  }
   if (scope) {
     for (const key of SENSITIVE_KEYS) {
       for (const account of [`${scope}/${key}`, `${scope}/${key}${ONCE_SUFFIX}`]) {
@@ -505,10 +698,13 @@ async function cleanup() {
     }
   }
   if (mock) await attempt("session cookie", deleteMockCookie);
-  if (scriptSpace) {
-    await attempt("script space", async () => {
-      const space = (await listTaskSpaces()).find((s) => s.name === scriptSpace);
-      if (space) await (await taskSpace(space.id)).finish({ keep: [] });
+  if (scriptSpace || galleryScriptSpace) {
+    await attempt("script spaces", async () => {
+      for (const space of (await listTaskSpaces()).filter((s) => isScriptSpace(s) || isSpaceOf(galleryScriptSpace, s))) {
+        const owned =
+          space.ownership === "user" ? await claimTaskSpace(space.id) : space.ownership === "agentDelegatedToUser" ? await takeOverTaskSpace(space.id) : await taskSpace(space.id);
+        await owned.finish({ keep: [] });
+      }
     });
   }
   mock?.close();
