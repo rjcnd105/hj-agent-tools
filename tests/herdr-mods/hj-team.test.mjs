@@ -10,7 +10,7 @@ const source = await readFile(new URL("../../herdr/hj-team/model.js", import.met
 const teamModel = await import(`data:text/javascript;base64,${source.toString("base64")}`);
 const {
   FLOW_PO, availableParents, buildLaunchArgs, buildLaunchNotice, buildMachineSetupPrompt, buildModelSyncPrompt, buildOnboardingPrompt, buildPresetEditPrompt, deriveSliceBoard, describeFlow, describeRoleCommand, describeRoleFlowSentence, describeTerminalHarness, extractTerminalUrl, findAfterCycle, formatCommandInput, formatValidationError, formDraftToPreset, groupRuns, groupRunsByParent, newPresetSkeleton,
-  defaultEditScope, nextScaledRoleId, normalizePresetFromEdit, overlayBadge, overlayDocChips, overlayOf, overlayRemoveArgs, overlaySummaryChips, parentRunsToFlowGraph, parseCommandInput, parseTerminalFooterModel, pickDefaultParent, pickFocusedParent, preparePresetForEdit, presetSaveArgs, presetToFlowGraph, presetToFormDraft, projectFormPreset, removedOverlayRoles, resolveSpaceCwd, roleActivity, roleCardinality, roleLiveInstances, roleOverlayMark, sortPresets, splitModelEffort, wouldCreateAfterCycle,
+  defaultEditScope, nextScaledRoleId, normalizePresetFromEdit, overlayBadge, overlayDocChips, overlayOf, overlayRemoveArgs, overlaySummaryChips, parentRunsToFlowGraph, parseCommandInput, parseTerminalFooterModel, pickDefaultParent, pickFocusedParent, preparePresetForEdit, presetSaveArgs, presetToFlowGraph, presetToFormDraft, projectFormPreset, removedOverlayRoles, resolveSpaceCwd, roleActivity, roleCardinality, roleLaunchUnits, roleLiveInstances, roleOverlayMark, sortPresets, splitModelEffort, wouldCreateAfterCycle,
 } = teamModel;
 
 const terminal = (address, fields = {}) => ({ address, state: "live", ...fields });
@@ -1327,5 +1327,63 @@ test("Team config-only conflict does not close or silently adopt a new fingerpri
   await ui.flush();
   assert.equal(writes, 2);
   assert.deepEqual(ui.closed, ["dialog"]);
+  delete globalThis.__teamTestMocks;
+});
+
+test("roleLaunchUnits launches each flow 1:1 group as one unit and leaves other roles single", async () => {
+  const { parseRoleSelection } = await import("../../skills/hc-team/scripts/hc-team.mjs");
+  const role = (id, fields = {}) => ({ id, title: id.toUpperCase(), command: ["pi"], instructions: id, ...fields });
+  const preset = { schemaVersion: 1, id: "mixed", name: "Mixed", roles: [
+    role("planner"),
+    role("fixer", { scalable: true, worktree: true }),
+    role("reviewer", { readOnly: true, verify: true, scalable: true, paired: true, after: ["fixer"], default: false }),
+    role("qa", { readOnly: true, verify: true, after: ["fixer"] }),
+    role("fe", { scalable: true, paired: "pod" }),
+    role("be", { scalable: true, paired: "pod", default: false }),
+    role("docs", { scalable: true, paired: true, after: ["be"], default: false }),
+  ] };
+  const units = roleLaunchUnits(preset.roles);
+  assert.deepEqual(units.map(unit => unit.ids), [["planner"], ["fixer", "reviewer"], ["qa"], ["fe", "be", "docs"]],
+    "a paired chain hanging off a bundle member merges into the bundle's unit");
+  assert.equal(units[1].roles[1], preset.roles[2]);
+  // Every unit's ids launch exactly those roles, including non-default 1:1 partners.
+  for (const unit of units) {
+    assert.deepEqual(parseRoleSelection(unit.ids.join(","), preset, preset.id).map(r => r.id), unit.ids);
+  }
+});
+
+test("Team single-member launches (Runs list and Role preview Run) launch a flow 1:1 group together", async () => {
+  const ui = await mockTeamView();
+  ui.setProps({});
+  ui.setResponder(() => ({ code: 0, stdout: JSON.stringify({ runId: "r1", roles: [] }) }));
+  const preset = { id: "a", name: "A", roles: [
+    { id: "fixer", title: "Fixer", command: ["pi"], scalable: true },
+    { id: "reviewer", title: "Reviewer", command: ["codex"], readOnly: true, verify: true, scalable: true, paired: true, after: ["fixer"] },
+    { id: "qa", title: "QA", command: ["pi"], readOnly: true, verify: true, after: ["fixer"] },
+  ] };
+  const panel = new ui.Team();
+  Object.assign(panel, { context: { cwd: "/p" }, lastUsed: {}, sliceBoards: new Map(),
+    presets: [{ id: "a", name: "A", roleCount: 3, preset, globalPreset: preset, overlay: { state: "none" } }] });
+  panel.renderRuns(ui.theme, [], null, [], []);
+  const ids = ui.nodes.map(node => node.id).filter(id => id?.startsWith("summon-role-"));
+  assert.deepEqual(ids, ["summon-role-a-fixer+reviewer", "summon-role-a-qa"]);
+  ui.nodes.find(node => node.id === "summon-role-a-fixer+reviewer").click(null, ui.cx);
+  await ui.flush();
+  const args = ui.calls[0].args;
+  assert.equal(args[args.indexOf("--roles") + 1], "fixer,reviewer");
+
+  // The Presets tab's Role preview Run uses the same unit: a paired partner brings its anchor along.
+  Object.assign(panel, { projectRoot: "/p", selectedId: "a", presetErrors: [], routesDoc: { routes: {} },
+    roles: new Set(), roleCounts: new Map(), lastRoleCounts: new Map() });
+  ui.nodes.length = 0;
+  panel.renderPresets(ui.theme, null, [], []);
+  await ui.flush();
+  ui.calls.length = 0;
+  for (const [roleId, expected] of [["reviewer", "fixer,reviewer"], ["qa", "qa"]]) {
+    ui.nodes.find(node => node.id === `run-solo-${roleId}`).click(null, ui.cx);
+    await ui.flush();
+    const launch = ui.calls.at(-1).args;
+    assert.equal(launch[launch.indexOf("--roles") + 1], expected);
+  }
   delete globalThis.__teamTestMocks;
 });

@@ -10,7 +10,7 @@ import {
 import {
   MAX_ROLE_INSTANCES, MAX_TOTAL_ROLES, ROLE_CARDINALITIES,
   FLOW_PO, availableParents, buildLaunchArgs, buildLaunchNotice, buildMachineSetupPrompt, buildModelSyncPrompt, buildOnboardingPrompt, buildPresetEditPrompt, collectSubDescendants, deriveSliceBoard, describeFlow, describeRoleCommand, describeRoleFlowSentence, describeTerminalHarness, formatCommandInput, formatValidationError, formDraftToPreset, groupRuns, groupRunsByParent, newPresetSkeleton,
-  defaultEditScope, nextScaledRoleId, normalizePresetFromEdit, overlayBadge, overlayDocChips, overlayOf, overlayRemoveArgs, overlaySummaryChips, pairAnchorOf, pairBundleOf, parentRunsToFlowGraph, parseTerminalFooterModel, pickDefaultParent, pickFocusedParent, preparePresetForEdit, presetSaveArgs, presetToFlowGraph, presetToFormDraft, projectFormPreset, removedOverlayRoles, resolveSpaceCwd, roleActivity, roleCardinality, roleLiveInstances, roleOverlayMark, sortPresets, splitModelEffort, wouldCreateAfterCycle,
+  defaultEditScope, nextScaledRoleId, normalizePresetFromEdit, overlayBadge, overlayDocChips, overlayOf, overlayRemoveArgs, overlaySummaryChips, pairAnchorOf, pairBundleOf, parentRunsToFlowGraph, parseTerminalFooterModel, pickDefaultParent, pickFocusedParent, preparePresetForEdit, presetSaveArgs, presetToFlowGraph, presetToFormDraft, projectFormPreset, removedOverlayRoles, resolveSpaceCwd, roleActivity, roleCardinality, roleLaunchUnits, roleLiveInstances, roleOverlayMark, sortPresets, splitModelEffort, wouldCreateAfterCycle,
 } from "./model.js";
 // Copied from herdr/lib/mod-config.js by `just herdr-mods`.
 import { createModConfig, expandHome, posInt } from "./mod-config.js";
@@ -2532,8 +2532,9 @@ export default class Team extends View {
     const hasDocs = Boolean(docs?.shared || docs?.roles?.length || docs?.tools?.length || docs?.other);
     const projectChips = [...overlaySummaryChips(overlay.summary, Infinity), ...overlayDocChips(docs)];
     const visibleProjectChips = projectChips.length > 6 ? [...projectChips.slice(0, 5), `+${projectChips.length - 5}`] : projectChips;
+    const unitOf = new Map(roleLaunchUnits(preset.roles).flatMap(unit => unit.ids.map(id => [id, unit])));
     const roles = preset.roles.map(role => ({ role, harness: describeRoleCommand(role.command, role.routeError),
-      mark: roleOverlayMark(overlay, role), hasDoc: Boolean(docs?.roles?.includes(role.id)) }));
+      mark: roleOverlayMark(overlay, role), hasDoc: Boolean(docs?.roles?.includes(role.id)), unit: unitOf.get(role.id) ?? { ids: [role.id], roles: [role] } }));
     const harnesses = new Map();
     for (const { harness } of roles) {
       const count = (harnesses.get(harness.name)?.count ?? 0) + 1;
@@ -2569,7 +2570,7 @@ export default class Team extends View {
         .when(overlay.state !== "none", row => row.child(action(t, "remove-overlay", "Remove…", (_e, cx) => this.removeOverlay(item, cx), { disabled: Boolean(this.planningRemoval) })))))
       .child(this.launchBar(t, item, space, allPanes, allTerminals))
       .child(v_flex().gap(4).child(caption(t, "Role preview"))
-        .children(roles.map(({ role, harness, mark, hasDoc }) => v_flex().gap(4).py(8).border_b(1).border_color(t.border)
+        .children(roles.map(({ role, harness, mark, hasDoc, unit }) => v_flex().gap(4).py(8).border_b(1).border_color(t.border)
           .child(h_flex().gap(6).items_center().min_w(0)
             .when(Boolean(mark), el => el.child(div().flex_none().text_color(t.ansi2).child(mark.glyph)))
             .child(div().flex_none().font_semibold().child(role.id))
@@ -2577,11 +2578,14 @@ export default class Team extends View {
             .when(Boolean(mark), el => el.child(div().flex_none().text_size(10).text_color(t.dim).child(mark.glyph === "+" ? "project"
               : `project: ${[...(mark.defaultOff ? ["기본 해제"] : []), ...mark.fields.filter(field => !(mark.defaultOff && field === "default"))].join(", ")}`)))
             .when(hasDoc, el => el.child(action(t, `open-role-doc-${role.id}`, "md", () => openTarget(`${overlay.dir}/roles/${role.id}.md`))))
+            // A flow 1:1 group member runs with its whole group, the same unit as the Runs tab's single-member list.
             .child(Button.new(`run-solo-${role.id}`).flex().flex_none().h(20).px(6).items_center().rounded(5)
               .border_1().border_color(t.border).bg(t.background).text_size(10).text_color(t.dim).disabled(soloDisabled)
+              .when(unit.ids.length > 1, btn => btn.tooltip(`1:1 그룹 함께 실행: ${unit.ids.join(" ↔ ")}`))
               .when(!soloDisabled, btn => btn.cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
-                .on_click((_e, cx) => this.launch(item, selectedParent, cx, { roles: [role.id], withServers: Boolean(role.ownServer && preset.servers?.length) })))
-              .child("Run")))
+                .on_click((_e, cx) => this.launch(item, selectedParent, cx, { roles: unit.ids,
+                  withServers: Boolean(unit.roles.some(r => r.ownServer) && preset.servers?.length) })))
+              .child(unit.ids.length > 1 ? "Run 1:1" : "Run")))
           .child(chips().items_center().min_w(0)
             .child(pairAnchorOf(role)
               ? hoverTip(t, `preview-pair-${role.id}`, badge(t, `1:1 ↔ ${pairAnchorOf(role)}`, t.ansi6),
@@ -2948,24 +2952,33 @@ export default class Team extends View {
                 .when(Boolean(overlayBadge(overlayOf(entry))), box => box.child(projectBadge(t, overlayOf(entry))))
                 .child(div().flex_none().text_size(10.5).text_color(t.dim).child(String(entry.preset.roles.length))))
               .child(v_flex().gap(1)
-                .children(entry.preset.roles.map(role => {
-                  const harness = describeRoleCommand(role.command, role.routeError);
+                // A flow 1:1 group (paired chain or peer bundle) keeps one row per role inside a faint dashed frame, with one + that launches every member.
+                .children(roleLaunchUnits(entry.preset.roles).map(unit => {
+                  const members = unit.roles.map(role => ({ role, harness: describeRoleCommand(role.command, role.routeError) }));
+                  const grouped = members.length > 1;
                   const canRun = canSummon && overlayOf(entry).state !== "broken";
-                  const tip = [entry.name, role.title, overlayOf(entry).state === "broken" ? "프로젝트 override 오류 — 수정하거나 제거 후 실행" : harness.error || [harness.name, harness.model].filter(Boolean).join(" · ")].filter(Boolean).join(" · ");
-                  return Button.new(`summon-role-${entry.id}-${role.id}`).flex().w_full().min_w(0).h(26).px(6).gap(6).items_center().rounded(6)
+                  const describe = ({ role, harness }) => [grouped ? `${role.id}: ${role.title}` : role.title,
+                    harness.error || [harness.name, harness.model].filter(Boolean).join(" · ")].filter(Boolean).join(" · ");
+                  const tip = [entry.name, grouped && "1:1 그룹 — 함께 실행",
+                    overlayOf(entry).state === "broken" ? "프로젝트 override 오류 — 수정하거나 제거 후 실행" : members.map(describe).join(" / ")].filter(Boolean).join(" · ");
+                  const roleRow = ({ role, harness }) => h_flex().w_full().min_w(0).h(grouped ? 24 : 26).gap(6).items_center()
+                    .child(div().flex_none().font_semibold().child(role.id))
+                    .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(role.title))
+                    .when(!harness.error, row => row.child(h_flex().flex_none().items_center().gap(4).text_size(11).text_color(t.dim)
+                      .when(Boolean(harness.icon), icon => icon.child(harnessIcon(harness.icon, 12, t.dim)))
+                      .child(harness.name)))
+                    .when(Boolean(harness.error), row => row.child(badge(t, "route?", t.ansi1)));
+                  return Button.new(`summon-role-${entry.id}-${unit.ids.join("+")}`).flex().w_full().min_w(0).px(6).gap(6).items_center().rounded(6)
+                    .when(grouped, btn => btn.px(5).py(1).border_1().border_dashed().border_color(ft.hair))
                     .text_size(12).text_color(canRun ? t.foreground : t.dim).disabled(!canRun)
                     .tooltip(tip)
                     .when(canRun, btn => btn.cursor_pointer().hover(s => s.bg(t.hover)).active(s => s.bg(t.selected))
                       .on_click((_e, cx) => {
                         this.soloParentMenu = false;
-                        this.launch(entry, parent, cx, { roles: [role.id], withServers: false });
+                        this.launch(entry, parent, cx, { roles: unit.ids, withServers: false });
                       }))
-                    .child(div().flex_none().font_semibold().child(`+ ${role.id}`))
-                    .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(role.title))
-                    .when(!harness.error, btn => btn.child(h_flex().flex_none().items_center().gap(4).text_size(11).text_color(t.dim)
-                      .when(Boolean(harness.icon), icon => icon.child(harnessIcon(harness.icon, 12, t.dim)))
-                      .child(harness.name)))
-                    .when(Boolean(harness.error), btn => btn.child(badge(t, "route?", t.ansi1)));
+                    .child(div().flex_none().w(8).font_semibold().child("+"))
+                    .child(v_flex().flex_1().min_w(0).children(members.map(roleRow)));
                 })))))));
       });
   }

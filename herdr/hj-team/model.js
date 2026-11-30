@@ -458,6 +458,28 @@ function derivePeerBundles(roles = []) {
   return { bundles, bundleOf };
 }
 
+/** Launch units in preset order: a flow 1:1 group (paired chain or peer bundle, merged when they share a role) launches as one, every other role alone. */
+export function roleLaunchUnits(roles = []) {
+  const clean = (roles ?? []).filter(r => r && typeof r.id === "string" && r.id.trim());
+  const groupOf = new Map();
+  const join = ids => {
+    const merged = new Set(ids.flatMap(id => [...(groupOf.get(id) ?? [id])]));
+    for (const id of merged) groupOf.set(id, merged);
+  };
+  for (const chain of derivePairedChains(clean).chains) join(chain.memberIds);
+  for (const bundle of derivePeerBundles(clean).bundles) join(bundle.memberIds);
+  const units = [];
+  const placed = new Set();
+  for (const role of clean) {
+    if (placed.has(role.id.trim())) continue;
+    const group = groupOf.get(role.id.trim());
+    const members = group ? clean.filter(r => group.has(r.id.trim())) : [role];
+    for (const r of members) placed.add(r.id.trim());
+    units.push({ ids: members.map(r => r.id.trim()), roles: members });
+  }
+  return units;
+}
+
 /** A preset's static flow: PO pill, work/scalable lanes and peer bundles in `after` columns, shared reviewers below, direct roles last. */
 export function presetToFlowGraph(preset) {
   const g = presetRoleGraph(preset?.roles ?? []);
