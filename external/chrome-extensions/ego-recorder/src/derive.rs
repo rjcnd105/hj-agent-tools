@@ -2,6 +2,7 @@
 
 use crate::classify::spec_for_key;
 use crate::flow::*;
+use crate::noise;
 use crate::wire::{ActionEvent, ActionKind, NavEvent, Target, WheelSample};
 use url::Url;
 
@@ -15,26 +16,12 @@ const MODIFIER_META: u8 = 4;
 const MODIFIER_SHIFT: u8 = 8;
 /// A click this soon before a paying drag or swipe may have sent its request instead.
 const CAUSE_WINDOW_MS: f64 = 1000.0;
-
-const ANALYTICS_HOSTS: &[&str] = &[
-    "google-analytics.com",
-    "googletagmanager.com",
-    "doubleclick.net",
-    "facebook.com",
-    "facebook.net",
-    "segment.io",
-    "segment.com",
-    "sentry.io",
-    "amplitude.com",
-    "mixpanel.com",
-    "hotjar.com",
-    "datadoghq.com",
-    "newrelic.com",
-    "clarity.ms",
-    "analytics.naver.com",
-    "wcs.naver.net",
-    "channel.io",
-];
+/// A Back or Forward this soon after a click that loaded nothing is that click's doing.
+const TRAVERSE_CAUSE_MS: f64 = 2000.0;
+/// How long after the user last acted a request can still be the step's doing.
+const CAUSAL_WINDOW_MS: f64 = 10_000.0;
+/// A later request is the step's only when it goes out this soon after one of the step's own.
+const CHAIN_MS: f64 = 2_000.0;
 const STATIC_EXTENSIONS: &[&str] = &[
     "js", "mjs", "css", "map", "png", "jpg", "jpeg", "gif", "svg", "webp", "avif", "ico", "woff",
     "woff2", "ttf", "otf", "eot", "mp4", "webm", "mp3",
@@ -63,6 +50,7 @@ struct Draft {
     expect_url: Option<String>,
     gesture: Option<Gesture>,
     follows: bool,
+    delta: Option<i32>,
 }
 
 impl Draft {
@@ -92,34 +80,30 @@ pub fn derive(meta: &Meta, events: &[Stored], shots: &[u64]) -> Flow {
 
     let drafts = draft_steps(meta, &ordered);
     let mut tab_index: Vec<i32> = Vec::new();
+    let requests: Vec<&StoredNet> = ordered
+        .iter()
+        .filter_map(|event| match event {
+            Stored::Net(net) if is_significant(net) => Some(net),
+            _ => None,
+        })
+        .collect();
     let mut api: Vec<ApiCall> = Vec::new();
     let mut step_api: Vec<Vec<usize>> = vec![Vec::new(); drafts.len()];
-    for event in &ordered {
-        if let Stored::Net(net) = event
-            && is_significant(net)
-        {
-            // A request belongs to the last step in its tab that could have sent it, so one during
-            // a scroll or swipe stays on the click before it, and one after a slide-to-pay release
-            // is the slide's. A popup's first requests fall back to the step that opened it.
-            let sent_after = |d: &Draft| d.acts_at().is_some_and(|t| t <= net.t);
-            let index = drafts
-                .iter()
-                .rposition(|d| d.tab == net.tab && sent_after(d))
-                .or_else(|| drafts.iter().rposition(sent_after))
-                .unwrap_or(0);
+    for (net, owner) in requests.iter().zip(request_steps(&drafts, &requests)) {
+        if let Some(index) = owner {
             step_api[index].push(api.len());
-            api.push(ApiCall {
-                id: net.id.clone(),
-                step: index as u32 + 1,
-                method: net.method.clone(),
-                url_template: url_template(&net.url),
-                status: net.status,
-                top: net.top,
-                req_shape: net.req_shape.clone(),
-                res_shape: net.res_shape.clone(),
-                deps: net.deps.clone(),
-            });
         }
+        api.push(ApiCall {
+            id: net.id.clone(),
+            step: owner.map(|index| index as u32 + 1),
+            method: net.method.clone(),
+            url_template: url_template(&net.url),
+            status: net.status,
+            top: net.top,
+            req_shape: net.req_shape.clone(),
+            res_shape: net.res_shape.clone(),
+            deps: net.deps.clone(),
+        });
     }
 
     let once = at_most_once_steps(&drafts, &step_api, &api);
@@ -170,6 +154,7 @@ pub fn derive(meta: &Meta, events: &[Stored], shots: &[u64]) -> Flow {
                 .max(0.0) as u64,
             gesture: draft.gesture.clone(),
             follows: draft.follows,
+            delta: draft.delta,
         });
     }
     let login = login_block(&steps);
@@ -243,7 +228,10 @@ fn draft_steps(meta: &Meta, ordered: &[&Stored]) -> Vec<Draft> {
         match event {
             Stored::Action { seq, event } => apply_action(&mut drafts, *seq, event),
             Stored::Nav { seq, event } => {
-                if is_user_navigation(&event.transition) {
+                // Back and Forward keep the entry's first transition type, so they go first.
+                if event.qualifiers.iter().any(|q| q == "forward_back") {
+                    traverse(&mut drafts, *seq, event);
+                } else if is_user_navigation(&event.transition) {
                     let repeats = matches!(drafts.last(), Some(d) if d.kind == StepKind::Goto && d.value.as_deref() == Some(&event.url));
                     if !repeats {
                         drafts.push(goto_draft(event.t, *seq, event.tab, &event.url));
@@ -350,20 +338,47 @@ fn follow_navigation(drafts: &mut Vec<Draft>, seq: u64, event: &NavEvent) {
         return;
     }
     // A redirect or address rewrite right after a following goto moves it; the address the goto
-    // already loads adds nothing.
+    // already loads adds nothing. Loading the page again redirects again, so a redirect after any
+    // page load is part of it.
     if let Some(last) = drafts.last_mut()
         && last.tab == event.tab
-        && last.kind == StepKind::Goto
+        && matches!(last.kind, StepKind::Goto | StepKind::Traverse)
     {
         if last.follows {
             last.value = Some(event.url.clone());
         }
-        if last.value.as_deref() == Some(&event.url) {
+        let redirect = event
+            .qualifiers
+            .iter()
+            .any(|q| q == "client_redirect" || q == "server_redirect");
+        if redirect || last.value.as_deref() == Some(&event.url) {
             return;
         }
     }
     let mut draft = goto_draft(event.t, seq, event.tab, &event.url);
     draft.follows = true;
+    drafts.push(draft);
+}
+
+/// Back or Forward. A click or key press just before it that changed no page itself, such as a
+/// site's own back button calling `history.back()`, caused it, and replaying that step does the
+/// same. Otherwise the user went there, and replay moves through its history too.
+fn traverse(drafts: &mut Vec<Draft>, seq: u64, event: &NavEvent) {
+    let caused = drafts
+        .iter()
+        .rev()
+        .find(|d| d.tab == event.tab && d.kind != StepKind::Gesture)
+        .is_some_and(|d| {
+            matches!(d.kind, StepKind::Click | StepKind::Press)
+                && d.expect_url.is_none()
+                && event.t - d.t <= TRAVERSE_CAUSE_MS
+        });
+    if caused {
+        return follow_navigation(drafts, seq, event);
+    }
+    let mut draft = goto_draft(event.t, seq, event.tab, &event.url);
+    draft.kind = StepKind::Traverse;
+    draft.delta = event.delta;
     drafts.push(draft);
 }
 
@@ -378,6 +393,7 @@ fn goto_draft(t: f64, seq: u64, tab: i32, url: &str) -> Draft {
         expect_url: None,
         gesture: None,
         follows: false,
+        delta: None,
     }
 }
 
@@ -394,6 +410,7 @@ fn gesture_draft(t: f64, seq: u64, tab: i32, target: &Target, gesture: Gesture) 
         expect_url: None,
         gesture: Some(gesture),
         follows: false,
+        delta: None,
     }
 }
 
@@ -502,6 +519,7 @@ fn action_draft(event: &ActionEvent, seq: u64, kind: StepKind, value: Option<Str
         expect_url: None,
         gesture: None,
         follows: false,
+        delta: None,
     }
 }
 
@@ -531,20 +549,82 @@ fn drop_tabs_that_only_move_focus(drafts: &mut Vec<Draft>) {
     }
 }
 
+/// The step each request came from, or none for the page's own background traffic.
+///
+/// A request is the last step's before it, in its tab when there is one, so one after a
+/// slide-to-pay release is the slide's and a popup's first ones are the step that opened it. It
+/// counts only when it went out within `CAUSAL_WINDOW_MS` of the user's last action, a scroll
+/// included, or within `CHAIN_MS` of the step's previous request to an endpoint the step had not
+/// called yet, as a result page follows a slow confirm. A poller repeats its endpoint, so it falls
+/// out, and an endpoint seen once in the background is background everywhere, as a beacon that also
+/// fires after clicks is.
+fn request_steps(drafts: &[Draft], requests: &[&StoredNet]) -> Vec<Option<usize>> {
+    let endpoint = |net: &StoredNet| {
+        let template = url_template(&net.url);
+        let path = template.split('?').next().unwrap_or_default().to_string();
+        (net.method.clone(), path)
+    };
+    let mut last_sent: Vec<Option<f64>> = vec![None; drafts.len()];
+    let mut called: Vec<Vec<(String, String)>> = vec![Vec::new(); drafts.len()];
+    let mut owners = Vec::with_capacity(requests.len());
+    for net in requests {
+        let in_tab = |d: &&Draft| d.tab == net.tab;
+        let sent_after = |d: &Draft| d.acts_at().is_some_and(|t| t <= net.t);
+        let index = drafts
+            .iter()
+            .rposition(|d| in_tab(&d) && sent_after(d))
+            .or_else(|| drafts.iter().rposition(sent_after));
+        let active = |d: &Draft| d.t + d.gesture.as_ref().map_or(0.0, |g| g.input.span().1);
+        let acted = drafts
+            .iter()
+            .filter(|d| d.t <= net.t)
+            .filter(in_tab)
+            .map(active)
+            .reduce(f64::max)
+            .or_else(|| {
+                drafts
+                    .iter()
+                    .filter(|d| d.t <= net.t)
+                    .map(active)
+                    .reduce(f64::max)
+            });
+        let owner = index.filter(|&i| {
+            let key = endpoint(net);
+            let recent = acted.is_some_and(|t| net.t - t <= CAUSAL_WINDOW_MS);
+            let chained =
+                last_sent[i].is_some_and(|t| net.t - t <= CHAIN_MS) && !called[i].contains(&key);
+            if recent || chained {
+                last_sent[i] = Some(net.t);
+                called[i].push(key);
+            }
+            recent || chained
+        });
+        owners.push(owner);
+    }
+    let background: Vec<(String, String)> = requests
+        .iter()
+        .zip(&owners)
+        .filter(|(_, owner)| owner.is_none())
+        .map(|(net, _)| endpoint(net))
+        .collect();
+    for (net, owner) in requests.iter().zip(&mut owners) {
+        if background.contains(&endpoint(net)) {
+            *owner = None;
+        }
+    }
+    owners
+}
+
 fn is_significant(net: &StoredNet) -> bool {
-    if !API_TYPES.contains(&net.resource_type.as_str()) {
+    if !API_TYPES.contains(&net.resource_type.as_str())
+        || net.tracker
+        || noise::is_tracker(&net.url, net.initiator.as_deref(), net.post_data.as_deref())
+    {
         return false;
     }
     let Ok(url) = Url::parse(&net.url) else {
         return false;
     };
-    let host = url.host_str().unwrap_or("");
-    if ANALYTICS_HOSTS
-        .iter()
-        .any(|a| host == *a || host.ends_with(&format!(".{a}")))
-    {
-        return false;
-    }
     let extension = url
         .path()
         .rsplit('/')
@@ -935,6 +1015,17 @@ mod tests {
     }
 
     fn nav(seq: u64, t: f64, url: &str, transition: &str) -> Stored {
+        nav_with(seq, t, url, transition, &[], None)
+    }
+
+    fn nav_with(
+        seq: u64,
+        t: f64,
+        url: &str,
+        transition: &str,
+        qualifiers: &[&str],
+        delta: Option<i32>,
+    ) -> Stored {
         Stored::Nav {
             seq,
             event: NavEvent {
@@ -942,6 +1033,8 @@ mod tests {
                 tab: 1,
                 url: url.into(),
                 transition: transition.into(),
+                qualifiers: qualifiers.iter().map(|q| q.to_string()).collect(),
+                delta,
             },
         }
     }
@@ -964,6 +1057,8 @@ mod tests {
             blob: None,
             truncated: false,
             failed: None,
+            initiator: None,
+            tracker: false,
             req_shape: None,
             res_shape: None,
             deps: vec![],
@@ -1074,6 +1169,108 @@ mod tests {
     }
 
     #[test]
+    fn back_after_a_link_is_a_traverse_and_keeps_the_links_expect() {
+        let events = vec![
+            action(1, 1.0, ActionKind::Click, button("#go", "Next"), None),
+            nav(2, 1.2, "https://shop.test/b", "link"),
+            nav_with(
+                3,
+                1.5,
+                "https://shop.test/login",
+                "typed",
+                &["forward_back"],
+                Some(-1),
+            ),
+        ];
+        let flow = derive(&meta(), &events, &[]);
+        let kinds: Vec<StepKind> = flow.steps.iter().map(|s| s.kind).collect();
+        assert_eq!(kinds, [StepKind::Goto, StepKind::Click, StepKind::Traverse]);
+        assert_eq!(
+            flow.steps[1].expect,
+            Some(Expect::Url("https://shop.test/b".into()))
+        );
+        let back = &flow.steps[2];
+        assert_eq!(
+            (back.value.as_ref(), back.delta, back.follows),
+            (
+                Some(&StepValue::Literal("https://shop.test/login".into())),
+                Some(-1),
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn a_sites_own_back_button_is_its_click_and_a_late_back_is_the_users() {
+        let back = |seq, t| {
+            nav_with(
+                seq,
+                t,
+                "https://shop.test/a",
+                "link",
+                &["forward_back"],
+                Some(-1),
+            )
+        };
+        let flow = derive(
+            &meta(),
+            &[
+                action(1, 1.0, ActionKind::Click, button("#back", "뒤로"), None),
+                back(2, 1.3),
+            ],
+            &[],
+        );
+        assert_eq!(flow.steps.len(), 2);
+        assert_eq!(
+            flow.steps[1].expect,
+            Some(Expect::Url("https://shop.test/a".into()))
+        );
+        let flow = derive(
+            &meta(),
+            &[
+                action(1, 1.0, ActionKind::Click, button("#tab", "Tab"), None),
+                back(2, 4000.0),
+            ],
+            &[],
+        );
+        assert_eq!(flow.steps.last().unwrap().kind, StepKind::Traverse);
+    }
+
+    #[test]
+    fn a_redirect_after_a_page_load_is_part_of_it() {
+        let events = vec![
+            nav(1, 1.0, "https://shop.test/x", "typed"),
+            nav_with(
+                2,
+                1.1,
+                "https://shop.test/y",
+                "link",
+                &["client_redirect"],
+                Some(0),
+            ),
+            nav_with(
+                3,
+                2.0,
+                "https://shop.test/login",
+                "typed",
+                &["forward_back"],
+                Some(-1),
+            ),
+            nav_with(
+                4,
+                2.1,
+                "https://shop.test/z",
+                "link",
+                &["server_redirect"],
+                Some(0),
+            ),
+        ];
+        let flow = derive(&meta(), &events, &[]);
+        let kinds: Vec<StepKind> = flow.steps.iter().map(|s| s.kind).collect();
+        assert_eq!(kinds, [StepKind::Goto, StepKind::Goto, StepKind::Traverse]);
+    }
+
+    #[test]
     fn analytics_and_static_calls_are_not_api() {
         let events = vec![
             net(1, 1.0, "POST", "https://www.google-analytics.com/g/collect"),
@@ -1083,6 +1280,86 @@ mod tests {
         let flow = derive(&meta(), &events, &[]);
         let ids: Vec<&str> = flow.api.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(ids, vec!["n3"]);
+    }
+
+    #[test]
+    fn a_self_hosted_session_replay_is_not_api() {
+        let events = vec![
+            action(1, 1.0, ActionKind::Click, button("#pay", "결제하기"), None),
+            net(2, 1.5, "POST", "https://shop.test/api/payments"),
+            net(
+                3,
+                2.0,
+                "POST",
+                "https://openreplay.shop.test/ingest/v1/web/i",
+            ),
+        ];
+        let flow = derive(&meta(), &events, &[]);
+        let ids: Vec<&str> = flow.api.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, vec!["n2"]);
+        assert!(flow.steps[1].at_most_once);
+    }
+
+    #[test]
+    fn requests_long_after_the_last_action_are_background() {
+        let events = vec![
+            action(
+                1,
+                1000.0,
+                ActionKind::Click,
+                button("#pay", "결제하기"),
+                None,
+            ),
+            net(2, 1500.0, "POST", "https://shop.test/api/payments"),
+            // Polled on a timer: once outside the window, every call to it is background.
+            net(3, 2000.0, "POST", "https://shop.test/api/heartbeat"),
+            net(4, 30_000.0, "POST", "https://shop.test/api/heartbeat"),
+            net(5, 40_000.0, "POST", "https://shop.test/api/order/log"),
+        ];
+        let flow = derive(&meta(), &events, &[]);
+        let steps: Vec<(&str, Option<u32>)> =
+            flow.api.iter().map(|a| (a.id.as_str(), a.step)).collect();
+        assert_eq!(
+            steps,
+            vec![("n2", Some(2)), ("n3", None), ("n4", None), ("n5", None)]
+        );
+        assert_eq!(flow.steps[1].api, vec!["n2"]);
+    }
+
+    #[test]
+    fn a_new_endpoint_chained_on_the_steps_last_request_stays_with_it() {
+        let events = vec![
+            action(
+                1,
+                1000.0,
+                ActionKind::Click,
+                button("#pay", "결제하기"),
+                None,
+            ),
+            net(2, 1500.0, "POST", "https://shop.test/api/payments"),
+            net(
+                3,
+                10_800.0,
+                "POST",
+                "https://shop.test/api/payments/1/confirm",
+            ),
+            // Past the window, but it follows the confirm, and the step has not called it yet.
+            net(4, 12_000.0, "GET", "https://shop.test/api/orders/1"),
+        ];
+        let flow = derive(&meta(), &events, &[]);
+        let steps: Vec<Option<u32>> = flow.api.iter().map(|a| a.step).collect();
+        assert_eq!(steps, vec![Some(2), Some(2), Some(2)]);
+    }
+
+    #[test]
+    fn a_scroll_keeps_the_requests_it_loads_on_the_click_before_it() {
+        let events = vec![
+            action(1, 1000.0, ActionKind::Click, button("#list", "목록"), None),
+            wheel_over(2, 20_000.0, button("#list", "목록"), false),
+            net(3, 20_200.0, "GET", "https://shop.test/api/items?page=2"),
+        ];
+        let flow = derive(&meta(), &events, &[]);
+        assert_eq!(flow.api[0].step, Some(2));
     }
 
     #[test]

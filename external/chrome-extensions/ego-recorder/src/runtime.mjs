@@ -107,34 +107,52 @@ async function act(page, locators, action) {
   }
 }
 
+/** The page a URL names, whatever its query and hash. */
+function pathOf(href) {
+  const { origin, pathname } = new URL(href);
+  return origin + pathname.replace(/\/$/, "");
+}
+
 /** Whether the page reaches `url`'s path by itself; the query and hash may differ. */
 async function arrives(page, url) {
-  const path = (href) => {
-    const { origin, pathname } = new URL(href);
-    return origin + pathname.replace(/\/$/, "");
-  };
   const deadline = Date.now() + FOLLOW_TIMEOUT;
   for (;;) {
-    if (path(await page.url()) === path(url)) return true;
+    if (pathOf(await page.url()) === pathOf(url)) return true;
     if (Date.now() >= deadline) return false;
     await page.waitForTimeout(200);
   }
 }
 
-/** Runs in the page. Scrolls the nearest rendered ancestor of each missing selector into view, for lists that render an item's parts only once it shows. */
-function revealInPage(selectors) {
-  const find = (selector) => {
+/**
+ * Runs in the page. Scrolls the nearest rendered ancestor of each missing target into view, for
+ * lists that render an item's parts only once it shows. Each compound before a combinator names
+ * an ancestor.
+ */
+function revealInPage(targets) {
+  const find = ({ css, nth }) => {
     try {
-      return document.querySelector(selector);
+      return document.querySelectorAll(css)[nth ?? 0] ?? null;
     } catch {
       return null;
     }
   };
-  for (const selector of selectors) {
-    if (find(selector)) return;
-    const parts = selector.split(" > ");
-    for (let k = parts.length - 1; k > 0; k -= 1) {
-      const ancestor = find(parts.slice(0, k).join(" > "));
+  for (const target of targets) {
+    if (find(target)) return;
+    const cuts = [];
+    let quote = null;
+    let depth = 0;
+    for (let i = 0; i < target.css.length; i += 1) {
+      const c = target.css[i];
+      if (c === "\\") i += 1;
+      else if (quote) quote = c === quote ? null : quote;
+      else if (c === '"' || c === "'") quote = c;
+      else if (c === "[" || c === "(") depth += 1;
+      else if (c === "]" || c === ")") depth -= 1;
+      else if (c === " " && depth === 0) cuts.push(i);
+    }
+    for (const cut of cuts.reverse()) {
+      const css = target.css.slice(0, cut).replace(/[\s>]+$/, "");
+      const ancestor = css && find({ css });
       if (!ancestor) continue;
       const box = ancestor.getBoundingClientRect();
       if (box.bottom <= 0 || box.top >= innerHeight || box.right <= 0 || box.left >= innerWidth) ancestor.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
@@ -143,10 +161,19 @@ function revealInPage(selectors) {
   }
 }
 
-const cssOf = (locators) => (locators ?? []).filter((l) => l.startsWith(CSS_LOCATOR)).map((l) => l.slice(CSS_LOCATOR.length));
+/** The CSS locators as `{css, nth}`, with `>> nth=` counting matches from 0 as ego-browser does. */
+const cssOf = (locators) =>
+  (locators ?? [])
+    .filter((l) => l.startsWith(CSS_LOCATOR))
+    .map((l) => {
+      const [, css, nth] = /^(.*?)(?:\s*>>\s*nth=(\d+))?$/s.exec(l.slice(CSS_LOCATOR.length));
+      return { css, nth: nth === undefined ? null : Number(nth) };
+    });
+
+const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 function urlPattern(template) {
-  const escaped = template.split("{}").map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[^/]+");
+  const escaped = template.split("{}").map(escapeRegExp).join("[^/]+");
   return new RegExp(`^${escaped}/?([?#].*)?$`);
 }
 
@@ -184,7 +211,44 @@ async function perform(page, step) {
     case "gesture":
       await gesture(page, step);
       break;
+    case "traverse":
+      await traverse(page, step);
+      break;
   }
+}
+
+/** Back or Forward to the entry holding the step's page, or loads that page when history has none. */
+async function traverse(page, step) {
+  const url = step.value.literal;
+  const history = await cdp(page, "Page.getNavigationHistory").catch(() => null);
+  const entry = history && historyEntry(history, step.delta, url);
+  if (entry) {
+    const moved = await Promise.all([
+      page.waitForURL(new RegExp(`^${escapeRegExp(entry.url)}$`), { timeout: ACT_TIMEOUT }),
+      cdp(page, "Page.navigateToHistoryEntry", { entryId: entry.id }),
+    ]).then(
+      () => true,
+      () => false,
+    );
+    if (moved) return void (await page.waitForLoadState().catch(() => {}));
+  }
+  await page.goto(url, { timeout: ACT_TIMEOUT * 2 });
+}
+
+/**
+ * The entry `delta` away when it holds `url`'s page, else the nearest one that does, looking the
+ * way `delta` points first. Replay's history can be shorter than the recording's, or hold a
+ * redirect the recording did not.
+ */
+function historyEntry({ currentIndex, entries }, delta, url) {
+  const at = (index) => (index !== currentIndex && entries[index] && pathOf(entries[index].url) === pathOf(url) ? entries[index] : null);
+  if (delta && at(currentIndex + delta)) return at(currentIndex + delta);
+  const way = delta > 0 ? 1 : -1;
+  for (let d = 1; d < entries.length; d += 1) {
+    const entry = at(currentIndex + way * d) ?? at(currentIndex - way * d);
+    if (entry) return entry;
+  }
+  return null;
 }
 
 /**
@@ -194,9 +258,9 @@ async function perform(page, step) {
  */
 function aimInPage({ selectors, x, y, fx, fy }) {
   const target = selectors
-    .map((selector) => {
+    .map(({ css, nth }) => {
       try {
-        return document.querySelector(selector);
+        return document.querySelectorAll(css)[nth ?? 0] ?? null;
       } catch {
         return null;
       }

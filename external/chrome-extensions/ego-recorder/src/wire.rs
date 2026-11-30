@@ -19,9 +19,42 @@ pub struct Target {
     pub autocomplete: Option<String>,
     pub placeholder: Option<String>,
     pub testid: Option<String>,
+    /// The shortest stable CSS for the target. A position (`:nth-of-type`, `>> nth=`) appears
+    /// only when nothing stable tells it apart.
     pub css: String,
     pub frame_url: String,
     pub unique: Unique,
+    /// A link's resolved address.
+    #[serde(default)]
+    pub href: Option<String>,
+    /// `[x, y, width, height]` in the frame's viewport, in CSS pixels.
+    #[serde(default)]
+    pub rect: Option<(f64, f64, f64, f64)>,
+    /// The carousel slide the target sits in. Swiper and the APG carousel label each slide
+    /// "n / N", which says where it is rather than what it shows, so that label is kept here and
+    /// never as the target's name.
+    #[serde(default)]
+    pub slide: Option<Slide>,
+    /// What the pointer hit, when the step acts on the control around it.
+    #[serde(default)]
+    pub hit: Option<Hit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct Slide {
+    /// From 1.
+    pub index: u32,
+    pub count: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct Hit {
+    pub tag: String,
+    pub role: Option<String>,
+    pub name: Option<String>,
+    pub css: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
@@ -71,7 +104,16 @@ pub struct NavEvent {
     pub t: f64,
     pub tab: i32,
     pub url: String,
+    /// `transitionType` of a new document, or `history` for a change within the document. Back
+    /// and Forward keep the type the entry was first reached with.
     pub transition: String,
+    /// `transitionQualifiers`: `forward_back` for Back, Forward and `history.go()`, or a redirect.
+    #[serde(default)]
+    pub qualifiers: Vec<String>,
+    /// How far the commit moved the tab through its history, by `Page.getNavigationHistory`'s
+    /// index since the tab's last commit: -1 for one Back. Absent when either index is unknown.
+    #[serde(default)]
+    pub delta: Option<i32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
@@ -92,6 +134,10 @@ pub struct NetEvent {
     pub body_base64: bool,
     pub truncated: bool,
     pub failed: Option<String>,
+    /// The script the request started from: the outermost frame of CDP's initiator stack, else
+    /// the worker it ran in. Absent when the browser named neither.
+    #[serde(default)]
+    pub initiator: Option<String>,
 }
 
 /// Where a gesture began: the pointer's viewport point, and that point inside the target's box.

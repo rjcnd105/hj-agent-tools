@@ -28,7 +28,14 @@ interface Recording {
   mainTab: number;
   tabs: Set<number>;
   requests: Map<string, Inflight>;
-  bodyWaits: number;
+  /** Bodies and history indexes still being read, which stopping waits for. */
+  waits: number;
+  /** Each tab's history index at its last commit, which the next commit's delta is measured from. */
+  entries: Map<number, number>;
+  /** Each tab's commits, measured one after another. */
+  commits: Map<number, Promise<void>>;
+  /** Each worker session's script, which sent what that session requests. */
+  workers: Map<string, string>;
   queue: CaptureEvent[];
   /** The last viewport each tab reported, so a resize that changes nothing is not stored. */
   viewports: Map<number, string>;
@@ -130,8 +137,22 @@ function newInflight(tab: number, top: boolean): Inflight {
       body_base64: false,
       truncated: false,
       failed: null,
+      initiator: null,
     },
   };
+}
+
+/**
+ * The script a request started from: the outermost frame of its stack, through async parents, else
+ * the worker it ran in. A collector that wraps `fetch` sits on top of the site's own requests, so
+ * the top frame would blame it for them.
+ */
+function initiatorScript(initiator: any, worker: string | undefined): string | null {
+  let root: string | null = null;
+  for (let stack = initiator?.stack; stack; stack = stack.parent) {
+    for (const frame of stack.callFrames ?? []) if (frame.url) root = frame.url;
+  }
+  return root ?? (worker || null);
 }
 
 function capped(text: string, isBase64: boolean): { text: string; truncated: boolean } {
@@ -154,7 +175,7 @@ async function completeRequest(current: Recording, session: Session, requestId: 
   current.requests.delete(key);
   const { event } = inflight;
   event.failed = failed;
-  current.bodyWaits += 1;
+  current.waits += 1;
   try {
     if (inflight.hasPostData && event.post_data === null) {
       const posted = await send<{ postData: string }>(session, "Network.getRequestPostData", { requestId }).catch(() => null);
@@ -170,7 +191,7 @@ async function completeRequest(current: Recording, session: Session, requestId: 
       }
     }
   } finally {
-    current.bodyWaits -= 1;
+    current.waits -= 1;
   }
   emitNet(current, event);
 }
@@ -205,6 +226,7 @@ function onNetwork(current: Recording, source: Session, method: string, params: 
       inflight.event.resource_type = params.type ?? "Other";
       inflight.event.post_data = params.request.postData ?? null;
       inflight.hasPostData = Boolean(params.request.hasPostData);
+      inflight.event.initiator = initiatorScript(params.initiator, sessionId && current.workers.get(sessionId));
       if (inflight.event.req_headers.length === 0) inflight.event.req_headers = headerList(params.request.headers);
       break;
     }
@@ -245,7 +267,9 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   if (method.startsWith("Network.")) {
     onNetwork(current, source, method, params);
   } else if (method === "Target.attachedToTarget") {
-    void setUpChild(source.tabId, (params as { sessionId: string }).sessionId);
+    const { sessionId, targetInfo } = params as { sessionId: string; targetInfo: { type: string; url: string } };
+    if (targetInfo.type.endsWith("worker")) current.workers.set(sessionId, targetInfo.url);
+    void setUpChild(source.tabId, sessionId);
   }
 });
 
@@ -256,11 +280,18 @@ chrome.debugger.onDetach.addListener((source) => {
   if (source.tabId === current.mainTab && !current.stopping) void stopRecording(null).catch(ignore);
 });
 
-async function attach(tabId: number): Promise<void> {
+async function attach(current: Recording, tabId: number): Promise<void> {
   const session: Session = { tabId };
   await chrome.debugger.attach(session, "1.3");
   await send(session, "Network.enable", { maxPostDataSize: BODY_CAP });
   await send(session, "Target.setAutoAttach", AUTO_ATTACH);
+  const index = await historyIndex(tabId);
+  if (index !== null && !current.entries.has(tabId)) current.entries.set(tabId, index);
+}
+
+async function historyIndex(tabId: number): Promise<number | null> {
+  const history = await send<{ currentIndex: number }>({ tabId }, "Page.getNavigationHistory").catch(() => null);
+  return history?.currentIndex ?? null;
 }
 
 async function shoot(current: Recording, tabId: number): Promise<void> {
@@ -286,7 +317,10 @@ async function startRecording(tabId: number): Promise<RecorderStateValue> {
     mainTab: tabId,
     tabs: new Set([tabId]),
     requests: new Map(),
-    bodyWaits: 0,
+    waits: 0,
+    entries: new Map(),
+    commits: new Map(),
+    workers: new Map(),
     queue: [],
     viewports: new Map(),
     flushTimer: null,
@@ -295,7 +329,7 @@ async function startRecording(tabId: number): Promise<RecorderStateValue> {
   };
   recording = current;
   try {
-    await attach(tabId);
+    await attach(current, tabId);
   } catch (error) {
     recording = null;
     await hostCall({ type: "stop", goal: null }).catch(ignore);
@@ -324,7 +358,7 @@ async function stopRecording(goal: string | null): Promise<ReplyBody> {
   await flushFrames(current);
   current.stopping = true;
   const deadline = Date.now() + STOP_BODY_WAIT_MS;
-  while (current.bodyWaits > 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+  while (current.waits > 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
   for (const { event } of current.requests.values()) emitNet(current, event);
   current.requests.clear();
   flush(current);
@@ -395,14 +429,36 @@ chrome.runtime.onMessage.addListener((message: PageMessage | ContentMessage, sen
   return true;
 });
 
-function navigated(tab: number, frame: number, url: string, transition: string, t: number): void {
+type Commit = chrome.webNavigation.WebNavigationTransitionCallbackDetails;
+
+/**
+ * Records a top frame commit with how far it moved through the tab's history. A commit that is not
+ * `kept` only moves the index the next one is measured from.
+ */
+function navigated(d: Commit, transition: string, kept = true): void {
   const current = recording;
-  if (!current || frame !== 0 || !current.tabs.has(tab) || !url.startsWith("http")) return;
-  enqueue(current, { type: "nav", t, tab, url, transition });
+  const tab = d.tabId;
+  if (!current || d.frameId !== 0 || !current.tabs.has(tab)) return;
+  current.waits += 1;
+  const measured = (current.commits.get(tab) ?? Promise.resolve())
+    .then(async () => {
+      const index = await historyIndex(tab);
+      const before = current.entries.get(tab);
+      if (index !== null) current.entries.set(tab, index);
+      if (!kept || !d.url.startsWith("http") || recording !== current) return;
+      const delta = index !== null && before !== undefined ? index - before : null;
+      enqueue(current, { type: "nav", t: d.timeStamp, tab, url: d.url, transition, qualifiers: d.transitionQualifiers, delta });
+    })
+    .finally(() => {
+      current.waits -= 1;
+    });
+  current.commits.set(tab, measured);
 }
 
-chrome.webNavigation.onCommitted.addListener((d) => navigated(d.tabId, d.frameId, d.url, d.transitionType, d.timeStamp));
-chrome.webNavigation.onHistoryStateUpdated.addListener((d) => navigated(d.tabId, d.frameId, d.url, "history", d.timeStamp));
+chrome.webNavigation.onCommitted.addListener((d) => navigated(d, d.transitionType));
+chrome.webNavigation.onHistoryStateUpdated.addListener((d) => navigated(d, "history"));
+// A fragment change is a step's own effect, but Back or Forward across fragments is one to replay.
+chrome.webNavigation.onReferenceFragmentUpdated.addListener((d) => navigated(d, "history", d.transitionQualifiers.includes("forward_back")));
 chrome.webNavigation.onCompleted.addListener((d) => {
   if (recording && d.frameId === 0) void shoot(recording, d.tabId);
 });
@@ -410,7 +466,7 @@ chrome.webNavigation.onCreatedNavigationTarget.addListener((d) => {
   const current = recording;
   if (!current || !current.tabs.has(d.sourceTabId)) return;
   current.tabs.add(d.tabId);
-  attach(d.tabId).catch(ignore);
+  attach(current, d.tabId).catch(ignore);
 });
 
 void chrome.storage.session.setAccessLevel({ accessLevel: "TRUSTED_AND_UNTRUSTED_CONTEXTS" });

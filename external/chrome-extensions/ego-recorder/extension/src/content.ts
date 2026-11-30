@@ -1,7 +1,9 @@
 import type { ActionKind } from "./generated/ActionKind";
 import type { Anchor } from "./generated/Anchor";
 import type { HiddenField } from "./generated/HiddenField";
+import type { Hit } from "./generated/Hit";
 import type { PointerSample } from "./generated/PointerSample";
+import type { Slide } from "./generated/Slide";
 import type { Target } from "./generated/Target";
 import type { TouchPoint } from "./generated/TouchPoint";
 import type { TouchSample } from "./generated/TouchSample";
@@ -30,6 +32,19 @@ const VIEWPORT_DEBOUNCE_MS = 300;
 const CONTROL = ["button,a[href],input,select,textarea,summary,label,[onclick]", ...["button", "link", "checkbox", "radio", "switch", "tab", "menuitem", "menuitemcheckbox", "menuitemradio", "option", "combobox", "slider", "spinbutton", "textbox", "searchbox", "treeitem"].map((role) => `[role=${role}]`)].join();
 const NON_VALUE_INPUTS = new Set(["checkbox", "radio", "button", "submit", "reset", "image", "file"]);
 const IMPLICIT_ROLE: Record<string, string> = { button: "button", select: "combobox", textarea: "textbox", summary: "button" };
+// Roles that take their name from their content (WAI-ARIA 1.2 "Name From: contents"). Any other,
+// such as a carousel slide's group, has only the name its author gives it.
+const NAME_FROM_CONTENT = new Set(["button", "cell", "checkbox", "columnheader", "gridcell", "heading", "link", "menuitem", "menuitemcheckbox", "menuitemradio", "option", "radio", "row", "rowheader", "switch", "tab", "tooltip", "treeitem"]);
+// A slide label such as Swiper's "3 / 10", which gives a position, not a name.
+const POSITION = /^\s*(\d+)\s*(?:\/|of)\s*(\d+)\s*$/i;
+// Test id attributes, as Chrome DevTools Recorder reads them.
+const TEST_ATTRS = ["data-testid", "data-test", "data-qa", "data-cy", "data-test-id", "data-qa-id", "data-testing"];
+// Attributes that tell an element apart, most lasting first.
+const NAMING_ATTRS = ["name", "aria-label", "href", "placeholder", "alt", "title", "role", "type"];
+// A class a build hashes or a state toggles names nothing that lasts.
+const FLEETING_CLASS = /\d{3}|^(css|sc|jsx|emotion|svelte)-|__[\w-]{5,}$|(^|[-_])(active|selected|current|hover|focus(ed)?|open(ed)?|show(n)?|visible|hidden|disabled|checked|expanded|collapsed|loading|loaded|lazy|prev|next|duplicate)($|[-_])/i;
+// `>> nth=` picks among at most this many matches; past it a sibling path is clearer.
+const NTH_CAP = 5;
 const INPUT_ROLE: Record<string, string> = {
   button: "button",
   submit: "button",
@@ -52,6 +67,7 @@ let drag: {
   start: number;
   pointer: number;
   target: Element;
+  hit: Element;
   x: number;
   y: number;
   at: Anchor;
@@ -65,6 +81,7 @@ let touch: {
   t: number;
   start: number;
   target: Element;
+  hit: Element;
   x: number;
   y: number;
   at: Anchor;
@@ -132,6 +149,15 @@ function roleOf(element: Element): string | null {
   return element.getAttribute("role") ?? implicitRole(element);
 }
 
+/** Text as a name reads it: an image by its alt, an element by its own label, hidden parts left out. */
+function contentText(node: Node): string {
+  if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? "";
+  if (!(node instanceof Element) || node.getAttribute("aria-hidden") === "true" || ["script", "style", "template"].includes(node.localName)) return "";
+  const own = node.getAttribute("aria-label") ?? (node.localName === "img" ? node.getAttribute("alt") : null);
+  if (own?.trim()) return ` ${own} `;
+  return Array.from(node.childNodes, contentText).join("");
+}
+
 function accessibleName(element: Element): string | null {
   const labelled = element.getAttribute("aria-labelledby");
   if (labelled) {
@@ -145,7 +171,20 @@ function accessibleName(element: Element): string | null {
     if (NON_VALUE_INPUTS.has(input.type)) return clean(input.value);
     return clean(input.placeholder) ?? clean(input.title);
   }
-  return clean(element.textContent) ?? clean(element.getAttribute("title"));
+  if (element.localName === "img") return clean(element.getAttribute("alt")) ?? clean(element.getAttribute("title"));
+  const role = roleOf(element);
+  const content = role && NAME_FROM_CONTENT.has(role) ? clean(contentText(element)) : null;
+  return content ?? clean(element.getAttribute("title"));
+}
+
+/** The carousel slide around an element, from its "n / N" label or Swiper's index. */
+function slideOf(element: Element): Slide | null {
+  const slide = element.closest('.swiper-slide, [aria-roledescription="slide"], [role="group"][aria-label]');
+  if (!slide) return null;
+  const position = POSITION.exec(slide.getAttribute("aria-label") ?? "");
+  if (position) return { index: Number(position[1]), count: Number(position[2]) };
+  const index = slide.getAttribute("data-swiper-slide-index");
+  return index !== null && /^\d+$/.test(index) ? { index: Number(index) + 1, count: null } : null;
 }
 
 function isOnly(root: ParentNode, selector: string): boolean {
@@ -160,21 +199,70 @@ function attrSelector(name: string, value: string): string {
   return `[${name}="${CSS.escape(value)}"]`;
 }
 
-function cssPath(element: Element): string {
+/** Matches of `selector` under `root`, or none for one the browser rejects. */
+function matches(root: ParentNode, selector: string): Element[] {
+  try {
+    return Array.from(root.querySelectorAll(selector));
+  } catch {
+    return [];
+  }
+}
+
+/** Selectors for the element on its own, most lasting first. `bare` adds the tag alone. */
+function selectors(element: Element, bare: boolean): string[] {
+  const tag = CSS.escape(element.localName);
+  const out: string[] = [];
+  if (element.id && !/\d{3}|:/.test(element.id)) out.push(`#${CSS.escape(element.id)}`);
+  for (const name of TEST_ATTRS) {
+    const value = element.getAttribute(name);
+    if (value) out.push(attrSelector(name, value));
+  }
+  for (const name of NAMING_ATTRS) {
+    const value = element.getAttribute(name);
+    const fleeting = (name === "aria-label" && POSITION.test(value ?? "")) || (name === "href" && (value?.includes("?") || (value?.length ?? 0) > 120));
+    if (value && !fleeting) out.push(`${tag}${attrSelector(name, value)}`);
+  }
+  const classes = Array.from(element.classList)
+    .filter((name) => !FLEETING_CLASS.test(name))
+    .slice(0, 4)
+    .map((name) => `.${CSS.escape(name)}`);
+  out.push(...classes.map((name) => `${tag}${name}`));
+  if (classes.length > 1) out.push(`${tag}${classes.join("")}`);
+  if (bare) out.push(tag);
+  return out;
+}
+
+/**
+ * The shortest stable CSS for an element: its own selector when that is unique, else one inside the
+ * nearest ancestor a selector names uniquely. A position comes last, since a re-render moves it:
+ * `>> nth=` among the first few matches, else each step's place among its siblings.
+ */
+function cssPath(element: Element): { css: string; unique: boolean } {
+  const own = selectors(element, true);
+  const alone = own.find((selector) => matches(document, selector).length === 1);
+  if (alone) return { css: alone, unique: true };
+  let scope: { node: Element; css: string } | null = null;
+  for (let node = element.parentElement; node && !scope; node = node.parentElement) {
+    const css = selectors(node, false).find((selector) => matches(document, selector).length === 1);
+    if (css) scope = { node, css };
+  }
+  const root: ParentNode = scope?.node ?? document;
+  const prefix = scope ? `${scope.css} ` : "";
+  const inside = own.find((selector) => matches(root, selector).length === 1);
+  if (inside) return { css: prefix + inside, unique: true };
+  for (const selector of own) {
+    const index = matches(root, selector).indexOf(element);
+    if (index >= 0 && index < NTH_CAP) return { css: `${prefix}${selector} >> nth=${index}`, unique: true };
+  }
   const parts: string[] = [];
-  let node: Element | null = element;
-  while (node && node !== document.documentElement) {
-    const current: Element = node;
-    if (current.id && !/\d{3}|:/.test(current.id)) {
-      parts.unshift(`#${CSS.escape(current.id)}`);
-      break;
-    }
+  for (let node: Element | null = element; node && node !== (scope?.node ?? document.documentElement); node = node.parentElement) {
+    const current = node;
     const sameTag = Array.from(current.parentElement?.children ?? []).filter((c) => c.localName === current.localName);
     const position = sameTag.length > 1 ? `:nth-of-type(${sameTag.indexOf(current) + 1})` : "";
-    parts.unshift(`${current.localName}${position}`);
-    node = current.parentElement;
+    parts.unshift(`${CSS.escape(current.localName)}${position}`);
   }
-  return parts.join(" > ");
+  const css = (scope ? [scope.css, ...parts] : parts).join(" > ");
+  return { css, unique: matches(document, css).length === 1 };
 }
 
 /** Counts matching role plus name the way a replay locator would, with a cap for huge pages. */
@@ -190,16 +278,25 @@ function uniqueBy(element: Element, read: (candidate: Element) => string | null,
   return matches === 1;
 }
 
-function describe(element: Element): Target {
+/** A slide's "n / N" is where it is, which `slideOf` keeps; as a name it would match any slide there. */
+function nameOf(element: Element): string | null {
+  const name = accessibleName(element);
+  return name && POSITION.test(name) ? null : name;
+}
+
+/** `hit` is what the pointer touched, when the step acts on the control around it. */
+function describe(element: Element, hit: Element = element): Target {
   const input = element as HTMLInputElement;
   const tag = element.localName;
   const testid = element.getAttribute("data-testid");
   const id = element.id || null;
   const nameAttr = element.getAttribute("name");
   const role = roleOf(element);
-  const name = accessibleName(element);
+  const name = nameOf(element);
   const label = labelText(element);
-  const css = cssPath(element);
+  const { css, unique } = cssPath(element);
+  const box = element.getBoundingClientRect();
+  const raw: Hit | null = hit === element ? null : { tag: hit.localName, role: roleOf(hit), name: nameOf(hit), css: cssPath(hit).css };
   return {
     tag,
     role,
@@ -216,12 +313,16 @@ function describe(element: Element): Target {
     frame_url: location.href,
     unique: {
       testid: testid ? isOnly(document, attrSelector("data-testid", testid)) : false,
-      role: uniqueBy(element, accessibleName, name),
+      role: uniqueBy(element, nameOf, name),
       id: id ? isOnly(document, attrSelector("id", id)) : false,
       name_attr: nameAttr ? isOnly(document, `${tag}${attrSelector("name", nameAttr)}`) : false,
       label: uniqueBy(element, labelText, label),
-      css: isOnly(document, css),
+      css: unique,
     },
+    href: element instanceof HTMLAnchorElement && element.hasAttribute("href") ? element.href : null,
+    rect: [round1(box.left), round1(box.top), round1(box.width), round1(box.height)],
+    slide: slideOf(element),
+    hit: raw,
   };
 }
 
@@ -232,10 +333,10 @@ function hiddenFields(): HiddenField[] {
     .map((field) => ({ name: field.name, value: field.value }));
 }
 
-function actionMessage(kind: ActionKind, element: Element, extra: { value?: string | null; key?: string | null; hidden?: HiddenField[] } = {}): ContentMessage {
+function actionMessage(kind: ActionKind, element: Element, extra: { value?: string | null; key?: string | null; hidden?: HiddenField[]; hit?: Element } = {}): ContentMessage {
   return {
     to: "capture",
-    action: { t: Date.now(), kind, target: describe(element), value: extra.value ?? null, key: extra.key ?? null, hidden: extra.hidden ?? [] },
+    action: { t: Date.now(), kind, target: describe(element, extra.hit), value: extra.value ?? null, key: extra.key ?? null, hidden: extra.hidden ?? [] },
   };
 }
 
@@ -265,6 +366,10 @@ function flushInput(): void {
   if (value !== null) send("input", field, { value });
 }
 
+/**
+ * The control a press acts on: the hit element or the nearest one around it. Every pointer kind
+ * goes through here, so a tap or swipe on a card's image names the card's link, as a click does.
+ */
 function clickable(element: Element): Element {
   return element.closest(CONTROL) ?? element;
 }
@@ -279,7 +384,7 @@ function clickMessage(event: MouseEvent, raw: Element): ContentMessage | null {
   if (element.localName === "label" && (element as HTMLLabelElement).control) return null;
   // Enter in a field makes the browser click the default button. The Enter is already a step.
   if (event.detail === 0 && document.activeElement !== element) return null;
-  return actionMessage("click", element, { hidden: hiddenFields() });
+  return actionMessage("click", element, { hidden: hiddenFields(), hit: raw });
 }
 
 /**
@@ -503,7 +608,7 @@ function dragSample(timeStamp: number, x: number, y: number, release = false): v
   gesture.samples.push(sample);
   if (!gesture.moved && Math.hypot(sample.x, sample.y) > DRAG_SLOP_PX) {
     gesture.moved = true;
-    gesture.described = describe(gesture.target);
+    gesture.described = describe(gesture.target, gesture.hit);
   }
 }
 
@@ -525,12 +630,13 @@ document.addEventListener(
     flushInput();
     // A new press ends the wait for the last gesture's click: whatever it clicks is its own.
     if (event.isTrusted) releaseGesture();
-    const element = targetOf(event);
-    if (!event.isTrusted || event.pointerType !== "mouse" || event.button !== 0 || !element) return;
+    const hit = targetOf(event);
+    if (!event.isTrusted || event.pointerType !== "mouse" || event.button !== 0 || !hit) return;
+    const element = clickable(hit);
     const { clientX: x, clientY: y } = event;
     const at = anchorAt(element, x, y);
     if (!at) return;
-    drag = { t: Date.now(), start: event.timeStamp, pointer: event.pointerId, target: element, x, y, at, samples: [{ dt: 0, x: 0, y: 0 }], moved: false, described: null, native: false };
+    drag = { t: Date.now(), start: event.timeStamp, pointer: event.pointerId, target: element, hit, x, y, at, samples: [{ dt: 0, x: 0, y: 0 }], moved: false, described: null, native: false };
   },
   true,
 );
@@ -589,13 +695,14 @@ document.addEventListener(
     if (!active || !event.isTrusted) return;
     if (!touch) {
       releaseGesture();
-      const element = targetOf(event);
+      const hit = targetOf(event);
       const first = event.changedTouches[0];
-      if (!element || !first) return;
+      if (!hit || !first) return;
+      const element = clickable(hit);
       const { clientX: x, clientY: y } = first;
       const at = anchorAt(element, x, y);
       if (!at) return;
-      touch = { t: Date.now(), start: event.timeStamp, target: element, x, y, at, ids: new Map(), samples: [], moved: false, fingers: 0 };
+      touch = { t: Date.now(), start: event.timeStamp, target: element, hit, x, y, at, ids: new Map(), samples: [], moved: false, fingers: 0 };
     }
     touchSample(event);
   },
@@ -614,7 +721,7 @@ for (const type of ["touchend", "touchcancel"] as const) {
       const cancelled = type === "touchcancel";
       // A tap or long press is its click when one follows, and a touch step when none does.
       const kind = gesture.moved || gesture.fingers > 1 || cancelled ? "touch" : "tap";
-      holdGesture(kind, gesture.target, { to: "touch", touch: { t: gesture.t, target: describe(gesture.target), at: gesture.at, samples: gesture.samples, cancelled } });
+      holdGesture(kind, gesture.target, { to: "touch", touch: { t: gesture.t, target: describe(gesture.target, gesture.hit), at: gesture.at, samples: gesture.samples, cancelled } });
     },
     { capture: true, passive: true },
   );

@@ -71,15 +71,24 @@ body { margin: 0; font: 16px sans-serif; }
 #track { position: relative; height: 40px; margin: 20px 10px; background: #eee; touch-action: none; }
 #knob { position: absolute; left: 0; top: 0; width: 40px; height: 40px; background: #555; }
 #swipe { height: 160px; margin: 10px; background: #cde; touch-action: none; }
+.swiper-wrapper { display: flex; gap: 8px; margin: 10px; }
+.swiper-slide { flex: 0 0 110px; }
+.card { display: block; padding: 0; border: 0; }
+.card img { display: block; width: 110px; height: 60px; background: #9ab; }
+.caption { margin: 4px 0; }
 </style></head><body>
 <div id="scroller">${Array.from({ length: 8 }, (_, i) => `<div>${i + 1}</div>`).join("")}</div>
 <div id="track"><div id="knob"></div></div>
 <div id="swipe"></div>
+<!-- Swiper's markup: each slide is a group labelled by its place, which says nothing about its content. -->
+<div class="swiper"><div class="swiper-wrapper">${[1, 2, 3]
+  .map((i) => `<div class="swiper-slide" role="group" aria-label="${i} / 3"><button class="card" type="button"><img alt="상품 ${i}" src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></button><p class="caption">설명 ${i}</p></div>`)
+  .join("")}</div></div>
 <button id="done" type="button">완료</button>
 <script>
 // Besides where each control ends, the trace keeps how the input got there: the farthest point,
 // the direction changes, and how long it lasted by the page's own clock.
-const stats = { scroll: 0, drag: 0, swipe: 0, dragMax: 0, swipeMin: 0, dragTurns: 0, swipeTurns: 0, wheelMs: 0, dragMs: 0, swipeMs: 0 };
+const stats = { scroll: 0, drag: 0, swipe: 0, dragMax: 0, swipeMin: 0, dragTurns: 0, swipeTurns: 0, wheelMs: 0, dragMs: 0, swipeMs: 0, card: 0, caption: 0 };
 const turns = () => { let sign = 0; return (dx) => { const next = Math.sign(dx); const turned = next !== 0 && sign !== 0 && next !== sign; if (next !== 0) sign = next; return turned ? 1 : 0; }; };
 const scroller = document.getElementById("scroller");
 let firstWheel = null;
@@ -108,12 +117,30 @@ swipe.addEventListener("touchmove", (e) => {
   touch.x = x;
 });
 swipe.addEventListener("touchend", (e) => { stats.swipeMs = e.timeStamp - touch.t; });
+document.querySelectorAll(".swiper-slide").forEach((slide, i) => {
+  slide.querySelector(".card").addEventListener("click", () => { stats.card = i + 1; });
+  slide.querySelector(".caption").addEventListener("click", () => { stats.caption = i + 1; });
+});
 document.getElementById("done").addEventListener("click", () => {
   const q = new URLSearchParams(Object.entries(stats).map(([k, v]) => [k, String(Math.round(v))]));
   for (const [k, v] of Object.entries({ w: innerWidth, sw: screen.width, dpr: devicePixelRatio, touch: navigator.maxTouchPoints })) q.set(k, v);
   fetch("/api/gallery?" + q);
 });
 </script></body></html>`;
+
+// Back and Forward replayed through history leave the entries ahead of the current one in place,
+// where loading the page again would drop them. Each page reports how many are ahead.
+const historyPage = (name, body) => page(`history ${name}`, `${body}
+<button id="done" type="button">완료</button>
+<script>
+document.getElementById("done").addEventListener("click", () => {
+  const ahead = navigation.entries().length - 1 - navigation.currentEntry.index;
+  fetch("/api/history?" + new URLSearchParams({ path: location.pathname, ahead }));
+});
+</script>`);
+const historyA = historyPage("a", `<a id="next" href="/hist/b">B</a>`);
+const historyB = historyPage("b", `<button id="tab" type="button">탭 2</button>
+<script>document.getElementById("tab").addEventListener("click", () => history.pushState({}, "", "/hist/b/2"));</script>`);
 
 function readBody(req) {
   return new Promise((resolve) => {
@@ -124,7 +151,7 @@ function readBody(req) {
 }
 
 export async function startMock() {
-  const state = { charges: 0, attempts: 0, logins: 0, tokenized: 0, hang: false, lastCharge: null, gallery: [] };
+  const state = { charges: 0, attempts: 0, logins: 0, tokenized: 0, hang: false, lastCharge: null, gallery: [], history: [] };
   const sessions = new Set();
   const hanging = new Set();
   let csrf = "";
@@ -190,6 +217,14 @@ export async function startMock() {
         return html(galleryPage);
       case "GET /api/gallery":
         state.gallery.push(Object.fromEntries([...url.searchParams].map(([k, v]) => [k, Number(v)])));
+        return json(200, { ok: true });
+      case "GET /hist/a":
+        return html(historyA);
+      case "GET /hist/b":
+      case "GET /hist/b/2":
+        return html(historyB);
+      case "GET /api/history":
+        state.history.push({ path: url.searchParams.get("path"), ahead: Number(url.searchParams.get("ahead")) });
         return json(200, { ok: true });
       case "GET /favicon.ico":
         res.writeHead(204);

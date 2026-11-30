@@ -102,8 +102,11 @@ pub fn has_once(vault: &dyn Vault, scope: &str, key: &str) -> Result<bool> {
     Ok(vault.read(&once_account(scope, key))?.is_some())
 }
 
+/// Looks only at the item names. Reading a value asks the user for access once a rebuilt binary
+/// no longer matches the item's access list, and the recordings list must not wait on that.
 pub fn has_saved(vault: &dyn Vault, scope: &str, key: &str) -> Result<bool> {
-    Ok(vault.read(&account(scope, key))?.is_some())
+    let name = account(scope, key);
+    Ok(vault.accounts()?.contains(&name))
 }
 
 /// A once-only value wins over a saved one, and reading it consumes it.

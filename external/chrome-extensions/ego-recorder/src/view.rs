@@ -257,6 +257,7 @@ fn kind_text(kind: StepKind) -> &'static str {
         StepKind::Select => "select",
         StepKind::Press => "press",
         StepKind::Gesture => "gesture",
+        StepKind::Traverse => "traverse",
     }
 }
 
@@ -264,6 +265,9 @@ fn step_line(step: &Step) -> String {
     let mut line = format!("{:>3} {}", step.n, kind_text(step.kind));
     if step.follows {
         line.push_str(" (follows)");
+    }
+    if let Some(delta) = step.delta {
+        write!(line, " {delta:+}").unwrap();
     }
     if step.tab > 0 {
         write!(line, " tab{}", step.tab).unwrap();
@@ -295,9 +299,10 @@ fn step_line(step: &Step) -> String {
 
 fn api_text(call: &ApiCall) -> String {
     let mut out = format!(
-        "{} step{} {} {} {}{}\n",
+        "{} {} {} {} {}{}\n",
         call.id,
-        call.step,
+        call.step
+            .map_or("background".to_string(), |n| format!("step{n}")),
         call.method,
         call.url_template,
         call.status.map_or("-".to_string(), |s| s.to_string()),
@@ -375,7 +380,7 @@ pub fn show_step(flow: &Flow, n: u32) -> Result<String> {
 pub fn show_net(flow: &Flow, step: Option<u32>) -> String {
     flow.api
         .iter()
-        .filter(|call| step.is_none_or(|n| call.step == n))
+        .filter(|call| step.is_none_or(|n| call.step == Some(n)))
         .map(api_text)
         .collect()
 }

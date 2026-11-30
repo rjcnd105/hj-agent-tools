@@ -119,6 +119,9 @@ fn step_json(step: &Step) -> Result<String> {
     if step.follows {
         object.insert("follows".into(), true.into());
     }
+    if let Some(delta) = step.delta {
+        object.insert("delta".into(), delta.into());
+    }
     Ok(serde_json::Value::Object(object).to_string())
 }
 
@@ -163,6 +166,7 @@ mod tests {
             gap_ms: 0,
             gesture: None,
             follows: false,
+            delta: None,
         };
         let mut pay = step(
             5,
@@ -293,7 +297,7 @@ mod tests {
         );
         flow.api.push(ApiCall {
             id: "n9".into(),
-            step: 5,
+            step: Some(5),
             method: "POST".into(),
             url_template: "https://shop.test/x".into(),
             status: None,

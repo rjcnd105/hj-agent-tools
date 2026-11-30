@@ -5,6 +5,7 @@ mod flow;
 mod host;
 mod install;
 mod keychain;
+mod noise;
 mod provenance;
 mod runner;
 mod scrub;

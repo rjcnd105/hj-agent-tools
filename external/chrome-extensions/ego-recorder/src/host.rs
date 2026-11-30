@@ -4,6 +4,7 @@ use crate::classify::{spec, spec_for_key};
 use crate::derive::json_shape;
 use crate::flow::*;
 use crate::keychain::{self, Vault};
+use crate::noise;
 use crate::provenance::{self, Spooled, net_id};
 use crate::runner::{self, Ledger};
 use crate::scrub::{Scrubber, SecretTable, secret_token};
@@ -608,6 +609,17 @@ fn store_net(
     let is_form = net.req_headers.iter().any(|(name, value)| {
         name.eq_ignore_ascii_case("content-type") && value.contains("x-www-form-urlencoded")
     });
+    // A collector's payload says nothing about the steps and can be large, so only its line stays.
+    let tracker = noise::is_tracker(&net.url, net.initiator.as_deref(), net.post_data.as_deref());
+    let net = if tracker {
+        NetEvent {
+            post_data: None,
+            body: None,
+            ..net
+        }
+    } else {
+        net
+    };
     let req_shape = net
         .post_data
         .as_deref()
@@ -654,6 +666,8 @@ fn store_net(
         blob,
         truncated: clean.truncated,
         failed: clean.failed,
+        initiator: clean.initiator,
+        tracker,
         req_shape: req_shape.map(|s| scrubber.text(&s)),
         res_shape: res_shape.map(|s| scrubber.text(&s)),
         deps,

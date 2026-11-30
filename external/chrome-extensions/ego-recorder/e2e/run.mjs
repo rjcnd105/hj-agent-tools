@@ -92,6 +92,7 @@ let scriptPath;
 let scriptSpace;
 let galleryScript;
 let galleryScriptSpace;
+let historyScriptSpace;
 let scope;
 let recording = false;
 
@@ -541,6 +542,7 @@ async function main() {
   await popup.close();
 
   await gestures();
+  await traversal();
 }
 
 const near = (a, b, tolerance = 2) => typeof a === "number" && typeof b === "number" && Math.abs(a - b) <= tolerance;
@@ -599,12 +601,21 @@ async function gestures() {
   await touch("touchEnd", []);
   await sleep(800);
 
+  // Taps inside carousel slides: one on a caption, one on the image inside a button.
+  for (const selector of [".swiper-slide:nth-child(2) .caption", ".swiper-slide:nth-child(3) .card img"]) {
+    const at = await center(selector);
+    await touch("touchStart", [at]);
+    await sleep(60);
+    await touch("touchEnd", []);
+    await sleep(600);
+  }
+
   await click(tab, "#done");
   await until(() => mock.state.gallery.length === 1, "the recorded gallery report");
   const recorded = mock.state.gallery[0];
   measured.galleryRecorded = recorded;
   check(
-    recorded.scroll > 0 && near(recorded.drag, 90) && near(recorded.dragMax, 150) && recorded.dragTurns === 1 && near(recorded.swipe, -100) && near(recorded.swipeMin, -160) && recorded.swipeTurns === 1 && recorded.w === 390,
+    recorded.scroll > 0 && near(recorded.drag, 90) && near(recorded.dragMax, 150) && recorded.dragTurns === 1 && near(recorded.swipe, -100) && near(recorded.swipeMin, -160) && recorded.swipeTurns === 1 && recorded.caption === 2 && recorded.card === 3 && recorded.w === 390,
     "the gallery input took effect while recording, turns included",
     JSON.stringify(recorded),
   );
@@ -623,6 +634,23 @@ async function gestures() {
   check(JSON.stringify(inputs) === '["wheel","drag","touch"]', "wheel, drag and touch each became a gesture step", JSON.stringify(flow.steps));
   const done = flow.steps.at(-1);
   check(done?.kind === "click" && done.locators.some((l) => l.includes("done")), "the button after the gestures is still a click step", JSON.stringify(done));
+  const targets = fs
+    .readFileSync(path.join(REC_HOME, "recordings", rec, "events.ndjson"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line))
+    .filter((e) => e.type === "action" && e.event.kind === "click")
+    .map((e) => e.event.target);
+  const caption = targets.find((t) => t.tag === "p");
+  check(caption?.name === null && caption.slide?.index === 2 && caption.slide.count === 3 && caption.hit === null, "a tap in a slide keeps the slide's place as an index, not a name", JSON.stringify(caption));
+  const card = targets.find((t) => t.tag === "button" && t.id !== "done");
+  check(card?.hit?.tag === "img" && card.name === "상품 3" && card.slide?.index === 3, "a tap on a button's image records the button and the image it hit", JSON.stringify(card));
+  const slideSteps = flow.steps.filter((s) => s.kind === "click" && !s.locators.some((l) => l.includes("done")));
+  check(
+    slideSteps.length === 2 && slideSteps.flatMap((s) => s.locators).every((l) => !l.includes(" / ") && !l.includes("nth-of-type")) && slideSteps[1].locators[0] === "loc=role:button[name='상품 3']",
+    "slide steps name neither the slide's place label nor a sibling position",
+    JSON.stringify(slideSteps),
+  );
   const viewport = flow.viewport;
   check(viewport?.width === 390 && viewport.height === 844 && viewport.dpr === 3 && viewport.mobile === true && viewport.touch === 1, "the flow keeps the emulated device", JSON.stringify(viewport));
   const show = egoRecSync("show", rec);
@@ -641,8 +669,8 @@ async function gestures() {
     check(replayed?.w === 390 && replayed.sw === 390 && replayed.dpr === 3 && replayed.touch === 1, `the replay ${label} runs under the recorded device emulation`, JSON.stringify(replayed));
     const both = `recorded ${JSON.stringify(recorded)} replayed ${JSON.stringify(replayed)}`;
     check(
-      near(replayed?.scroll, recorded.scroll) && near(replayed?.drag, recorded.drag) && near(replayed?.swipe, recorded.swipe),
-      `the replay ${label} scrolls, drags and swipes as recorded`,
+      near(replayed?.scroll, recorded.scroll) && near(replayed?.drag, recorded.drag) && near(replayed?.swipe, recorded.swipe) && replayed?.caption === recorded.caption && replayed?.card === recorded.card,
+      `the replay ${label} scrolls, drags, swipes and taps the slides as recorded`,
       both,
     );
     check(
@@ -658,6 +686,65 @@ async function gestures() {
       `${both}\n${tested.output}`,
     );
   }
+}
+
+/**
+ * Records a link, a pushState, then Back within the document and Back across documents, the way the
+ * browser's Back button moves. Replay must move through history too, leaving the entries ahead.
+ */
+async function traversal() {
+  const send = (method, params) => tab.cdp(method, params, { timeout: 5000 });
+  // The Back button and history.back() both reach NavigationController::GoToIndex, as this does.
+  const back = async () => {
+    const { currentIndex, entries } = await send("Page.getNavigationHistory", {});
+    await send("Page.navigateToHistoryEntry", { entryId: entries[currentIndex - 1].id });
+  };
+  const at = (pathname) => until(async () => (await tab.evaluate(() => location.pathname + document.readyState)) === `${pathname}complete`, `the page at ${pathname}`);
+  await tab.goto(`${mock.origin}/hist/a`);
+  const rec = await startOwnRecording("the history recording");
+  await click(tab, "#next");
+  await at("/hist/b");
+  await click(tab, "#tab");
+  await at("/hist/b/2");
+  await sleep(600);
+  await back();
+  await at("/hist/b");
+  await sleep(600);
+  await back();
+  await at("/hist/a");
+  await sleep(600);
+  await click(tab, "#done");
+  await until(() => mock.state.history.length === 1, "the recorded history report");
+  const recorded = mock.state.history[0];
+  measured.historyRecorded = recorded;
+  check(recorded.path === "/hist/a" && recorded.ahead === 2, "Back while recording leaves two entries ahead", JSON.stringify(recorded));
+
+  const popup = await openPopup();
+  await click(popup, "#stop");
+  await until(() => popup.evaluate(() => document.querySelector("#start") !== null), "idle state after the history recording", 20_000);
+  recording = false;
+  await ownRecording(popup, rec, "the history recording");
+  await popup.close();
+
+  const show = egoRecSync("show", rec);
+  console.log(`--- history show\n${show}---`);
+  const flow = JSON.parse(fs.readFileSync(path.join(REC_HOME, "recordings", rec, "flow.json"), "utf8"));
+  const kinds = flow.steps.map((s) => s.kind);
+  check(JSON.stringify(kinds) === '["goto","click","click","traverse","traverse","click"]', "each Back became one traverse step", show);
+  const traverses = flow.steps.filter((s) => s.kind === "traverse").map((s) => [new URL(s.value.literal).pathname, s.delta]);
+  check(JSON.stringify(traverses) === '[["/hist/b",-1],["/hist/a",-1]]', "each traverse keeps its page and moves one entry back", JSON.stringify(traverses));
+  check(!flow.steps.some((s) => s.follows), "no Back is left as a goto that follows", show);
+  const next = flow.steps[1];
+  check(next?.expect?.url?.endsWith("/hist/b"), "the link click still expects its own page", JSON.stringify(next));
+
+  const script = path.join(tmp, "automations", `ego-rec-e2e-history-${new URL(mock.origin).port}.mjs`);
+  egoRecSync("compile", rec, "-o", script);
+  historyScriptSpace = JSON.parse(/const SCRIPT = ("[^"]+");/.exec(fs.readFileSync(script, "utf8"))[1]);
+  const tested = await egoRec(["test", script]);
+  const replayed = mock.state.history[1];
+  measured.historyReplayed = replayed;
+  check(tested.code === 0 && replayed, "the history replay exits 0 and reports", `code ${tested.code}\n${tested.output}`);
+  check(replayed?.path === "/hist/a" && replayed.ahead === recorded.ahead, "the replay moves Back through history, leaving the entries ahead", `recorded ${JSON.stringify(recorded)} replayed ${JSON.stringify(replayed)}\n${tested.output}`);
 }
 
 /** Each step stands alone, so one failure cannot leave the rest of the test's state behind. */
@@ -685,7 +772,7 @@ async function cleanup() {
     }
   }
   // A recording's run history is named by its slug, the SCRIPT its compiled script declares.
-  for (const name of [scriptSpace, galleryScriptSpace].filter(Boolean)) {
+  for (const name of [scriptSpace, galleryScriptSpace, historyScriptSpace].filter(Boolean)) {
     for (const ext of ["jsonl", "log", "lock"]) fs.rmSync(path.join(REC_HOME, "runs", `${name}.${ext}`), { force: true });
   }
   if (scope) {
@@ -698,9 +785,9 @@ async function cleanup() {
     }
   }
   if (mock) await attempt("session cookie", deleteMockCookie);
-  if (scriptSpace || galleryScriptSpace) {
+  if (scriptSpace || galleryScriptSpace || historyScriptSpace) {
     await attempt("script spaces", async () => {
-      for (const space of (await listTaskSpaces()).filter((s) => isScriptSpace(s) || isSpaceOf(galleryScriptSpace, s))) {
+      for (const space of (await listTaskSpaces()).filter((s) => isScriptSpace(s) || isSpaceOf(galleryScriptSpace, s) || isSpaceOf(historyScriptSpace, s))) {
         const owned =
           space.ownership === "user" ? await claimTaskSpace(space.id) : space.ownership === "agentDelegatedToUser" ? await takeOverTaskSpace(space.id) : await taskSpace(space.id);
         await owned.finish({ keep: [] });

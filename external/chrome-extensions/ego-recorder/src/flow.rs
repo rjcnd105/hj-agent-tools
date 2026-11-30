@@ -8,7 +8,7 @@ use ts_rs::TS;
 
 pub const SCHEMA: u32 = 1;
 /// Version of the derived `flow.json`. An older one is rebuilt from the events.
-pub const FLOW_SCHEMA: u32 = 7;
+pub const FLOW_SCHEMA: u32 = 10;
 
 fn is_zero(value: &u64) -> bool {
     *value == 0
@@ -83,6 +83,9 @@ pub enum StepKind {
     Select,
     Press,
     Gesture,
+    /// Back or Forward by `delta` history entries to the page in `value`. Replay loads the page
+    /// instead when its history holds no such entry.
+    Traverse,
 }
 
 /// Recorded pointer input. Replay keeps its recorded pace whatever `--speed` says, because a
@@ -183,10 +186,14 @@ pub struct Step {
     pub gap_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gesture: Option<Gesture>,
-    /// A goto no recorded step explains, such as Back or a link the page followed by itself.
-    /// Replay waits for the step before it to land there and loads the page only if it does not.
+    /// A goto no recorded step explains, such as a page that navigated after a timer or a
+    /// response. Replay waits for the step before it to land there and loads the page only if it
+    /// does not.
     #[serde(default, skip_serializing_if = "is_false")]
     pub follows: bool,
+    /// A traverse's history entries to move, negative for Back. Unknown when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -204,7 +211,9 @@ pub struct DepSource {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ApiCall {
     pub id: String,
-    pub step: u32,
+    /// The step whose action sent it. Absent for the page's own background traffic, such as a
+    /// beacon on a timer, which no step's test stop or `at_most_once` counts.
+    pub step: Option<u32>,
     pub method: String,
     pub url_template: String,
     pub status: Option<u16>,
@@ -257,6 +266,11 @@ pub struct StoredNet {
     pub blob: Option<String>,
     pub truncated: bool,
     pub failed: Option<String>,
+    #[serde(default)]
+    pub initiator: Option<String>,
+    /// Sent by a collector, as recording judged it with the request body it then dropped.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tracker: bool,
     pub req_shape: Option<String>,
     pub res_shape: Option<String>,
     pub deps: Vec<Dep>,
