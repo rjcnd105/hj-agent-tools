@@ -11,9 +11,10 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, checking, exec, home, readTextFile, watchFolder } from "herdr";
-import { buildAgentRows, buildShellServerGroups, countServerRows, openUrlCommand, shortUrl, worktreeName } from "./model.js";
+import { buildAgentMenuItems, buildAgentRows, buildClosePlan, buildShellServerGroups, countServerRows, openUrlCommand, shortUrl, worktreeName } from "./model.js";
 // Copied from herdr/lib/mod-config.js by `just herdr-mods`.
 import { createModConfig, expandHome, posInt } from "./mod-config.js";
+import { HJ_CONFIG, modifiersMatch, openInApp } from "./hj-config.js";
 import { shownIn } from "./shown.js";
 
 const DEFAULT_CONFIG = {
@@ -38,6 +39,8 @@ const modConfig = createModConfig({
   },
   home, exec, readTextFile, checking,
 });
+// HJ Config's Links settings, read on each Option-click (the dialog owns that file).
+const hjConfig = createModConfig({ ...HJ_CONFIG, home, exec, readTextFile, checking });
 let agentsConfig = { ...DEFAULT_CONFIG };
 const mountConfig = (view, cx) => modConfig.mount(view, cx, {
   watchFolder,
@@ -100,7 +103,10 @@ async function pollServers(cx) {
       if (JSON.stringify(next) !== JSON.stringify(snapshot)) {
         snapshot = next;
         snapshotVersion++;
+        setShared("hj-agents.servers", snapshot);
         cx.notify();
+      } else if (!shared("hj-agents.servers")) {
+        setShared("hj-agents.servers", snapshot);
       }
       return;
     }
@@ -198,6 +204,12 @@ function focusTerminal(terminal) {
 export default class Agents extends View {
   init(_props, cx) {
     if (props()?.sortMenu) return;
+    if (props()?.agentMenu) {
+      this.menuAt = -1;
+      this.handle = cx.focus_handle();
+      this.handle.focus();
+      return;
+    }
     this.expandedServers = new Set();
     if (props()?.view === "servers") {
       if (checking()) return;
@@ -221,7 +233,7 @@ export default class Agents extends View {
   // Timers run only while this copy's block is shown: one that fires hidden ends there, and the
   // render that shows the block again starts it. A hidden sidebar costs no scan and no repaint.
   wake(cx) {
-    if (checking() || props()?.sortMenu) return;
+    if (checking() || props()?.sortMenu || props()?.agentMenu) return;
     modConfig.wake(this, cx);
     const servers = props()?.view === "servers";
     const shown = () => shownIn(layout(), "hj-agents", (p) => (p?.view === "servers") === servers);
@@ -286,6 +298,7 @@ export default class Agents extends View {
         const name = r?.code === 0 ? worktreeName(r.stdout) : null;
         if (!name || !worktrees.has(cwd)) return;
         worktrees.set(cwd, name);
+        setShared("hj-agents.worktrees", Object.fromEntries([...worktrees.entries()].filter(([, v]) => Boolean(v))));
         cx.notify();
       });
     }
@@ -336,6 +349,79 @@ export default class Agents extends View {
     return RANK[a.status] ?? 0;
   }
 
+  openAgentMenu(e, target) {
+    openOverlay({
+      mod: "hj-agents",
+      kind: "popup",
+      width: 220,
+      ...(e?.position ? { at: e.position } : {}),
+      props: { agentMenu: target },
+    });
+  }
+
+  chooseAgentMenuItem(item, target, cx) {
+    if (!item) return;
+    if (item.action === "copy-id") {
+      if (item.value) cx?.write_to_clipboard?.(item.value);
+      closeOverlay(props()?.overlay);
+      return;
+    }
+    closeOverlay(props()?.overlay);
+    if (item.action === "close") {
+      const plan = buildClosePlan(target?.address, terminals(), panes());
+      for (const cmd of plan.commands) run(cmd.name, cmd.args);
+      return;
+    }
+    if (item.command) run(item.command.name, item.command.args ?? {});
+  }
+
+  agentMenu(t) {
+    const target = props()?.agentMenu ?? {};
+    const items = buildAgentMenuItems(target, { agents: agents(), terminals: terminals(), panes: panes() });
+    if (this.menuAt >= items.length) this.menuAt = items.length - 1;
+    return v_flex()
+      .id("agent-menu")
+      .track_focus(this.handle)
+      .w_full()
+      .min_h(0)
+      .p(5)
+      .bg(t.popover)
+      .text_size(12.8)
+      .on_key_down((e, cx) => {
+        if (e.key === "down" && items.length) this.menuAt = this.menuAt < 0 ? 0 : (this.menuAt + 1) % items.length;
+        else if (e.key === "up" && items.length) this.menuAt = this.menuAt < 0 ? items.length - 1 : (this.menuAt + items.length - 1) % items.length;
+        else if (e.key === "enter" && this.menuAt >= 0) this.chooseAgentMenuItem(items[this.menuAt], target, cx);
+        else if (e.key === "escape") closeOverlay(props()?.overlay);
+        else return;
+        cx.stop_propagation();
+        cx.notify();
+      })
+      .when(Boolean(target.label), (el) => el.child(div().px(8).pt(4).pb(6).truncate().text_size(11).text_color(t.dim).child(target.label)))
+      .children(items.map((item, i) => v_flex()
+        .when(item.separator, (el) => el.child(div().mx(7).my(4).h(1).bg(t.border)))
+        .child(h_flex()
+          .id(`agent-mi-${item.id}`)
+          .h(31)
+          .px(8)
+          .gap(9)
+          .rounded(7)
+          .items_center()
+          .text_color(t.foreground)
+          .cursor_pointer()
+          .when(i === this.menuAt, (el) => el.bg(t.selected))
+          .hover((el) => el.bg(t.hover))
+          .on_hover((on, cx) => {
+            if (on && this.menuAt !== i) {
+              this.menuAt = i;
+              cx.notify();
+            }
+          })
+          .on_click((_e, cx) => this.chooseAgentMenuItem(item, target, cx))
+          .child(svg(`mods/workspace-chrome/${item.icon}.svg`).size(14).flex_none().text_color(t.muted))
+          .child(div().flex_1().min_w(0).truncate().child(item.label))
+          .when(Boolean(item.hint), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(item.hint))))));
+  }
+
   sortMenu(t) {
     const on = sortOf().id;
     return v_flex()
@@ -378,14 +464,29 @@ export default class Agents extends View {
     const ownerId = ownerAddr ?? `${ownerKey}-${srv.pid}`;
     const url = shortUrl(srv.url);
     const link = base.id(`srv-${ownerId}-${srv.port}`).tooltip(url)
-      .on_click((_e, cx) => {
+      .on_click((e, cx) => {
         cx.stop_propagation();
         if (checking() || !/^https?:\/\/[^\s]+$/i.test(url)) return;
         const platform = window()?.platform;
         // cmd.exe interprets shell syntax even though exec takes an argv array.
         if (platform === "windows" && /[&|<>()^%!"\\]/.test(url)) return cx.open_url(url);
-        const { cmd, args } = openUrlCommand(platform, url);
-        exec(cmd, args).catch((e) => console.warn(`hj-agents: could not open server URL: ${e.message}`));
+        const openDefault = () => {
+          const { cmd, args } = openUrlCommand(platform, url);
+          return exec(cmd, args).catch((err) => console.warn(`hj-agents: could not open server URL: ${err.message}`));
+        };
+        if (platform !== "macos") return openDefault();
+        // A click with exactly the keys HJ Config names (links.agentsModifiers) opens in its browser
+        // (links.browser) when one is set and links.agentsClick is on; a browser that won't open falls
+        // back to the default one. The keys are read now, before the event goes.
+        const m = e.modifiers ?? {}, held = { control: m.control, alt: m.alt, shift: m.shift, platform: m.platform };
+        hjConfig.loadSafe()
+          .then(({ config: { links } }) => links.agentsClick && links.browser && modifiersMatch(links.agentsModifiers, held)
+            ? openInApp(exec, links.browser, url).catch((err) => {
+              console.warn(`hj-agents: could not open server URL in ${links.browser}, using the default browser: ${err.message}`);
+              return openDefault();
+            })
+            : openDefault())
+          .catch((err) => console.warn(`hj-agents: could not open server URL in the HJ Config browser: ${err.message}`));
       })
       .child(div().size(5).flex_none().rounded(3).mr(6).bg(t.done))
       .child(div().flex_1().min_w(0).truncate().child(url))
@@ -456,6 +557,7 @@ export default class Agents extends View {
     const pic = icon(k.program, 14, t.foreground);
     const on = k.address === shown;
     const wt = worktrees.get(k.cwd);
+    const subLabel = k.name || k.template || k.program?.name || k.address;
     return h_flex()
       .id(`sub-${k.address}`)
       .pl(39)
@@ -469,11 +571,15 @@ export default class Agents extends View {
       .when(on, (el) => el.bg(t.raised))
       .hover((s) => s.bg(t.hover))
       .on_click(() => focusTerminal(k.address))
+      .on_mouse_down("right", (e, cx) => {
+        cx.stop_propagation();
+        this.openAgentMenu(e, { address: k.address, label: subLabel, isSub: true });
+      })
       .children(treeLines(t, s.lines, 26))
       .when(Boolean(pic), el => el.child(div().mr(8).child(pic)))
       .child(div().truncate().text_color(on ? t.foreground : t.muted)
         .when(!wt, (el) => el.flex_1()).when(Boolean(wt), (el) => el.flex_none().max_w(150))
-        .child(k.name || k.template || k.program?.name || k.address))
+        .child(subLabel))
       .when(Boolean(wt), (el) => el.child(worktreeChip(t, `sub-wt-${k.address}`, wt).flex_1().ml(4)))
       .child(this.status(t, { status: st }, compact));
   }
@@ -492,6 +598,7 @@ export default class Agents extends View {
   render(cx) {
     const t = theme();
     if (props()?.sortMenu) return this.sortMenu(t);
+    if (props()?.agentMenu) return this.agentMenu(t);
     this.wake(cx);
     if (props()?.view === "servers") return this.renderServers(t);
     const collapsed = narrow();
@@ -590,6 +697,7 @@ export default class Agents extends View {
       const wt = worktrees.get(cwdOf.get(a.address));
       // An agent on another machine (`vps/t7`) says which.
       const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
+      const menuLabel = more && a.space_name ? `${a.space_name} · ${more}` : (a.space_name || label(a) || a.address);
       if (collapsed) {
         return h_flex()
           .id(`ag-${a.address}`)
@@ -600,6 +708,10 @@ export default class Agents extends View {
           .gap(4)
           .hover((s) => s.bg(t.hover))
           .on_click(() => run("pane.focus", { pane: a.pane }))
+          .on_mouse_down("right", (e, cx) => {
+            cx.stop_propagation();
+            this.openAgentMenu(e, { address: a.address, label: menuLabel, isSub: false });
+          })
           .child(div().flex_1().min_w(0).whitespace_nowrap().text_right().text_color(t.muted).child(String(i + 1)))
           .child(h_flex().w(14).flex_none().items_center().justify_center().child(this.status(t, a, true)));
       }
@@ -644,6 +756,10 @@ export default class Agents extends View {
           cx.notify();
         })
         .on_click(() => run("pane.focus", { pane: a.pane }))
+        .on_mouse_down("right", (e, cx) => {
+          cx.stop_propagation();
+          this.openAgentMenu(e, { address: a.address, label: menuLabel, isSub: false });
+        })
         .when(Boolean(pic), el => el.child(div().id(`agent-fold-${a.address}`)
           .when(hasChildren, el => el.on_click((_e, cx) => {
             cx.stop_propagation();

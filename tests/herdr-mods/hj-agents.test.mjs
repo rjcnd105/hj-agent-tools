@@ -4,8 +4,17 @@ import test from "node:test";
 
 // Load the mod's ESM as-is on Node 20, without a package.json in the mod folder.
 const source = await readFile(new URL("../../herdr/hj-agents/model.js", import.meta.url));
-const { buildAgentRows, buildShellServerGroups, countServerRows, openUrlCommand, shortUrl, worktreeName } =
-  await import(`data:text/javascript;base64,${source.toString("base64")}`);
+const {
+  buildAgentMenuItems,
+  buildAgentRows,
+  buildClosePlan,
+  buildShellServerGroups,
+  collectDescendantAddresses,
+  countServerRows,
+  openUrlCommand,
+  shortUrl,
+  worktreeName,
+} = await import(`data:text/javascript;base64,${source.toString("base64")}`);
 
 const terminal = (address, fields = {}) => ({ address, state: "live", ...fields });
 const server = (port, fields = {}) => ({ port, url: `http://localhost:${port}`, ...fields });
@@ -158,4 +167,108 @@ test("a linked worktree is named by its folder without the repository's name", (
   assert.equal(parse("/w/repo/.git", "/w/repo/.git", "/w/repo"), null);
   assert.equal(parse("/w/repo/.git/modules/lib", "/w/repo/.git/modules/lib", "/w/repo/lib"), null);
   assert.equal(worktreeName(""), null);
+});
+
+test("collectDescendantAddresses walks nested live/paned descendants in post-order without looping", () => {
+  const all = [
+    terminal("p1"),
+    terminal("c1", { parent: "p1" }),
+    terminal("g1", { parent: "c1" }),
+    terminal("c2", { parent: "p1" }),
+    terminal("dead-mid", { parent: "p1", state: "exited" }),
+    terminal("g2", { parent: "dead-mid" }),
+    terminal("dead-leaf", { parent: "p1", state: "exited" }),
+    terminal("dead-paned", { parent: "p1", state: "exited" }),
+  ];
+  const panes = [{ pane: "pane-dead", terminal: "dead-paned" }];
+  assert.deepEqual(collectDescendantAddresses("p1", all, panes), ["g1", "c1", "c2", "g2", "dead-paned"]);
+
+  // Cycle guard
+  const cyclic = [terminal("a", { parent: "b" }), terminal("b", { parent: "a" })];
+  assert.deepEqual(collectDescendantAddresses("a", cyclic, []), ["b"]);
+});
+
+test("buildClosePlan closes paned and parked sub-sessions bottom-up before the parent", () => {
+  const all = [
+    terminal("parent"),
+    terminal("sub-paned", { parent: "parent", die_with_parent: false }),
+    terminal("grand-parked", { parent: "sub-paned", die_with_parent: false }),
+    terminal("sub-parked", { parent: "parent" }),
+    terminal("unrelated"),
+  ];
+  const panes = [
+    { pane: "pn-parent", terminal: "parent" },
+    { pane: "pn-sub", terminal: "sub-paned" },
+    { pane: "pn-other", terminal: "unrelated" },
+  ];
+  const plan = buildClosePlan("parent", all, panes);
+  assert.deepEqual(plan.descendants, ["grand-parked", "sub-paned", "sub-parked"]);
+  assert.deepEqual(plan.commands, [
+    { name: "terminal.kill", args: { terminal: "grand-parked" } },
+    { name: "pane.close", args: { pane: "pn-sub" } },
+    { name: "terminal.kill", args: { terminal: "sub-parked" } },
+    { name: "pane.close", args: { pane: "pn-parent" } },
+  ]);
+
+  // Closing a single sub-session only closes its own subtree, never its parent or siblings.
+  const subPlan = buildClosePlan("sub-paned", all, panes);
+  assert.deepEqual(subPlan.commands, [
+    { name: "terminal.kill", args: { terminal: "grand-parked" } },
+    { name: "pane.close", args: { pane: "pn-sub" } },
+  ]);
+
+  // Already-exited terminal with no pane is a safe no-op.
+  assert.deepEqual(buildClosePlan("gone", [terminal("gone", { state: "exited" })], []), {
+    descendants: [],
+    commands: [],
+  });
+});
+
+test("buildAgentMenuItems builds copy-id/pin/close for parents and copy-id/park/keep/close for sub-sessions", () => {
+  const all = [
+    terminal("parent", { name: "main-agent" }),
+    terminal("sub1", { name: "reviewer", parent: "parent" }),
+    terminal("sub2", { name: "qa", parent: "sub1" }),
+    terminal("parked", { name: "bg-worker", parent: "parent" }),
+  ];
+  const panes = [
+    { pane: "pn-parent", terminal: "parent" },
+    { pane: "pn-sub1", terminal: "sub1" },
+  ];
+  const agents = [{ address: "parent", pane: "pn-parent", pinned: false }];
+
+  const parentItems = buildAgentMenuItems({ address: "parent", isSub: false }, { agents, terminals: all, panes });
+  assert.deepEqual(parentItems.map((i) => [i.id, i.label, i.hint ?? "", Boolean(i.separator)]), [
+    ["copy-id", "Copy ID", "parent", false],
+    ["pin", "Pin to top", "", false],
+    ["close", "Close", "+3 sub", true],
+  ]);
+  assert.equal(parentItems[0].value, "parent");
+  assert.deepEqual(parentItems[1].command, { name: "terminal.pin", args: { terminal: "parent", pinned: true } });
+
+  const pinnedItems = buildAgentMenuItems(
+    { address: "parent", isSub: false },
+    { agents: [{ address: "parent", pane: "pn-parent", pinned: true }], terminals: [terminal("parent")], panes: [{ pane: "pn-parent", terminal: "parent" }] },
+  );
+  assert.deepEqual(pinnedItems.map((i) => [i.id, i.label, i.hint ?? ""]), [
+    ["copy-id", "Copy ID", "parent"],
+    ["pin", "Unpin", ""],
+    ["close", "Close", ""],
+  ]);
+
+  const panedSubItems = buildAgentMenuItems({ address: "sub1", isSub: true }, { agents, terminals: all, panes });
+  assert.deepEqual(panedSubItems.map((i) => [i.id, i.label, i.hint ?? "", Boolean(i.separator)]), [
+    ["copy-id", "Copy ID", "sub1", false],
+    ["park", "Send back to main-agent", "", false],
+    ["close", "Close", "+1 sub", true],
+  ]);
+  assert.deepEqual(panedSubItems[1].command, { name: "terminal.park", args: { terminal: "sub1" } });
+
+  const parkedSubItems = buildAgentMenuItems({ address: "parked", isSub: true }, { agents, terminals: all, panes });
+  assert.deepEqual(parkedSubItems.map((i) => [i.id, i.label, i.hint ?? "", Boolean(i.separator)]), [
+    ["copy-id", "Copy ID", "parked", false],
+    ["keep", "Keep as tab", "", false],
+    ["close", "Close", "", true],
+  ]);
+  assert.deepEqual(parkedSubItems[1].command, { name: "terminal.keep", args: { terminal: "parked" } });
 });

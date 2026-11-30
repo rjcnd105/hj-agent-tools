@@ -1,3 +1,13 @@
+function childrenByParent(allTerminals) {
+  const byParent = new Map();
+  for (const t of allTerminals ?? []) {
+    if (!t?.address || !t.parent) continue;
+    if (!byParent.has(t.parent)) byParent.set(t.parent, []);
+    byParent.get(t.parent).push(t);
+  }
+  return byParent;
+}
+
 function liveChildren(allTerminals) {
   const byParent = new Map();
   for (const t of allTerminals) {
@@ -6,6 +16,110 @@ function liveChildren(allTerminals) {
     byParent.get(t.parent).push(t);
   }
   return byParent;
+}
+
+/** Collects all live (or paned) descendants of `rootAddr` in post-order (deepest first). */
+export function collectDescendantAddresses(rootAddr, allTerminals = [], allPanes = []) {
+  if (!rootAddr) return [];
+  const paneTerminals = new Set((allPanes ?? []).map((p) => p?.terminal).filter(Boolean));
+  const byParent = childrenByParent(allTerminals);
+  const visited = new Set([rootAddr]);
+  const out = [];
+  function visit(parentAddr) {
+    for (const child of byParent.get(parentAddr) ?? []) {
+      if (visited.has(child.address)) continue;
+      visited.add(child.address);
+      visit(child.address);
+      if (child.state === "live" || paneTerminals.has(child.address)) out.push(child.address);
+    }
+  }
+  visit(rootAddr);
+  return out;
+}
+
+/** Plans commands to close `rootAddr` and every live/paned descendant, children before parent.
+ *  Uses `pane.close` for paned terminals and `terminal.kill` for paned-less terminals so
+ *  sub-tabs and `--outlive-parent` sub-sessions are all closed together. */
+export function buildClosePlan(rootAddr, allTerminals = [], allPanes = []) {
+  if (!rootAddr) return { descendants: [], commands: [] };
+  const byAddress = new Map((allTerminals ?? []).filter((t) => t?.address).map((t) => [t.address, t]));
+  const panesByTerminal = new Map();
+  for (const p of allPanes ?? []) {
+    if (!p?.terminal || !p?.pane) continue;
+    if (!panesByTerminal.has(p.terminal)) panesByTerminal.set(p.terminal, []);
+    panesByTerminal.get(p.terminal).push(p.pane);
+  }
+  const descendants = collectDescendantAddresses(rootAddr, allTerminals, allPanes);
+  const closedPanes = new Set();
+  const commands = [];
+  for (const addr of [...descendants, rootAddr]) {
+    const matchingPanes = panesByTerminal.get(addr) ?? [];
+    if (matchingPanes.length > 0) {
+      for (const pane of matchingPanes) {
+        if (closedPanes.has(pane)) continue;
+        closedPanes.add(pane);
+        commands.push({ name: "pane.close", args: { pane } });
+      }
+    } else if (byAddress.get(addr)?.state === "live") {
+      commands.push({ name: "terminal.kill", args: { terminal: addr } });
+    }
+  }
+  return { descendants, commands };
+}
+
+export function buildAgentMenuItems(target, { agents = [], terminals = [], panes = [] } = {}) {
+  const address = target?.address;
+  if (!address) return [];
+  const agent = (agents ?? []).find((a) => a?.address === address) ?? null;
+  const term = (terminals ?? []).find((t) => t?.address === address) ?? null;
+  const hasPane = (panes ?? []).some((p) => p?.terminal === address);
+  const subCount = collectDescendantAddresses(address, terminals, panes).length;
+  const items = [
+    {
+      id: "copy-id",
+      label: "Copy ID",
+      hint: address,
+      icon: "files",
+      action: "copy-id",
+      value: address,
+    },
+  ];
+  if (target.isSub) {
+    if (hasPane) {
+      const parentTerm = term?.parent ? (terminals ?? []).find((t) => t?.address === term.parent) : null;
+      const parentLabel = parentTerm?.name || parentTerm?.address || term?.parent || "parent";
+      items.push({
+        id: "park",
+        label: `Send back to ${parentLabel}`,
+        icon: "terminal",
+        command: { name: "terminal.park", args: { terminal: address } },
+      });
+    } else if (term?.state === "live") {
+      items.push({
+        id: "keep",
+        label: "Keep as tab",
+        icon: "terminal",
+        command: { name: "terminal.keep", args: { terminal: address } },
+      });
+    }
+  } else if (agent || term?.state === "live") {
+    const pinned = Boolean(agent?.pinned ?? term?.labels?.["herdr.pinned"]);
+    items.push({
+      id: "pin",
+      label: pinned ? "Unpin" : "Pin to top",
+      icon: pinned ? "pin-off" : "pin",
+      command: { name: "terminal.pin", args: { terminal: address, pinned: !pinned } },
+    });
+  }
+  items.push({
+    id: "close",
+    label: "Close",
+    hint: subCount > 0 ? `+${subCount} sub` : "",
+    icon: "x",
+    separator: items.length > 0,
+    action: "close",
+  });
+  return items;
 }
 
 function serverRows(servers, ownerKey, ownerAddr, expandedOwners, maxVisible, lead = [], hasNext = false) {
