@@ -10,6 +10,7 @@ import {
 	dateFromSessionId,
 	demoteHeadings,
 	appendToSection,
+	cutSectionTail,
 	extractSection,
 	failedMarker,
 	findBlock,
@@ -43,6 +44,7 @@ import {
 	addDuration,
 	addNoteLink,
 	appendSection,
+	audioFolder,
 	createSession,
 	durationMinutes,
 	findSession,
@@ -73,6 +75,10 @@ export interface Run {
 	contexts: string[];
 	pendingSegments: number;
 	failed: number;
+	/** Audio this run saved, so a discard can remove it. */
+	audio: TFile[];
+	/** Set by a discard: segments that end afterwards are dropped unsaved. */
+	discarded: boolean;
 }
 
 type Outcome = Pick<Run, "session" | "id" | "isContinue" | "previousTranscript" | "heading" | "target" | "texts" | "failed">;
@@ -135,6 +141,8 @@ export class RecordingController {
 	stage = "";
 	run: Run | null = null;
 	readonly wakeLock = new ScreenWakeLock(() => new Notice("화면 꺼짐 방지를 쓸 수 없습니다. 녹음하는 동안 화면을 켜 두세요.", 10_000));
+	/** Active time after which a recording stops and summarizes, for a forgotten stop. The e2e run shortens it. */
+	maxRecordingMs = 60 * 60_000;
 	private readonly listeners = new Set<() => void>();
 	private abort = new AbortController();
 
@@ -257,6 +265,11 @@ export class RecordingController {
 					void this.enqueue(run, () => this.processSegment(run, segment));
 				},
 				() => void this.stop(),
+				this.maxRecordingMs,
+				() => {
+					new Notice(`최대 녹음 시간 ${Math.round(this.maxRecordingMs / 60_000)}분이 지나 정지 후 정리합니다.`, 10_000);
+					void this.stop();
+				},
 			);
 			const run: Run = {
 				session,
@@ -271,6 +284,8 @@ export class RecordingController {
 				contexts: [],
 				pendingSegments: 0,
 				failed: 0,
+				audio: [],
+				discarded: false,
 			};
 			this.run = run;
 			recorder.start();
@@ -308,6 +323,52 @@ export class RecordingController {
 		} catch (e) {
 			if (e instanceof Cancelled) await this.keepAfterCancel(run);
 			else report("정리 중 오류", e);
+		} finally {
+			this.run = null;
+			this.setStatus("idle");
+		}
+	}
+
+	/**
+	 * Ends the recording without summarizing and removes what it wrote. A new session goes to the trash whole.
+	 * A continued session loses only this run's audio, transcript and context.
+	 */
+	async discard() {
+		const run = this.run;
+		if (!run || this.status === "processing") return;
+		const what = run.isContinue ? "이번에 녹음한 오디오와 받아쓴 글, context를 지웁니다. 이전 녹음은 그대로입니다" : "오디오와 받아쓴 글, 세션 노트를 지웁니다";
+		if (!(await confirmModal(this.app, `녹음을 멈추고 정리하지 않습니다. ${what}. 계속할까요?`, "폐기"))) return;
+		// The recording can stop on its own while the modal is open.
+		if (this.run !== run || (this.status !== "recording" && this.status !== "paused")) return;
+		run.discarded = true;
+		this.setStatus("processing", "폐기 중…");
+		this.cancel();
+		try {
+			await run.recorder.stop();
+			await this.drain(run);
+			// Read before the session note goes, because the folder path comes from it.
+			const folder = audioFolder(run.session);
+			await this.removePending(run);
+			if (run.isContinue) {
+				const first = run.contexts[0];
+				const ownContexts = run.contexts.filter((h) => h === first).length;
+				await editNote(this.app, run.session, (text) => {
+					let next = cutSectionTail(text, SECTION.transcript, run.heading);
+					if (first) next = cutSectionTail(next, SECTION.context, `### ${first}`, ownContexts);
+					for (const file of run.audio) {
+						next = removeSegmentLines(next, file.path, (link) => this.app.metadataCache.getFirstLinkpathDest(link, run.session.path) === file);
+					}
+					return next;
+				});
+			} else {
+				await this.app.fileManager.trashFile(run.session);
+			}
+			for (const file of run.audio) await this.app.fileManager.trashFile(file);
+			const dir = this.app.vault.getFolderByPath(folder);
+			if (dir && !dir.children.length) await this.app.fileManager.trashFile(dir);
+			new Notice(run.isContinue ? "이번 녹음을 폐기했습니다. 이전 녹음은 그대로입니다." : "녹음을 폐기했습니다.");
+		} catch (e) {
+			report("녹음 폐기 실패", e);
 		} finally {
 			this.run = null;
 			this.setStatus("idle");
@@ -644,10 +705,11 @@ export class RecordingController {
 	private async processSegment(run: Run, segment: Segment) {
 		try {
 			// A stop right after a rotation leaves a near-empty tail segment.
-			if (segment.durationMs < MIN_SEGMENT_MS || segment.blob.size < MIN_AUDIO_BYTES) return;
+			if (run.discarded || segment.durationMs < MIN_SEGMENT_MS || segment.blob.size < MIN_AUDIO_BYTES) return;
 			const ext = segment.mimeType.includes("mp4") ? "m4a" : "webm";
 			const data = await segment.blob.arrayBuffer();
 			const file = await saveAudio(this.app, run.session, segment.index, ext, data);
+			run.audio.push(file);
 			await appendSection(this.app, run.session, SECTION.audio, `![[${file.path}]]`);
 			const prompt = `${run.previousTranscript}\n${run.texts.join("\n")}`.trim().slice(-PROMPT_TAIL_CHARS);
 			try {

@@ -92,6 +92,22 @@ export function removeSegmentLines(text: string, audioPath: string, isSegment: (
 	return kept.join("\n");
 }
 
+/**
+ * Cuts a `## heading` section from the `occurrence`-th last whole line equal to `line` to the section end,
+ * which is what one recording appended there. Unchanged when there is no such line.
+ */
+export function cutSectionTail(text: string, heading: string, line: string, occurrence = 1): string {
+	const r = findSection(text, heading);
+	if (!r) return text;
+	const body = text.slice(r.from, r.to);
+	const starts: number[] = [];
+	for (let m = findLine(body, line); m; m = findLine(body, line, m.to)) starts.push(m.from);
+	const at = starts.at(-occurrence);
+	if (at === undefined) return text;
+	const after = text.slice(r.to);
+	return `${text.slice(0, r.from + at).replace(/\n+$/, "\n")}${after ? `\n${after}` : ""}`;
+}
+
 export const quote = (text: string) =>
 	text
 		.split("\n")

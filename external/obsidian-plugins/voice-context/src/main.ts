@@ -68,6 +68,12 @@ export default class VoiceContextPlugin extends Plugin {
 			checkCallback: (checking) => this.recording(checking, () => void this.controller.stop()),
 		});
 		this.addCommand({
+			id: "discard-recording",
+			name: "녹음 폐기",
+			icon: "trash-2",
+			checkCallback: (checking) => this.recording(checking, () => void this.controller.discard()),
+		});
+		this.addCommand({
 			id: "add-selection-context",
 			name: "선택 영역을 context에 추가",
 			icon: "text-select",

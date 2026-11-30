@@ -18,6 +18,7 @@ export class RecorderView extends ItemView {
 	private insertBtn!: HTMLButtonElement;
 	private pauseBtn!: HTMLButtonElement;
 	private stopBtn!: HTMLButtonElement;
+	private discardBtn!: HTMLButtonElement;
 	private cancelBtn!: HTMLButtonElement;
 	private presetRow!: HTMLElement;
 	private presetSelect!: HTMLSelectElement;
@@ -67,6 +68,7 @@ export class RecorderView extends ItemView {
 		this.insertBtn = this.button(controls, "file-input", "현재 노트에 넣기", () => this.plugin.pickInsert());
 		this.pauseBtn = this.button(controls, "pause", "일시정지", () => this.controller.togglePause());
 		this.stopBtn = this.button(controls, "square", "정지 후 정리", () => void this.controller.stop(), "mod-warning");
+		this.discardBtn = this.button(controls, "trash-2", "폐기", () => void this.controller.discard());
 		this.cancelBtn = this.button(controls, "x", "취소", () => this.controller.cancel());
 
 		this.presetRow = root.createEl("label", "vc-preset-pick");
@@ -140,6 +142,7 @@ export class RecorderView extends ItemView {
 		this.insertBtn.toggle(status === "idle");
 		this.pauseBtn.toggle(active);
 		this.stopBtn.toggle(active);
+		this.discardBtn.toggle(active);
 		this.cancelBtn.toggle(status === "processing");
 		this.renderPresets();
 		const pauseLabel = status === "paused" ? "재개" : "일시정지";

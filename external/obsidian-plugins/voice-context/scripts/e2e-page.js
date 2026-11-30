@@ -129,7 +129,8 @@
 		return buf;
 	};
 
-	const trashBefore = new Set((await app.vault.adapter.list(".trash").catch(() => ({ files: [] }))).files);
+	const trashList = () => app.vault.adapter.list(".trash").catch(() => ({ files: [], folders: [] }));
+	const trashBefore = new Set(Object.values(await trashList()).flat());
 	let ownsRoot = false;
 	try {
 		// iCloud can bring back the empty folders of a deleted run.
@@ -317,6 +318,72 @@
 		await run;
 		check("cancelled rewrite leaves the block intact", noteText() === beforeCancel && noticed("기존 정리는 그대로"), notices().join(" | "));
 		stubLlm();
+
+		// Discard stops without a summary and removes only what the run wrote. Short segments make it save audio first.
+		const segmentBefore = plugin.settings.segmentMinutes;
+		plugin.settings.segmentMinutes = 0.02;
+		try {
+			await nextSecond();
+			clearNotices();
+			const rsBefore = await read(rs);
+			const blockBefore = noteText();
+			const discardCalls = llmCalls.length;
+			c.transcribeAudio = async () => "폐기할 받아쓰기";
+			await c.start(rs);
+			const recPanel = app.workspace.getLeavesOfType("voice-context-recorder")[0]?.view.contentEl;
+			const discardBtn = [...(recPanel?.querySelectorAll("button") ?? [])].find((b) => b.textContent === "폐기");
+			check("discard button shows while recording", discardBtn && shown(discardBtn) && discardBtn.previousElementSibling?.textContent === "정지 후 정리");
+			await c.addContext("메모", "폐기할 메모");
+			const ownAudio = await until(() => c.run?.audio.length && [...c.run.audio], "a rotated segment");
+			run = c.discard();
+			const askDiscard = await clickModal("폐기");
+			await run;
+			const rsAfter = await read(rs);
+			check("discard of a continued session says what stays", askDiscard.includes("이전 녹음은 그대로"), askDiscard);
+			check("discard does not summarize", c.status === "idle" && llmCalls.length === discardCalls && noteText() === blockBefore, noteText());
+			check("discard restores the continued session note", rsAfter === rsBefore, rsAfter);
+			check("discard trashes only the run's audio", ownAudio.every((f) => !app.vault.getFileByPath(f.path)) && app.vault.getFolderByPath(`${rs.parent.path}/${rs.basename}`)?.children.length > 0);
+			check("discard of a continued session is announced", noticed("이번 녹음을 폐기했습니다"), notices().join(" | "));
+			check("discard button hides again", discardBtn && !shown(discardBtn));
+
+			await nextSecond();
+			await newWorkNote("작업4-폐기");
+			clearNotices();
+			await c.start();
+			const ds = c.run.session;
+			const dsPath = ds.path;
+			const dsFolder = `${ds.parent.path}/${ds.basename}`;
+			await until(() => c.run?.audio.length, "a rotated segment");
+			run = c.discard();
+			await clickModal("폐기");
+			await run;
+			check("discard trashes a new session whole", !app.vault.getAbstractFileByPath(dsPath) && !app.vault.getAbstractFileByPath(dsFolder), dsPath);
+			check("discard of a new session removes the marker", !noteText().includes("voice-context"), noteText());
+			check("discard of a new session is announced", noticed("녹음을 폐기했습니다"), notices().join(" | "));
+		} finally {
+			plugin.settings.segmentMinutes = segmentBefore;
+		}
+
+		// The length limit counts active time, then stops and summarizes as the stop button would.
+		const limitBefore = c.maxRecordingMs;
+		c.maxRecordingMs = 1500;
+		try {
+			await nextSecond();
+			await newWorkNote("작업4-한도");
+			clearNotices();
+			c.transcribeAudio = async () => "한도까지 받아쓰기";
+			await c.start();
+			await sleep(500);
+			c.togglePause();
+			await sleep(1500);
+			check("the length limit ignores paused time", c.status === "paused", c.status);
+			c.togglePause();
+			await until(() => c.status !== "recording", "limit stop");
+			await until(() => c.status === "idle", "limit summary");
+			check("the length limit stops and summarizes", noticed("최대 녹음 시간") && /voice-context:start[\s\S]*- 항목 둘/.test(noteText()), `${notices().join(" | ")} ${noteText()}`);
+		} finally {
+			c.maxRecordingMs = limitBefore;
+		}
 
 		// Failure paths log to the console and never claim success.
 		await nextSecond();
@@ -876,9 +943,11 @@
 		if (!panelBefore) for (const l of app.workspace.getLeavesOfType("voice-context-recorder")) l.detach();
 		const folder = app.vault.getAbstractFileByPath(ROOT);
 		if (folder && ownsRoot) await app.vault.delete(folder, true);
-		for (const f of (await app.vault.adapter.list(".trash").catch(() => ({ files: [] }))).files) {
-			if (!trashBefore.has(f) && (/ 작업\d/.test(f) || /\/00[12]( \d+)?\.wav$/.test(f))) await app.vault.adapter.remove(f);
+		const trashAfter = await trashList();
+		for (const f of trashAfter.files) {
+			if (!trashBefore.has(f) && (/ 작업\d/.test(f) || /\/\d{3}( \d+)?\.(wav|webm|m4a)$/.test(f))) await app.vault.adapter.remove(f);
 		}
+		for (const d of trashAfter.folders) if (!trashBefore.has(d) && / 작업\d/.test(d)) await app.vault.adapter.rmdir(d, true);
 		if (activeBefore) app.workspace.iterateRootLeaves((l) => l.view?.file?.path === activeBefore && app.workspace.setActiveLeaf(l, { focus: false }));
 		check("cleanup: temp folder is gone", !ownsRoot || !app.vault.getAbstractFileByPath(ROOT));
 		const pickOptions = [...(app.workspace.getLeavesOfType("voice-context-recorder")[0]?.view.contentEl.querySelectorAll(".vc-preset-pick option") ?? [])].map((o) => o.value).filter(Boolean);

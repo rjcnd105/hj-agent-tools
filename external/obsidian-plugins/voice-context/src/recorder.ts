@@ -20,7 +20,7 @@ interface Current {
 /**
  * Records one stream as consecutive standalone files. Each segment is a fresh MediaRecorder,
  * so memory holds at most one segment and every file can be transcribed on its own.
- * Rotation counts active time only; paused time is excluded.
+ * Rotation and the length limit count active time only; paused time is excluded.
  */
 export class SegmentRecorder {
 	state: "inactive" | "recording" | "paused" = "inactive";
@@ -36,6 +36,8 @@ export class SegmentRecorder {
 		private nextIndex: number,
 		private readonly onSegment: (segment: Segment) => void,
 		private readonly onEnded: () => void,
+		private readonly maxMs: number,
+		private readonly onLimit: () => void,
 	) {}
 
 	get elapsedMs() {
@@ -81,8 +83,10 @@ export class SegmentRecorder {
 
 	private schedule() {
 		window.clearTimeout(this.timer);
-		const remaining = this.segmentMs - (this.elapsedMs - (this.current?.startedAt ?? 0));
-		this.timer = window.setTimeout(() => this.rotate(), Math.max(0, remaining));
+		const rotation = this.segmentMs - (this.elapsedMs - (this.current?.startedAt ?? 0));
+		const limit = this.maxMs - this.elapsedMs;
+		// The limit wins a tie, so the last segment ends with the stop rather than a rotation.
+		this.timer = window.setTimeout(() => (limit <= rotation ? this.onLimit() : this.rotate()), Math.max(0, Math.min(rotation, limit)));
 	}
 
 	private rotate() {

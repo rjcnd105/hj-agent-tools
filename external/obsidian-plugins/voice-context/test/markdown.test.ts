@@ -3,6 +3,7 @@ import {
 	END_MARKER,
 	appendToSection,
 	applyInsertions,
+	cutSectionTail,
 	blockIdAt,
 	demoteHeadings,
 	diffRange,
@@ -192,5 +193,33 @@ describe("removeSegmentLines", () => {
 	test("leaves inline mentions and other embeds alone", () => {
 		const text = `참고 ![[${b}]] 끝\n\n![[${a}]]\n`;
 		expect(removeSegmentLines(text, b, isB)).toBe(text);
+	});
+});
+
+describe("cutSectionTail", () => {
+	const text = "## Context\n\n### 14:00 · 메모\n> 앞\n\n### 14:10 · 메모\n> 뒤\n\n## 받아쓰기\n\n### 14:00\n\n앞 글\n\n### 14:10 · 이어 녹음\n\n뒤 글\n\n## 오디오\n";
+
+	test("drops the last run and keeps earlier ones", () => {
+		expect(cutSectionTail(text, "받아쓰기", "### 14:10 · 이어 녹음")).toBe(
+			"## Context\n\n### 14:00 · 메모\n> 앞\n\n### 14:10 · 메모\n> 뒤\n\n## 받아쓰기\n\n### 14:00\n\n앞 글\n\n## 오디오\n",
+		);
+	});
+
+	test("counts repeated headings from the end", () => {
+		const same = "## Context\n\n### 14:10 · 메모\n> 이전\n\n### 14:10 · 메모\n> 이번 1\n\n### 14:10 · 메모\n> 이번 2\n\n## 받아쓰기\n";
+		expect(cutSectionTail(same, "Context", "### 14:10 · 메모", 2)).toBe("## Context\n\n### 14:10 · 메모\n> 이전\n\n## 받아쓰기\n");
+	});
+
+	test("an emptied section keeps its blank line", () => {
+		expect(cutSectionTail(text, "받아쓰기", "### 14:00")).toBe(
+			"## Context\n\n### 14:00 · 메모\n> 앞\n\n### 14:10 · 메모\n> 뒤\n\n## 받아쓰기\n\n## 오디오\n",
+		);
+	});
+
+	test("leaves the text alone without a match or outside the section", () => {
+		expect(cutSectionTail(text, "받아쓰기", "### 15:00")).toBe(text);
+		expect(cutSectionTail(text, "받아쓰기", "### 14:10 · 메모")).toBe(text);
+		expect(cutSectionTail(text, "Context", "### 14:10 · 메모", 2)).toBe(text);
+		expect(cutSectionTail(text, "없는 섹션", "### 14:00")).toBe(text);
 	});
 });

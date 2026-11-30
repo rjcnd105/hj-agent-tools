@@ -6,7 +6,7 @@ Obsidian plugin in TypeScript. The repo is jj (`.jj/`), and tooling runs through
 
 - `bun run typecheck` and `bun test` touch nothing outside the repo.
 - `bun run deploy` bundles, then copies to `$VAULT`, the live vault. `build` and `check` deploy too.
-- `bun run e2e` runs `scripts/e2e.ts` against the running Obsidian. It stubs `controller.llm` and `controller.transcribeAudio` and uses `controller.abort` at runtime, so those names are a contract.
+- `bun run e2e` runs `scripts/e2e.ts` against the running Obsidian. It stubs `controller.llm` and `controller.transcribeAudio`, shortens `controller.maxRecordingMs`, and uses `controller.abort` at runtime, so those names are a contract.
 
 Never read `.env`. It holds `VAULT`.
 
