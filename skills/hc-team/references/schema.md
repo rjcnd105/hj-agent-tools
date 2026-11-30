@@ -10,6 +10,8 @@
 | `id` | Yes | String matching `/^[a-z0-9][a-z0-9-]{0,31}$/`. | — |
 | `name` | Yes | Non-empty string, at most 80 characters. | — |
 | `description` | No | String, at most 400 characters. | `""` |
+| `po` | No | String, at most 1500 characters. Preset-specific operating protocol for the parent (PO) agent; launch prints it in `PO.md` under `## Preset PO protocol` and in the parent launch notification. | — |
+| `preview` | No | Object `{ url?: "http(s)://..." }` (conventionally set in project overlay). | — |
 | `servers` | No | Array of server objects. | `[]` |
 | `roles` | Yes | Array of 1–12 role objects. | — |
 
@@ -33,6 +35,12 @@ The root must be an object. Unknown top-level keys are rejected. Built-in seeds 
 | `command` | One of `route` or `command` | Non-empty array of non-empty strings; literal argv escape hatch. | — |
 | `default` | No | Boolean; whether the role is selected when no explicit role list is given. | `true` |
 | `readOnly` | No | Boolean; instructs the role to work read-only. | `false` |
+| `verify` | No | Boolean; `true` marks a review role (replies `--verdict pass|fail` and settles slices); `false` marks a work role. | `false` |
+| `after` | No | Array of same-preset non-verify role IDs whose slices this role receives (`verify: true` reviews them, empty = all writable roles; `verify: false` takes over passed/ready slices as new slices; must form a DAG). | `[]` |
+| `scalable` | No | Boolean; allows launching `1..N` instances (`--roles <id>=<N>`). | `false` |
+| `paired` | No | Boolean or bundle ID string (`/^[a-z0-9][a-z0-9_-]{0,23}$/`); `true` binds instances 1:1 by ordinal to the single `scalable` target in `after` (requires `scalable: true`, `after.length === 1`). A string binds 2+ `scalable` roles into a peer 1:1 co-scaled bundle without requiring `after` (co-scales on launch/scale-out and pairs `send`/`ready` strictly by ordinal). | `false` |
+| `worktree` | No | Boolean; creates an isolated `jj workspace` or `git worktree` per role instance. | `false` |
+| `ownServer` | No | Boolean; runs dedicated `preset.servers` per role instance with distinct ports. | `false` |
 | `skills` | No | Array of non-empty strings. Skill existence is not checked. | `[]` |
 | `owns` | No | Array of non-empty strings specifying the role's scope. | `[]` |
 | `talksTo` | No | Array of role IDs in the same preset, excluding the sender's own ID. | `[]` |
@@ -63,11 +71,13 @@ See [Shared contracts §1](contracts.md#1-preset-json-schema-v1) for the `hc-tea
 
 The overlay folder is `docs/agent-presets/<id>/` relative to the Git root, or the specified working directory outside Git. `shared.md` and `roles/<role-id>.md` provide project context; `tools/` holds project-local executable helpers. Field overrides go in the partial `preset.json`:
 
-- `name` and `description` replace the global values if present.
+- `name`, `description`, and `po` replace the global values if present.
+- `preview` merges by key. Use `null` to delete an inherited `description`, `po`, `preview`, `servers`, a key inside `preview`, or a field of an inherited role. A new role and a replacement server must be valid without null markers.
 - `servers` merge by ID. A matching entry replaces the whole server; a new entry appends it. `{"id":"x","remove":true}` removes server `x`.
-- `roles` merge by ID. A matching entry shallow-merges its fields; a new entry appends a role. Within a role, `command`, `skills`, `owns`, `talksTo`, and `checkpoints` replace their arrays rather than concatenating them. Use `[]` to clear an optional array. `{"id":"x","remove":true}` removes role `x`; `"default": false` keeps it available for explicit selection.
+- `roles` merge by ID. A matching entry shallow-merges its fields; a new entry appends a role. Within a role, `command`, `skills`, `tools`, `owns`, `after`, `talksTo`, and `checkpoints` replace their arrays rather than concatenating them. Use `[]` to clear an optional array. `{"id":"x","remove":true}` removes role `x`; `"default": false` keeps it available for explicit selection.
 - An overlay role may set `route` or `command`, never both. Setting `route` removes the inherited `command`; setting `command` removes the inherited `route`. Setting neither leaves the base selection intact.
-- The merged preset is revalidated before launch. Remove references to deleted roles from other roles' `talksTo` arrays in the same overlay. A newly appended role or a replaced server still needs all required fields.
+- `id`, `schemaVersion`, and inherited role/server order are fixed. New rows follow surviving inherited rows. `overlay save --merged` rejects a target that cannot be represented in that order.
+- The merged preset is revalidated before launch. Remove references to deleted roles from other roles' `talksTo` and `after` arrays in the same overlay. A newly appended role or a replaced server still needs all required fields.
 
 ## Complete examples
 

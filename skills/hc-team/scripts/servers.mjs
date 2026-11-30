@@ -181,7 +181,7 @@ export function parseLsofCwd(text) {
   return cwd;
 }
 
-function inFolder(cwd, folder) {
+export function inFolder(cwd, folder) {
   const path = relative(folder, cwd);
   return path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path);
 }
@@ -198,7 +198,7 @@ async function writeCache(path, entries) {
 }
 
 export async function scanServers(terminals, {
-  runId, spaces = [], raw = false,
+  runId, projectRoot, spaces = [], raw = false,
   cachePath = join(homedir(), '.local/state/hc-team/tls-cache.json'),
 } = {}) {
   const local = terminals.filter(t => !t.address.includes('/') && t.state === 'live');
@@ -207,14 +207,26 @@ export async function scanServers(terminals, {
     lsof(['+c', '0', '-nP', '-iTCP', '-sTCP:LISTEN', '-F', 'pcfnt']),
   ]);
   const { byTerminal, unattributed } = attributeListeners(local, parsePs(ps.stdout), parseLsofListen(sockets));
-  const selected = local.filter(t => !runId || t.labels?.['hc.team.run'] === runId);
-  const folders = [...new Set([...spaces, ...local.map(t => t.cwd)].filter(path => typeof path === 'string' && isAbsolute(path)))];
+  const runTerminals = runId ? local.filter(t => t.labels?.['hc.team.run'] === runId) : [];
+  const runFolders = runId && !raw
+    ? [...new Set([projectRoot, ...runTerminals.flatMap(t => [t.labels?.['hc.team.cwd'], t.cwd])]
+      .filter(path => typeof path === 'string' && isAbsolute(path)))]
+    : [];
+  const selected = !runId
+    ? local
+    : raw
+      ? runTerminals
+      : local.filter(t => t.labels?.['hc.team.run'] === runId
+        || (runFolders.length > 0 && typeof t.cwd === 'string' && isAbsolute(t.cwd) && runFolders.some(folder => inFolder(t.cwd, folder))));
+  const folders = runId
+    ? runFolders
+    : [...new Set([...spaces, ...local.map(t => t.cwd)].filter(path => typeof path === 'string' && isAbsolute(path)))];
   const pids = [...new Set(unattributed.map(({ pid }) => pid))];
   const now = Date.now();
   const cache = new Map();
   let changed = false;
   const [cwds, rawCache] = await Promise.all([
-    !runId && pids.length && folders.length
+    !raw && pids.length && folders.length
       ? lsof(['-a', '-d', 'cwd', '-p', pids.join(','), '-Fpn']).then(parseLsofCwd)
       : new Map(),
     readFile(cachePath, 'utf8').then(JSON.parse).catch(() => null),

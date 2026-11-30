@@ -10,7 +10,7 @@ Location:
 - Seed presets in repo: `presets/<id>.json`
 - User global store: `process.env.HERDR_MOD_HJ_TEAM_DIR || process.env.HC_TEAM_PRESETS_DIR || path.join(os.homedir(), ".herdr", "hj-team")` (default `~/.herdr/hj-team`, folder-linked via `nix-dots` `files/workspace/.herdr`)
 - Project overlay folder (relative to git root, or `--cwd` if not a git repo): `docs/agent-presets/<id>/`
-  - `preset.json` (partial overlay)
+  - `preset.json` (optional; partial settings overlay, independent of project docs)
   - `shared.md` (shared project context pointer)
   - `roles/<role-id>.md` (per-role project context pointer)
   - `tools/` (project-local executable helper scripts)
@@ -57,6 +57,7 @@ Design principle:
 - `id`: string matching `/^[a-z0-9][a-z0-9-]{0,31}$/` (required).
 - `name`: non-empty string, max 80 chars (required).
 - `description`: string, max 400 chars (default `""`).
+- `po`: optional string, max 1500 chars. Preset-specific protocol for the parent (PO) agent; written to `PO.md` (`## Preset PO protocol`) and appended to the `--notify-parent` launch message.
 - `servers`: optional array of objects `{ id, command, cwd? }` (default `[]`):
   - `id`: `/^[a-z0-9][a-z0-9_-]{0,15}$/`, unique within `servers`.
   - `command`: non-empty array of non-empty strings.
@@ -69,7 +70,10 @@ Design principle:
     - `command`: non-empty array of non-empty strings (literal escape hatch).
   - `default`: boolean (default `true`).
   - `readOnly`: boolean (default `false`).
-  - `scalable`: boolean (default `false`). When `true`, launch accepts `--roles <id>=<N>` (`1..10`) to fan out `<id>-1..N` instances.
+  - `verify`: boolean (default `false`). When `true`, role is a review role (replies `--verdict pass|fail` and settles slices); when `false`, role is a work role.
+  - `after`: optional array of same-preset non-verify role IDs (default `[]`). For `verify: true`, reviews those roles' slices (empty defaults to all writable roles). For `verify: false`, automatically takes over those roles' passed (or unreviewed ready) slices as a new child slice (`upstream: S<n>`). Non-verify `after` edges must form a DAG.
+  - `scalable`: boolean (default `false`). When `true`, launch accepts `--roles <id>=<N>` (`1..8`) to fan out `<id>-1..N` instances.
+  - `paired`: boolean (default `false`). When `true`, binds this role 1:1 by ordinal to its single `after` target (requires `scalable: true`, `after.length === 1`, and target `scalable: true`). Launching or scaling the target automatically co-launches matching ordinals (`fixer-k` + `reviewer-k`) unless `--no-pair` is passed; `ready` and `talksTo` enforce 1:1 ordinal matching (`fixer-k ↔ reviewer-k`) instead of N:1 fan-out.
   - `worktree`: boolean (default `false`). When `true`, launch creates an isolated `jj workspace` or `git worktree` per launched role instance under `~/.local/state/hc-team/runs/<runId>/worktrees/<instanceId>`.
   - `ownServer`: boolean (default `false`). When `true` and `--with-servers` is active, launch starts `preset.servers` inside each role instance's `cwd` with a distinct allocated free port (`PORT`, `HC_TEAM_PORT`, and `{port}` substitution).
   - `skills`: optional array of non-empty strings (default `[]`). (Launch resolves installed `SKILL.md` paths when found.)
@@ -99,10 +103,10 @@ Design principle:
 
 ### Overlay Merge (`docs/agent-presets/<id>/preset.json`)
 
-- Top-level `name`, `description`: overlay replaces if present.
+- Top-level `name`, `description`, `po`: overlay replaces if present. `preview` merges by key. Inherited `description`, `po`, `servers`, `preview`, preview keys and inherited role fields can be unset with `null`.
 - `servers`: merged by `id`; overlay entry replaces matching `id` or appends if new; `{ "id": "x", "remove": true }` removes server `x`.
-- `roles`: merged by `id`; overlay entry shallow-merges fields onto matching role (arrays `skills`, `owns`, `talksTo`, `checkpoints`, `command` replace rather than concat); if overlay sets `command`, remove `route`; if overlay sets `route`, remove `command`; `{ "id": "x", "remove": true }` removes role `x`; new `id` appends a role.
-- Post-merge preset is re-validated before launch.
+- `roles`: merged by `id`; overlay entry shallow-merges fields onto matching role (all arrays, including `tools` and `after`, replace rather than concatenate); if overlay sets `command`, remove `route`; if overlay sets `route`, remove `command`; `{ "id": "x", "remove": true }` removes role `x`; new `id` appends a role.
+- Inherited role/server order, `schemaVersion` and `id` cannot be overridden. Set `default: false` to keep a role selectable without selecting it by default. Post-merge preset is re-validated before launch.
 
 ---
 
@@ -157,7 +161,7 @@ All commands support `--json`. Validation/operational errors exit non-zero and p
       ]
     }
     ```
-    Note: each item includes `globalPreset` (raw global JSON for editing) and `preset` (merged with project overlay if present).
+    Each item includes authored `globalPreset`, resolved `preset`, and `overlay: { state, dir, summary, docs, error }`. `hasOverlay` reports the presence of `preset.json`; a docs-only directory need not have this file. State is `none` (no directory), `docs` (no effective changes), `config` (changed settings), or `broken`. Broken overlays stay in the list with global fallback values and an entry in `errors`; launch, merged get and cross-preset spawn still reject them, and `roles` omits them. Invalid global presets are omitted.
 - `hc-team preset get <id> [--cwd <dir>] [--merged] [--json]`
 - `hc-team preset validate [--file <path> | --json <str> | --stdin]`
 - `hc-team preset save (--json <str> | --file <path> | --stdin) [--update]`
@@ -166,6 +170,13 @@ All commands support `--json`. Validation/operational errors exit non-zero and p
 - `hc-team preset delete <id> [--json]`
 
 ### 3.2 Project Overlay
+
+All three commands accept `--cwd <dir>` and `--json`. Errors use the normal nonzero exit and JSON error envelope.
+
+- `hc-team overlay show <id>`: returns `id, projectRoot, dir, configPath, state, globalSha, globalPreset, overlaySha, overlayPreset, mergedPreset, summary, docs, error`. The merged value is authored JSON, without runtime defaults or resolved commands. File SHA and contents are null if absent. A broken overlay returns success with `mergedPreset: null` and `error: { path, message }`. `summary` (null if absent/broken) counts changed top-level fields and added/removed/changed role or server rows; changed roles carry `{id, fields}`. The independent docs inventory counts `shared` (boolean), `roles` (role names), `tools` (visible direct entries), and `other` (count).
+- `hc-team overlay save <id> (--json <text> | --file <path> | --stdin) [--merged] [--update --expected-sha <sha>] [--expected-global-sha <sha>]`: validates then atomically replaces **all** of `preset.json`. Supply the complete partial-overlay object in raw mode, or the complete authored effective preset with `--merged` (stores only differences from global). An empty merged diff creates no file. Updating an existing file requires its SHA from `overlay show`; pass the global SHA when editing the merged view. Returns `{id, path, dir, written, overlaySha, state, summary}`. Does not generate docs.
+- `hc-team overlay remove <id> [--config-only] [--yes [--expected-plan <sha>]]`: dry-run by default. Returns `id, projectRoot, dir, mode, dryRun, exists, entries, truncated, fileCount, bytes, planSha, configPlanSha, summary, removed, prunedParents, state`. Up to 200 entries are displayed; counts and both SHA-256 fingerprints cover all relevant content. `configPlanSha` from the same scan identifies just `preset.json` (null if absent), even outside the display limit. The dry-run `summary` is computed from those same config bytes, or null when unavailable. With `--yes`, a stale expected fingerprint aborts without deletion. Full removal deletes only the exact non-symlink project path and prunes empty parents; config-only unlinks only `preset.json`. Interior links are not followed. The global preset need not exist.
+
 - `hc-team init-project <presetId> [--cwd <dir>] [--json]`
   - Resolves project root via `git rev-parse --show-toplevel` (fallback `--cwd` / `process.cwd()`).
   - Creates `docs/agent-presets/<presetId>/` with `preset.json`, `shared.md`, `roles/<roleId>.md`, `tools/README.md`.
@@ -193,15 +204,19 @@ All commands support `--json`. Validation/operational errors exit non-zero and p
     }
     ```
   - Never rolls back partially succeeded launches; reports per-role `sent` and `reason`.
-- `hc-team send <to> "<summary>" [--kind handoff|result|review|blocked|ask] [--artifact <path>] [--run <id>] [--from <role>] [--json]`
+- `hc-team send <to> "<summary>" [--kind handoff|result|review|blocked|ask|ready] [--accept "<check>"] [--slice <S#>] [--verdict pass|fail] [--artifact <path>] [--run <id>] [--from <role>] [--json]`
   - Infers `--run` and `--from` from `$HC_TERMINAL_ID` labels when omitted.
-  - `<to>` is `"parent"` or a `<roleId>` in the same run.
-  - If `<to>` is not in sender's `talksTo` (and not `"parent"`), logs warning to stderr but still delivers.
-  - Updates sender's `hc.team.last` label, appends to `events.jsonl` (best-effort), delivers `[<kind>] <summary>` (+ `(artifact: <path>)`) via `hc send <targetAddr>`.
-  - If `<to> === "parent"` and run has no parent (`--no-parent`), records label + event and succeeds without `hc send`.
+  - When `from === "parent"`, `kind === "handoff"`, target is writable (`!readOnly`), and `--slice` is omitted, allocates `S<n>` automatically (requires `--accept "<observable check>"`), snapshots the workspace tree, and queues behind any active slice on the same owner.
+  - When `--verdict pass|fail` is passed (requires `--slice <S#>`), delivers directly to the author and atomically notifies `parent` once all live verifiers for `(slice, round)` have submitted verdicts (`settled`).
+  - When the run's default workflow has an analysis head (see `ready`) and the parent opens a new slice on a writable role outside that stage without `--upstream`, the send still goes through, but it prints `Warning: …` on stderr and returns `workflowHint` naming the head command.
+- `hc-team ready <S#> "<route & how to verify>" [--url <url>] [--no-preview] [--run <id>] [--from <role>] [-- <pathspec>...] [--json]`
+  - Captures a commit-free workspace tree snapshot diff into `runs/<runId>/slices/<S#>/r<round>.diff`, resolves the live preview URL (`--url` > overlay `preview.url` > ownServer > run server > project-scoped listener), fans out in parallel to all live `verify: true` roles, notifies `parent` once, and returns the owner's next queued slice on stdout.
+  - When no role in the preset reviews or continues the author (an advisor, a reporter) and the parent is an agent, the slice closes on delivery to the parent, and the parent's line carries the ready summary. A slice stays open as `needs-human` only when someone can act on it: a reviewer the preset names is not live, the round cap was hit, or the run has no parent agent.
+  - Default workflow (`defaultWorkflow(roles)`, computed over the run's live role templates): every role that no pipeline connects gets a stage. Read-only, non-`adhoc`, unpaired roles with no effective `after` form an analysis stage in preset order. If no read-only pipeline root has takers, the first analysis role is the head and takes new work. Otherwise it runs implicitly `after` those roots. Each later analysis role is implicitly `after` the previous one, so `ready` hands it the result as a child slice. When the head's stage ends, the last analysis role's delivery to the parent carries `nextStage`: a `hc-team send <writer> … --upstream S<n>` command that splits the result for the work roots. Unconnected writers take PO slices. `PO.md` `## Default Workflow`, the launch note, and `status` print these stages. Adding roles mid-run (`launch --run`, scale-out, or `spawn`) rewrites `PO.md`; `spawn` returns `poGuide` and a `next` that names the new role's stage (a report role gets no dispatch command). Spawned roles are `adhoc` and never join the analysis stage.
+  - A report role (non-verify, `route: "report"` or ID `reporter`) is never a downstream taker. While one is live, every slice that leaves the pipeline becomes a report child slice (`upstream: S<n>`) for it: a settle where all reviewers pass and no `after` role continues the author, or a writable author's ready that closes on delivery to the parent. The `settled` line or the ready return (`reportSlices`) names that child. Read-only authors and the reporter's own slices are not reported. With no reporter live, nothing is created or flagged as missing.
 - `hc-team status [runId] [--json]`
   - Reads live terminals via `hc connect` `terminal.list` filtered by `hc.team.run`, merges latest `events.jsonl` entries.
-  - Default output: compact 1 line per role; `--json`: structured array of runs.
+  - Default output: compact 1 line per role plus a `workflow (<run>):` line; `--json`: structured array of runs, each with `workflow: { lines, head, intake, sliceRole }`. With a head, the parent's first dispatch hint is the head command.
 - `hc-team stop <runId> [--json]`
   - Finds all live terminals with label `hc.team.run=<runId>`, runs `hc kill` + `hc rm` on each, returns stopped addresses.
 
@@ -265,6 +280,6 @@ All commands support `--json`. Validation/operational errors exit non-zero and p
   - Guards all `exec` and `watchFolder` with `checking()` and dialog-role check (`props()?.dialog`).
   - `watchFolder(this.presetsDir || home() + "/.herdr/hj-team")` using the `presetsDir` returned by `hc-team preset list --json` (so `HERDR_MOD_HJ_TEAM_DIR` / `HC_TEAM_PRESETS_DIR` are automatically respected) with catch + 30s fallback timer; reloads immediately when watch starts.
   - Two tabs: `Presets` and `Runs`.
-  - `Presets`: 2-line scrollable vertical preset list (default 3 visible rows, configurable via `_config.json`'s `visiblePresetRows`, sorted by `hasOverlay` → `lastUsed` → name), `Models` button in header (editing `_routes.json` with `--expected-sha` and `_models.md` with focused-agent sync), Launch Bar (task `InputState` passed via `--task=<text>`, explicit Parent picker defaulting to active space's `program.agent` or `none`, role toggles, `with servers` toggle, `Launch` button with `timeout: 240000` and busy/context guard), `Init docs/` button, `Edit JSON` / `+ New` / `Delete` actions.
-  - Edit/New dialog (`openOverlay({ mod: "hj-team", kind: "dialog", modal: true, width: 640, height: 560, props: { dialog: "edit", preset, isNew, globalSha } })`): uses `EditorState.new({ language: "json", value })` + `Editor`, validates & saves via `exec("hc-team", ["preset", "save", "--json", text, ...(isNew ? [] : ["--update", "--expected-id", origId, "--expected-sha", origSha])])`, displays JSON-path validation errors inline, sets `setShared("hj-team.select", savedId)` on success.
+  - `Presets`: 2-line scrollable vertical preset list (default 3 visible rows, configurable via `_config.json`'s `visiblePresetRows`, sorted by override state (config/broken → docs → none), then `lastUsed` and name), `Models` button in header (editing `_routes.json` with `--expected-sha` and `_models.md` with focused-agent sync), Launch Bar (task `InputState` passed via `--task=<text>`, explicit Parent picker defaulting to active space's `program.agent` or `none`, role toggles, `with servers` toggle, `Launch` button with `timeout: 240000` and busy/context guard), Project override badge, changed roles/servers and docs, `Init docs/`, scope-specific manual/agent edits, and a fingerprint-bound removal confirmation. Broken overrides disable launch.
+  - Edit/New dialog (`openOverlay({ mod: "hj-team", kind: "dialog", modal: true, width: 640, height: 560, props: { dialog: "edit", preset, isNew, globalSha } })`): uses `EditorState.new({ language: "json", value })` + `Editor`, validates & saves via `exec("hc-team", ["preset", "save", "--json", text, ...(isNew ? [] : ["--update", "--expected-id", origId, "--expected-sha", origSha])])`, or saves project-scoped edits through `overlay save --merged` with both SHA guards. It displays JSON-path validation errors inline and sets `setShared("hj-team.select", savedId)` on success.
   - `Runs`: groups local `terminals()` by `labels["hc.team.run"]` LIVE (zero polling/exec!), displays each role's status + `labels["hc.team.last"]` summary, click focuses (`pane.focus` or `terminal.peek`), `Stop` button opens confirm dialog (`dialog: "confirm-stop"`) before calling `exec("hc-team", ["stop", runId], { timeout: 60000 })`.

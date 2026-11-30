@@ -2,28 +2,32 @@
 //   { "id": "teams", "type": "block", "content": { "mod": "hj-team" } }
 // The hj-tabs bar then adds Teams beside Files and Changes; leave workspace.panels alone.
 import { View, div, image, svg } from "gpui-kit";
-import { h_flex, v_flex, Button, InputState, Input, EditorState, Editor, Scrollbar } from "gpui-base";
+import { h_flex, v_flex, Button, HoverCard, InputState, Input, EditorState, Editor, Scrollbar } from "gpui-base";
 import {
   checking, closeOverlay, exec, focused, hc, home, layout, openOverlay, panes, props, readTextFile, run,
-  setShared, settings, shared, spaces, terminals, theme, watchFolder,
+  setShared, settings, shared, spaces, terminals, theme, watchFolder, window as herdrWindow,
 } from "herdr";
 import {
-  availableParents, buildLaunchArgs, buildMachineSetupPrompt, buildModelSyncPrompt, buildOnboardingPrompt, buildPresetEditPrompt, describeRoleCommand, formatCommandInput, formatValidationError, formDraftToPreset, groupRuns, newPresetSkeleton,
-  normalizePresetFromEdit, pickDefaultParent, pickFocusedParent, preparePresetForEdit, presetToFormDraft, resolveSpaceCwd, sortPresets,
+  MAX_ROLE_INSTANCES, MAX_TOTAL_ROLES, ROLE_CARDINALITIES,
+  FLOW_PO, availableParents, buildLaunchArgs, buildLaunchNotice, buildMachineSetupPrompt, buildModelSyncPrompt, buildOnboardingPrompt, buildPresetEditPrompt, collectSubDescendants, deriveSliceBoard, describeFlow, describeRoleCommand, describeRoleFlowSentence, describeTerminalHarness, formatCommandInput, formatValidationError, formDraftToPreset, groupRuns, groupRunsByParent, newPresetSkeleton,
+  defaultEditScope, nextScaledRoleId, normalizePresetFromEdit, overlayBadge, overlayDocChips, overlayOf, overlayRemoveArgs, overlaySummaryChips, pairAnchorOf, pairBundleOf, parentRunsToFlowGraph, parseTerminalFooterModel, pickDefaultParent, pickFocusedParent, preparePresetForEdit, presetSaveArgs, presetToFlowGraph, presetToFormDraft, projectFormPreset, removedOverlayRoles, resolveSpaceCwd, roleActivity, roleCardinality, roleLiveInstances, roleOverlayMark, sortPresets, splitModelEffort, wouldCreateAfterCycle,
 } from "./model.js";
 // Copied from herdr/lib/mod-config.js by `just herdr-mods`.
 import { createModConfig, expandHome, posInt } from "./mod-config.js";
 import { shownIn } from "./shown.js";
+// Copied from herdr/lib/flow-canvas.js (and its flow-layout.js) by `just herdr-mods`.
+import { createFlowCanvas, flowGlyph, flowTheme } from "./flow-canvas.js";
 
 const SELECT = "hj-team.select";
 const REVISION = "hj-team.presets-revision";
+const FLOW_PRESETS = "hj-team.flow-presets";
 const LAST_USED = "lastUsed";
 const DEFAULT_CONFIG = {
   hcTeamBin: null,
   presetTimeoutMs: 8000,
   stopTimeoutMs: 60000,
   launchTimeoutMs: 240000,
-  visiblePresetRows: 3,
+  visiblePresetRows: 5,
 };
 const modConfig = createModConfig({
   mod: "hj-team",
@@ -56,7 +60,12 @@ async function reloadTeamConfig(cx) {
 }
 
 function ensureTeamConfig(cx) {
-  if (!initialConfigPromise) initialConfigPromise = reloadTeamConfig(cx);
+  if (!initialConfigPromise) {
+    initialConfigPromise = reloadTeamConfig(cx).catch(error => {
+      initialConfigPromise = null;
+      throw error;
+    });
+  }
   return initialConfigPromise;
 }
 
@@ -92,6 +101,10 @@ function action(t, id, label, click, { selected = false, primary = false, danger
     .child(typeof label === "string" ? div().min_w(0).truncate().child(label) : label);
 }
 const badge = (t, label, color = t.muted) => div().flex_none().rounded(8).px(6).bg(t.selected).text_size(11).text_color(color).child(label);
+const projectBadge = (t, overlay) => {
+  const spec = overlayBadge(overlay);
+  return spec ? badge(t, spec.label, spec.tone === "danger" ? t.ansi1 : spec.tone === "accent" ? t.ansi2 : t.muted) : null;
+};
 const meta = (t, label) => div().text_size(12).text_color(t.muted).child(label);
 const caption = (t, label) => div().text_size(11).font_semibold().text_color(t.muted).child(label);
 const chips = () => h_flex().gap(4).flex_wrap();
@@ -99,14 +112,24 @@ const card = t => v_flex().gap(8).p(12).rounded(8).bg(t.chrome).border_1().borde
 const panelBody = id => v_flex().id(id).flex_1().min_h(0).overflow_y_scrollbar().p(12).gap(12);
 const textField = (t, state, h = 28) => Input.new(state).h(h).w_full().min_w(0).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_color(t.foreground).text_size(12);
 
-function checkbox(t, id, label, checked, onClick) {
-  return Button.new(id).flex().flex_none().h(24).px(6).gap(6).items_center().rounded(5)
-    .bg(checked ? t.selected : t.background).border_1().border_color(checked ? t.input : t.border)
-    .cursor_pointer().hover(s => s.bg(checked ? t.selected : t.hover)).on_click(onClick)
+function hoverTip(t, id, trigger, tip) {
+  if (!tip) return trigger;
+  return HoverCard.new(`${id}-tip`).open_delay(350).close_delay(150)
+    .trigger(trigger)
+    .content(div().max_w(420).px(8).py(6).rounded(6).bg(t.popover).border_1().border_color(t.input)
+      .text_size(11).line_height("15px").text_color(t.foreground).child(tip));
+}
+
+function checkbox(t, id, label, checked, onClick, tip = null, disabled = false) {
+  const control = Button.new(id).flex().flex_none().h(24).px(6).gap(6).items_center().rounded(5)
+    .bg(checked ? t.selected : t.background).border_1().border_color(checked ? t.input : t.border).disabled(disabled)
+    .when(!disabled, el => el.cursor_pointer().hover(s => s.bg(checked ? t.selected : t.hover)).on_click(onClick))
+    .when(disabled, el => el.opacity(0.65))
     .child(div().size(13).flex().flex_none().items_center().justify_center().rounded(3)
       .border_1().border_color(checked ? t.solid : t.input).bg(checked ? t.solid : t.background)
       .text_size(9.5).font_bold().text_color(t.solid_foreground).child(checked ? "✓" : ""))
-    .child(div().text_size(11.5).text_color(checked ? t.foreground : t.muted).child(label));
+    .child(div().text_size(11.5).text_color(checked && !disabled ? t.foreground : t.muted).child(label));
+  return hoverTip(t, id, control, tip);
 }
 
 function statusMark(t, status) {
@@ -118,9 +141,72 @@ function statusMark(t, status) {
     .when(status === "done", el => el.bg(t.done));
 }
 
+const runsDir = () => `${home()}/.local/state/hc-team/runs`;
+const baseName = path => (typeof path === "string" ? path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() : "");
+
+// One read per run of its events.jsonl. A missing or unreadable file leaves that run out, so a
+// caller merging into earlier boards keeps the last good one.
+async function readSliceBoards(runIds) {
+  const next = new Map();
+  await Promise.all(runIds.map(async runId => {
+    const text = await readTextFile(`${runsDir()}/${runId}/events.jsonl`).catch(() => null);
+    if (text) next.set(runId, deriveSliceBoard(text));
+  }));
+  return next;
+}
+
+async function readRunPresetSnapshot(runId) {
+  const text = await readTextFile(`${runsDir()}/${runId}/preset.json`).catch(() => null);
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text);
+    if (Array.isArray(parsed?.roles)) return { roles: parsed.roles.map(flowRoleSnapshot), hasServers: Boolean(parsed?.servers?.length) };
+  } catch { /* Ignore malformed snapshot. */ }
+  return null;
+}
+
+function focusTerminal(address, allPanes = panes()) {
+  if (checking() || !address) return;
+  run(allPanes.some(pane => pane.terminal === address) ? "pane.focus" : "terminal.peek", { terminal: address });
+}
+
+function openTarget(target) {
+  if (checking() || !target) return;
+  exec(home().startsWith("/Users/") ? "open" : "xdg-open", [target], { timeout: 5000 }).catch(() => {});
+}
+
+async function openProjectEdit({ id, cwd, routes, onReady }) {
+  const show = parseResult(await team(["overlay", "show", id, "--cwd", cwd, "--json"]));
+  if (show.state === "broken" || !show.mergedPreset) throw new Error(show.error?.message || "프로젝트 override를 읽을 수 없습니다.");
+  onReady?.();
+  openOverlay({
+    mod: "hj-team", kind: "dialog", modal: true, width: 720, height: 640,
+    props: { dialog: "edit", scope: "project", preset: show.mergedPreset, isNew: false,
+      globalSha: show.globalSha, overlaySha: show.overlaySha, cwd, routes },
+  });
+}
+
+async function readOverlayRemovalPlan(id, cwd) {
+  return parseResult(await team(overlayRemoveArgs({ id, cwd })));
+}
+
+// The role fields the live flow window needs, without instructions or skills.
+function flowRoleSnapshot(role) {
+  const keep = ["id", "title", "command", "routeError", "verify", "readOnly", "after", "default", "scalable", "paired", "talksTo", "worktree", "ownServer"];
+  return Object.fromEntries(keep.filter(key => role?.[key] !== undefined).map(key => [key, role[key]]));
+}
+
+const TINT_ICONS = new Set(["pi", "codex", "shell", "program", "agent"]);
+function harnessIcon(icon, size, color) {
+  if (!icon) return null;
+  return TINT_ICONS.has(icon)
+    ? svg(`icons/${icon}.svg`).size(size).flex_none().text_color(color)
+    : image(`icons/${icon}.svg`).size(size).flex_none();
+}
+
 function harnessBadge(t, { name, icon }, count = 1) {
   return h_flex().flex_none().items_center().gap(4).rounded(8).px(6).bg(t.selected).text_size(11).text_color(t.foreground)
-    .when(Boolean(icon), el => el.child(image(`icons/${icon}.svg`).size(12).flex_none()))
+    .when(Boolean(icon), el => el.child(harnessIcon(icon, 12, t.foreground)))
     .child(count > 1 ? `${name} ×${count}` : name);
 }
 
@@ -130,6 +216,9 @@ export default class Team extends View {
     const p = props();
     if (p?.dialog) {
       if (p.dialog === "edit" || p.dialog === "routes") {
+        this.scope = p.scope ?? "global";
+        this.overlaySha = p.overlaySha ?? null;
+        this.cwd = p.cwd;
         const t = theme();
         const syntax = { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 };
         if (p.dialog === "edit" && !p.isNew) {
@@ -161,11 +250,46 @@ export default class Team extends View {
           this.syncing = false;
         }
       } else if (p.dialog === "edit-agent") {
+        this.editScope = defaultEditScope({ state: p.overlayState, hasProject: Boolean(p.projectRoot) });
         this.agentPromptInput = InputState.new({ placeholder: "예: reviewer 빼고 qa에 모바일 체크 추가해줘" });
         this.agentPromptInput.on("submit", (_event, cx) => this.sendPresetEdit(cx));
         this.syncTarget = p.syncTarget ?? null;
         this.syncNotice = null;
         this.syncing = false;
+      } else if (p.dialog === "confirm-remove-overlay") {
+        this.removePlan = p.plan;
+        this.confirmRemoveOverlay = false;
+      } else if (p.dialog === "flow") {
+        this.flow = createFlowCanvas({ id: "preset-flow" });
+        this.focusHandle = cx.focus_handle();
+        if (!checking()) {
+          this.focusHandle.focus();
+          this.focusTimer = cx.timer.after(60, () => { this.focusTimer = null; this.focusHandle?.focus?.(); });
+        }
+      } else if (p.dialog === "run-flow") {
+        this.flow = createFlowCanvas({ id: "run-flow" });
+        this.focusHandle = cx.focus_handle();
+        if (!checking()) {
+          this.focusHandle.focus();
+          this.focusTimer = cx.timer.after(60, () => { this.focusTimer = null; this.focusHandle?.focus?.(); });
+        }
+        this.activeParent = p.parent ?? null;
+        this.parentMenuOpen = false;
+        this.inspectorExpanded = false;
+        this.sliceBoards = new Map();
+        this.runPresets = new Map();
+        this.probedModels = new Map();
+        this.probingModels = new Set();
+        this.probedModelKeys = new Map();
+        this.sliceBoardsSignature = "";
+        this.runFlowIds = [];
+        this.runFlowKey = null;
+        this.boardsPending = new Set();
+        this.lastBoardRead = 0;
+        this.lastFullBoardRead = 0;
+        this.lastStallBucket = Math.floor(Date.now() / 30000);
+        this.runFlowGen = 0;
+        if (!checking()) this.startRunFlowLive(cx);
       }
       return;
     }
@@ -174,8 +298,14 @@ export default class Team extends View {
     this.presetsDir = null;
     this.projectRoot = null;
     this.presetErrors = [];
+    this.sliceBoards = new Map();
+    this.sliceBoardsSignature = "";
+    this.lastSlicePoll = 0;
+    this.expandedRunParents = new Set();
+    this.collapsedRunRoles = new Set();
     this.roles = new Set();
     this.roleCounts = new Map();
+    this.lastRoleCounts = new Map();
     this.lastUsed = {};
     this.selectSignal = this.pendingSelection = shared(SELECT) ?? null;
     this.revision = shared(REVISION);
@@ -184,6 +314,131 @@ export default class Team extends View {
     cx.spawn(async cx => {
       const dir = await ensureTeamConfig(cx);
       this.watchDirectory("presetWatch", dir, cx);
+    });
+  }
+
+  async close() {
+    this.focusTimer?.cancel?.();
+    this.focusTimer = null;
+    const live = this.runFlowLive;
+    this.runFlowLive = null;
+    live?.pending?.cancel();
+    live?.timer?.cancel();
+    this.flow?.dispose();
+  }
+
+  // Run-flow window: one watch on the runs folder for latency, a 5 s timer for correctness. Both
+  // only read files; terminals come from Herdr's live data in render.
+  startRunFlowLive(cx) {
+    const live = this.runFlowLive = { pending: null, failed: false, timer: null };
+    const dir = runsDir();
+    const loop = cx => cx.spawn(async cx => {
+      live.failed = false;
+      try {
+        while (this.runFlowLive === live) {
+          live.pending = watchFolder(dir);
+          const paths = await live.pending;
+          live.pending = null;
+          if (this.runFlowLive !== live || !paths.length) break;
+          await cx.sleep(150);
+          if (this.runFlowLive !== live || herdrWindow()?.visible === false) continue;
+          const ids = this.runFlowIds;
+          const root = paths.some(path => path.replace(/\/+$/, "") === dir);
+          const hit = root ? ids : ids.filter(id => paths.some(path => path.includes(`/${id}/`) || path.endsWith(`/${id}`)));
+          this.queueBoards(hit, cx, { full: root });
+        }
+      } catch { /* The timer restarts the watch. */ }
+      if (this.runFlowLive === live) Object.assign(live, { pending: null, failed: true });
+    });
+    loop(cx);
+    live.timer = cx.timer.every(5000, cx => {
+      if (this.runFlowLive !== live || herdrWindow()?.visible === false) return;
+      if (live.failed && !live.pending) loop(cx);
+      if (Date.now() - this.lastFullBoardRead >= 5000) this.queueBoards(this.runFlowIds, cx, { full: true });
+      const bucket = Math.floor(Date.now() / 30000);
+      if (bucket !== this.lastStallBucket) {
+        this.lastStallBucket = bucket;
+        cx.notify();
+      }
+    });
+  }
+
+  // Passive one-shot footer read for interactive agents (e.g. bare `claude` / `agy` PO) whose argv
+  // has no --model flag. Re-reads only when the terminal's turn count advances; never sends input.
+  probeModelFooters(terms, cx) {
+    if (checking()) return;
+    for (const term of terms) {
+      if (!term?.address || term.state !== "live") continue;
+      if (term.program?.shell || (!term.program?.agent && !/^(claude|codex|pi|antigravity|agy)$/i.test(term.program?.key || term.program?.name || ""))) continue;
+      const h = describeTerminalHarness(term);
+      if (h?.model) continue;
+      const cacheKey = `${term.address}@${term.turn ?? 0}`;
+      if (this.probedModelKeys.get(term.address) === cacheKey || this.probingModels.has(term.address)) continue;
+      this.probingModels.add(term.address);
+      const addr = term.address;
+      cx.spawn(async cx => {
+        try {
+          const res = await hc(["read", addr]);
+          if (!this.runFlowLive) return;
+          this.probedModelKeys.set(addr, cacheKey);
+          if (res?.code === 0 && res.stdout) {
+            const parsed = parseTerminalFooterModel(res.stdout);
+            if (parsed) {
+              const prev = this.probedModels.get(addr);
+              if (prev?.model !== parsed.model || prev?.effort !== parsed.effort) {
+                this.probedModels.set(addr, parsed);
+                cx.notify();
+              }
+            }
+          }
+        } catch { /* Best-effort passive read. */ } finally {
+          this.probingModels.delete(addr);
+        }
+      });
+    }
+  }
+
+  queueBoards(ids, cx, { full = false } = {}) {
+    if (checking() || !ids?.length) return;
+    for (const id of ids) this.boardsPending.add(id);
+    if (full) this.boardsPendingFull = true;
+    if (this.boardsLoading) return;
+    this.boardsLoading = true;
+    const gen = this.runFlowGen;
+    cx.spawn(async cx => {
+      try {
+        while (this.boardsPending.size && this.runFlowLive) {
+          const batch = [...this.boardsPending];
+          const wasFull = Boolean(this.boardsPendingFull);
+          this.boardsPending.clear();
+          this.boardsPendingFull = false;
+          const missingPresets = batch.filter(id => !this.runPresets.has(id));
+          const [fresh, loadedPresets] = await Promise.all([
+            readSliceBoards(batch),
+            Promise.all(missingPresets.map(async id => [id, await readRunPresetSnapshot(id)])),
+          ]);
+          if (!this.runFlowLive || gen !== this.runFlowGen) return;
+          const now = Date.now();
+          this.lastBoardRead = now;
+          if (wasFull) this.lastFullBoardRead = now;
+          let presetChanged = false;
+          for (const [id, snap] of loadedPresets) {
+            this.runPresets.set(id, snap);
+            if (snap) presetChanged = true;
+          }
+          const current = new Set(this.runFlowIds);
+          const next = new Map([...this.sliceBoards].filter(([id]) => current.has(id)));
+          for (const [id, board] of fresh) if (current.has(id)) next.set(id, board);
+          const sig = JSON.stringify([...next.entries()]);
+          if (sig !== this.sliceBoardsSignature || presetChanged) {
+            this.sliceBoards = next;
+            this.sliceBoardsSignature = sig;
+            cx.notify();
+          }
+        }
+      } finally {
+        this.boardsLoading = false;
+      }
     });
   }
 
@@ -247,7 +502,7 @@ export default class Team extends View {
       this.watchDirectory("overlayWatch", null, cx);
       this.parentOverride = undefined;
       this.lastFocusedAgent = null;
-      this.soloMenu = null;
+      this.soloParentMenu = false;
       this.launchParentMenu = false;
       this.presets = [];
       this.presetErrors = [];
@@ -259,7 +514,7 @@ export default class Team extends View {
     if (focusedAgent && focusedAgent !== this.lastFocusedAgent) {
       this.lastFocusedAgent = focusedAgent;
       this.parentOverride = undefined;
-      if (this.soloMenu === "parent") this.soloMenu = null;
+      this.soloParentMenu = false;
       this.launchParentMenu = false;
     }
     const select = shared(SELECT) ?? null, revision = shared(REVISION);
@@ -270,6 +525,8 @@ export default class Team extends View {
     }
     if (revision?.count !== this.revision?.count) {
       this.revision = revision;
+      this.watchDirectory("overlayWatch", null, cx);
+      if (revision?.notice && revision.cwd === this.context.cwd) this.notice = { lines: [revision.notice] };
       changed = true;
     }
     if (changed) this.refresh(cx);
@@ -290,37 +547,47 @@ export default class Team extends View {
     if (context.loading) { context.reload = true; return; }
     context.loading = true;
     cx.spawn(async cx => {
-      do {
-        context.reload = false;
-        const cwdArgs = context.cwd ? ["--cwd", context.cwd] : [];
-        const [list, routes, machine] = await Promise.allSettled([
-          team(["preset", "list", ...cwdArgs, "--json"]).then(parseResult),
-          team(["routes", "--json"]).then(parseResult),
-          team(["machine", "show", "--json"]).then(parseResult),
-        ]);
-        if (context !== this.context) return;
-        this.routesDoc = routes.status === "fulfilled" ? routes.value : null;
-        this.routesError = routes.status === "rejected" ? message(routes.reason) : null;
-        this.machineDoc = machine.status === "fulfilled" ? machine.value : null;
-        if (list.status === "fulfilled") {
-          const { presets, presetsDir, projectRoot, errors } = list.value;
-          this.presetsDir = presetsDir ?? this.presetsDir;
-          this.projectRoot = projectRoot ?? null;
-          if (presetsDir) this.watchDirectory("presetWatch", presetsDir, cx);
-          if (context.cwd && projectRoot) this.watchDirectory("overlayWatch", `${projectRoot.replace(/\/$/, "")}/docs/agent-presets`, cx);
-          this.presets = presets;
-          this.presetErrors = errors ?? [];
-          this.listError = null;
-          const saved = this.presets.find(item => item.id === this.pendingSelection);
-          if (saved) this.pendingSelection = null;
-          this.selectPreset(saved ?? this.presets.find(item => item.id === this.selectedId)
-            ?? sortPresets(this.presets, this.lastUsed)[0]);
-        } else {
-          this.listError = message(list.reason);
+      try {
+        do {
+          context.reload = false;
+          const cwdArgs = context.cwd ? ["--cwd", context.cwd] : [];
+          const [list, routes, machine] = await Promise.allSettled([
+            team(["preset", "list", ...cwdArgs, "--json"]).then(parseResult),
+            team(["routes", "--json"]).then(parseResult),
+            team(["machine", "show", "--json"]).then(parseResult),
+          ]);
+          if (context !== this.context) return;
+          this.routesDoc = routes.status === "fulfilled" ? routes.value : null;
+          this.routesError = routes.status === "rejected" ? message(routes.reason) : null;
+          this.machineDoc = machine.status === "fulfilled" ? machine.value : null;
+          if (list.status === "fulfilled") {
+            const { presets, presetsDir, projectRoot, errors } = list.value;
+            this.presetsDir = presetsDir ?? this.presetsDir;
+            this.projectRoot = projectRoot ?? null;
+            if (presetsDir) this.watchDirectory("presetWatch", presetsDir, cx);
+            if (context.cwd && projectRoot) this.watchDirectory("overlayWatch", `${projectRoot.replace(/\/$/, "")}/docs/agent-presets`, cx);
+            this.presets = presets;
+            this.presetErrors = errors ?? [];
+            this.listError = null;
+            setShared(FLOW_PRESETS, Object.fromEntries(presets.map(item => [item.id, { roles: (item.preset?.roles ?? []).map(flowRoleSnapshot), hasServers: Boolean(item.preset?.servers?.length) }])));
+            const saved = this.presets.find(item => item.id === this.pendingSelection);
+            if (saved) this.pendingSelection = null;
+            this.selectPreset(saved ?? this.presets.find(item => item.id === this.selectedId)
+              ?? sortPresets(this.presets, this.lastUsed)[0]);
+          } else {
+            this.listError = message(list.reason);
+          }
+          context.loading = context.reload;
+          cx.notify();
+        } while (context.reload);
+      } catch (error) {
+        if (context === this.context) this.listError = message(error);
+      } finally {
+        if (context === this.context) {
+          context.loading = false;
+          cx.notify();
         }
-        context.loading = context.reload;
-        cx.notify();
-      } while (context.reload);
+      }
     });
   }
 
@@ -354,11 +621,19 @@ export default class Team extends View {
       id: InputState.new({ value: draft.id, placeholder: "preset-id" }),
       name: InputState.new({ value: draft.name, placeholder: "Preset name" }),
       description: InputState.new({ value: draft.description, placeholder: "When to use this preset" }),
+      po: draft.po ?? null,
+      preview: draft.preview ?? null,
     };
     this.formServers = draft.servers.map(srv => this.makeServerFormRow(srv));
     this.formRoles = draft.roles.map(role => this.makeRoleFormRow(role, syntax));
     this.expandedRoles = new Set(this.formRoles.length ? [0] : []);
+    this.expandedRoleAdvanced = new Set();
     this.confirmDelRoleIdx = null;
+    if (this.scope === "project") {
+      this.formOriginalPreset = JSON.parse(JSON.stringify(preset));
+      this.formBaseline = null;
+      this.formBaseline = this.readFormPreset();
+    }
   }
 
   makeServerFormRow(srv = {}) {
@@ -371,14 +646,17 @@ export default class Team extends View {
 
   makeRoleFormRow(role = {}, syntax = this.editorSyntax) {
     return {
+      prevId: String(role.id ?? "worker").trim(),
       id: InputState.new({ value: role.id ?? "worker", placeholder: "role-id" }),
       title: InputState.new({ value: role.title ?? "", placeholder: "Role title" }),
       mode: role.mode ?? "route",
       route: role.route ?? "",
       commandText: InputState.new({ value: role.commandText ?? "", placeholder: "pi --provider openai --model gpt-6.2-sol" }),
       default: role.default !== false,
-      readOnly: Boolean(role.readOnly),
+      readOnly: Boolean(role.readOnly || role.verify),
+      verify: Boolean(role.verify),
       scalable: Boolean(role.scalable),
+      paired: Boolean(role.paired),
       worktree: Boolean(role.worktree),
       ownServer: Boolean(role.ownServer),
       skillsText: InputState.new({ value: role.skillsText ?? "", placeholder: "ego-browser, input-replay" }),
@@ -390,6 +668,7 @@ export default class Team extends View {
         syntax,
       }),
       owns: [...(role.owns ?? [])],
+      after: [...(role.after ?? [])],
       talksTo: [...(role.talksTo ?? [])],
       checkpoints: [...(role.checkpoints ?? [])],
       instructions: EditorState.new({
@@ -403,10 +682,12 @@ export default class Team extends View {
   }
 
   readFormPreset() {
-    return formDraftToPreset({
+    const edited = formDraftToPreset({
       id: this.formMeta.id.value(),
       name: this.formMeta.name.value(),
       description: this.formMeta.description.value(),
+      ...(this.formMeta.po ? { po: this.formMeta.po } : {}),
+      ...(this.formMeta.preview ? { preview: this.formMeta.preview } : {}),
       servers: this.formServers.map(srv => ({
         id: srv.id.value(),
         commandText: srv.commandText.value(),
@@ -419,18 +700,23 @@ export default class Team extends View {
         route: role.route,
         commandText: role.commandText.value(),
         default: role.default,
-        readOnly: role.readOnly,
+        readOnly: role.readOnly || role.verify,
+        verify: role.verify,
         scalable: role.scalable,
+        paired: Boolean(role.paired),
         worktree: role.worktree,
         ownServer: role.ownServer,
         skillsText: role.skillsText.value(),
         toolsText: role.toolsText.value(),
         owns: role.owns,
+        after: role.after,
         talksTo: role.talksTo,
         checkpoints: role.checkpoints,
         instructions: role.instructions.value(),
       })),
     });
+    return this.scope === "project" && this.formBaseline
+      ? projectFormPreset(this.formOriginalPreset, this.formBaseline, edited) : edited;
   }
 
   switchEditMode(nextMode, p, cx) {
@@ -438,6 +724,7 @@ export default class Team extends View {
     this.error = null;
     this.openRoleRouteMenu = null;
     this.confirmDelRoleIdx = null;
+    this.confirmDeletePreset = false;
     const routes = p.routes ?? {};
     if (nextMode === "json") {
       const preset = this.readFormPreset();
@@ -480,15 +767,50 @@ export default class Team extends View {
       this.selectedId = item?.id;
       this.roles = new Set(preset?.roles.filter(role => role.default !== false).map(role => role.id));
       this.roleCounts = new Map();
+      this.lastRoleCounts = new Map();
       const autoServers = Boolean(preset?.servers?.length) && preset.roles.some(role => this.roles.has(role.id) && role.ownServer);
       this.withServers = autoServers;
     }
   }
 
-  edit(preset, isNew, globalSha) {
+  edit(preset, isNew, globalSha, overlay = null) {
     openOverlay({
       mod: "hj-team", kind: "dialog", modal: true, width: 720, height: 640,
-      props: { dialog: "edit", preset, isNew, globalSha, routes: this.routesDoc?.routes ?? {} },
+      props: { dialog: "edit", preset, isNew, globalSha, overlay, routes: this.routesDoc?.routes ?? {} },
+    });
+  }
+
+  editProject(id, cwd, routes, cx, onReady) {
+    if (checking() || this.openingProjectEdit) return;
+    this.openingProjectEdit = true;
+    cx.spawn(async cx => {
+      try {
+        await openProjectEdit({ id, cwd, routes, onReady });
+      } catch (error) {
+        if (props()?.dialog) this.error = message(error);
+        else this.notice = { error: message(error) };
+      } finally {
+        this.openingProjectEdit = false;
+        cx.notify();
+      }
+    });
+  }
+
+  openFlowDiagram(preset, editCtx = null) {
+    if (checking() || !preset) return;
+    openOverlay({
+      mod: "hj-team", kind: "dialog", modal: true, width: 1120, height: 820,
+      props: { dialog: "flow", preset, ...(editCtx ? { editCtx } : {}) },
+    });
+  }
+
+  openRunFlowWindow(parent) {
+    if (checking()) return;
+    const presets = Object.fromEntries(this.presets.map(item => [item.id, { roles: (item.preset?.roles ?? []).map(flowRoleSnapshot), hasServers: Boolean(item.preset?.servers?.length) }]));
+    setShared(FLOW_PRESETS, presets);
+    openOverlay({
+      mod: "hj-team", kind: "window", key: "hj-team.run-flow", width: 1120, height: 820,
+      props: { dialog: "run-flow", parent: parent ?? null, presets },
     });
   }
 
@@ -607,15 +929,20 @@ export default class Team extends View {
     }));
     const syncTarget = parent && candidates.some(t => t.address === parent)
       ? parent : pickDefaultParent(space, allPanes, allTerminals, focused());
-    const overlayDir = this.projectRoot ? `${this.projectRoot.replace(/\/+$/, "")}/docs/agent-presets/${item.id}` : null;
+    const overlay = overlayOf(item);
+    const projectRoot = this.context.cwd && this.projectRoot ? this.projectRoot : null;
+    const overlayDir = overlay.dir ?? (projectRoot ? `${projectRoot.replace(/\/+$/, "")}/docs/agent-presets/${item.id}` : null);
     openOverlay({
-      mod: "hj-team", kind: "dialog", modal: true, width: 520, height: 256,
+      mod: "hj-team", kind: "dialog", modal: true, width: 520, height: 296,
       props: {
         dialog: "edit-agent",
         presetId: item.id,
         presetName: item.preset.name,
         presetsDir: this.presetsDir,
         overlayDir,
+        projectRoot,
+        overlayState: overlay.state,
+        overlayError: overlay.error,
         syncCandidates,
         syncTarget,
       },
@@ -630,10 +957,14 @@ export default class Team extends View {
       presetName: p?.presetName,
       presetsDir: p?.presetsDir,
       overlayDir: p?.overlayDir,
+      scope: this.editScope,
+      projectRoot: p?.projectRoot,
+      overlayState: p?.overlayState,
+      overlayError: p?.overlayError,
       request: this.agentPromptInput?.value(),
     });
     if (!prompt) {
-      this.error = "프리셋 수정 요청 내용을 입력하세요.";
+      this.error = p?.presetsDir ? "프리셋 수정 요청 내용을 입력하세요." : "전역 저장소 경로를 확인하지 못했습니다. 프리셋을 다시 불러오세요.";
       this.syncNotice = null;
       cx.notify();
       return;
@@ -682,8 +1013,8 @@ export default class Team extends View {
         ? JSON.stringify(this.readFormPreset(), null, 2)
         : normalizePresetFromEdit(this.editor.value(), p.routes ?? {}, this.autoCommands ?? {}))
       : null;
-    const args = p.dialog === "edit" ? ["preset", "save", "--json", editedPreset,
-      ...(p.isNew ? [] : ["--update", "--expected-id", this.origId, ...(this.origSha ? ["--expected-sha", this.origSha] : [])])]
+    const args = p.dialog === "edit" ? presetSaveArgs({ scope: this.scope, text: editedPreset, isNew: p.isNew,
+      origId: this.origId, origSha: this.origSha, overlaySha: this.overlaySha, cwd: this.cwd })
       : savingCollected ? ["models", "save", "--text", this.modelsEditor.value(), ...(p.modelsSha ? ["--expected-sha", p.modelsSha] : []), "--json"]
         : savingMachine ? ["machine", "save", "--json", this.machineEditor.value(), ...(p.machineSha ? ["--expected-sha", p.machineSha] : [])]
           : p.dialog === "routes" ? ["routes", "save", "--json", this.editor.value(), "--expected-sha", p.routesSha]
@@ -694,12 +1025,109 @@ export default class Team extends View {
     cx.spawn(async cx => {
       try {
         const result = expectSuccess(await team(args, p.dialog === "confirm-stop" ? teamConfig.stopTimeoutMs : teamConfig.presetTimeoutMs));
-        if (p.dialog === "edit") setShared(SELECT, JSON.parse(result.stdout).id);
-        if (p.dialog !== "confirm-stop") setShared(REVISION, { count: (shared(REVISION)?.count ?? 0) + 1, saved: p.dialog === "edit" });
+        const saved = p.dialog === "edit" ? JSON.parse(result.stdout) : null;
+        if (saved) setShared(SELECT, saved.id);
+        const notice = saved && this.scope === "project"
+          ? saved.written === false ? "전역과 차이가 없어 저장할 내용이 없습니다" : `Project override saved · ${saved.summary?.count ?? 0} changes`
+          : null;
+        if (p.dialog !== "confirm-stop") setShared(REVISION, { count: (shared(REVISION)?.count ?? 0) + 1,
+          saved: p.dialog === "edit", ...(notice ? { notice, cwd: this.cwd } : {}) });
         closeOverlay(p.overlay);
       } catch (error) {
         this.busy = false;
         this.error = message(error);
+        cx.notify();
+      }
+    });
+  }
+
+  deletePresetInDialog(cx) {
+    const p = props();
+    if (checking() || this.busy || p?.dialog !== "edit" || p.isNew || this.scope === "project" || !this.origId) return;
+    if (!this.confirmDeletePreset) {
+      this.confirmDeletePreset = true;
+      this.error = null;
+      cx.notify();
+      return;
+    }
+    this.busy = true;
+    this.error = null;
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        expectSuccess(await team(["preset", "delete", this.origId, "--json"], teamConfig.presetTimeoutMs));
+        setShared(REVISION, { count: (shared(REVISION)?.count ?? 0) + 1, saved: false });
+        closeOverlay(p.overlay);
+      } catch (error) {
+        this.busy = false;
+        this.confirmDeletePreset = false;
+        this.error = message(error);
+        cx.notify();
+      }
+    });
+  }
+
+  removeOverlay(item, cx) {
+    const context = this.context;
+    if (checking() || this.planningRemoval || !context?.cwd) return;
+    this.planningRemoval = true;
+    cx.spawn(async cx => {
+      try {
+        const plan = await readOverlayRemovalPlan(item.id, context.cwd);
+        if (context !== this.context) return;
+        if (!plan.exists) {
+          this.watchDirectory("overlayWatch", null, cx);
+          this.refresh(cx);
+          return;
+        }
+        openOverlay({ mod: "hj-team", kind: "dialog", modal: true, width: 460, height: 300,
+          props: { dialog: "confirm-remove-overlay", id: item.id, name: item.name, cwd: context.cwd, plan } });
+      } catch (error) {
+        if (context === this.context) this.notice = { error: message(error) };
+      } finally {
+        this.planningRemoval = false;
+        cx.notify();
+      }
+    });
+  }
+
+  removeOverlayInDialog(mode, cx) {
+    const p = props();
+    const plan = this.removePlan;
+    const planSha = mode === "config" ? plan?.configPlanSha : plan?.planSha;
+    if (checking() || this.busy || p?.dialog !== "confirm-remove-overlay" || !planSha) return;
+    if (mode === "all" && !this.confirmRemoveOverlay) {
+      this.confirmRemoveOverlay = true;
+      this.error = null;
+      cx.notify();
+      return;
+    }
+    this.busy = true;
+    this.error = null;
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        expectSuccess(await team(overlayRemoveArgs({ id: p.id, cwd: p.cwd, mode, planSha })));
+        setShared(REVISION, { count: (shared(REVISION)?.count ?? 0) + 1, saved: false, cwd: p.cwd,
+          notice: mode === "config" ? `Project config reset · ${p.id}` : `Project override removed · ${p.id}` });
+        closeOverlay(p.overlay);
+      } catch (error) {
+        const failure = message(error);
+        this.confirmRemoveOverlay = false;
+        this.removePlan = null;
+        try {
+          const fresh = await readOverlayRemovalPlan(p.id, p.cwd);
+          if (!fresh.exists) {
+            setShared(REVISION, { count: (shared(REVISION)?.count ?? 0) + 1, saved: false });
+            closeOverlay(p.overlay);
+            return;
+          }
+          this.removePlan = fresh;
+          this.error = failure;
+        } catch (refreshError) {
+          this.error = `${failure}\n계획을 다시 읽지 못했습니다: ${message(refreshError)}`;
+        }
+        this.busy = false;
         cx.notify();
       }
     });
@@ -760,7 +1188,10 @@ export default class Team extends View {
       try {
         const result = expectSuccess(await team(["init-project", item.id, "--cwd", context.cwd, "--json"]));
         const { overlayDir } = JSON.parse(result.stdout);
-        if (context === this.context) this.notice = { lines: [`docs/ ready · ${overlayDir}`] };
+        if (context === this.context) {
+          this.notice = { lines: [`docs/ ready · ${overlayDir}`] };
+          this.watchDirectory("overlayWatch", null, cx);
+        }
       } catch (error) {
         if (context === this.context) this.notice = { error: message(error) };
       } finally {
@@ -774,16 +1205,23 @@ export default class Team extends View {
   launch(item, parent, cx, { roles: overrideRoles = null, runId = null, withServers = this.withServers } = {}) {
     const context = this.context;
     const selectedRoles = overrideRoles ?? [...this.roles];
-    if (checking() || this.launching || !selectedRoles.length || !context.cwd) return;
+    if (checking() || this.launching || !selectedRoles.length || !context.cwd || overlayOf(item).state === "broken") return;
     if (!runId && parent && !availableParents(spaces().find(s => s.active), panes(), terminals()).some(t => t.address === parent)) {
       this.notice = { error: "That parent is no longer available. Choose a parent and launch again." };
       cx.notify();
       return;
     }
-    const roleCounts = overrideRoles ? undefined : Object.fromEntries([...this.roleCounts.entries()].filter(([, n]) => n > 1));
+    const presetRoles = item.preset?.roles ?? [];
+    const pairedSet = new Set(presetRoles.filter(r => pairAnchorOf(r)).map(r => r.id));
+    const roleCounts = overrideRoles ? undefined : Object.fromEntries([...this.roleCounts.entries()].filter(([id, n]) => n > 1 && !pairedSet.has(id)));
+    const excludedDefaultPair = !overrideRoles && !runId && presetRoles.some(r => {
+      const anchor = pairAnchorOf(r);
+      return anchor && r.default !== false && this.roles.has(anchor) && !this.roles.has(r.id);
+    });
     const args = buildLaunchArgs({
       presetId: item.id, cwd: context.cwd, parent, selectedRoles, roleCounts,
-      task: "", withServers: Boolean(withServers && !runId), runId, notifyParent: Boolean(parent || runId),
+      task: "", withServers: Boolean(withServers), runId, notifyParent: Boolean(parent || runId),
+      noPair: excludedDefaultPair,
     });
     this.launching = true;
     this.notice = null;
@@ -799,14 +1237,9 @@ export default class Team extends View {
           try { localStorage.setItem(LAST_USED, JSON.stringify(this.lastUsed)); } catch { /* Keep in-memory ordering. */ }
         }
         if (context !== this.context) return;
-        const lines = [
-          ...(output?.roles ?? []).map(role => `${role.id}: ${role.sent ? "sent" : role.reason || "brief not sent"}${role.worktree ? " (worktree)" : ""}`),
-          ...(output?.servers ?? []).map(srv => `${srv.id}: ${srv.ready ? "ready" : srv.reason || "not ready"}${srv.port ? ` (:${srv.port})` : ""}`),
-        ];
-        const error = success ? null : output?.roles ? "No roles were launched successfully."
-          : formatValidationError(result.stderr, result.stdout);
-        this.notice = { title: output?.runId ? `Launch · #${output.runId}` : null, lines, error };
+        this.notice = buildLaunchNotice({ success, output, stderr: result.stderr, stdout: result.stdout });
         this.tab = success ? "runs" : "presets";
+        if (success) this.lastSlicePoll = 0;
       } catch (error) {
         if (context === this.context) this.notice = { error: message(error) };
       } finally {
@@ -819,7 +1252,41 @@ export default class Team extends View {
   renderEditForm(t, p) {
     const routes = p.routes ?? {};
     const routeNames = Object.keys(routes).sort();
-    const roleIds = this.formRoles.map(r => r.id.value().trim()).filter(Boolean);
+    // Propagate live role ID renames into other roles' after and talksTo arrays.
+    for (let i = 0; i < this.formRoles.length; i++) {
+      const r = this.formRoles[i];
+      const cur = r.id.value().trim();
+      if (cur && r.prevId && cur !== r.prevId) {
+        const collision = this.formRoles.some((other, j) => j !== i && other.id.value().trim() === cur);
+        if (!collision) {
+          for (const other of this.formRoles) {
+            other.after = other.after.map(x => (x === r.prevId ? cur : x));
+            other.talksTo = other.talksTo.map(x => (x === r.prevId ? cur : x));
+          }
+          r.prevId = cur;
+        }
+      } else if (cur && !r.prevId) {
+        r.prevId = cur;
+      }
+    }
+    const draftRoles = this.formRoles.map(r => ({
+      id: r.id.value().trim(),
+      default: r.default,
+      readOnly: r.readOnly || r.verify,
+      verify: r.verify,
+      scalable: r.scalable,
+      paired: Boolean(r.paired),
+      after: r.after,
+    }));
+    const draftById = new Map(draftRoles.filter(r => r.id).map(r => [r.id, r]));
+    // Keep paired invariant valid if the user edited after targets or toggled scalable off on the target.
+    for (const r of this.formRoles) {
+      if (!r.paired) continue;
+      const anchor = r.after.length === 1 ? draftById.get(r.after[0]) : null;
+      if (!anchor || anchor.verify || !anchor.scalable) r.paired = false;
+    }
+    const roleIds = draftRoles.map(r => r.id).filter(Boolean);
+    const verifyIds = new Set(draftRoles.filter(r => r.verify && r.id).map(r => r.id));
     const field = (label, el) => v_flex().gap(3).min_w(0)
       .child(div().text_size(10.5).text_color(t.muted).child(label))
       .child(el);
@@ -877,8 +1344,11 @@ export default class Team extends View {
         const curId = role.id.value().trim();
         const curTitle = role.title.value().trim();
         const otherIds = roleIds.filter(id => id && id !== curId);
+        const workOtherIds = otherIds.filter(id => !verifyIds.has(id));
+        const staleAfter = role.after.filter(id => !workOtherIds.includes(id));
         const staleTalks = role.talksTo.filter(id => !otherIds.includes(id));
         const expanded = this.expandedRoles?.has(idx) ?? true;
+        const advOpen = (this.expandedRoleAdvanced?.has(idx) ?? false) || staleTalks.length > 0;
         const menuOpen = this.openRoleRouteMenu === idx;
         const confirmingDel = this.confirmDelRoleIdx === idx;
         const routeSummary = role.mode === "command"
@@ -888,13 +1358,21 @@ export default class Team extends View {
           ? describeRoleCommand(routes[role.route].command)
           : null;
         const routeUnknown = role.mode === "route" && role.route && !Object.hasOwn(routes, role.route);
+        const cardInfo = roleCardinality(role);
+        const pairTarget = role.after.length === 1 ? draftById.get(role.after[0]) : null;
+        const canPair = Boolean(pairTarget && !pairTarget.verify && pairTarget.scalable);
+        const isSharedN1 = role.verify && !role.paired && (role.after.length
+          ? role.after.some(id => draftById.get(id)?.scalable)
+          : draftRoles.some(r => !r.verify && !r.readOnly && r.scalable));
         const summaryTags = [
-          role.default ? "기본" : null,
-          role.readOnly ? "RO" : null,
-          role.scalable ? "×N" : null,
-          role.worktree ? "worktree" : null,
-          role.ownServer ? (this.formServers.length ? "개별서버" : "서버미정의") : null,
-        ].filter(Boolean);
+          { text: role.paired && pairTarget ? `1:1 ↔ ${pairTarget.id}` : cardInfo.label, color: role.paired ? t.ansi6 : t.muted },
+          { text: role.verify ? (isSharedN1 ? "N:1 검토" : "검토") : "작업", color: role.verify ? t.ansi6 : t.muted },
+          ...(role.after.length && !role.paired ? [{ text: `← ${role.after.join("·")}`, color: role.verify ? t.ansi6 : t.ansi4 }] : []),
+          ...(role.readOnly && !role.verify ? [{ text: "RO", color: t.muted }] : []),
+          ...(role.worktree ? [{ text: "worktree", color: t.muted }] : []),
+          ...(role.ownServer ? [{ text: this.formServers.length ? "개별서버" : "서버미정의", color: this.formServers.length ? t.muted : t.ansi1 }] : []),
+        ];
+        const flowSentence = describeRoleFlowSentence(draftRoles[idx], draftRoles);
         return card(t).gap(expanded ? 8 : 0)
           .child(h_flex().gap(6).items_center().min_w(0)
             .child(Button.new(`form-role-toggle-${idx}`).flex().flex_1().min_w(0).h(24).px(4).gap(6).items_center().rounded(5)
@@ -910,7 +1388,7 @@ export default class Team extends View {
               .child(badge(t, `#${idx}`))
               .child(div().flex_none().font_semibold().text_size(12).child(curId || "(id)"))
               .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(curTitle || routeSummary))
-              .children(summaryTags.map(tag => badge(t, tag, tag === "서버미정의" ? t.ansi1 : t.muted))))
+              .children(summaryTags.map(tag => badge(t, tag.text, tag.color))))
             .child(action(t, `form-del-role-${idx}`, confirmingDel ? "삭제?" : "✕", (_e, cx) => {
               if (this.formRoles.length <= 1) return;
               if (!confirmingDel) {
@@ -921,15 +1399,23 @@ export default class Team extends View {
               const [removed] = this.formRoles.splice(idx, 1);
               this.releaseRoleRow(removed);
               if (curId) {
-                for (const other of this.formRoles) other.talksTo = other.talksTo.filter(x => x !== curId);
+                for (const other of this.formRoles) {
+                  other.talksTo = other.talksTo.filter(x => x !== curId);
+                  other.after = other.after.filter(x => x !== curId);
+                }
               }
-              const shifted = new Set();
-              for (const i of this.expandedRoles) {
-                if (i < idx) shifted.add(i);
-                else if (i > idx) shifted.add(i - 1);
-              }
+              const shiftSet = set => {
+                const shifted = new Set();
+                for (const i of set ?? []) {
+                  if (i < idx) shifted.add(i);
+                  else if (i > idx) shifted.add(i - 1);
+                }
+                return shifted;
+              };
+              const shifted = shiftSet(this.expandedRoles);
               if (!shifted.size && this.formRoles.length) shifted.add(0);
               this.expandedRoles = shifted;
+              this.expandedRoleAdvanced = shiftSet(this.expandedRoleAdvanced);
               this.openRoleRouteMenu = null;
               this.confirmDelRoleIdx = null;
               cx.notify();
@@ -976,40 +1462,748 @@ export default class Team extends View {
                 .child(div().flex_1().child("Custom command (직접 입력)"))
                 .when(role.mode === "command", b => b.child(div().flex_none().text_size(11).text_color(t.ansi2).child("✓"))))))
             .when(role.mode === "command", box => box.child(field("Command (argv)", textField(t, role.commandText, 26))))
-            .child(v_flex().gap(4)
+            .child(v_flex().gap(5)
               .child(h_flex().gap(6).items_center().flex_wrap()
-                .child(div().w(58).text_size(10.5).text_color(t.dim).child("실행·권한"))
-                .child(checkbox(t, `form-cb-default-${idx}`, "기본 실행", role.default, (_e, cx) => { role.default = !role.default; cx.notify(); }))
-                .child(checkbox(t, `form-cb-ro-${idx}`, "읽기 전용", role.readOnly, (_e, cx) => { role.readOnly = !role.readOnly; cx.notify(); })))
+                .child(div().w(58).text_size(10.5).text_color(t.dim).child("인원"))
+                .child(h_flex().gap(2).p(2).rounded(7).bg(t.chrome).border_1().border_color(t.border)
+                  .children(ROLE_CARDINALITIES.map(opt => {
+                    const active = cardInfo.key === opt.key;
+                    return Button.new(`form-card-${idx}-${opt.key}`).flex().h(22).px(8).items_center().rounded(5)
+                      .bg(active ? t.selected : t.chrome).text_size(11.5).text_color(active ? t.foreground : t.muted)
+                      .when(active, b => b.font_semibold())
+                      .cursor_pointer().hover(s => s.bg(active ? t.selected : t.hover))
+                      .on_click((_e, cx) => {
+                        role.default = opt.default;
+                        role.scalable = opt.scalable;
+                        cx.notify();
+                      })
+                      .child(opt.label);
+                  }))))
+              .child(div().pl(64).text_size(10.5).text_color(t.dim).child(cardInfo.hint(curId)))
               .child(h_flex().gap(6).items_center().flex_wrap()
-                .child(div().w(58).text_size(10.5).text_color(t.dim).child("병렬·격리"))
-                .child(checkbox(t, `form-cb-scalable-${idx}`, "N개 병렬 (×N)", role.scalable, (_e, cx) => { role.scalable = !role.scalable; cx.notify(); }))
-                .child(checkbox(t, `form-cb-worktree-${idx}`, "개별 Worktree", role.worktree, (_e, cx) => { role.worktree = !role.worktree; cx.notify(); }))
-                .child(checkbox(t, `form-cb-server-${idx}`, "역할별 서버·포트", role.ownServer, (_e, cx) => { role.ownServer = !role.ownServer; cx.notify(); })))
+                .child(div().w(58).text_size(10.5).text_color(t.dim).child("역할 종류"))
+                .child(h_flex().gap(2).p(2).rounded(7).bg(t.chrome).border_1().border_color(t.border)
+                  .child(hoverTip(t, `form-kind-work-${idx}`, Button.new(`form-kind-work-${idx}`).flex().h(22).px(10).items_center().rounded(5)
+                    .bg(!role.verify ? t.selected : t.chrome).text_size(11.5).text_color(!role.verify ? t.foreground : t.muted)
+                    .when(!role.verify, b => b.font_semibold()).cursor_pointer().hover(s => s.bg(!role.verify ? t.selected : t.hover))
+                    .on_click((_e, cx) => {
+                      role.verify = false;
+                      cx.notify();
+                    }).child("작업"),
+                  "슬라이스를 받아 코드나 산출물(계획·분석·스펙)을 만들고 hc-team ready로 넘깁니다."))
+                  .child(hoverTip(t, `form-kind-verify-${idx}`, Button.new(`form-kind-verify-${idx}`).flex().h(22).px(10).items_center().rounded(5)
+                    .bg(role.verify ? t.selected : t.chrome).text_size(11.5).text_color(role.verify ? t.ansi6 : t.muted)
+                    .when(role.verify, b => b.font_semibold()).cursor_pointer().hover(s => s.bg(role.verify ? t.selected : t.hover))
+                    .on_click((_e, cx) => {
+                      role.verify = true;
+                      role.readOnly = true;
+                      if (curId) {
+                        for (const other of this.formRoles) {
+                          if (other !== role) other.after = other.after.filter(x => x !== curId);
+                        }
+                      }
+                      cx.notify();
+                    }).child("검토"),
+                  "지정한 역할이 ready하면 diff·프리뷰·산출물을 자동으로 받아 통과/실패만 판정합니다. 모두 판정하면 PO에게 알립니다. 항상 읽기 전용입니다."))))
+              .when(workOtherIds.length > 0 || staleAfter.length > 0, box => box.child(h_flex().gap(6).items_center().flex_wrap()
+                .child(hoverTip(t, `form-after-label-${idx}`, div().w(58).text_size(10.5).text_color(t.dim).child(role.verify ? "검토 대상" : "이어받기"),
+                  role.verify
+                    ? "이 검토 역할이 자동으로 검증할 작업 역할을 고릅니다. 비워 두면 모든 쓰기 역할을 검토합니다."
+                    : "선택한 역할의 결과가 검토를 통과하면(검토자가 없으면 ready 즉시) 이 역할에 새 슬라이스로 자동 전달됩니다."))
+                .children(workOtherIds.map(other => {
+                  const linked = role.after.includes(other);
+                  const wouldCycle = !role.verify && !linked && wouldCreateAfterCycle(draftRoles, curId, other);
+                  const btn = action(t, `form-after-${idx}-${other}`, `${linked ? "✓ " : "+ "}${other}`, (_e, cx) => {
+                    role.after = linked ? role.after.filter(x => x !== other) : [...role.after, other];
+                    cx.notify();
+                  }, { selected: linked, disabled: wouldCycle });
+                  return wouldCycle ? hoverTip(t, `form-after-cyc-${idx}-${other}`, btn, "순환 연결을 만들므로 선택할 수 없습니다.") : btn;
+                }))
+                .children(staleAfter.map(stale => action(t, `form-after-stale-${idx}-${stale}`, `✕ ${stale} (${verifyIds.has(stale) ? "검토" : "없음"})`, (_e, cx) => {
+                  role.after = role.after.filter(x => x !== stale);
+                  cx.notify();
+                }, { danger: true })))
+                .when(role.verify && !role.after.length, row => row.child(div().text_size(10.5).text_color(t.dim).child("비우면: 모든 쓰기 역할")))))
+              .when(canPair, box => box.child(h_flex().gap(6).pl(64).items_center().flex_wrap()
+                .child(checkbox(t, `form-cb-paired-${idx}`, `1:1 짝 (${pairTarget.id}-k ↔ ${curId || "role"}-k)`, Boolean(role.paired), (_e, cx) => {
+                  role.paired = !role.paired;
+                  if (role.paired) {
+                    role.scalable = true;
+                    role.default = pairTarget.default;
+                  }
+                  cx.notify();
+                }, `켜면 ${pairTarget.id}가 늘어날 때 같은 번호의 ${curId || "role"}가 자동으로 1:1 생성·라우팅됩니다. 끄면 모든 ${pairTarget.id}를 N:1로 공통 처리합니다.`))
+                .child(div().text_size(10.5).text_color(role.paired ? t.ansi6 : t.dim).child(role.paired
+                  ? "1:1 전담 (번호 일치 라우팅·동반 스케일링)"
+                  : "N:1 공유 (모든 인스턴스 공통)"))))
+              .child(div().pl(64).text_size(10.5).text_color(t.dim).child(flowSentence))
+              .child(h_flex().gap(6).items_center().flex_wrap()
+                .child(div().w(58).text_size(10.5).text_color(t.dim).child("권한·격리"))
+                .child(checkbox(t, `form-cb-ro-${idx}`, "읽기 전용", role.readOnly || role.verify, (_e, cx) => { role.readOnly = !role.readOnly; cx.notify(); },
+                  role.verify ? "검토 역할은 항상 읽기 전용입니다." : "파일을 수정하지 않고 조사·설계·스펙 산출물만 작성합니다.", role.verify))
+                .child(checkbox(t, `form-cb-worktree-${idx}`, "개별 Worktree", role.worktree, (_e, cx) => { role.worktree = !role.worktree; cx.notify(); },
+                  "이 역할 전용 git worktree / jj workspace를 따로 만들어 파일 충돌 없이 병렬 작업합니다."))
+                .child(checkbox(t, `form-cb-server-${idx}`, "역할별 서버·포트", role.ownServer, (_e, cx) => { role.ownServer = !role.ownServer; cx.notify(); },
+                  "이 역할 작업 폴더에서 별도 포트(PORT / {port})로 전용 개발 서버를 함께 실행합니다.")))
               .when(role.ownServer && !this.formServers.length, box => box.child(div().text_size(11).text_color(t.ansi3)
                 .child("⚠ 상단 Servers(또는 docs/ 오버레이)에 서버를 추가해야 역할별 서버가 실행됩니다.")))
-              .when(role.scalable && !role.worktree && !role.readOnly, box => box.child(div().text_size(10.5).text_color(t.dim)
+              .when(role.scalable && !role.worktree && !role.readOnly && !role.verify, box => box.child(div().text_size(10.5).text_color(t.dim)
                 .child("팁: 쓰기 가능한 N개 병렬 워커는 개별 Worktree를 켜면 충돌을 피할 수 있습니다."))))
             .child(field("Skills (쉼표 구분)", textField(t, role.skillsText, 26)))
             .child(field("Tools (한 줄에 하나씩)", Editor.new(role.toolsText).h(48).w_full().border_1().border_color(t.input).rounded(6)))
-            .when(otherIds.length > 0 || staleTalks.length > 0, box => box.child(h_flex().gap(6).items_center().flex_wrap()
-              .child(div().text_size(10.5).text_color(t.muted).child("Talks to:"))
-              .children(otherIds.map(other => {
-                const linked = role.talksTo.includes(other);
-                return action(t, `form-talks-${idx}-${other}`, `${linked ? "✓ " : "+ "}${other}`, (_e, cx) => {
-                  role.talksTo = linked ? role.talksTo.filter(x => x !== other) : [...role.talksTo, other];
+            .child(field("Instructions", Editor.new(role.instructions).h(76).w_full().border_1().border_color(t.input).rounded(6)))
+            .when(otherIds.length > 0 || staleTalks.length > 0, box => box.child(v_flex().gap(4)
+              .child(Button.new(`form-adv-toggle-${idx}`).flex().h(20).px(4).gap(4).items_center().rounded(4)
+                .text_size(10.5).text_color(t.dim).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.muted))
+                .on_click((_e, cx) => {
+                  if (advOpen) this.expandedRoleAdvanced.delete(idx);
+                  else this.expandedRoleAdvanced.add(idx);
                   cx.notify();
-                }, { selected: linked });
-              }))
-              .children(staleTalks.map(stale => action(t, `form-talks-stale-${idx}-${stale}`, `✕ ${stale} (없음)`, (_e, cx) => {
-                role.talksTo = role.talksTo.filter(x => x !== stale);
-                cx.notify();
-              }, { danger: true })))))
-            .child(field("Instructions", Editor.new(role.instructions).h(76).w_full().border_1().border_color(t.input).rounded(6))));
+                })
+                .child(advOpen ? "▾ 고급 · 직접 메시지 허용" : `▸ 고급 · 직접 메시지 허용${role.talksTo.length ? ` (${role.talksTo.length})` : ""}`))
+              .when(advOpen, inner => inner.child(h_flex().gap(6).pl(8).items_center().flex_wrap()
+                .children(otherIds.map(other => {
+                  const linked = role.talksTo.includes(other);
+                  return action(t, `form-talks-${idx}-${other}`, `${linked ? "✓ " : "+ "}${other}`, (_e, cx) => {
+                    role.talksTo = linked ? role.talksTo.filter(x => x !== other) : [...role.talksTo, other];
+                    cx.notify();
+                  }, { selected: linked });
+                }))
+                .children(staleTalks.map(stale => action(t, `form-talks-stale-${idx}-${stale}`, `✕ ${stale} (없음)`, (_e, cx) => {
+                  role.talksTo = role.talksTo.filter(x => x !== stale);
+                  cx.notify();
+                }, { danger: true }))))))));
       }));
   }
 
-  dialog(t, p) {
+  // Fixed-height developer detail strip under a flow canvas (with optional expandable drawer) so
+  // selecting never shifts the canvas. Stops mouse-down so clicks never drag a floating window.
+  flowInspector(t, ft, lines, { height = 58, drawer = null } = {}) {
+    const hasDrawer = Boolean(drawer?.length);
+    return v_flex().flex_none().h(hasDrawer ? 204 : height).min_w(0).px(12).py(7).gap(3)
+      .when(!hasDrawer, el => el.justify_center())
+      .overflow_hidden().rounded(8).bg(ft.card).border_1().border_color(ft.hair)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .children(lines.map((row, idx) => h_flex().flex_none().h(idx === 0 ? 20 : 17).w_full().min_w(0).gap(8).items_center().overflow_hidden().children(row.filter(Boolean))))
+      .when(hasDrawer, el => el.child(v_flex().id("flow-insp-drawer").flex_1().min_h(0).overflow_y_scrollbar()
+        .pt(5).mt(3).border_t(1).border_color(ft.hair).gap(3).children(drawer)));
+  }
+
+  flowBits(t, ft) {
+    const stop = (_e, cx) => cx.stop_propagation();
+    const compactModel = harness => {
+      const { model, effort } = splitModelEffort(harness);
+      return [model, effort].filter(Boolean).join(" · ");
+    };
+    return {
+      compactModel,
+      bold: text => div().flex_none().max_w(200).truncate().text_size(12).font_semibold().text_color(t.foreground).child(text),
+      mono: (text, color = t.muted) => div().flex_none().max_w(240).truncate().font_family(ft.mono).text_size(10).text_color(color).child(text),
+      long: (id, text, color = t.muted, size = 11) => {
+        const el = div().w_full().min_w(0).truncate().text_size(size).text_color(color).child(text || "");
+        return div().flex_1().min_w(0).child(text && text.length > 48 ? hoverTip(t, id, el, text) : el);
+      },
+      chip: (id, label, onClick, tip = null) => {
+        const btn = Button.new(id).flex().flex_none().h(20).px(6).items_center().rounded(5).bg(t.selected)
+          .border_1().border_color(t.border).text_size(10.5).text_color(t.foreground)
+          .cursor_pointer().hover(s => s.bg(t.hover)).on_mouse_down("left", stop).on_click(onClick).child(label);
+        return tip ? btn.tooltip(tip) : btn;
+      },
+      stop,
+    };
+  }
+
+  renderFlowDialog(t, p, cx) {
+    const preset = p.preset ?? { id: "team", name: "Team", roles: [] };
+    const roles = preset.roles ?? [];
+    const graph = presetToFlowGraph(preset);
+    const ft = flowTheme(t);
+    const { compactModel, bold, mono, long } = this.flowBits(t, ft);
+    const kindTag = { work: "작업", artifact: "산출물", verify: "검토", intake: "분석", loose: "슬라이스", report: "자동 보고" };
+    const canvas = this.flow.render(cx, {
+      graph, options: { nodeW: 228, nodeH: 85, pad: 12 }, theme: t, selectionLabels: true, fallbackWidth: 1088, fallbackHeight: 686,
+      lane: l => ({ label: l.data?.label ?? "", kind: l.kind, fillBg: l.kind !== "dock", stack: Boolean(l.stacked), stackDashed: Boolean(l.data?.stackDashed) }),
+      node: n => {
+        const { kind, role, dedicated, sharedN1 } = n.data ?? {};
+        if (kind === "po") return { shape: "pill", title: "PO", status: "none" };
+        const harness = describeRoleCommand(role.command, role.routeError);
+        const { model, effort } = splitModelEffort(harness);
+        const cardinality = roleCardinality(role);
+        const roleTag = kind === "verify"
+          ? (dedicated ? "검토 · 전담" : sharedN1 ? "검토 · 공용" : "검토")
+          : kindTag[kind];
+        const metric = n.lane ? null : (cardinality.key === "fixed" ? null : cardinality.label);
+        return {
+          eyebrow: [roleTag, model].filter(Boolean).join(" · "),
+          effort,
+          title: n.id, text: role.title || "", icon: harness.icon, status: "none",
+          metric, dashed: role.default === false,
+          stack: !n.lane && Boolean(role.scalable),
+        };
+      },
+      edge: e => ({ emphasis: ["manual", "report", "split"].includes(e.data?.kind) ? "soft" : "quiet", label: e.data?.label ?? null }),
+    });
+    const sel = this.flow.selected();
+    const role = sel?.data?.role ?? null;
+    let line1, line2;
+    if (role) {
+      const harness = describeRoleCommand(role.command, role.routeError);
+      const flags = [
+        pairAnchorOf(role) && `1:1 ↔ ${pairAnchorOf(role)}`,
+        pairBundleOf(role) && `1:1 묶음: ${pairBundleOf(role)}`,
+        role.readOnly && "RO", role.worktree && "worktree", role.ownServer && "ownServer",
+        role.after?.length && `after: ${role.after.join(", ")}`, role.talksTo?.length && `talksTo: ${role.talksTo.join(", ")}`,
+      ].filter(Boolean);
+      const flowSentence = describeRoleFlowSentence(role, roles)
+        + (sel?.data?.manyToMany ? " · 모든 인스턴스가 서로 연결됨. 전담이면 paired" : "");
+      line1 = [
+        bold(role.id),
+        role.title && div().flex_none().max_w(180).truncate().text_size(11.5).text_color(t.muted).child(role.title),
+        badge(t, roleCardinality(role).label),
+        mono(harness.error || [harness.name, compactModel(harness)].filter(Boolean).join(" · ")),
+        ...flags.map(flag => mono(flag, t.dim)),
+      ];
+      line2 = [long("flow-insp-sentence", flowSentence)];
+    } else if (sel?.id === FLOW_PO) {
+      const roots = graph.edges.filter(e => e.from === FLOW_PO && e.data?.kind === "dispatch").map(e => e.to);
+      const direct = graph.edges.filter(e => e.from === FLOW_PO && e.data?.kind === "manual").map(e => e.to);
+      const reports = graph.edges.filter(e => e.from === FLOW_PO && e.data?.kind === "report").map(e => e.to);
+      const intakeHead = graph.edges.filter(e => e.from === FLOW_PO && e.data?.kind === "intake").map(e => e.to);
+      const splits = graph.edges.filter(e => e.data?.kind === "split").map(e => e.to);
+      line1 = [bold("PO"), div().text_size(11.5).text_color(t.muted).child("슬라이스를 나눠 보내고 결과를 확인합니다")];
+      line2 = [long("flow-insp-po", [intakeHead.length && `새 작업 → ${intakeHead.join(", ")}`, splits.length && `분석 결과 분할 → ${splits.join(", ")}`, roots.length && `슬라이스 → ${roots.join(", ")}`, direct.length && `슬라이스 → ${direct.join(", ")}`, reports.length && `자동 보고 → ${reports.join(", ")}`].filter(Boolean).join(" · ") || "연결된 역할이 없습니다")];
+    } else {
+      const kinds = graph.nodes.map(n => n.data?.kind);
+      const count = kind => kinds.filter(k => k === kind).length;
+      line1 = [div().text_size(11.5).text_color(t.foreground).child(
+        [count("intake") && `${count("intake")} 분석`, `${count("work") + count("artifact")} 작업`, `${count("verify")} 검토`, count("loose") && `${count("loose")} 단독`, count("report") && `${count("report")} 보고`].filter(Boolean).join(" · "))];
+      const hasBundle = (graph.lanes ?? []).some(l => l.kind === "bundle");
+      line2 = [div().text_size(11).text_color(t.dim).child(
+        `── 이어받기 · ┄ 슬라이스·분할·보고 · 1~N 탭+겹침 = 복제 · 붙은 카드 = 1:1 전담${hasBundle ? " · 점선 테두리 = 함께 복제(선후 없음)" : ""} · 떨어진 검토 = 단독/공용`)];
+    }
+    return v_flex().id("preset-flow-dialog").when(Boolean(this.focusHandle), el => el.track_focus(this.focusHandle))
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          cx.stop_propagation();
+          closeOverlay(p.overlay);
+        }
+      })
+      .size_full().min_h(0).p(16).gap(10).bg(t.popover).text_color(t.foreground).text_size(13)
+      .child(h_flex().gap(8).items_center().flex_none()
+        .child(div().text_size(15).font_semibold().truncate().child(`흐름도 · ${preset.name || preset.id}`))
+        .child(badge(t, `${roles.length} roles`))
+        .child(div().flex_1())
+        .when(Boolean(p.editCtx), el => el.child(action(t, "flow-edit", p.editCtx.cwd ? "Edit global" : "Edit", () => {
+          closeOverlay(p.overlay);
+          openOverlay({
+            mod: "hj-team", kind: "dialog", modal: true, width: 720, height: 640,
+            props: { dialog: "edit", preset: p.editCtx.globalPreset, isNew: false, globalSha: p.editCtx.globalSha,
+              overlay: p.editCtx.overlay, routes: p.editCtx.routes ?? {} },
+          });
+        })))
+        .when(Boolean(p.editCtx?.cwd), el => el.child(hoverTip(t, "flow-edit-project", action(t, "flow-edit-project", "Edit project", (_e, cx) =>
+          this.editProject(preset.id, p.editCtx.cwd, p.editCtx.routes ?? {}, cx, () => closeOverlay(p.overlay)),
+        { disabled: p.editCtx.overlayState === "broken" || Boolean(this.openingProjectEdit) }),
+        p.editCtx.overlayState === "broken" ? "preset.json 오류를 고치거나 override를 제거하세요" : null)))
+        .child(action(t, "flow-close", "Close", () => closeOverlay(p.overlay))))
+      .when(graph.errors.length > 0, el => el.child(v_flex().gap(2).px(10).py(6).rounded(6).bg(t.chrome).border_1().border_color(t.ansi1)
+        .children(graph.errors.map(err => div().text_size(11.5).text_color(t.ansi1).child(`⚠ ${err}`)))))
+      .when(Boolean(this.error), el => el.child(div().text_size(11.5).text_color(t.ansi1).child(this.error)))
+      .child(canvas)
+      .child(this.flowInspector(t, ft, [line1, line2], { height: 58 }));
+  }
+
+  addRoleFromFlow({ nodeId = null, runId, presetId, cwd, roleId, noPair = false, withServers = false }, cx) {
+    if (checking() || this.flowAdding || !runId || !presetId || !cwd || !roleId) return;
+    const args = buildLaunchArgs({
+      presetId, cwd, parent: null, selectedRoles: [roleId], task: "",
+      withServers: Boolean(withServers), runId, notifyParent: true, noPair,
+    });
+    this.flowAdding = true;
+    this.flowAddState = { nodeId, notice: null, error: null };
+    this.flowLastToast = null;
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const result = await team(args, teamConfig.launchTimeoutMs);
+        if (result.code !== 0) {
+          this.flowAddState = { nodeId, notice: null, error: formatValidationError(result.stderr, result.stdout) };
+        } else {
+          let spawned = [roleId];
+          try {
+            const parsed = JSON.parse(result.stdout);
+            if (Array.isArray(parsed?.roles) && parsed.roles.length) spawned = parsed.roles.map(r => r.id);
+          } catch { /* fallback to requested roleId */ }
+          this.flowAddState = null;
+          this.flowLastToast = `${spawned.join(" + ")} 추가됨`;
+          this.flow?.select(null);
+        }
+      } catch (error) {
+        this.flowAddState = { nodeId, notice: null, error: message(error) };
+      } finally {
+        this.flowAdding = false;
+        cx.notify();
+      }
+    });
+  }
+
+  renderRunFlowWindow(t, p, cx) {
+    const ft = flowTheme(t);
+    const { compactModel, bold, mono, long, chip, stop } = this.flowBits(t, ft);
+    const propParent = p.parent ?? null;
+    if (this.lastPropParent !== propParent) {
+      this.lastPropParent = propParent;
+      this.activeParent = propParent;
+      this.parentMenuOpen = false;
+    }
+    const parent = this.activeParent ?? null;
+    const allTerminals = terminals(), allPanes = panes();
+    const live = allTerminals.filter(term => term.state === "live");
+    const liveByAddr = new Map(live.map(term => [term.address, term]));
+    const paneByTerm = new Map(allPanes.filter(pane => pane.terminal).map(pane => [pane.terminal, pane]));
+    const serversByTerminal = shared("hj-agents.servers")?.byTerminal ?? {};
+    const worktreesByCwd = shared("hj-agents.worktrees") ?? {};
+    const allRuns = groupRuns(allTerminals);
+    const allParentGroups = groupRunsByParent(allRuns, liveByAddr, this.sliceBoards, allTerminals, serversByTerminal);
+    const parentTerm = parent ? liveByAddr.get(parent) ?? null : null;
+    const runs = allRuns.filter(r => (r.parent ?? null) === parent);
+    const roleAddrs = runs.flatMap(r => r.roles.map(x => x.address));
+    const subAgents = collectSubDescendants([...(parent ? [parent] : []), ...roleAddrs], live);
+    const ids = runs.map(r => r.runId).sort();
+    const flowKey = `${parent ?? "__none__"}|${ids.join(",")}`;
+    if (flowKey !== this.runFlowKey) {
+      this.runFlowKey = flowKey;
+      this.runFlowIds = ids;
+      this.runFlowGen = (this.runFlowGen ?? 0) + 1;
+      if (!ids.length) {
+        this.sliceBoards = new Map();
+        this.sliceBoardsSignature = "";
+      } else {
+        this.queueBoards(ids, cx, { full: true });
+      }
+    }
+    const fallbackPresets = shared(FLOW_PRESETS) ?? p.presets ?? {};
+    this.probeModelFooters([parentTerm, ...subAgents].filter(Boolean), cx);
+    const graph = parentRunsToFlowGraph({
+      parent, parentTerm, runs, subAgents,
+      presetsById: fallbackPresets, presetsByRun: this.runPresets,
+      liveByAddr, probedModels: this.probedModels, serversByTerminal, worktreesByCwd, paneByTerm,
+      sliceBoards: this.sliceBoards,
+    });
+    const { summary } = graph;
+    const runById = new Map(runs.map(r => [r.runId, r]));
+    const parentName = parentTerm?.name || parentTerm?.program?.name || "";
+    const poNodeData = graph.nodes.find(n => n.id === FLOW_PO)?.data ?? null;
+    const poSplit = splitModelEffort(poNodeData?.harness ?? describeTerminalHarness(parentTerm));
+    const focus = address => focusTerminal(address, allPanes);
+    const hasContent = graph.nodes.length > 1;
+    const empty = !hasContent;
+    const shortPath = cwd => {
+      if (!cwd) return "";
+      const h = home();
+      return h && cwd.startsWith(h) ? `~${cwd.slice(h.length)}` : cwd;
+    };
+    const canvas = empty ? null : this.flow.render(cx, {
+      graph, options: { pad: 12 }, theme: t, dock: graph.dock, fallbackWidth: 1096, fallbackHeight: 640,
+      lane: l => ({ label: l.data?.label ?? "", kind: l.kind, fillBg: false }),
+      node: n => {
+        const d = n.data ?? {};
+        if (d.kind === "po") {
+          const sp = splitModelEffort(d.harness);
+          const subLabel = [d.name && d.name !== d.program ? d.name : null, d.address, d.worktree && `⎇ ${d.worktree}`].filter(Boolean).join(" · ");
+          return {
+            shape: "pill",
+            title: parent === null ? "No parent" : d.alive ? "PO" : "PO (종료됨)",
+            icon: d.harness?.icon ?? null,
+            eyebrow: sp.model || d.program || "",
+            effort: sp.effort,
+            text: subLabel || d.program || "",
+            status: d.alive ? d.status : "none",
+            dashed: !d.alive && parent !== null,
+            badge: d.needs ? `⏸ ${d.needs}` : null,
+          };
+        }
+        if (d.kind === "slot") {
+          return { shape: "slot", title: d.label, metric: d.metric, status: "none" };
+        }
+        if (d.kind === "vacant") {
+          return {
+            eyebrow: d.template?.verify ? "검토 · 전담" : "짝 슬롯",
+            title: d.roleId,
+            text: "미실행",
+            status: "none",
+            dashed: true,
+            vacant: true,
+          };
+        }
+        if (d.kind === "server") {
+          return {
+            eyebrow: d.ownerId ? `${d.ownerId} srv` : "server",
+            address: d.address,
+            title: d.serverId,
+            text: d.url ? d.url.replace(/^https?:\/\//, "") : (d.harness?.commandText || d.entry?.title || "running server"),
+            status: d.status, metric: d.port ? `:${d.port}` : "srv",
+          };
+        }
+        if (d.kind === "sub") {
+          const sp = splitModelEffort(d.harness);
+          const eye = d.isAgent
+            ? (sp.model || d.program || "agent")
+            : (d.program || d.harness?.name || "script");
+          return {
+            eyebrow: eye,
+            address: d.address,
+            effort: d.isAgent ? sp.effort : "",
+            title: d.name,
+            worktree: d.worktree,
+            text: d.title || d.harness?.commandText || shortPath(d.cwd),
+            icon: d.harness?.icon ?? null,
+            status: d.status,
+            metric: d.isAgent ? (d.turn != null ? `t${d.turn}` : "sub") : "proc",
+          };
+        }
+        const harness = d.harness && !d.harness.error ? d.harness : null;
+        const sp = splitModelEffort(harness);
+        const roleTag = d.dedicated ? "전담" : d.sharedN1 ? "공용" : null;
+        return {
+          eyebrow: [roleTag, sp.model || "hc-team"].filter(Boolean).join(" · "),
+          address: d.address,
+          effort: sp.effort,
+          title: d.roleId,
+          worktree: d.worktree,
+          text: d.activity ?? d.template?.title ?? "",
+          metric: d.metric, icon: harness?.icon, phase: d.phase, status: d.status,
+          tone: d.stalled ? "need" : d.fixing ? "fail" : null, segments: d.segments,
+        };
+      },
+      edge: e => ({ emphasis: e.data?.emphasis ?? "quiet", arrow: e.data?.arrow ?? "to", label: e.data?.label ?? null, priority: e.data?.priority }),
+      group: g => {
+        if (g.data?.kind === "sub") return { label: g.label, meta: String(summary.subAgents) };
+        const done = this.sliceBoards.get(g.data?.runId)?.counts?.done ?? 0;
+        const srvCount = runById.get(g.data?.runId)?.servers?.length ?? 0;
+        const metaParts = [done ? `✓ ${done}` : null, srvCount ? `srv ${srvCount}` : null].filter(Boolean);
+        return { label: g.label, meta: metaParts.length ? metaParts.join(" · ") : null };
+      },
+      onCanvasClick: () => {
+        if (this.parentMenuOpen) this.parentMenuOpen = false;
+      },
+      onSelect: nodeId => {
+        if (this.parentMenuOpen) this.parentMenuOpen = false;
+        if (this.flowAddState && this.flowAddState.nodeId !== nodeId) this.flowAddState = null;
+        if (nodeId) this.flowLastToast = null;
+      },
+      onOpen: node => {
+        const k = node?.data?.kind;
+        if (k === "slot" || k === "vacant") return;
+        if (k === "server" && node.data.url) openTarget(node.data.url);
+        else focus(node?.data?.address ?? null);
+      },
+    });
+
+    const sel = canvas ? this.flow.selected() : null;
+    const d = sel?.data ?? null;
+    const fmtEvent = ev => {
+      let tm = "";
+      if (ev.ts) {
+        const ms = Date.parse(ev.ts);
+        if (Number.isFinite(ms)) {
+          const dt = new Date(ms);
+          const pad = n => String(n).padStart(2, "0");
+          tm = `${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
+        } else {
+          tm = String(ev.ts).slice(11, 19);
+        }
+      }
+      const tag = [ev.kind, ev.slice, ev.verdict].filter(Boolean).join(" ");
+      return `[${tm}] ${tag} ${ev.from}→${ev.to}${ev.summary ? `: ${ev.summary}` : ""}`;
+    };
+    const sortEventsDesc = list => [...list].sort((a, b) => (Date.parse(b.ts) || 0) - (Date.parse(a.ts) || 0));
+    const drawerLine = (label, value, color = t.muted) => h_flex().w_full().min_w(0).gap(6).items_start()
+      .child(div().flex_none().w(56).font_family(ft.mono).text_size(9.5).text_color(t.dim).child(label))
+      .child(div().flex_1().min_w(0).whitespace_normal().text_size(10.5).line_height("14px").text_color(color).child(value));
+    const toggleBtn = chip("run-flow-insp-toggle", this.inspectorExpanded ? "접기 ▾" : "상세 ▴", (_e, cx) => {
+      this.inspectorExpanded = !this.inspectorExpanded;
+      cx.notify();
+    }, "상세 정보·이벤트 로그 펼치기/접기");
+
+    let line1, line2, line3, drawer = null;
+    const where = (cwd, runCwd) => (cwd ? (runCwd && cwd !== runCwd ? `⎇ ${shortPath(cwd)}` : shortPath(cwd)) : null);
+    if (d?.kind === "role") {
+      const term = liveByAddr.get(d.address);
+      const runCwd = runById.get(d.runId)?.cwd ?? null;
+      const board = this.sliceBoards.get(d.runId);
+      const slice = d.slice;
+      const preview = slice?.url ?? board?.previewUrl ?? null;
+      const verdicts = (slice?.checks ?? []).map(c => `${c.id} ${c.verdict === "pass" ? "✓" : c.verdict === "fail" ? "✗" : "…"}${c.verdict === "fail" && c.summary ? ` "${c.summary}"` : ""}`).join(" · ");
+      const sliceSummary = [
+        slice && (slice.round ? `${slice.lineage} r${slice.round}` : slice.lineage),
+        verdicts,
+        slice?.phase === "needs-human" && (slice.blockedReason === "round-cap" ? "라운드 상한 도달" : slice.blockedReason || "검토자 없음 — 사람 확인"),
+        slice?.accept && `accept: ${slice.accept}`,
+      ].filter(Boolean).join("  ·  ");
+      const roleEvList = sortEventsDesc((board?.recentEvents ?? []).filter(ev => ev.from === d.roleId || ev.to === d.roleId));
+      const roleEvents = roleEvList.slice(0, 2).map(fmtEvent).join("   |   ");
+      const ioLine = roleEvents || [
+        d.entry?.task && `in ← ${d.entry.task.from}: ${d.entry.task.summary}`,
+        d.entry?.last && `out ${d.entry.last.kind} → ${d.entry.last.to}: ${d.entry.last.summary}`,
+        d.entry?.title && `tty: ${d.entry.title}`,
+      ].filter(Boolean).join("  ·  ");
+      line1 = [
+        flowGlyph(ft, d.status, 0.9), bold(d.roleId), mono(d.address),
+        d.harness && !d.harness.error && mono([d.harness.name, compactModel(d.harness)].filter(Boolean).join(" · ")),
+        d.turn != null && mono(`turn ${d.turn}`, t.dim),
+        where(term?.cwd, runCwd) && mono(where(term?.cwd, runCwd), t.dim),
+        div().flex_1(),
+        chip("run-flow-focus", "포커스 ↗", () => focus(d.address), `${d.roleId} (${d.address}) 터미널로 이동`),
+        preview && chip("run-flow-preview", "프리뷰 ↗", () => openTarget(preview), preview),
+        slice?.diff && chip("run-flow-diff", slice.stat ? `diff (${slice.stat})` : "diff", () => openTarget(slice.diff), slice.diff),
+        slice?.artifact && chip("run-flow-artifact", `📄 ${baseName(slice.artifact) || "산출물"}`, () => openTarget(slice.artifact), slice.artifact),
+        toggleBtn,
+      ];
+      line2 = [
+        d.stalled && h_flex().flex_none().h(17).px(6).gap(4).items_center().rounded(5).bg(ft.needFill)
+          .child(div().size(5).rounded(3).bg(ft.blockedStroke)).child(div().text_size(10).text_color(t.foreground).child("정체?"))
+          .tooltip("검토/수정 중인데 담당 터미널이 2분 넘게 쉬고 있습니다"),
+        long(`run-flow-insp-sl-${d.runId}-${d.roleId}`, sliceSummary || d.activity || "진행 중인 슬라이스 없음", t.foreground, 11),
+      ];
+      line3 = [long(`run-flow-insp-ev-${d.runId}-${d.roleId}`, ioLine || (d.slices?.length ? `슬라이스 ${d.slices.length}건 기록됨` : "최근 이벤트 없음"), t.dim, 10.5)];
+      if (this.inspectorExpanded) {
+        drawer = [
+          slice?.summary && drawerLine("slice", `${slice.lineage}${slice.round ? ` r${slice.round}` : ""} — ${slice.summary}`, t.foreground),
+          slice?.accept && drawerLine("accept", slice.accept, t.foreground),
+          ...(slice?.checks ?? []).map(c => drawerLine(`check`, `${c.id}: ${c.verdict ?? "pending"}${c.summary ? ` — ${c.summary}` : ""}`, c.verdict === "fail" ? ft.failStroke : c.verdict === "pass" ? ft.doneStroke : t.muted)),
+          term?.cwd && drawerLine("cwd", term.cwd, t.dim),
+          ...roleEvList.slice(0, 6).map(ev => drawerLine("event", fmtEvent(ev), t.dim)),
+        ].filter(Boolean);
+      }
+    } else if (d?.kind === "server") {
+      const term = liveByAddr.get(d.address);
+      line1 = [
+        flowGlyph(ft, d.status, 0.9), bold(d.serverId), mono(d.address), mono("hc-team server", t.dim),
+        term?.cwd && mono(shortPath(term.cwd), t.dim), div().flex_1(),
+        chip("run-flow-focus", "포커스 ↗", () => focus(d.address), `${d.serverId} (${d.address}) 서버 터미널로 이동`),
+        d.url && chip("run-flow-preview", "열기 ↗", () => openTarget(d.url), d.url),
+        toggleBtn,
+      ];
+      line2 = [long(`run-flow-insp-srv-${d.address}`, [d.url && `URL: ${d.url}`, d.harness?.commandText && `cmd: ${d.harness.commandText}`, term?.title && `title: ${term.title}`].filter(Boolean).join("  ·  ") || "실행 중인 런 서버", t.foreground, 11)];
+      line3 = [long(`run-flow-insp-srv2-${d.address}`, term?.cwd ? `cwd: ${term.cwd}` : "터미널 포커스로 로그를 바로 확인할 수 있습니다", t.dim, 10.5)];
+      if (this.inspectorExpanded) {
+        drawer = [
+          d.url && drawerLine("url", d.url, t.foreground),
+          d.harness?.commandText && drawerLine("cmd", d.harness.commandText, t.foreground),
+          term?.title && drawerLine("title", term.title, t.muted),
+          term?.cwd && drawerLine("cwd", term.cwd, t.dim),
+        ].filter(Boolean);
+      }
+    } else if (d?.kind === "sub") {
+      const term = liveByAddr.get(d.address);
+      line1 = [
+        flowGlyph(ft, d.status, 0.9), bold(d.name), mono(d.address),
+        d.harness && mono([d.harness.name, compactModel(d.harness)].filter(Boolean).join(" · ")),
+        d.turn != null && mono(`turn ${d.turn}`, t.dim),
+        mono(d.isAgent ? "sub-agent" : "process/script", t.dim), div().flex_1(),
+        chip("run-flow-focus", "포커스 ↗", () => focus(d.address), `${d.name} (${d.address}) 터미널로 이동`),
+        d.url && chip("run-flow-sub-url", "열기 ↗", () => openTarget(d.url), d.url),
+        toggleBtn,
+      ];
+      line2 = [long(`run-flow-insp-sub-${d.address}`, [d.url && `URL: ${d.url}`, d.title || term?.title, d.harness?.commandText && `cmd: ${d.harness.commandText}`].filter(Boolean).join("  ·  ") || (d.isAgent ? "PO가 직접 띄운 에이전트" : "PO 아래 실행 중인 서버/스크립트 프로세스"), t.foreground, 11)];
+      line3 = [long(`run-flow-insp-sub2-${d.address}`, d.cwd ? `cwd: ${d.cwd}` : "", t.dim, 10.5)];
+      if (this.inspectorExpanded) {
+        drawer = [
+          d.harness?.commandText && drawerLine("cmd", d.harness.commandText, t.foreground),
+          d.url && drawerLine("url", d.url, t.foreground),
+          term?.title && drawerLine("title", term.title, t.muted),
+          d.cwd && drawerLine("cwd", d.cwd, t.dim),
+        ].filter(Boolean);
+      }
+    } else if (d?.kind === "slot") {
+      const addState = this.flowAddState?.nodeId === sel.id ? this.flowAddState : null;
+      const runHasServers = Boolean((this.runPresets.get(d.runId) ?? fallbackPresets?.[d.presetId])?.hasServers || runById.get(d.runId)?.servers?.length);
+      const addLabel = d.nextIds.length > 1
+        ? `+ ${d.nextIds[0]} (+${d.nextIds.slice(1).join("+")})`
+        : `+ ${d.nextIds[0]}`;
+      line1 = [
+        bold(`다음 ${d.isPair ? "짝" : "인스턴스"} #${d.nextOrd}`),
+        mono(d.nextIds.join(" + ")),
+        mono(`${d.count}/${d.max}`, t.dim),
+        div().flex_1(),
+        Boolean(d.presetId && d.cwd) && chip("run-flow-slot-add", this.flowAdding ? "추가 중…" : addLabel,
+          (_e, cx) => this.addRoleFromFlow({
+            nodeId: sel.id, runId: d.runId, presetId: d.presetId, cwd: d.cwd,
+            roleId: d.role.id, noPair: false, withServers: Boolean(d.role?.ownServer && runHasServers),
+          }, cx),
+          `#${d.runId} 런에 ${d.nextIds.join(" + ")}를 추가 실행합니다`),
+      ];
+      line2 = [long("run-flow-insp-slot",
+        addState?.error || addState?.notice || (d.isPair
+          ? `${d.nextIds.join("와 ")}를 1:1 짝으로 함께 실행합니다`
+          : `${d.nextIds[0]} 인스턴스를 이 런에 추가합니다`),
+        addState?.error ? t.ansi1 : t.foreground, 11)];
+      line3 = [long("run-flow-insp-slot2", `현재 ${d.count}개 실행 중 · 역할당 최대 ${d.max}개 (런 전체 최대 ${MAX_TOTAL_ROLES}개)`, t.dim, 10.5)];
+    } else if (d?.kind === "vacant") {
+      const addState = this.flowAddState?.nodeId === sel.id ? this.flowAddState : null;
+      const repairId = d.launchRoleId ?? d.roleId;
+      const runHasServers = Boolean((this.runPresets.get(d.runId) ?? fallbackPresets?.[d.presetId])?.hasServers || runById.get(d.runId)?.servers?.length);
+      const canRepair = Boolean(d.presetId && d.cwd);
+      line1 = [
+        bold(d.roleId), mono("미실행 · 빈 짝", t.dim), div().flex_1(),
+        canRepair && chip("run-flow-vacant-add", this.flowAdding ? "복구 중…" : `+ ${repairId} (1:1 복구)`,
+          (_e, cx) => this.addRoleFromFlow({
+            nodeId: sel.id, runId: d.runId, presetId: d.presetId, cwd: d.cwd,
+            roleId: repairId, noPair: true, withServers: Boolean(d.template?.ownServer && runHasServers),
+          }, cx),
+          `빠진 1:1 짝 ${repairId}만 #${d.runId} 런에 추가합니다`),
+      ];
+      line2 = [long("run-flow-insp-vacant",
+        addState?.error || addState?.notice || `같은 레인의 짝 역할이 실행 중이지만 ${d.roleId}가 없습니다. 짝이 없으면 슬라이스가 정산되지 않습니다.`,
+        addState?.error ? t.ansi1 : t.foreground, 11)];
+      line3 = [long("run-flow-insp-vacant2", canRepair ? "위 버튼으로 빠진 짝만 복구할 수 있습니다" : "프리셋·작업 경로 정보가 없어 자동 복구할 수 없습니다", t.dim, 10.5)];
+    } else if (d?.kind === "po") {
+      const poModelStr = d.harness ? [d.harness.name, compactModel(d.harness)].filter(Boolean).join(" · ") : d.program;
+      line1 = [
+        flowGlyph(ft, d.alive ? d.status : "none", 0.9), bold(parent === null ? "No parent" : d.alive ? "PO" : "PO (종료됨)"),
+        parent && mono(parent),
+        poModelStr && mono(poModelStr),
+        d.turn != null && mono(`turn ${d.turn}`, t.dim),
+        parentTerm?.cwd && mono(shortPath(parentTerm.cwd), t.dim), div().flex_1(),
+        d.alive && chip("run-flow-focus", "포커스 ↗", () => focus(parent), `PO (${parent}) 터미널로 이동`),
+        toggleBtn,
+      ];
+      line2 = [long("run-flow-insp-po", [
+        `run ${summary.runs}`, summary.subAgents && `직접 세션/프로세스 ${summary.subAgents}`, d.needs && `확인 필요 ${d.needs}`,
+        summary.fixing && `수정 중 ${summary.fixing}`, `작업 중 ${summary.working}`, d.name,
+      ].filter(Boolean).join(" · "), t.foreground, 11)];
+      line3 = [long("run-flow-insp-po2", parentTerm?.title || d.harness?.commandText || "노드를 클릭하면 슬라이스·판정·최근 이벤트 로그를 자세히 볼 수 있습니다", t.dim, 10.5)];
+      if (this.inspectorExpanded) {
+        drawer = [
+          d.harness?.commandText && drawerLine("cmd", d.harness.commandText, t.foreground),
+          parentTerm?.cwd && drawerLine("cwd", parentTerm.cwd, t.dim),
+          ...(d.orphanedNeeds ?? []).map(o => drawerLine("orphan", `#${o.runId} ${o.slice.id} (${o.slice.owner} 종료됨) — ${o.slice.blockedReason || "확인 필요"}`, ft.blockedStroke)),
+        ].filter(Boolean);
+      }
+    } else {
+      const allEvs = sortEventsDesc(runs.flatMap(r => this.sliceBoards.get(r.runId)?.recentEvents ?? []));
+      const latestEvs = allEvs.slice(0, 2).map(fmtEvent).join("   |   ");
+      line1 = [
+        div().text_size(11.5).text_color(t.foreground).child([
+          `${summary.working} working`, summary.need && `${summary.need} 확인 필요`, summary.fixing && `${summary.fixing} 수정 중`, `${summary.idle} idle`,
+        ].filter(Boolean).join(" · ")),
+        this.flowLastToast && badge(t, this.flowLastToast, t.ansi2),
+        div().flex_1(),
+        toggleBtn,
+      ];
+      const hasLiveBundle = (graph.lanes ?? []).some(l => l.kind === "bundle");
+      line2 = [div().text_size(10.5).text_color(t.dim).child(
+        `── 이어받기 · #k 탭 = 복제 · 붙은 카드 = 1:1 짝${hasLiveBundle ? " · 점선 테두리 = 함께 복제" : ""} · 레일 = 공용 검토 · ◌ 작업 중 · ! 확인 필요 · 더블클릭: 포커스`)];
+      line3 = [long("run-flow-insp-recent", latestEvs || "최근 슬라이스 이벤트가 여기에 표시됩니다", t.dim, 10.5)];
+      if (this.inspectorExpanded) {
+        drawer = allEvs.length
+          ? allEvs.slice(0, 6).map(ev => drawerLine("event", fmtEvent(ev), t.dim))
+          : [drawerLine("info", "기록된 events.jsonl 이벤트가 없습니다.", t.dim)];
+      }
+    }
+    const headerTitle = parent === null
+      ? "흐름 · No parent"
+      : ["흐름", parentName, parent, poSplit.model && `${poSplit.model}${poSplit.effort ? ` ${poSplit.effort}` : ""}`].filter(Boolean).join(" · ");
+    const canSwitchParent = allParentGroups.length > 1;
+    return v_flex().id("run-flow-window").when(Boolean(this.focusHandle), el => el.track_focus(this.focusHandle))
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          cx.stop_propagation();
+          if (this.parentMenuOpen) {
+            this.parentMenuOpen = false;
+            cx.notify();
+          } else {
+            closeOverlay(p.overlay);
+          }
+        }
+      })
+      .relative().size_full().min_h(0).bg(t.popover).text_color(t.foreground).text_size(13)
+      .child(h_flex().flex_none().h(34).px(12).gap(8).items_center().border_b(1).border_color(t.border)
+        .child(Button.new("run-flow-parent-switch").flex().flex_1().min_w(0).h(24).px(6).gap(6).items_center().rounded(5)
+          .on_mouse_down("left", stop)
+          .when(canSwitchParent, el => el.cursor_pointer().hover(s => s.bg(ft.hover)).on_click((_e, cx) => {
+            this.parentMenuOpen = !this.parentMenuOpen;
+            cx.notify();
+          }))
+          .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().child(headerTitle))
+          .when(canSwitchParent, el => el.child(div().flex_none().text_size(10).text_color(t.dim).child(this.parentMenuOpen ? "▴" : "▾"))))
+        .when(summary.need > 0, el => el.child(badge(t, `확인 ${summary.need}`, t.foreground)))
+        .when(summary.working > 0, el => el.child(badge(t, `▶ ${summary.working}`, t.foreground)))
+        .child(div().flex_none().text_size(11).text_color(t.dim).child(`${summary.runs} ${summary.runs === 1 ? "run" : "runs"}${summary.subAgents ? ` · +${summary.subAgents}` : ""}`))
+        .child(action(t, "run-flow-close", "Close", () => closeOverlay(p.overlay)).h(24).on_mouse_down("left", stop)))
+      .child(v_flex().flex_1().min_h(0).p(12).gap(10)
+        .child(empty
+          ? div().flex_1().flex().items_center().justify_center().text_size(12.5).text_color(t.dim).child("이 PO 아래 실행 중인 팀이나 서브세션이 없습니다")
+          : canvas)
+        .when(!empty, el => el.child(this.flowInspector(t, ft, [line1, line2, line3], { height: 78, drawer }))))
+      .when(this.parentMenuOpen && canSwitchParent, el => {
+        const contentH = allParentGroups.length * 26 + Math.max(0, allParentGroups.length - 1) * 2 + 12;
+        const popoverH = Math.min(320, contentH);
+        return el.child(div().id("run-flow-po-backdrop")
+          .absolute().top(34).left_0().right_0().bottom_0()
+          .on_mouse_down("left", (_e, cx) => {
+            cx.stop_propagation();
+            this.parentMenuOpen = false;
+            cx.notify();
+          })
+          .on_scroll_wheel(stop)
+          .child(div().id("run-flow-po-popover").absolute().left(12).top(4).w(480).h(popoverH)
+            .rounded(8).bg(ft.card).border_1().border_color(ft.hairStrong).shadow_lg().overflow_hidden()
+            .on_mouse_down("left", stop)
+            .on_scroll_wheel(stop)
+            .child(v_flex().id("run-flow-po-list").absolute().inset_0().overflow_y_scroll()
+              .child(v_flex().flex_none().w_full().min_w(0).p(5).gap(2)
+                .children(allParentGroups.map(pg => {
+                  const pTerm = pg.parent ? liveByAddr.get(pg.parent) : null;
+                  const pH = describeTerminalHarness(pTerm);
+                  const pSp = splitModelEffort(pH);
+                  const lbl = pg.parent === null ? "No parent"
+                    : [pTerm?.name || pTerm?.program?.name || "parent", pg.parent, pSp.model && `${pSp.model}${pSp.effort ? ` ${pSp.effort}` : ""}`].filter(Boolean).join(" · ");
+                  const active = (pg.parent ?? null) === parent;
+                  return Button.new(`run-flow-po-opt-${pg.key}`).flex().flex_none().w_full().min_w(0).h(26).px(8).gap(6).items_center().rounded(5)
+                    .bg(active ? t.selected : ft.card).text_size(11.5).text_color(t.foreground).when(active, b => b.font_semibold())
+                    .cursor_pointer().hover(s => s.bg(active ? t.selected : ft.hover))
+                    .on_click((_e, cx) => {
+                      this.activeParent = pg.parent ?? null;
+                      this.parentMenuOpen = false;
+                      this.flow?.select(null);
+                      cx.notify();
+                    })
+                    .child(div().flex_1().min_w(0).truncate().child(lbl))
+                    .child(div().flex_none().font_family(ft.mono).text_size(10).text_color(t.dim).child(`${pg.runs.length}r${pg.subCount ? ` · +${pg.subCount} sub` : ""}`))
+                    .when(active, b => b.child(div().flex_none().text_size(11).text_color(t.ansi2).child("✓")));
+                }))))
+            .when(contentH > popoverH, pop => pop.child(Scrollbar.vertical("run-flow-po-list").absolute().inset_0()))));
+      });
+  }
+
+  dialog(t, p, cx) {
+    if (p.dialog === "flow") return this.renderFlowDialog(t, p, cx);
+    if (p.dialog === "run-flow") return this.renderRunFlowWindow(t, p, cx);
+    if (p.dialog === "confirm-remove-overlay") {
+      const plan = this.removePlan;
+      const entries = plan?.entries ?? [];
+      const extra = Math.max(0, entries.length - 5);
+      const files = [...entries.slice(0, 5).map(entry => entry.path),
+        ...(extra ? [`+${extra}${plan?.truncated ? "+" : ""}`] : plan?.truncated ? ["…"] : [])].join(" · ");
+      const size = (plan?.bytes ?? 0) < 1024 ? `${plan?.bytes ?? 0} B` : `${((plan?.bytes ?? 0) / 1024).toFixed(1)} KB`;
+      return v_flex().size_full().min_h(0).p(16).gap(10).bg(t.popover).text_color(t.foreground).text_size(13)
+        .child(div().text_size(15).font_semibold().truncate().child(`Remove project override · ${p.name || p.id}?`))
+        .child(div().text_size(11).text_color(t.dim).truncate().child(plan?.dir ?? p.plan.dir))
+        .when(Boolean(plan), el => el.child(meta(t, `파일 ${plan.fileCount}개 · ${size}${plan.summary ? ` · 설정 변경 ${plan.summary.count}건` : ""}`)))
+        .when(Boolean(files), el => el.child(div().text_size(11).line_height("16px").text_color(t.muted).child(files)))
+        .child(div().text_size(11.5).line_height("16px").text_color(t.dim).child("전역 프리셋은 그대로입니다. 커밋하지 않은 파일은 복구할 수 없습니다."))
+        .when(Boolean(this.error), el => el.child(v_flex().id("remove-overlay-errors").max_h(64).overflow_y_scrollbar()
+          .children(this.error.split("\n").map(line => div().text_size(11.5).text_color(t.ansi1).child(line)))))
+        .child(div().flex_1())
+        .child(h_flex().gap(8).justify_end().flex_none()
+          .child(action(t, "cancel-remove-overlay", "Cancel", () => closeOverlay(p.overlay), { disabled: Boolean(this.busy) }))
+          .when(Boolean(plan?.configPlanSha), el => el.child(action(t, "reset-overlay-config", "Reset config only", (_e, cx) => this.removeOverlayInDialog("config", cx), { disabled: Boolean(this.busy) })))
+          .child(action(t, "remove-overlay-all", this.busy ? "Working…" : this.confirmRemoveOverlay ? "Confirm remove" : "Remove all",
+            (_e, cx) => this.removeOverlayInDialog("all", cx),
+            { danger: true, selected: Boolean(this.confirmRemoveOverlay), disabled: Boolean(this.busy || !plan?.planSha) })));
+    }
     if (p.dialog === "edit-agent") {
       const candidates = p.syncCandidates ?? [];
       const targetLabel = candidates.find(c => c.address === this.syncTarget)?.label || "활성 에이전트 없음";
@@ -1023,8 +2217,15 @@ export default class Team extends View {
             this.syncTarget = candidates[(i + 1) % candidates.length].address;
             cx.notify();
           }, { disabled: candidates.length <= 1 })))
-        .child(div().text_size(11.5).line_height("16px").text_color(t.dim)
-          .child("선택한 에이전트에게 이 프리셋 수정을 요청합니다. 프로젝트 전용 규칙은 오버레이(docs/agent-presets/)로 분리됩니다."))
+        .child(h_flex().gap(6).items_center()
+          .child(caption(t, "대상"))
+          .child(action(t, "edit-scope-global", "Global", (_e, cx) => { this.editScope = "global"; cx.notify(); },
+            { selected: this.editScope === "global", disabled: Boolean(this.syncing) }))
+          .child(action(t, "edit-scope-project", "Project", (_e, cx) => { this.editScope = "project"; cx.notify(); },
+            { selected: this.editScope === "project", disabled: Boolean(this.syncing || !p.projectRoot) })))
+        .child(div().text_size(11).line_height("16px").text_color(t.dim).truncate().child(this.editScope === "project"
+          ? `${p.overlayDir}/ · 이 프로젝트에만 적용${p.overlayState === "none" ? " · 새로 생성" : ""}`
+          : p.presetsDir ? `${p.presetsDir.replace(/\/+$/, "")}/${p.presetId}.json · 모든 프로젝트에 적용` : "전역 저장소 경로를 확인하지 못했습니다."))
         .child(Input.new(this.agentPromptInput).h(32).w_full().px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_color(t.foreground))
         .when(Boolean(this.syncNotice), el => el.child(div().text_size(11.5).text_color(t.ansi2).child(this.syncNotice)))
         .when(Boolean(this.error), el => el.child(div().text_size(12).text_color(t.ansi1).child(this.error)))
@@ -1032,7 +2233,7 @@ export default class Team extends View {
         .child(h_flex().gap(8).justify_end().flex_none()
           .child(action(t, "cancel", "Close", () => closeOverlay(p.overlay), { disabled: Boolean(this.syncing) }))
           .child(action(t, "send-edit-agent", this.syncing ? "Sending…" : "Send", (_e, cx) => this.sendPresetEdit(cx),
-            { primary: true, disabled: Boolean(this.syncing || !this.syncTarget) })));
+            { primary: true, disabled: Boolean(this.syncing || !this.syncTarget || !p.presetsDir) })));
     }
     const edit = p.dialog === "edit", routes = p.dialog === "routes", stop = p.dialog === "confirm-stop";
     const editing = edit || routes;
@@ -1040,13 +2241,14 @@ export default class Team extends View {
     const editJson = edit && this.editMode !== "form";
     const collected = routes && this.modelsSection === "collected";
     const machine = routes && this.modelsSection === "machine";
-    const title = routes ? "Models" : edit ? (p.isNew ? "New preset" : "Edit preset") : stop ? `Stop run #${p.id}?` : `Delete ${p.id}?`;
+    const title = routes ? "Models" : edit ? (p.isNew ? "New preset" : this.scope === "project" ? "Edit preset · Project" : "Edit preset") : stop ? `Stop run #${p.id}?` : `Delete ${p.id}?`;
     const detail = collected
       ? "수집된 모델 프로파일(_models.md). 아래 입력으로 포커스된 에이전트에게 새 모델 조사·동기화를 바로 요청할 수 있습니다."
       : machine ? `이 컴퓨터 전용 로컬 설정(${p.machinePath || "~/.config/hc-team/machine.json"}). 에이전트 실행 경로·환경을 머신별로 분리합니다.`
         : routes ? "프리셋 역할들이 공통으로 참조하는 에이전트별 모델 라우팅(_routes.json)."
-          : editForm ? "전역 프리셋 편집 · 역할별 모델과 병렬/Worktree/서버 옵션을 체크박스로 설정합니다. (owns·checkpoints 등 고급 필드는 JSON 탭)"
-            : editJson ? "전역 프리셋 JSON입니다. 각 role의 command를 수정하면 해당 역할만의 모델로 저장되고, 그대로 두거나 지우면 route의 공통 모델을 따릅니다."
+          : edit && this.scope === "project" ? `프로젝트 오버라이드 편집 · 전역과 다른 부분만 docs/agent-presets/${this.origId}/preset.json에 저장`
+            : editForm ? `전역 프리셋 편집 · 역할별 모델과 병렬/Worktree/서버 옵션을 체크박스로 설정합니다. (owns·checkpoints 등 고급 필드는 JSON 탭)${p.overlay?.state === "config" ? ` 이 프로젝트는 override ${p.overlay.summary?.count ?? 0}건이 우선 적용됩니다.` : ""}`
+            : editJson ? `전역 프리셋 JSON입니다. 각 role의 command를 수정하면 해당 역할만의 모델로 저장되고, 그대로 두거나 지우면 route의 공통 모델을 따릅니다.${p.overlay?.state === "config" ? ` 이 프로젝트는 override ${p.overlay.summary?.count ?? 0}건이 우선 적용됩니다.` : ""}`
               : stop ? "This ends all live role and server terminals in this run, including any still working."
                 : "This removes the global preset. Project docs and running sessions are not removed.";
     const label = editing ? "Save" : stop ? "Stop run" : "Delete preset";
@@ -1066,6 +2268,13 @@ export default class Team extends View {
         .when(edit, el => el.child(h_flex().gap(4).p(2).rounded(8).bg(t.chrome)
           .child(editModeTab("form", "Form"))
           .child(editModeTab("json", "JSON"))))
+        .when(edit, el => el.child(action(t, "edit-open-flow", "흐름도", () => {
+          const rawPreset = this.editMode === "form"
+            ? this.readFormPreset()
+            : (() => { try { return JSON.parse(this.editor.value()); } catch { return p.preset; } })();
+          const previewPreset = preparePresetForEdit(rawPreset, p.routes ?? {}).doc ?? rawPreset;
+          this.openFlowDiagram(previewPreset);
+        })))
         .when(routes, el => el.child(h_flex().gap(4).p(2).rounded(8).bg(t.chrome)
           .child(sectionTab("routes", "공통 역할 모델"))
           .child(sectionTab("collected", "수집된 모델"))
@@ -1114,7 +2323,12 @@ export default class Team extends View {
       .when(!editing, el => el.child(div().flex_1()))
       .when(Boolean(this.error), el => el.child(v_flex().id("dialog-errors").max_h(96).overflow_y_scrollbar().gap(4)
         .children(this.error.split("\n").map(line => div().text_size(12).text_color(t.ansi1).child(line)))))
-      .child(h_flex().gap(8).justify_end().flex_none()
+      .child(h_flex().gap(8).items_center().flex_none()
+        .when(edit && !p.isNew && this.scope !== "project", el => el.child(action(t, "delete-preset",
+          this.confirmDeletePreset ? "Delete preset?" : "Delete",
+          (_e, cx) => this.deletePresetInDialog(cx),
+          { danger: true, selected: Boolean(this.confirmDeletePreset), disabled: Boolean(this.busy || this.syncing) })))
+        .child(div().flex_1())
         .child(action(t, "cancel", "Cancel", () => closeOverlay(p.overlay), { disabled: Boolean(this.busy || this.syncing) }))
         .child(action(t, "apply", this.busy ? "Working…" : label, (_e, cx) => this.applyDialog(cx),
           { primary: editing, danger: !editing, disabled: Boolean(this.busy || this.syncing || (routes && !collected && !machine && !p.routesSha)) })));
@@ -1125,8 +2339,17 @@ export default class Team extends View {
     const chosen = candidates.find(terminal => terminal.address === parent);
     const parentName = chosen?.name || chosen?.program?.name;
     const preset = item.preset;
-    const totalInstances = [...this.roles].reduce((sum, id) => sum + (this.roleCounts.get(id) ?? 1), 0);
-    const canLaunch = this.roles.size > 0 && totalInstances <= 12 && Boolean(this.context.cwd) && !this.launching;
+    const roleById = new Map(preset.roles.map(r => [r.id, r]));
+    const pairedChildrenOf = anchorId => preset.roles.filter(r => pairAnchorOf(r) === anchorId);
+    const effectiveCount = roleId => {
+      if (!this.roles.has(roleId)) return 0;
+      const anchor = pairAnchorOf(roleById.get(roleId));
+      if (anchor && this.roles.has(anchor)) return this.roleCounts.get(anchor) ?? 1;
+      return this.roleCounts.get(roleId) ?? 1;
+    };
+    const totalInstances = [...this.roles].reduce((sum, id) => sum + effectiveCount(id), 0);
+    const broken = overlayOf(item).state === "broken";
+    const canLaunch = this.roles.size > 0 && totalInstances <= MAX_TOTAL_ROLES && Boolean(this.context.cwd) && !this.launching && !broken;
     const parentMenuOpen = Boolean(this.launchParentMenu) && parents.length > 1;
     const hasOwnServer = preset.roles.some(role => this.roles.has(role.id) && role.ownServer);
     const hasServers = Boolean(preset.servers?.length);
@@ -1157,10 +2380,19 @@ export default class Team extends View {
       .child(caption(t, "Roles to launch"))
       .child(chips().children(preset.roles.map(role => {
         const selected = this.roles.has(role.id);
-        const count = this.roleCounts.get(role.id) ?? 1;
-        if (!role.scalable || !selected) {
-          const roleLabel = `${selected ? "✓ " : "+ "}${role.id}${role.scalable ? " (×N)" : ""}`;
-          return action(t, `role-select-${role.id}`, roleLabel, (_e, cx) => {
+        const anchorId = pairAnchorOf(role);
+        if (anchorId && this.roles.has(anchorId)) {
+          const pCount = this.roleCounts.get(anchorId) ?? 1;
+          const label = `${selected ? "✓ " : "+ "}${role.id} (1:1${pCount > 1 ? ` ×${pCount}` : ""})`;
+          return action(t, `role-select-${role.id}`, label, (_e, cx) => {
+            if (selected) this.roles.delete(role.id);
+            else if (totalInstances + pCount <= MAX_TOTAL_ROLES) this.roles.add(role.id);
+            cx.notify();
+          }, { selected });
+        }
+        const count = selected ? (this.roleCounts.get(role.id) ?? 1) : 0;
+        if (!role.scalable) {
+          return action(t, `role-select-${role.id}`, `${selected ? "✓ " : "+ "}${role.id}`, (_e, cx) => {
             if (selected) {
               this.roles.delete(role.id);
               this.roleCounts.delete(role.id);
@@ -1171,38 +2403,56 @@ export default class Team extends View {
             cx.notify();
           }, { selected });
         }
-        const canInc = count < 8 && totalInstances < 12;
-        return h_flex().items_center().gap(2).h(28).px(4).rounded(6).border_1().border_color(t.input).bg(t.selected)
+        const activePaired = pairedChildrenOf(role.id).filter(c => this.roles.has(c.id));
+        const unitStep = 1 + activePaired.length;
+        const canDec = count > 0;
+        const canInc = count < MAX_ROLE_INSTANCES && totalInstances + unitStep <= MAX_TOTAL_ROLES;
+        const setCount = (next, cx) => {
+          const clamped = Math.max(0, Math.min(MAX_ROLE_INSTANCES, next));
+          if (clamped === 0) {
+            if (count > 0) this.lastRoleCounts.set(role.id, count);
+            this.roles.delete(role.id);
+            this.roleCounts.delete(role.id);
+          } else {
+            this.roles.add(role.id);
+            this.roleCounts.set(role.id, clamped);
+            this.lastRoleCounts.set(role.id, clamped);
+            for (const child of pairedChildrenOf(role.id)) {
+              if (child.default !== false) this.roles.add(child.id);
+            }
+            if (role.ownServer && hasServers) this.withServers = true;
+          }
+          cx.notify();
+        };
+        return h_flex().items_center().gap(2).h(28).px(4).rounded(6).border_1()
+          .border_color(selected ? t.input : t.border).bg(selected ? t.selected : t.raised)
           .child(Button.new(`role-select-${role.id}`).flex().h(22).px(4).items_center().rounded(4)
-            .text_size(12).font_semibold().text_color(t.foreground).cursor_pointer().hover(s => s.bg(t.hover))
+            .text_size(12).when(selected, b => b.font_semibold()).text_color(selected ? t.foreground : t.dim)
+            .cursor_pointer().hover(s => s.bg(t.hover))
             .on_click((_e, cx) => {
-              this.roles.delete(role.id);
-              this.roleCounts.delete(role.id);
-              cx.notify();
+              if (count > 0) setCount(0, cx);
+              else {
+                const restore = Math.min(this.lastRoleCounts.get(role.id) ?? 1, MAX_TOTAL_ROLES - totalInstances);
+                if (restore > 0) setCount(restore, cx);
+              }
             })
-            .child(`✓ ${role.id}`))
+            .child(selected ? `✓ ${role.id}` : role.id))
           .child(div().w(1).h(14).bg(t.border).mx(2))
           .child(Button.new(`role-dec-${role.id}`).flex().size(22).items_center().justify_center().rounded(4)
-            .bg(t.raised).text_size(11).text_color(count > 1 ? t.foreground : t.dim).disabled(count <= 1)
-            .when(count > 1, b => b.cursor_pointer().hover(s => s.bg(t.hover)).on_click((_e, cx) => {
-              this.roleCounts.set(role.id, Math.max(1, count - 1));
-              cx.notify();
-            }))
+            .bg(selected ? t.raised : t.background).text_size(11).text_color(canDec ? t.foreground : t.dim).disabled(!canDec)
+            .when(canDec, b => b.cursor_pointer().hover(s => s.bg(t.hover)).on_click((_e, cx) => setCount(count - 1, cx)))
             .child("−"))
-          .child(div().px(3).text_size(11.5).font_semibold().text_color(t.foreground).child(String(count)))
+          .child(div().px(3).text_size(11.5).when(selected, d => d.font_semibold()).text_color(selected ? t.foreground : t.dim).child(String(count)))
           .child(Button.new(`role-inc-${role.id}`).flex().size(22).items_center().justify_center().rounded(4)
-            .bg(t.raised).text_size(11).text_color(canInc ? t.foreground : t.dim).disabled(!canInc)
-            .when(canInc, b => b.cursor_pointer().hover(s => s.bg(t.hover)).on_click((_e, cx) => {
-              this.roleCounts.set(role.id, Math.min(8, count + 1));
-              cx.notify();
-            }))
+            .bg(selected ? t.raised : t.background).text_size(11).text_color(canInc ? t.foreground : t.dim).disabled(!canInc)
+            .when(canInc, b => b.cursor_pointer().hover(s => s.bg(t.hover)).on_click((_e, cx) => setCount(count + 1, cx)))
             .child("+"));
       })))
       .when(hasOwnServer && !hasServers, el => el.child(div().text_size(11).text_color(t.ansi3)
         .child("⚠ 역할별 서버가 켜져 있지만 Servers가 미정의 상태입니다. Edit에서 서버를 추가하세요.")))
       .child(h_flex().gap(6).items_center().flex_wrap()
         .child(action(t, "edit-with-agent", "Edit w/ Agent", () => this.editWithAgent(item, parent, space, allPanes, allTerminals),
-          { disabled: !candidates.length }))
+          { disabled: !candidates.length || !this.presetsDir }))
         .when(hasServers, el => {
           const srvLabel = hasOwnServer ? "Servers (포트 분리)" : "Servers";
           return el.child(action(t, "servers", `${this.withServers ? "✓ " : "+ "}${srvLabel}`, (_e, cx) => {
@@ -1216,6 +2466,7 @@ export default class Team extends View {
       .child(div().text_size(10.5).text_color(t.dim).child(parent
         ? "선택된 역할은 즉시 생성되어 팀 해체(Stop) 또는 부모 종료 시까지 상주합니다."
         : "선택된 역할은 즉시 생성되어 팀 해체(Stop) 시까지 상주합니다."))
+      .when(broken, el => el.child(meta(t, "프로젝트 override 오류 — 수정하거나 제거 후 실행").text_color(t.ansi1)))
       .when(!this.context.cwd, el => el.child(meta(t, "Launch and project docs require a local project folder.")));
   }
 
@@ -1231,7 +2482,13 @@ export default class Team extends View {
         .children(this.presetErrors.map(({ id, path, message }) => meta(t, `${id || path || "Preset"}: ${message}`)))));
     if (!this.presets.length) {
       if (this.context.loading || this.listError) {
-        return root.child(panelBody("teams-presets").child(meta(t, this.context.loading ? "Loading presets…" : "Could not load presets.")));
+        return root.child(panelBody("teams-presets")
+          .child(meta(t, this.context.loading ? "Loading presets…" : "Could not load presets."))
+          .when(!this.context.loading, box => box.child(h_flex().child(action(t, "retry-presets", "Retry", (_e, cx) => {
+            this.listError = null;
+            this.refresh(cx);
+            cx.notify();
+          })))));
       }
       const hasAgent = Boolean(pickDefaultParent(space, allPanes, allTerminals, focused()));
       return root.child(panelBody("teams-presets").child(card(t).gap(8)
@@ -1245,14 +2502,14 @@ export default class Team extends View {
           .child(action(t, "seed-examples", this.seeding ? "Loading…" : "기본 예시 불러오기",
             (_e, cx) => this.seedPresets(cx), { disabled: Boolean(this.seeding) })))));
     }
-    const listHeight = Math.min(entries.length * 48 + 24, teamConfig.visiblePresetRows * 48 + 24);
+    const listHeight = Math.min(entries.length * 32 + 16, teamConfig.visiblePresetRows * 32 + 16);
     // overflow_y_scrollbar() wraps the list and breaks absolute inset sizing; pair overflow_y_scroll() with Scrollbar.vertical.
     root.child(div().h(listHeight).flex_none().relative().border_b(1).border_color(t.border)
       .child(v_flex().id("preset-list").absolute().inset_0().overflow_y_scroll()
-        .child(v_flex().flex_none().w_full().min_w(0).px(12).py(12)
+        .child(v_flex().flex_none().w_full().min_w(0).px(12).py(8)
           .children(entries.map(entry => {
             const selected = entry === item;
-            return h_flex().id(`preset-${entry.id}`).h(48).flex_none().w_full().min_w(0).px(8).rounded(6)
+            return h_flex().id(`preset-${entry.id}`).h(32).flex_none().w_full().min_w(0).px(8).gap(6).rounded(6)
               .items_center().bg(selected ? t.selected : t.background)
               .cursor_pointer().hover(s => s.bg(selected ? t.selected : t.hover))
               .on_click((_e, cx) => {
@@ -1261,18 +2518,22 @@ export default class Team extends View {
                 this.notice = null;
                 cx.notify();
               })
-              .child(v_flex().flex_1().min_w(0).gap(6)
-                .child(h_flex().gap(6).min_w(0).items_center()
-                  .child(div().min_w(0).truncate().when(selected, el => el.font_semibold()).child(entry.name))
-                  .child(badge(t, `${entry.roleCount} ${entry.roleCount === 1 ? "role" : "roles"}`))
-                  .when(entry.hasOverlay, el => el.child(badge(t, "docs/", t.ansi2))))
-                .child(div().text_size(10.5).text_color(t.dim).min_w(0).truncate().child(entry.description || "No description")));
+              .child(div().flex_1().min_w(0).truncate().when(selected, el => el.font_semibold()).child(entry.name))
+              .child(badge(t, `${entry.roleCount} ${entry.roleCount === 1 ? "role" : "roles"}`))
+              .when(Boolean(overlayBadge(overlayOf(entry))), el => el.child(projectBadge(t, overlayOf(entry))));
           }))))
       .child(Scrollbar.vertical("preset-list").mode("always").absolute().inset_0()));
     const body = panelBody("teams-presets");
     if (!item) return root.child(body.child(meta(t, "Select a preset to see its roles.")));
     const preset = item.preset;
-    const roles = preset.roles.map(role => ({ role, harness: describeRoleCommand(role.command, role.routeError) }));
+    const overlay = overlayOf(item);
+    const hasProject = Boolean(this.context.cwd && this.projectRoot);
+    const docs = overlay.docs;
+    const hasDocs = Boolean(docs?.shared || docs?.roles?.length || docs?.tools?.length || docs?.other);
+    const projectChips = [...overlaySummaryChips(overlay.summary, Infinity), ...overlayDocChips(docs)];
+    const visibleProjectChips = projectChips.length > 6 ? [...projectChips.slice(0, 5), `+${projectChips.length - 5}`] : projectChips;
+    const roles = preset.roles.map(role => ({ role, harness: describeRoleCommand(role.command, role.routeError),
+      mark: roleOverlayMark(overlay, role), hasDoc: Boolean(docs?.roles?.includes(role.id)) }));
     const harnesses = new Map();
     for (const { harness } of roles) {
       const count = (harnesses.get(harness.name)?.count ?? 0) + 1;
@@ -1280,97 +2541,387 @@ export default class Team extends View {
     }
     const { parent: selectedParent } = this.resolveParent(space, allPanes, allTerminals);
     const initDisabled = !this.context.cwd || Boolean(this.scaffolding);
-    const soloDisabled = !this.context.cwd || Boolean(this.launching);
+    const soloDisabled = !this.context.cwd || Boolean(this.launching) || overlay.state === "broken";
     return root.child(body
       .child(v_flex().gap(8)
         .child(v_flex().gap(6)
-          .child(h_flex().gap(8).items_center().min_w(0)
+          .child(h_flex().gap(6).items_center().min_w(0)
             .child(div().flex_1().min_w(0).truncate().text_size(15).font_semibold().child(preset.name))
-            .when(item.hasOverlay, el => el.child(div().flex_none().rounded(5).px(5).py(1).bg(t.selected).text_size(10).text_color(t.ansi2).child("docs/")))
-            .when(!item.hasOverlay, el => el.child(Button.new("init-docs").flex().flex_none().h(20).px(6).items_center().rounded(5)
-              .border_1().border_color(t.border).bg(t.background).text_size(10).text_color(t.dim).disabled(initDisabled)
-              .when(!initDisabled, btn => btn.cursor_pointer().hover(s => s.bg(t.hover).text_color(t.muted)).on_click((_e, cx) => this.initDocs(item, cx)))
-              .child(this.scaffolding ? "Creating…" : "Init docs/"))))
+            .child(Button.new(`preset-flow-${preset.id}`).flex().flex_none().h(20).px(6).items_center().rounded(5)
+              .border_1().border_color(t.border).bg(t.background).text_size(10).text_color(t.muted)
+              .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+              .on_click(() => this.openFlowDiagram(preset, { globalPreset: item.globalPreset, globalSha: item.globalSha,
+                routes: this.routesDoc?.routes ?? {}, cwd: hasProject ? this.context.cwd : null, overlayState: overlay.state, overlay }))
+              .child("흐름도")))
           .when(Boolean(preset.description), el => el.child(div().text_size(11).line_height("15px").text_color(t.dim).child(preset.description))))
         .child(chips().children([...harnesses.values()].map(({ harness, count }) => harnessBadge(t, harness, count)))))
+      .when(hasProject, el => el.child(h_flex().gap(6).items_center().min_w(0)
+        .child(caption(t, "Project").flex_none())
+        .when(Boolean(overlayBadge(overlay)), row => row.child(projectBadge(t, overlay)))
+        .when(overlay.state === "none", row => row.child(meta(t, "오버라이드 없음").flex_1().min_w(0).truncate()))
+        .when(overlay.state === "broken", row => row.child(hoverTip(t, "overlay-error",
+          div().flex_1().min_w(0).truncate().text_size(11).text_color(t.ansi1).child(overlay.error?.message ?? "preset.json 오류"), overlay.error?.message)))
+        .when(overlay.state === "docs" || overlay.state === "config", row => row.child(h_flex().gap(4).flex_1().min_w(0).overflow_hidden()
+          .children(visibleProjectChips.map(label => badge(t, label)))))
+        .when(overlay.state === "none" || (overlay.state === "config" && !hasDocs), row => row.child(action(t, "init-docs", this.scaffolding ? "Creating…" : "Init docs/", (_e, cx) => this.initDocs(item, cx), { disabled: initDisabled })))
+        .when(overlay.state === "docs" || overlay.state === "config", row => row.child(action(t, "open-overlay", "Open", () => openTarget(overlay.dir))))
+        .when(overlay.state === "config" || overlay.state === "broken", row => row.child(action(t, "open-overlay-config", "preset.json", () => openTarget(`${overlay.dir}/preset.json`))))
+        .when(overlay.state !== "none", row => row.child(action(t, "remove-overlay", "Remove…", (_e, cx) => this.removeOverlay(item, cx), { disabled: Boolean(this.planningRemoval) })))))
       .child(this.launchBar(t, item, space, allPanes, allTerminals))
       .child(v_flex().gap(4).child(caption(t, "Role preview"))
-        .children(roles.map(({ role, harness }) => v_flex().gap(4).py(8).border_b(1).border_color(t.border)
+        .children(roles.map(({ role, harness, mark, hasDoc }) => v_flex().gap(4).py(8).border_b(1).border_color(t.border)
           .child(h_flex().gap(6).items_center().min_w(0)
+            .when(Boolean(mark), el => el.child(div().flex_none().text_color(t.ansi2).child(mark.glyph)))
             .child(div().flex_none().font_semibold().child(role.id))
             .child(meta(t, role.title).flex_1().min_w(0).truncate())
+            .when(Boolean(mark), el => el.child(div().flex_none().text_size(10).text_color(t.dim).child(mark.glyph === "+" ? "project"
+              : `project: ${[...(mark.defaultOff ? ["기본 해제"] : []), ...mark.fields.filter(field => !(mark.defaultOff && field === "default"))].join(", ")}`)))
+            .when(hasDoc, el => el.child(action(t, `open-role-doc-${role.id}`, "md", () => openTarget(`${overlay.dir}/roles/${role.id}.md`))))
             .child(Button.new(`run-solo-${role.id}`).flex().flex_none().h(20).px(6).items_center().rounded(5)
               .border_1().border_color(t.border).bg(t.background).text_size(10).text_color(t.dim).disabled(soloDisabled)
               .when(!soloDisabled, btn => btn.cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
                 .on_click((_e, cx) => this.launch(item, selectedParent, cx, { roles: [role.id], withServers: Boolean(role.ownServer && preset.servers?.length) })))
               .child("Run")))
           .child(chips().items_center().min_w(0)
-            .when(role.readOnly, el => el.child(badge(t, "Read-only")))
-            .when(role.scalable, el => el.child(badge(t, "×N", t.ansi4)))
+            .child(pairAnchorOf(role)
+              ? hoverTip(t, `preview-pair-${role.id}`, badge(t, `1:1 ↔ ${pairAnchorOf(role)}`, t.ansi6),
+                `${pairAnchorOf(role)}와 1:1 짝입니다. ${pairAnchorOf(role)} 인스턴스가 늘어날 때 같은 번호의 ${role.id}가 자동으로 함께 생성·라우팅됩니다.`)
+              : badge(t, roleCardinality(role).label, role.scalable ? t.ansi4 : t.muted))
+            .when(role.verify, el => {
+              const isN1 = !role.paired && (role.after?.length
+                ? role.after.some(id => preset.roles.find(r => r.id === id)?.scalable)
+                : preset.roles.some(r => !r.verify && !r.readOnly && r.scalable));
+              return el.child(hoverTip(t, `preview-verify-${role.id}`,
+                badge(t, role.paired ? "1:1 검토" : isN1 ? "N:1 검토" : "검토", t.ansi6),
+                role.paired && role.after?.length
+                  ? `${role.after[0]}-k가 ready하면 짝인 ${role.id}-k가 diff·프리뷰·산출물을 전담 받아 통과/실패를 판정합니다.`
+                  : role.after?.length
+                    ? `${role.after.join(", ")}가 ready하면 diff·프리뷰·산출물을 자동으로 받아 통과/실패를 판정합니다.`
+                    : "모든 쓰기 역할이 ready하면 diff·프리뷰를 자동으로 받아 통과/실패를 판정합니다."));
+            })
+            .when(!role.verify && !role.paired && Boolean(role.after?.length), el => el.child(hoverTip(t, `preview-after-${role.id}`,
+              badge(t, `← ${role.after.join("·")}`, t.ansi4),
+              `${role.after.join(", ")}의 결과가 검토를 통과하면(검토자가 없으면 ready 즉시) 새 슬라이스로 자동 이어받습니다.`)))
+            .when(role.readOnly && !role.verify, el => el.child(badge(t, "Read-only")))
             .when(role.worktree, el => el.child(badge(t, "Worktree", t.ansi2)))
             .when(role.ownServer, el => el.child(badge(t, preset.servers?.length ? "개별 서버" : "개별 서버 (미정의)", preset.servers?.length ? t.ansi3 : t.ansi1)))
             .when(Boolean(role.route), el => el.child(badge(t, role.route)))
             .when(!harness.error, el => el.child(harnessBadge(t, harness)))
             .when(Boolean(harness.model), el => el.child(badge(t, harness.model).max_w(260).truncate())))
           .when(Boolean(harness.error), el => el.child(meta(t, harness.error).text_color(t.ansi1)))
-          .when(Boolean(harness.executable), el => el.child(meta(t, harness.executable).truncate()))
           .when(Boolean(role.skills?.length), el => el.child(chips().children(role.skills.map(skill => badge(t, skill)))))
           .when(Boolean(role.tools?.length), el => el.child(meta(t, `Tools: ${role.tools.join(" · ")}`).truncate()))
-          .when(Boolean(role.talksTo?.length), el => el.child(meta(t, `Talks to: ${role.talksTo.join(", ")}`))))))
-      .child(h_flex().justify_between().gap(8)
-        .child(action(t, "edit-preset", "Edit", () => this.edit(item.globalPreset, false, item.globalSha)))
-        .child(action(t, "delete-preset", "Delete", () => this.confirm("confirm-delete", item.id), { danger: true }))));
+          .when(Boolean(role.talksTo?.length), el => el.child(meta(t, `Talks to: ${role.talksTo.join(", ")}`)))))
+        .when(Boolean(removedOverlayRoles(overlay).length), el => el.child(meta(t, `− ${removedOverlayRoles(overlay).join(", ")} · 이 프로젝트에서 제외`))))
+      .child(h_flex().justify_end().gap(8)
+        .child(action(t, "edit-preset", hasProject ? "Edit global" : "Edit", () => this.edit(item.globalPreset, false, item.globalSha, overlay)))
+        .when(hasProject, el => el.child(hoverTip(t, "edit-project", action(t, "edit-project", "Edit project", (_e, cx) =>
+          this.editProject(item.id, this.context.cwd, this.routesDoc?.routes ?? {}, cx),
+        { disabled: overlay.state === "broken" || Boolean(this.openingProjectEdit) }),
+        overlay.state === "broken" ? "preset.json 오류를 고치거나 override를 제거하세요" : null)))));
+  }
+
+  syncSliceBoards(runs, cx) {
+    if (checking() || props()?.dialog) return;
+    if (!runs.length) {
+      if (this.sliceBoards.size) {
+        this.sliceBoards = new Map();
+        this.sliceBoardsSignature = "";
+      }
+      return;
+    }
+    if (this.tab !== "runs") return;
+    const now = Date.now();
+    if (this.slicePollInFlight || now - this.lastSlicePoll < 2500) return;
+    this.slicePollInFlight = true;
+    this.lastSlicePoll = now;
+    const ids = runs.map(r => r.runId);
+    cx.spawn(async cx => {
+      try {
+        const fresh = await readSliceBoards(ids);
+        const keep = new Set(ids);
+        const next = new Map([...this.sliceBoards].filter(([id]) => keep.has(id)));
+        for (const [id, board] of fresh) if (keep.has(id)) next.set(id, board);
+        const sig = JSON.stringify([...next.entries()]);
+        if (sig !== this.sliceBoardsSignature) {
+          this.sliceBoards = next;
+          this.sliceBoardsSignature = sig;
+          cx.notify();
+        }
+      } finally {
+        this.slicePollInFlight = false;
+      }
+    });
   }
 
   renderRuns(t, runs, space, allPanes, allTerminals) {
-    const row = (entry, server) => Button.new(`run-terminal-${entry.address}`).flex().w_full().min_w(0).rounded(6).px(4).py(4)
-      .cursor_pointer().hover(s => s.bg(t.hover)).focus(s => s.bg(t.selected)).on_click(() => {
-        if (checking()) return;
-        const command = panes().some(pane => pane.terminal === entry.address) ? "pane.focus" : "terminal.peek";
-        run(command, { terminal: entry.address });
-      }).child(v_flex().flex_1().min_w(0).gap(2)
-        .child(h_flex().gap(8).items_center().min_w(0)
+    const ft = flowTheme(t);
+    const focusAddr = address => focusTerminal(address, allPanes);
+    const focusInfo = focused();
+    const focusedPane = focusInfo?.pane ? allPanes.find(p => p.pane === focusInfo.pane) : null;
+    const focusedAddr = focusInfo?.shown || focusInfo?.terminal || focusInfo?.agent || focusedPane?.terminal || allPanes.find(p => p.focused)?.terminal || null;
+    const liveByAddr = new Map(allTerminals.filter(term => term.state === "live").map(term => [term.address, term]));
+    const paneByTerm = new Map(allPanes.filter(pane => pane.terminal).map(pane => [pane.terminal, pane]));
+    const serversByTerminal = shared("hj-agents.servers")?.byTerminal ?? {};
+    const worktreesByCwd = shared("hj-agents.worktrees") ?? {};
+    const wtOf = addr => {
+      const term = liveByAddr.get(addr);
+      const cwd = term?.foreground?.cwd || term?.cwd || null;
+      return (cwd && worktreesByCwd[cwd]) || paneByTerm.get(addr)?.branch || null;
+    };
+    const row = (entry, server) => {
+      const isFocused = Boolean(focusedAddr && entry.address === focusedAddr);
+      const wt = wtOf(entry.address);
+      return Button.new(`run-terminal-${entry.address}`).flex().w_full().min_w(0).rounded(6).px(5).py(3)
+        .when(isFocused, el => el.bg(t.selected).border_1().border_color(ft.workingStroke))
+        .cursor_pointer().hover(s => s.bg(isFocused ? t.selected : t.hover)).focus(s => s.bg(t.selected)).on_click(() => focusAddr(entry.address))
+        .child(h_flex().flex_1().gap(6).items_center().min_w(0)
           .child(statusMark(t, entry.status))
-          .child(div().flex_1().min_w(0).truncate().child(entry.id))
+          .child(div().flex_1().min_w(0).truncate().when(isFocused, el => el.font_semibold()).child(entry.id))
+          .when(Boolean(wt), el => el.child(div().max_w(84).truncate().text_size(10).text_color(t.dim).child(`⎇ ${wt}`)))
           .when(server, el => el.child(badge(t, "server")))
-          .child(meta(t, entry.address).truncate()))
-        .when(Boolean(entry.last), el => el.child(meta(t, `${entry.last.kind} → ${entry.last.to}: ${entry.last.summary}`).pl(22).truncate())));
+          .child(meta(t, entry.address).truncate()));
+    };
     const entries = sortPresets(this.presets, this.lastUsed);
     const byId = new Map(entries.map(entry => [entry.id, entry]));
-    const soloPreset = entries.find(entry => entry.id === (this.soloPresetId ?? this.selectedId)) ?? entries[0] ?? null;
+    const soloGroups = entries.filter(entry => entry.preset?.roles?.length > 0);
     const { candidates, parents, parent } = this.resolveParent(space, allPanes, allTerminals);
     const chosen = candidates.find(terminal => terminal.address === parent);
     const parentLabel = parent ? [chosen?.name || chosen?.program?.name, parent].filter(Boolean).join(" · ") : "None";
     const canSummon = Boolean(this.context?.cwd) && !this.launching;
+    const parentGroups = groupRunsByParent(runs, liveByAddr, this.sliceBoards, allTerminals, serversByTerminal);
+    const smallChip = (id, label, color, onClick, tip = null) => {
+      const btn = Button.new(id).flex().flex_none().h(20).px(5).items_center().rounded(5)
+        .bg(t.selected).border_1().border_color(t.border).text_size(10).text_color(color)
+        .cursor_pointer().hover(s => s.bg(t.hover)).on_click(onClick).child(label);
+      return tip ? hoverTip(t, id, btn, tip) : btn;
+    };
+    const renderRunCard = group => {
+      const presetItem = group.presetId ? byId.get(group.presetId) : null;
+      const roleAddrById = new Map(group.roles.map(r => [r.id, r.address]));
+      const liveIds = new Set(group.roles.map(r => r.id));
+      const board = this.sliceBoards?.get(group.runId);
+      const previewUrl = board?.previewUrl ?? presetItem?.preset?.preview?.url ?? null;
+      const hasSlices = Boolean(board && board.slices?.length);
+      const rolesExpanded = hasSlices ? !(this.collapsedRunRoles?.has(group.runId) ?? false) : true;
+      const blockedRoles = group.roles.filter(r => r.status === "blocked");
+      const presetRoles = presetItem?.preset?.roles ?? [];
+      const flow = presetRoles.length ? describeFlow(presetRoles) : null;
+      // The analysis stage leads the run card when new work starts there.
+      const flowChains = flow ? [...(flow.intake.head ? [{ steps: flow.intake.steps }] : []), ...flow.chains] : [];
+      const latestSliceForRole = roleId => {
+        const owned = (board?.slices ?? []).filter(s => s.owner === roleId && s.phase !== "done");
+        return owned[0] ?? null;
+      };
+      const phaseMark = phase => {
+        if (phase === "needs-human") return { sym: "⏸", color: t.ansi3 };
+        if (phase === "fixing") return { sym: "✗", color: t.ansi1 };
+        if (phase === "reviewing") return { sym: "…", color: t.ansi4 };
+        if (phase === "active") return { sym: "▶", color: t.working };
+        return { sym: "·", color: t.dim };
+      };
+      const renderSliceRow = (slice, isAttention) => {
+        const ownerAddr = roleAddrById.get(slice.owner) ?? null;
+        const hasActions = Boolean(slice.url || slice.diff || slice.artifact);
+        const reasonLabel = slice.blockedReason === "round-cap"
+          ? "라운드 상한(3) 도달"
+          : slice.blockedReason
+            ? slice.blockedReason
+            : "검토자 없음 — 사람 확인";
+        const topRow = h_flex().id(`sl-focus-${group.runId}-${slice.id}`).w_full().min_w(0).gap(5).items_center().flex_wrap().rounded(4).px(2).py(1)
+          .when(Boolean(ownerAddr), r => r.cursor_pointer().hover(s => s.bg(t.hover))
+            .tooltip(`${slice.owner} (${ownerAddr}) 터미널로 이동`)
+            .on_click(() => focusAddr(ownerAddr)))
+          .child(badge(t, slice.round ? `${slice.lineage} r${slice.round}` : slice.lineage,
+            isAttention ? t.ansi3 : slice.phase === "fixing" ? t.ansi1 : slice.phase === "reviewing" ? t.ansi4 : t.muted))
+          .child(div().text_size(11).font_semibold().text_color(ownerAddr ? t.foreground : t.muted).child(slice.owner))
+          .when(isAttention, r => r.child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.ansi3).child(reasonLabel)))
+          .when(!isAttention && Boolean(slice.failNote), r => r.child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.ansi1)
+            .child(`✗ ${slice.failNote.by}${slice.failNote.summary ? ` "${slice.failNote.summary}"` : ""}`)))
+          .when(!isAttention && !slice.failNote && slice.checks.length > 0, r => r.children(slice.checks.map(c =>
+            badge(t, `${c.id} ${c.verdict === "pass" ? "✓" : c.verdict === "fail" ? "✗" : "…"}`,
+              c.verdict === "pass" ? t.ansi2 : c.verdict === "fail" ? t.ansi1 : t.muted))))
+          .when(!isAttention && !slice.failNote && !slice.checks.length, r => r.child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim)
+            .child(slice.phase === "queued" ? "대기 중" : (slice.summary || "작업 중"))))
+          .when(slice.large, r => r.child(badge(t, "large", t.ansi3)));
+        return v_flex().gap(3).px(4).py(4).rounded(5)
+          .bg(isAttention ? t.chrome : t.background)
+          .border_1().border_color(isAttention ? t.ansi3 : t.border)
+          .child(topRow)
+          .when(hasActions, box => box.child(h_flex().px(2).gap(4).items_center().flex_wrap()
+            .when(Boolean(slice.url), r => r.child(smallChip(`sl-url-${group.runId}-${slice.id}`, "프리뷰 ↗", t.ansi4, () => openTarget(slice.url), slice.url)))
+            .when(Boolean(slice.diff), r => r.child(smallChip(`sl-diff-${group.runId}-${slice.id}`, "diff", t.muted, () => openTarget(slice.diff), slice.diff)))
+            .when(Boolean(slice.artifact), r => r.child(smallChip(`sl-art-${group.runId}-${slice.id}`, `📄 ${baseName(slice.artifact) || "산출물"}`, t.ansi6, () => openTarget(slice.artifact), slice.artifact)))));
+      };
+      const isRunFocused = Boolean(focusedAddr && (group.roles.some(r => r.address === focusedAddr) || group.servers.some(s => s.address === focusedAddr)));
+      return v_flex().gap(6).p(8).rounded(6).bg(t.background)
+        .border(isRunFocused ? 1.5 : 1).border_color(isRunFocused ? ft.workingStroke : t.border)
+        .child(h_flex().gap(8).items_center()
+          .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(12.5).child(`${group.presetId ?? "Team"} · #${group.runId}`))
+          .when(Boolean(previewUrl), el => el.child(Button.new(`run-preview-${group.runId}`).flex().flex_none().h(22).px(7).gap(4).items_center().rounded(8)
+            .bg(t.selected).text_size(11).text_color(t.ansi4).cursor_pointer().hover(s => s.bg(t.hover))
+            .tooltip(`프리뷰 열기 · ${previewUrl}`)
+            .on_click(() => openTarget(previewUrl))
+            .child(div().max_w(160).truncate().child(previewUrl.replace(/^https?:\/\//, "")))))
+          .child(action(t, `stop-${group.runId}`, "Stop", () => this.confirm("confirm-stop", group.runId), { danger: true })))
+        .when(Boolean(flow && flowChains.length > 0 && hasSlices), el => el.child(v_flex().gap(2).pb(4).border_b(1).border_color(t.border)
+          .children(flowChains.slice(0, 2).map((chain, ci) => {
+            const line = h_flex().gap(4).flex_wrap().items_center();
+            chain.steps.forEach((step, i) => {
+              const live = liveIds.has(step.id);
+              const stepAddr = roleAddrById.get(step.id) ?? null;
+              const sl = latestSliceForRole(step.id);
+              const pm = sl ? phaseMark(sl.phase) : null;
+              line.child(h_flex().id(`run-chain-${group.runId}-${ci}-${i}-${step.id}`).gap(3).items_center().rounded(4).px(5).py(1).bg(t.chrome)
+                .when(Boolean(stepAddr), el => el.cursor_pointer().hover(s => s.bg(t.hover))
+                  .tooltip(`${step.id} (${stepAddr}) 터미널로 이동`).on_click(() => focusAddr(stepAddr)))
+                .child(div().text_size(10.5).text_color(live ? t.foreground : t.dim).when(live, d => d.font_semibold()).child(step.id))
+                .when(Boolean(sl), box => box.child(div().text_size(10).text_color(pm.color).child(`${sl.id}${pm.sym}`))));
+              if (step.reviewers.length) {
+                const pendingRev = step.reviewers.filter(r => liveIds.has(r.id));
+                if (pendingRev.length) {
+                  const revGroup = h_flex().gap(1).items_center().text_size(10).text_color(t.ansi6).child("[");
+                  pendingRev.forEach((r, ri) => {
+                    if (ri > 0) revGroup.child("·");
+                    const revAddr = roleAddrById.get(r.id) ?? null;
+                    revGroup.child(div().id(`run-chain-rev-${group.runId}-${ci}-${i}-${r.id}`).px(2).rounded(3)
+                      .text_size(10).text_color(t.ansi6)
+                      .when(Boolean(revAddr), el => el.cursor_pointer().hover(s => s.bg(t.hover))
+                        .tooltip(`${r.id} (${revAddr}) 터미널로 이동`).on_click(() => focusAddr(revAddr)))
+                      .child(r.id));
+                  });
+                  line.child(revGroup.child("]"));
+                }
+              }
+              if (i < chain.steps.length - 1 && step.arrow) {
+                line.child(div().text_size(10.5).text_color(step.arrow === "✓→" ? t.ansi2 : t.ansi4).child(step.arrow));
+              }
+            });
+            return line;
+          }))))
+        .when(Boolean(board?.needsHuman?.length), el => el.child(v_flex().gap(4)
+          .child(caption(t, `확인 필요 (${board.needsHuman.length})`).text_color(t.ansi3))
+          .children(board.needsHuman.map(slice => renderSliceRow(slice, true)))))
+        .when(Boolean(board?.inProgress?.length), el => el.child(v_flex().gap(4)
+          .child(caption(t, "진행 중"))
+          .children(board.inProgress.map(slice => renderSliceRow(slice, false)))
+          .when(board.hiddenInProgressCount > 0, box => box.child(meta(t, `+${board.hiddenInProgressCount}개 더 진행 중`)))))
+        .when(hasSlices, el => el.child(h_flex().gap(8).items_center().pt(2)
+          .when(board.counts.done > 0, box => box.child(badge(t, `✓ 완료 ${board.counts.done}`, t.ansi2)))
+          .child(Button.new(`run-roles-toggle-${group.runId}`).flex().h(20).px(5).gap(4).items_center().rounded(5)
+            .text_size(10.5).text_color(t.muted).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+            .on_click((_e, cx) => {
+              if (rolesExpanded) this.collapsedRunRoles.add(group.runId);
+              else this.collapsedRunRoles.delete(group.runId);
+              cx.notify();
+            })
+            .child(`역할 ${group.roles.length} ${rolesExpanded ? "▾" : "▸"}`))))
+        .when(!rolesExpanded && blockedRoles.length > 0, el => el.children(blockedRoles.map(role => row(role, false))))
+        .when(rolesExpanded, el => el.children(group.roles.map(role => row(role, false)))
+          .children(group.servers.map(server => row(server, true))));
+    };
     return panelBody("teams-runs")
-      .when(!runs.length, el => el.child(meta(t, "No live team runs.")))
-      .children(runs.map(group => {
-        const presetItem = group.presetId ? byId.get(group.presetId) : null;
-        const liveIds = new Set(group.roles.map(r => r.id));
-        const extraRoles = (presetItem?.preset?.roles ?? []).filter(role => !liveIds.has(role.id));
-        return card(t)
-          .child(h_flex().gap(8).items_center()
-            .child(div().flex_1().min_w(0).truncate().font_semibold().child(`${group.presetId ?? "Team"} · #${group.runId}`))
-            .when(Boolean(group.parent), el => el.child(badge(t, `parent ${group.parent}`)))
-            .child(action(t, `stop-${group.runId}`, "Stop", () => this.confirm("confirm-stop", group.runId), { danger: true })))
-          .children(group.roles.map(role => row(role, false)))
-          .children(group.servers.map(server => row(server, true)))
-          .when(Boolean(presetItem && extraRoles.length), el => el.child(h_flex().gap(4).flex_wrap().items_center().pt(4).border_t(1).border_color(t.border)
-            .child(div().text_size(10.5).text_color(t.dim).child("Add:"))
-            .children(extraRoles.map(role => action(t, `add-role-${group.runId}-${role.id}`, `+ ${role.id}`,
-              (_e, cx) => this.launch(presetItem, null, cx, { roles: [role.id], runId: group.runId, withServers: false }),
-              { disabled: !canSummon })))));
+      .when(!parentGroups.length, el => el.child(meta(t, "No live team runs or sub-sessions.")))
+      .children(parentGroups.map(pg => {
+        const expanded = this.expandedRunParents?.has(pg.key) ?? false;
+        const parentTerm = pg.parent ? liveByAddr.get(pg.parent) : null;
+        const parentName = parentTerm?.name || parentTerm?.program?.name;
+        const parentTitle = pg.parent
+          ? (parentName ? `${parentName} · ${pg.parent}` : `parent ${pg.parent}`)
+          : "No parent";
+        const poH = describeTerminalHarness(parentTerm);
+        const poSp = splitModelEffort(poH);
+        const poModelLabel = [poSp.model, poSp.effort].filter(Boolean).join(" ");
+        const poWt = pg.parent ? wtOf(pg.parent) : null;
+        const activeCount = pg.activeSliceCount > 0 ? pg.activeSliceCount : pg.workingCount;
+        const isGroupFocused = Boolean(focusedAddr && (
+          pg.parent === focusedAddr
+          || pg.runs.some(r => r.roles.some(x => x.address === focusedAddr) || r.servers.some(x => x.address === focusedAddr))
+          || pg.subs.some(s => s.address === focusedAddr)
+        ));
+        const countLabel = [
+          pg.runs.length ? `${pg.runs.length} ${pg.runs.length === 1 ? "run" : "runs"} · ${pg.roleCount}r` : null,
+          pg.subCount ? `+${pg.subCount} sub` : null,
+          pg.serverCount ? `${pg.serverCount} srv` : null,
+        ].filter(Boolean).join(" · ");
+        return card(t).p(8).gap(expanded ? 8 : 4)
+          .when(isGroupFocused, el => el.border(1.5).border_color(ft.workingStroke))
+          .child(h_flex().gap(5).items_center().min_w(0)
+            .child(Button.new(`run-parent-toggle-${pg.key}`).flex().flex_1().min_w(0).h(24).px(4).gap(5).items_center().rounded(5)
+              .cursor_pointer().hover(s => s.bg(t.hover))
+              .on_click((_e, cx) => {
+                if (expanded) this.expandedRunParents.delete(pg.key);
+                else this.expandedRunParents.add(pg.key);
+                cx.notify();
+              })
+              .child(div().flex_none().w(11).text_size(11).text_color(t.muted).child(expanded ? "▾" : "▸"))
+              .when(Boolean(parentTerm), el => el.child(statusMark(t, parentTerm.status)))
+              .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(12.5).child(parentTitle)))
+            .when(Boolean(parentTerm), el => el.child(Button.new(`run-parent-focus-${pg.key}`).flex().flex_none().h(22).px(5).items_center().rounded(5)
+              .border_1().border_color(pg.parent === focusedAddr ? ft.workingStroke : t.border).bg(pg.parent === focusedAddr ? t.selected : t.background)
+              .text_size(10).text_color(pg.parent === focusedAddr ? t.foreground : t.muted)
+              .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+              .tooltip(`PO (${parentTitle}) 열기`)
+              .on_click(() => focusAddr(pg.parent))
+              .child("PO ↗")))
+            .child(Button.new(`run-parent-flow-${pg.key}`).flex().flex_none().h(22).px(6).items_center().rounded(5)
+              .border_1().border_color(t.border).bg(t.background).text_size(10).text_color(t.muted)
+              .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+              .tooltip("이 PO 아래 팀·서브세션 흐름을 창으로 열기")
+              .on_click(() => this.openRunFlowWindow(pg.parent))
+              .child("흐름도")))
+          .child(h_flex().pl(18).gap(4).items_center().flex_wrap()
+            .when(Boolean(poModelLabel), el => el.child(div().max_w(120).truncate().text_size(10).text_color(t.dim).child(poModelLabel)))
+            .when(Boolean(poWt), el => el.child(div().max_w(96).truncate().text_size(10).text_color(t.dim).child(`⎇ ${poWt}`)))
+            .when(pg.needsHumanCount > 0, el => el.child(hoverTip(t, `pg-attn-${pg.key}`, badge(t, `확인 ${pg.needsHumanCount}`, t.ansi3),
+              "사람 확인이 필요한 슬라이스 또는 blocked 상태 역할/서브세션 수")))
+            .when(pg.fixingCount > 0, el => el.child(hoverTip(t, `pg-fix-${pg.key}`, badge(t, `✗${pg.fixingCount}`, t.ansi1),
+              "검토 실패 후 자동 수정 중인 슬라이스 수")))
+            .when(activeCount > 0, el => el.child(hoverTip(t, `pg-act-${pg.key}`, badge(t, `▶${activeCount}`, t.working),
+              pg.activeSliceCount > 0 ? "진행·검토·대기 중인 슬라이스 수" : "작업 중인 역할/서브세션 수")))
+            .when(Boolean(countLabel), el => el.child(badge(t, countLabel))))
+          .when(expanded, box => box
+            .children(pg.runs.map(renderRunCard))
+            .when(pg.subs.length > 0, subBox => subBox.child(v_flex().gap(4).p(8).rounded(6).bg(t.background).border_1().border_color(t.border)
+              .child(caption(t, `직접 서브세션 · 프로세스 (${pg.subs.length})`))
+              .children(pg.subs.map(term => {
+                const subH = describeTerminalHarness(term);
+                const subSp = splitModelEffort(subH);
+                const subModel = [subSp.model, subSp.effort].filter(Boolean).join(" ");
+                const subWt = wtOf(term.address);
+                const isSubFocused = Boolean(focusedAddr && term.address === focusedAddr);
+                const label = term.name || term.program?.name || subH?.name || term.address;
+                const detail = (typeof term.title === "string" && term.title.trim()) || subH?.commandText || "";
+                return Button.new(`run-sub-${term.address}`).flex().w_full().min_w(0).rounded(6).px(5).py(4)
+                  .when(isSubFocused, el => el.bg(t.selected).border_1().border_color(ft.workingStroke))
+                  .cursor_pointer().hover(s => s.bg(isSubFocused ? t.selected : t.hover)).on_click(() => focusAddr(term.address))
+                  .child(v_flex().flex_1().min_w(0).gap(2)
+                    .child(h_flex().gap(6).items_center().min_w(0)
+                      .child(statusMark(t, term.status ?? "idle"))
+                      .child(div().flex_1().min_w(0).truncate().text_size(12).when(isSubFocused, el => el.font_semibold()).child(label))
+                      .when(Boolean(subWt), el => el.child(div().max_w(72).truncate().text_size(10).text_color(t.dim).child(`⎇ ${subWt}`)))
+                      .when(Boolean(subModel), el => el.child(div().max_w(100).truncate().text_size(10).text_color(t.dim).child(subModel)))
+                      .child(meta(t, term.address)))
+                    .when(Boolean(detail), el => el.child(div().text_size(11).text_color(t.dim).pl(22).truncate().child(detail))));
+              }))))
+            .when(pg.servers.length > 0, srvBox => srvBox.child(v_flex().gap(3).p(8).rounded(6).bg(t.background).border_1().border_color(t.border)
+              .child(caption(t, `실행 중인 서버 (${pg.servers.length})`))
+              .children(pg.servers.map((srv, i) => Button.new(`run-pg-srv-${pg.key}-${i}`).flex().w_full().min_w(0).h(24).px(5).gap(6).items_center().rounded(5)
+                .cursor_pointer().hover(s => s.bg(t.hover)).tooltip(srv.url).on_click(() => openTarget(srv.url))
+                .child(div().size(7).flex_none().rounded(4).bg(ft.doneStroke))
+                .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.ansi4).child(srv.url.replace(/^https?:\/\//, "")))
+                .when(Boolean(srv.process), el => el.child(div().flex_none().text_size(10).text_color(t.dim).child(srv.process)))
+                .child(meta(t, srv.ownerAddr)))))));
       }))
-      .when(Boolean(soloPreset), el => {
-        const presetMenuOpen = this.soloMenu === "preset" && entries.length > 1;
-        const parentMenuOpen = this.soloMenu === "parent" && parents.length > 1;
-        return el.child(card(t).gap(6)
+      .when(soloGroups.length > 0, el => {
+        const parentMenuOpen = Boolean(this.soloParentMenu) && parents.length > 1;
+        return el.child(v_flex().gap(8).when(parentGroups.length > 0, box => box.pt(8).border_t(1).border_color(t.border))
           .child(h_flex().gap(6).items_center().min_w(0)
             .child(caption(t, "단일 팀원 실행").flex_none())
             .when(Boolean(this.launching), box => box.child(div().text_size(10.5).text_color(t.working).child("실행 중…")))
             .child(div().flex_1())
             .child(action(t, "solo-parent", `Parent: ${parentLabel}${parents.length > 1 ? (parentMenuOpen ? " ▴" : " ▾") : ""}`, (_e, cx) => {
-              this.soloMenu = parentMenuOpen ? null : "parent";
+              this.soloParentMenu = !parentMenuOpen;
               cx.notify();
             }, { selected: parentMenuOpen, disabled: parents.length <= 1 })))
           .when(parentMenuOpen, box => box.child(v_flex().id("solo-parent-menu").max_h(144).overflow_y_scrollbar().p(4).gap(2).rounded(6).bg(t.background).border_1().border_color(t.border)
@@ -1383,68 +2934,62 @@ export default class Team extends View {
                 .cursor_pointer().hover(s => s.bg(active ? t.selected : t.hover))
                 .on_click((_e, cx) => {
                   this.parentOverride = addr;
-                  this.soloMenu = null;
+                  this.soloParentMenu = false;
                   cx.notify();
                 })
                 .child(div().flex_1().min_w(0).truncate().child(label))
                 .when(active, btn => btn.child(div().flex_none().text_size(11).text_color(t.ansi2).child("✓")));
             }))))
-          .child(Button.new("solo-preset").flex().w_full().min_w(0).h(28).px(8).gap(6).items_center().rounded(6)
-            .border_1().border_color(presetMenuOpen ? t.input : t.border).bg(presetMenuOpen ? t.selected : t.raised)
-            .text_size(12).text_color(t.foreground).disabled(entries.length <= 1)
-            .when(entries.length > 1, btn => btn.cursor_pointer().hover(s => s.bg(presetMenuOpen ? t.selected : t.hover))
-              .on_click((_e, cx) => {
-                this.soloMenu = presetMenuOpen ? null : "preset";
-                cx.notify();
-              }))
-            .child(div().flex_1().min_w(0).truncate().font_semibold().child(soloPreset.name))
-            .child(badge(t, `${soloPreset.preset.roles.length}`))
-            .when(entries.length > 1, btn => btn.child(div().flex_none().text_size(11).text_color(t.muted).child(presetMenuOpen ? "▴" : "▾"))))
-          .when(presetMenuOpen, box => box.child(v_flex().id("solo-preset-menu").max_h(180).overflow_y_scrollbar().p(4).gap(2).rounded(6).bg(t.background).border_1().border_color(t.border)
-            .children(entries.map(entry => {
-              const active = entry.id === soloPreset.id;
-              return Button.new(`solo-preset-opt-${entry.id}`).flex().w_full().min_w(0).h(28).px(8).gap(6).items_center().rounded(5)
-                .bg(active ? t.selected : t.background).text_size(12).text_color(t.foreground).when(active, btn => btn.font_semibold())
-                .cursor_pointer().hover(s => s.bg(active ? t.selected : t.hover))
-                .on_click((_e, cx) => {
-                  this.soloPresetId = entry.id;
-                  this.soloMenu = null;
-                  cx.notify();
-                })
-                .child(div().flex_1().min_w(0).truncate().child(entry.name))
-                .child(badge(t, `${entry.roleCount}`))
-                .when(active, btn => btn.child(div().flex_none().text_size(11).text_color(t.ansi2).child("✓")));
-            }))))
-          .child(v_flex().gap(2)
-            .children(soloPreset.preset.roles.map(role => {
-              const harness = describeRoleCommand(role.command, role.routeError);
-              return Button.new(`summon-role-${soloPreset.id}-${role.id}`).flex().w_full().min_w(0).h(28).px(8).gap(6).items_center().rounded(6)
-                .border_1().border_color(t.border).bg(t.raised).text_size(12).text_color(canSummon ? t.foreground : t.dim).disabled(!canSummon)
-                .when(canSummon, btn => btn.cursor_pointer().hover(s => s.bg(t.hover)).active(s => s.opacity(0.75))
-                  .on_click((_e, cx) => {
-                    this.soloMenu = null;
-                    this.launch(soloPreset, parent, cx, { roles: [role.id], withServers: false });
-                  }))
-                .child(div().flex_none().font_semibold().child(`+ ${role.id}`))
-                .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(role.title))
-                .when(!harness.error, btn => btn.child(harnessBadge(t, harness)));
-            }))));
+          .child(v_flex().gap(10)
+            .children(soloGroups.map((entry, idx) => v_flex().gap(2)
+              .when(idx > 0, box => box.pt(8).border_t(1).border_color(t.border))
+              .child(h_flex().gap(6).items_center().min_w(0).px(4).pb(2)
+                .child(div().flex_1().min_w(0).truncate().text_size(11).font_semibold().text_color(t.muted).child(entry.name))
+                .when(Boolean(overlayBadge(overlayOf(entry))), box => box.child(projectBadge(t, overlayOf(entry))))
+                .child(div().flex_none().text_size(10.5).text_color(t.dim).child(String(entry.preset.roles.length))))
+              .child(v_flex().gap(1)
+                .children(entry.preset.roles.map(role => {
+                  const harness = describeRoleCommand(role.command, role.routeError);
+                  const canRun = canSummon && overlayOf(entry).state !== "broken";
+                  const tip = [entry.name, role.title, overlayOf(entry).state === "broken" ? "프로젝트 override 오류 — 수정하거나 제거 후 실행" : harness.error || [harness.name, harness.model].filter(Boolean).join(" · ")].filter(Boolean).join(" · ");
+                  return Button.new(`summon-role-${entry.id}-${role.id}`).flex().w_full().min_w(0).h(26).px(6).gap(6).items_center().rounded(6)
+                    .text_size(12).text_color(canRun ? t.foreground : t.dim).disabled(!canRun)
+                    .tooltip(tip)
+                    .when(canRun, btn => btn.cursor_pointer().hover(s => s.bg(t.hover)).active(s => s.bg(t.selected))
+                      .on_click((_e, cx) => {
+                        this.soloParentMenu = false;
+                        this.launch(entry, parent, cx, { roles: [role.id], withServers: false });
+                      }))
+                    .child(div().flex_none().font_semibold().child(`+ ${role.id}`))
+                    .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(role.title))
+                    .when(!harness.error, btn => btn.child(h_flex().flex_none().items_center().gap(4).text_size(11).text_color(t.dim)
+                      .when(Boolean(harness.icon), icon => icon.child(harnessIcon(harness.icon, 12, t.dim)))
+                      .child(harness.name)))
+                    .when(Boolean(harness.error), btn => btn.child(badge(t, "route?", t.ansi1)));
+                })))))));
       });
   }
 
   render(cx) {
     const t = theme(), p = props();
-    if (p?.dialog) return this.dialog(t, p);
+    if (p?.dialog) return this.dialog(t, p, cx);
     this.wakeWatches(cx);
     const space = spaces().find(s => s.active), allPanes = panes(), allTerminals = terminals();
     this.syncPresets(space, allPanes, allTerminals, cx);
     const runs = groupRuns(allTerminals), notice = this.notice;
-    const tab = (id, label) => action(t, `teams-tab-${id}`, label, (_e, cx) => { this.tab = id; cx.notify(); }, { selected: this.tab === id });
+    const directSubCount = allTerminals.filter(term => term.state === "live" && term.parent && !term.address.includes("/") && !term.labels?.["hc.team.run"]).length;
+    const runsBadgeLabel = runs.length ? (directSubCount ? `${runs.length}+${directSubCount}` : String(runs.length)) : String(directSubCount);
+    this.syncSliceBoards(runs, cx);
+    const tab = (id, label) => action(t, `teams-tab-${id}`, label, (_e, cx) => {
+      this.tab = id;
+      if (id === "runs") this.lastSlicePoll = 0;
+      cx.notify();
+    }, { selected: this.tab === id });
     return v_flex().size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
       .child(h_flex().flex_none().p(8).gap(8).items_center().border_b(1).border_color(t.border)
         .child(h_flex().gap(4).items_center().p(2).rounded(8).bg(t.chrome)
           .child(tab("presets", "Presets"))
-          .child(tab("runs", h_flex().gap(4).items_center().child("Runs").child(badge(t, String(runs.length))))))
+          .child(tab("runs", h_flex().gap(4).items_center().child("Runs").child(badge(t, runsBadgeLabel)))))
         .child(div().flex_1())
         .child(action(t, "models", "Models", () => this.editRoutes(space, allPanes, allTerminals), { disabled: !this.routesDoc }))
         .child(action(t, "new-preset", "+ New", () => this.edit(newPresetSkeleton(), true))))
