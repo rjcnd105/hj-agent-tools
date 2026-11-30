@@ -17,18 +17,21 @@
       "id": "fixer",
       "title": "Bugfix Developer",
       "route": "implement",
+      "after": ["investigator"],
       "talksTo": ["investigator", "verifier"],
       "checkpoints": ["Run the smallest regression check that fails before and passes after the fix."],
-      "instructions": "Apply the narrowest root-cause fix and share the diff and verification command with verifier."
+      "instructions": "Apply the narrowest root-cause fix for each assigned slice and verify the targeted check before marking it ready."
     },
     {
       "id": "verifier",
       "title": "Regression Verifier",
       "route": "browser-qa",
       "readOnly": true,
+      "verify": true,
+      "after": ["fixer"],
       "talksTo": ["investigator", "fixer"],
       "checkpoints": ["Re-run the reproduction and cover the nearest edge case."],
-      "instructions": "Verify independently without changing files. Report whether the original failure is gone and which checks still fail."
+      "instructions": "Verify each ready slice independently without changing files. Report whether the original failure is gone and which checks still fail."
     }
   ]
 }
