@@ -1,0 +1,9 @@
+{
+  "place": "none",
+  "title": "HJ Config",
+  "overlay": { "kind": "dialog", "width": 760, "height": 520 },
+  "palette": [
+    { "title": "HJ Config", "command": "mod.open", "args": { "name": "hj-config" }, "words": "settings preferences links browser ego" }
+  ],
+  "link_handlers": [{ "kind": "url", "pattern": "(?i)^https?://" }]
+}
