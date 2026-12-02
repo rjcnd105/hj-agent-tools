@@ -142,6 +142,9 @@ impl Host<'_> {
                 .and_then(|meta| view::prompt(self.store, &meta))
                 .map(|text| ReplyBody::Prompt { text }),
             Request::Delete { rec } => self.delete(&rec).map(|()| ReplyBody::Ok),
+            Request::Rename { rec, title } => {
+                view::rename(self.store, &rec, &title).map(|()| ReplyBody::Ok)
+            }
             Request::InputStatus { rec } => self
                 .input_status(&rec)
                 .map(|fields| ReplyBody::Inputs { fields }),
@@ -153,9 +156,12 @@ impl Host<'_> {
             } => self
                 .set_input(&rec, &key, &value, persist)
                 .map(|()| ReplyBody::Ok),
-            Request::Run { rec, again, speed } => {
-                self.run(&rec, again, speed).map(|()| ReplyBody::Ok)
-            }
+            Request::Run {
+                rec,
+                again,
+                speed,
+                show,
+            } => self.run(&rec, again, speed, show).map(|()| ReplyBody::Ok),
         };
         outcome.unwrap_or_else(|e| ReplyBody::Error {
             message: format!("{e:#}"),
@@ -236,7 +242,8 @@ impl Host<'_> {
                 | CaptureEvent::Wheel(_)
                 | CaptureEvent::Drag(_)
                 | CaptureEvent::Touch(_)
-                | CaptureEvent::Viewport(_)) => kept,
+                | CaptureEvent::Viewport(_)
+                | CaptureEvent::Dialog(_)) => kept,
             };
             let mut line = serde_json::to_vec(&Spooled { seq, event })?;
             line.push(b'\n');
@@ -259,7 +266,7 @@ impl Host<'_> {
     }
 
     /// Starts `ego-rec run` detached: the browser ends this host once the popup goes idle.
-    fn run(&self, rec: &str, again: bool, speed: Option<f64>) -> Result<()> {
+    fn run(&self, rec: &str, again: bool, speed: Option<f64>, show: bool) -> Result<()> {
         if self.active.as_ref().is_some_and(|a| a.meta.id == rec) {
             bail!("recording {rec} is still running");
         }
@@ -281,6 +288,9 @@ impl Host<'_> {
         }
         if let Some(speed) = speed {
             command.arg("--speed").arg(speed.to_string());
+        }
+        if show {
+            command.arg("--show");
         }
         // A host started by the browser has launchd's PATH, which lacks where ego-browser installs.
         let mut path: Vec<PathBuf> =
@@ -483,6 +493,10 @@ impl Active {
                     seq: line.seq,
                     event: scrub_as_json(&scrubber, &event)?,
                 },
+                CaptureEvent::Dialog(event) => Stored::Dialog {
+                    seq: line.seq,
+                    event: scrub_as_json(&scrubber, &event)?,
+                },
                 CaptureEvent::Shot { .. } => continue,
             };
             serde_json::to_writer(&mut out, &stored)?;
@@ -516,6 +530,7 @@ fn event_time(event: &CaptureEvent) -> f64 {
         CaptureEvent::Drag(e) => e.t,
         CaptureEvent::Touch(e) => e.t,
         CaptureEvent::Viewport(e) => e.t,
+        CaptureEvent::Dialog(e) => e.t,
         CaptureEvent::Shot { t, .. } => *t,
     }
 }
@@ -1144,6 +1159,45 @@ mod tests {
             !keychain::has_saved(&vault, "shop.test", "login.password").unwrap(),
             "no recording references it anymore"
         );
+    }
+
+    #[test]
+    fn rename_reaches_every_view_and_waits_for_stop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::at(tmp.path().join("home")).unwrap();
+        let vault = MemoryVault::default();
+        let mut host = Host {
+            store: &store,
+            vault: &vault,
+            active: None,
+        };
+        let rec = recorded_session(&mut host);
+        let rename = |host: &mut Host, title: &str| {
+            host.handle(Request::Rename {
+                rec: rec.clone(),
+                title: title.into(),
+            })
+        };
+        assert!(
+            matches!(rename(&mut host, "x"), ReplyBody::Error { .. }),
+            "stop would write the old name back"
+        );
+        host.stop(None).unwrap();
+        assert_eq!(store.flow(&rec).unwrap().title, "Shop");
+
+        assert!(matches!(
+            rename(&mut host, "  PS dev ·\n IE 티켓  "),
+            ReplyBody::Ok
+        ));
+        assert_eq!(store.meta(&rec).unwrap().title, "PS dev · IE 티켓");
+        assert_eq!(store.flow(&rec).unwrap().title, "PS dev · IE 티켓");
+        assert!(
+            view::list_text(&store, &vault)
+                .unwrap()
+                .contains("PS dev · IE 티켓")
+        );
+        assert!(matches!(rename(&mut host, " \n"), ReplyBody::Error { .. }));
+        assert_eq!(store.meta(&rec).unwrap().title, "PS dev · IE 티켓");
     }
 
     #[test]

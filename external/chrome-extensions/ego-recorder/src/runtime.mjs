@@ -1,6 +1,6 @@
 
 const { execFile } = await import("node:child_process");
-const { bin: EGO_REC_BIN, env: EGO_REC_ENV, speed: SPEED } = globalThis.__egoRec;
+const { bin: EGO_REC_BIN, env: EGO_REC_ENV, speed: SPEED, show: SHOW } = globalThis.__egoRec;
 // A longer pause in the recording is the user away, not the pace of the flow.
 const MAX_GAP = 30_000;
 const ACT_TIMEOUT = 15_000;
@@ -39,11 +39,43 @@ async function openSpace() {
   return taskSpace(name);
 }
 
+/**
+ * ego lite keeps an agent's space in a hidden window and shows only the space the user is in. A window the
+ * extension opens becomes a new space of the user's, in front, so a shown run opens one and claims it.
+ * Finishing the space that opened it right away once closed the new window instead, so it ends with the run.
+ */
+let opener = null;
+const endOpener = () => opener?.finish({ keep: [] }).catch(() => {});
+
+async function openShownSpace() {
+  const mark = `ego-rec-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  opener = await taskSpace(`${SCRIPT} (opener)`);
+  try {
+    const before = new Set((await listTaskSpaces()).map((s) => s.id));
+    const extension = opener.page("p1");
+    await extension.goto(`chrome-extension://${EXT_ID}/ui.css`);
+    await extension.evaluate((mark) => chrome.windows.create({ url: `data:text/html,<title>${mark}</title>`, focused: true }).then(() => {}), mark);
+    const deadline = Date.now() + ACT_TIMEOUT;
+    for (;;) {
+      const space = (await listTaskSpaces()).find((s) => !before.has(s.id) && (s.recentTabTitles ?? []).includes(mark));
+      if (space) return await claimTaskSpace(space.id);
+      if (Date.now() >= deadline) throw new Error("the window for --show never opened");
+      await sleep(200);
+    }
+  } catch (error) {
+    await endOpener();
+    throw error;
+  }
+}
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const cdp = (page, method, params) => page.cdp(method, params, { timeout: CDP_TIMEOUT });
 
-const task = await openSpace();
-const pages = [task.page("p1")];
+const task = SHOW ? await openShownSpace() : await openSpace();
+// The extension opened the shown window's tab, so the run adopts it; a test closes it to close the window.
+const pages = [SHOW ? await task.adopt((await task.tabs())[0].page) : task.page("p1")];
+// With `--show`, the page in front is the one the current step acts on.
+let shown = null;
 const touchPages = new Set();
 // Under a device's pixel ratio the page sees CDP wheel deltas scaled by screen / device ratio.
 const WHEEL_SCALE = VIEWPORT ? VIEWPORT.dpr / (await pages[0].evaluate(() => devicePixelRatio).catch(() => VIEWPORT.dpr)) : 1;
@@ -186,6 +218,19 @@ async function stepValue(step) {
   return step.value.literal;
 }
 
+/** Answers the step's dialogs as recorded, each once it opens. `acceptDialog` reports false while none is open. */
+async function answerDialogs(page, step) {
+  for (const dialog of step.dialogs ?? []) {
+    const deadline = Date.now() + ACT_TIMEOUT;
+    for (;;) {
+      const answered = dialog.accept ? await page.acceptDialog(dialog.text ?? undefined) : await page.dismissDialog();
+      if (answered) break;
+      if (Date.now() >= deadline) throw new Error(`step ${step.n}: the recorded ${dialog.kind} "${dialog.message}" never opened`);
+      await sleep(200);
+    }
+  }
+}
+
 async function perform(page, step) {
   switch (step.kind) {
     case "goto":
@@ -197,6 +242,7 @@ async function perform(page, step) {
     case "fill": {
       const value = await stepValue(step);
       await act(page, step.locators, (locator) => page.fill(locator, value, { clearFirst: true, timeout: 3000 }));
+      await settleSegmentedValue(page, step, value);
       break;
     }
     case "select": {
@@ -215,6 +261,23 @@ async function perform(page, step) {
       await traverse(page, step);
       break;
   }
+}
+
+/**
+ * Typing reaches a date or time input one segment at a time from wherever the caret lands, so it can leave the
+ * field empty or half set. The recorded value is the input's own ISO form, so the filled input takes it whole.
+ */
+async function settleSegmentedValue(page, step, value) {
+  const held = await page.evaluate((value) => {
+    const input = document.activeElement;
+    if (!(input instanceof HTMLInputElement) || !["date", "time", "datetime-local", "month", "week"].includes(input.type)) return null;
+    if (input.value === value) return value;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    return input.value;
+  }, value);
+  if (held !== null && held !== value) throw new Error(`step ${step.n}: the ${step.locators[0]} field holds "${held}", not the recorded value`);
 }
 
 /** Back or Forward to the entry holding the step's page, or loads that page when history has none. */
@@ -467,6 +530,7 @@ async function performAtMostOnce(page, step) {
     armed = true;
     await page.click(locator, { timeout: 5000 });
   }
+  await answerDialogs(page, step);
   if (step.expect?.response) await waitForResponse(page, step.expect.response);
   if (step.expect?.url) await page.waitForURL(urlPattern(step.expect.url), { timeout: CONFIRM_TIMEOUT });
   if (!step.expect && step === STEPS.at(-1)) throw new Error("the payment has no observable confirmation");
@@ -487,6 +551,10 @@ try {
       break;
     }
     const page = pages[step.tab ?? 0];
+    if (SHOW && page !== shown) {
+      shown = page;
+      await cdp(page, "Page.bringToFront", {}).catch(() => {});
+    }
     if (LOGIN && step.n === LOGIN.from) {
       const present = await firstLocator(page, step.locators, 3000);
       if (!present && (!LOGIN.post_url || urlPattern(LOGIN.post_url).test(await page.url()))) {
@@ -502,7 +570,10 @@ try {
     const opensTab = STEPS[index + 1]?.tab === pages.length;
     const popup = opensTab ? page.waitForEvent("popup", { timeout: ACT_TIMEOUT }) : null;
     if (step.at_most_once) await performAtMostOnce(page, step);
-    else await perform(page, step);
+    else {
+      await perform(page, step);
+      await answerDialogs(page, step);
+    }
     if (popup) {
       pages.push(await popup);
       await emulate(pages.at(-1));
@@ -512,12 +583,15 @@ try {
   console.log(`OK ${SCRIPT}`);
   // A real run leaves its pages open so the user can carry on from where it ended; a test leaves nothing.
   const keep = STOP_BEFORE_AT_MOST_ONCE ? [] : pages.map((page) => page.label).filter(Boolean);
+  if (SHOW && !keep.length) await pages[0].close();
   await task.finish({ keep });
-  if (keep.length) console.log(`kept ${keep.length} page(s) for you in task space "${task.name}"`);
+  await endOpener();
+  if (keep.length) console.log(`kept ${keep.length} page(s) for you ${task.name ? `in task space "${task.name}"` : "in the window it ran in"}`);
 } catch (error) {
   console.error(`FAILED at step ${current.n}: ${clean(error?.message ?? error)}`);
   const snapshot = await pages.at(-1).snapshot().catch(() => "");
   if (snapshot) console.error(clean(snapshot));
+  await endOpener();
   if (armed) {
     console.error("UNKNOWN: verify before rerunning");
     process.exit(3);

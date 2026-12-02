@@ -4,7 +4,7 @@ use crate::compile::test_stop_step;
 use crate::flow::*;
 use crate::keychain::{self, Vault};
 use crate::runner::{self, Ledger, RunStatus};
-use crate::store::{Store, now_ms};
+use crate::store::{Store, now_ms, write_private};
 use crate::wire::{Effect, InputField, RecordingSummary, RunState};
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
@@ -204,6 +204,25 @@ pub fn delete(store: &Store, vault: &dyn Vault, rec: &str) -> Result<()> {
     Ok(fs::remove_dir_all(dir)?)
 }
 
+/// `meta.json` holds the name. `flow.json` copies it, so it is dropped and rebuilt on next read.
+pub fn rename(store: &Store, rec: &str, title: &str) -> Result<()> {
+    let dir = store.existing_dir(rec)?;
+    if store.is_recording(rec)? {
+        bail!("recording {rec} is still running");
+    }
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() {
+        bail!("a recording's name can't be empty");
+    }
+    let mut meta = store.meta(rec)?;
+    meta.title = title;
+    write_private(&dir.join("meta.json"), &serde_json::to_vec_pretty(&meta)?)?;
+    match fs::remove_file(dir.join("flow.json")) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
 pub fn list_text(store: &Store, vault: &dyn Vault) -> Result<String> {
     let mut out = String::new();
     for item in summaries(store, vault)? {
@@ -287,6 +306,14 @@ fn step_line(step: &Step) -> String {
     }
     if let Some(expect) = &step.expect {
         write!(line, " -> {}", expect_text(expect)).unwrap();
+    }
+    for dialog in &step.dialogs {
+        let answer = match (&dialog.text, dialog.accept) {
+            (Some(text), true) => format!("OK {text:?}"),
+            (None, true) => "OK".into(),
+            (_, false) => "Cancel".into(),
+        };
+        write!(line, " [{} {:?} {answer}]", dialog.kind, dialog.message).unwrap();
     }
     if !step.api.is_empty() {
         write!(line, " [{}]", step.api.join(",")).unwrap();

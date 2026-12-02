@@ -37,6 +37,9 @@ export function isContentMessage(message: PageMessage | ContentMessage): message
 
 export const RECORDING_KEY = "recording";
 
+/** The `commands` entry in the manifest that starts or stops recording the active tab. */
+export const TOGGLE_COMMAND = "toggle-recording";
+
 /** The worker answers `not found` when the native host manifest has not been written. */
 export function isHostMissing(error: string): boolean {
   return /native messaging host/i.test(error);

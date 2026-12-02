@@ -196,15 +196,24 @@ fn forward(
     })
 }
 
-/// Runs the script and returns its exit code. `speed` replays the recorded pauses at that rate;
-/// without it, each step starts as soon as the page allows.
+/// How a run looks to whoever watches it. Neither changes what the steps do.
+#[derive(Debug, Clone, Copy)]
+pub struct Playback {
+    /// Replays the recorded pauses at this rate; without it, each step starts as soon as the page
+    /// allows.
+    pub speed: Option<f64>,
+    /// Runs in a new window in front of the user, since ego lite hides an agent's own space.
+    pub show: bool,
+}
+
+/// Runs the script and returns its exit code.
 pub fn execute(
     store: &Store,
     vault: &dyn Vault,
     script_path: &Path,
     params: &[String],
     stop_before_at_most_once: bool,
-    speed: Option<f64>,
+    playback: Playback,
     log: Log,
 ) -> Result<i32> {
     let script = fs::read_to_string(script_path)
@@ -224,7 +233,8 @@ pub fn execute(
     let injected = json!({
         "args": parse_params(params)?,
         "stopBeforeAtMostOnce": stop_before_at_most_once,
-        "speed": speed,
+        "speed": playback.speed,
+        "show": playback.show,
         "bin": std::env::current_exe()?,
         "env": env,
     });
@@ -264,7 +274,7 @@ pub fn run(
     script: &Path,
     params: &[String],
     again: bool,
-    speed: Option<f64>,
+    playback: Playback,
 ) -> Result<i32> {
     let ledger = Ledger::for_script(store, script)?;
     let Some(_lock) = ledger.lock()? else {
@@ -290,7 +300,7 @@ pub fn run(
         script,
         params,
         false,
-        speed,
+        playback,
         Some(log.clone()),
     ) {
         Ok(code) => code,

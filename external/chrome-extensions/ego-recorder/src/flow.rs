@@ -1,14 +1,15 @@
 //! Agent-facing recording model, and the events it derives from.
 
 use crate::wire::{
-    ActionEvent, Anchor, DragGesture, NavEvent, TouchGesture, ViewportEvent, WheelGesture,
+    ActionEvent, Anchor, DialogEvent, DragGesture, NavEvent, TouchGesture, ViewportEvent,
+    WheelGesture,
 };
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 pub const SCHEMA: u32 = 1;
 /// Version of the derived `flow.json`. An older one is rebuilt from the events.
-pub const FLOW_SCHEMA: u32 = 10;
+pub const FLOW_SCHEMA: u32 = 11;
 
 fn is_zero(value: &u64) -> bool {
     *value == 0
@@ -194,6 +195,18 @@ pub struct Step {
     /// A traverse's history entries to move, negative for Back. Unknown when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta: Option<i32>,
+    /// Native dialogs the step opened, in order, each answered as the user did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dialogs: Vec<Dialog>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Dialog {
+    pub kind: String,
+    pub message: String,
+    pub accept: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -287,6 +300,7 @@ pub enum Stored {
     Drag { seq: u64, event: DragGesture },
     Touch { seq: u64, event: TouchGesture },
     Viewport { seq: u64, event: ViewportEvent },
+    Dialog { seq: u64, event: DialogEvent },
 }
 
 impl Stored {
@@ -299,6 +313,7 @@ impl Stored {
             Stored::Drag { event, .. } => event.t,
             Stored::Touch { event, .. } => event.t,
             Stored::Viewport { event, .. } => event.t,
+            Stored::Dialog { event, .. } => event.t,
         }
     }
 
@@ -311,6 +326,7 @@ impl Stored {
             Stored::Drag { event, .. } => event.tab,
             Stored::Touch { event, .. } => event.tab,
             Stored::Viewport { event, .. } => event.tab,
+            Stored::Dialog { event, .. } => event.tab,
         }
     }
 }

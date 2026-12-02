@@ -1,5 +1,5 @@
 import type { RecordingSummary } from "./generated/RecordingSummary";
-import { ask, isHostMissing, rpc } from "./messages";
+import { ask, isHostMissing, rpc, TOGGLE_COMMAND } from "./messages";
 
 const CONFIRM_RESET_MS = 3000;
 const COPIED_RESET_MS = 1500;
@@ -56,40 +56,44 @@ async function targetTab(): Promise<number | undefined> {
   return tab?.id;
 }
 
-function renderIdle(): void {
-  const start = element("button", "primary", "이 탭 녹화 시작");
-  start.id = "start";
-  start.addEventListener("click", async () => {
-    clearError();
-    const tabId = await targetTab();
-    if (tabId === undefined) return showError(new Error("녹화할 탭을 찾지 못했습니다"));
-    const answer = await ask({ to: "start", tabId });
-    if (!answer.ok) return showError(new Error(answer.error));
-    await refresh();
-  });
-  control.replaceChildren(start);
+/** The keys `chrome://extensions/shortcuts` gave the toggle, or none when the user cleared them. */
+async function toggleShortcut(): Promise<string> {
+  const commands = await chrome.commands.getAll().catch(() => []);
+  return commands.find((c) => c.name === TOGGLE_COMMAND)?.shortcut ?? "";
 }
 
-function renderRecording(): void {
-  const goal = element("input", "");
-  goal.type = "text";
-  goal.id = "goal";
-  goal.placeholder = "목표 (선택)";
-  goal.setAttribute("aria-label", "목표");
-  const stop = element("button", "primary", "중지");
-  stop.id = "stop";
-  stop.addEventListener("click", async () => {
+/** One button starts and stops recording, so it stays in place between the two. */
+function renderControl(recording: boolean, shortcut: string): void {
+  const toggle = element("button", recording ? "danger" : "primary", recording ? "녹화 종료" : "이 탭 녹화 시작");
+  toggle.id = "record";
+  toggle.setAttribute("aria-pressed", String(recording));
+  const parts: HTMLElement[] = [toggle];
+  let goal: HTMLInputElement | undefined;
+  if (recording) {
+    goal = element("input", "");
+    goal.type = "text";
+    goal.id = "goal";
+    goal.placeholder = "목표 (선택)";
+    goal.setAttribute("aria-label", "목표");
+    parts.push(goal);
+  }
+  if (shortcut) parts.push(element("p", "muted hint", `${shortcut}로 팝업 없이 시작·종료`));
+  toggle.addEventListener("click", async () => {
     clearError();
-    stop.disabled = true;
-    const answer = await ask({ to: "stop", goal: goal.value.trim() || null });
-    if (!answer.ok) showError(new Error(answer.error));
-    else if (answer.reply?.type === "error") showError(new Error(answer.reply.message));
+    toggle.disabled = true;
+    if (goal) {
+      const answer = await ask({ to: "stop", goal: goal.value.trim() || null });
+      if (!answer.ok) showError(new Error(answer.error));
+      else if (answer.reply?.type === "error") showError(new Error(answer.reply.message));
+    } else {
+      const tabId = await targetTab();
+      const answer = tabId === undefined ? { ok: false as const, error: "녹화할 탭을 찾지 못했습니다" } : await ask({ to: "start", tabId });
+      if (!answer.ok) showError(new Error(answer.error));
+    }
     await refresh();
   });
-  const status = element("p", "muted", "녹화 중입니다.");
-  status.style.margin = "0";
-  control.replaceChildren(status, goal, stop);
-  goal.focus();
+  control.replaceChildren(...parts);
+  goal?.focus();
 }
 
 function inputChips(item: RecordingSummary): HTMLElement {
@@ -170,37 +174,83 @@ function speedPicker(): HTMLSelectElement {
   return select;
 }
 
+/** `실행` replays out of sight; `실행 및 보기` brings the page each step acts on to the front. */
 function runControls(item: RecordingSummary): HTMLElement[] {
   const running = item.run?.running ?? false;
-  const run = element("button", "run", running ? "실행 중…" : "실행");
-  run.disabled = running;
   const speed = speedPicker();
   const cutOff = !running && (item.run?.status === "unknown" || item.run?.status === "started");
-  const start = async () => {
-    run.disabled = true;
-    const rate = speed.value === "max" ? null : Number(speed.value);
-    try {
-      await rpc({ type: "run", rec: item.id, again: cutOff, speed: rate });
-    } finally {
-      await refreshList();
-    }
-  };
-  if (cutOff) confirmTwice(run, "결제 안 됐으면 다시 눌러 재실행", start);
-  else if (item.effect === "pays") confirmTwice(run, "결제 포함 · 다시 눌러 실행", start);
-  else if (item.effect === "changes") confirmTwice(run, "변경 포함 · 다시 눌러 실행", start);
-  else
-    run.addEventListener("click", () => {
+  const buttons = [
+    { className: "run", label: "실행", show: false },
+    { className: "run-show", label: "실행 및 보기", show: true },
+  ].map(({ className, label, show }) => {
+    const run = element("button", className, running ? "실행 중…" : label);
+    run.disabled = running;
+    const start = async () => {
+      for (const other of buttons) other.disabled = true;
+      const rate = speed.value === "max" ? null : Number(speed.value);
+      try {
+        await rpc({ type: "run", rec: item.id, again: cutOff, speed: rate, show });
+      } finally {
+        await refreshList();
+      }
+    };
+    if (cutOff) confirmTwice(run, "결제 안 됐으면 다시 눌러 재실행", start);
+    else if (item.effect === "pays") confirmTwice(run, "결제 포함 · 다시 눌러 실행", start);
+    else if (item.effect === "changes") confirmTwice(run, "변경 포함 · 다시 눌러 실행", start);
+    else
+      run.addEventListener("click", () => {
+        clearError();
+        start().catch(showError);
+      });
+    return run;
+  });
+  return [...buttons, speed];
+}
+
+/** Swaps the title for a field: Enter or leaving it saves, Escape keeps the old name. */
+function renameButton(item: RecordingSummary, title: HTMLElement): HTMLButtonElement {
+  const button = element("button", "rename", "이름 바꾸기");
+  button.addEventListener("click", () => {
+    const field = element("input", "title-edit");
+    field.type = "text";
+    field.value = item.title;
+    field.setAttribute("aria-label", "녹화 이름");
+    let done = false;
+    const finish = async (save: boolean) => {
+      if (done) return;
+      done = true;
+      const name = field.value.trim();
       clearError();
-      start().catch(showError);
+      try {
+        if (save && name && name !== item.title) await rpc({ type: "rename", rec: item.id, title: name });
+      } catch (error) {
+        showError(error);
+      }
+      field.blur();
+      await refreshList();
+    };
+    field.addEventListener("keydown", (event) => {
+      if (event.isComposing) return;
+      if (event.key === "Enter") void finish(true);
+      else if (event.key === "Escape") {
+        event.preventDefault();
+        void finish(false);
+      }
     });
-  return [run, speed];
+    field.addEventListener("blur", () => void finish(true));
+    title.replaceWith(field);
+    field.focus();
+    field.select();
+  });
+  return button;
 }
 
 function row(item: RecordingSummary): HTMLLIElement {
   const li = element("li", "");
   li.dataset.rec = item.id;
   const steps = item.recording ? "녹화 중" : `${item.steps}단계`;
-  li.append(element("div", "title", item.title || item.id), element("div", "muted", `${when(item.created_at)} · ${steps}`));
+  const title = element("div", "title", item.title || item.id);
+  li.append(title, element("div", "muted", `${when(item.created_at)} · ${steps}`));
   if (item.inputs.length > 0) li.append(inputChips(item));
   if (item.recording) return li;
   if (item.script) {
@@ -236,7 +286,7 @@ function row(item: RecordingSummary): HTMLLIElement {
   });
 
   const actions = element("div", "actions");
-  actions.append(...runControls(item), copy, remove);
+  actions.append(...runControls(item), copy, renameButton(item, title), remove);
   li.append(actions);
   return li;
 }
@@ -292,9 +342,10 @@ async function tabHostname(): Promise<string> {
 
 let poll: ReturnType<typeof setTimeout> | undefined;
 
-/** Re-rendering would drop an armed button or close an open speed menu, so it waits for them. */
+/** Re-rendering would drop an armed button, an open speed menu, or a name being typed, so it waits for them. */
 function busy(): boolean {
-  return list.querySelector("button.danger") !== null || document.activeElement instanceof HTMLSelectElement;
+  const focused = document.activeElement;
+  return list.querySelector("button.danger") !== null || focused instanceof HTMLSelectElement || (focused instanceof HTMLInputElement && list.contains(focused));
 }
 
 async function refreshList(): Promise<void> {
@@ -315,8 +366,7 @@ async function refreshList(): Promise<void> {
 
 async function refresh(): Promise<void> {
   const state = await ask({ to: "state" });
-  if (state.ok && state.state) renderRecording();
-  else renderIdle();
+  renderControl(Boolean(state.ok && state.state), await toggleShortcut());
   await refreshList();
 }
 

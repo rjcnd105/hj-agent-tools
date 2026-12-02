@@ -3,9 +3,10 @@ import type { NetEvent } from "./generated/NetEvent";
 import type { Reply } from "./generated/Reply";
 import type { ReplyBody } from "./generated/ReplyBody";
 import type { Request } from "./generated/Request";
-import { type ContentMessage, isContentMessage, type PageAnswer, type PageMessage, RECORDING_KEY } from "./messages";
+import { type ContentMessage, isContentMessage, type PageAnswer, type PageMessage, RECORDING_KEY, TOGGLE_COMMAND } from "./messages";
 
 const HOST = "com.hj.ego_recorder";
+const TOGGLE_ERROR_MS = 3000;
 const BODY_CAP = 2 * 1024 * 1024;
 const NO_BODY_TYPES = new Set(["Image", "Media", "Font", "Stylesheet", "Script"]);
 const FLUSH_MS = 250;
@@ -36,6 +37,8 @@ interface Recording {
   commits: Map<number, Promise<void>>;
   /** Each worker session's script, which sent what that session requests. */
   workers: Map<string, string>;
+  /** Each tab's open dialog, recorded once the user answers it. */
+  dialogs: Map<number, { t: number; kind: string; message: string }>;
   queue: CaptureEvent[];
   /** The last viewport each tab reported, so a resize that changes nothing is not stored. */
   viewports: Map<number, string>;
@@ -253,6 +256,24 @@ function onNetwork(current: Recording, source: Session, method: string, params: 
   }
 }
 
+/** A dialog is recorded when it closes, with the answer, and timed from when it opened. */
+function onDialog(current: Recording, tabId: number, method: string, params: any): void {
+  if (method === "Page.javascriptDialogOpening") {
+    current.dialogs.set(tabId, { t: Date.now(), kind: params.type, message: params.message ?? "" });
+    return;
+  }
+  const opened = current.dialogs.get(tabId);
+  if (method !== "Page.javascriptDialogClosed" || !opened) return;
+  current.dialogs.delete(tabId);
+  enqueue(current, {
+    type: "dialog",
+    ...opened,
+    tab: tabId,
+    accept: Boolean(params.result),
+    text: params.result && opened.kind === "prompt" ? (params.userInput ?? "") : null,
+  });
+}
+
 async function setUpChild(tabId: number, sessionId: string): Promise<void> {
   const child: Session = { tabId, sessionId };
   await send(child, "Network.enable", { maxPostDataSize: BODY_CAP }).catch(ignore);
@@ -266,6 +287,8 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   if (!current || source.tabId === undefined || !current.tabs.has(source.tabId)) return;
   if (method.startsWith("Network.")) {
     onNetwork(current, source, method, params);
+  } else if (method.startsWith("Page.javascriptDialog") && !source.sessionId) {
+    onDialog(current, source.tabId, method, params);
   } else if (method === "Target.attachedToTarget") {
     const { sessionId, targetInfo } = params as { sessionId: string; targetInfo: { type: string; url: string } };
     if (targetInfo.type.endsWith("worker")) current.workers.set(sessionId, targetInfo.url);
@@ -284,6 +307,7 @@ async function attach(current: Recording, tabId: number): Promise<void> {
   const session: Session = { tabId };
   await chrome.debugger.attach(session, "1.3");
   await send(session, "Network.enable", { maxPostDataSize: BODY_CAP });
+  await send(session, "Page.enable");
   await send(session, "Target.setAutoAttach", AUTO_ATTACH);
   const index = await historyIndex(tabId);
   if (index !== null && !current.entries.has(tabId)) current.entries.set(tabId, index);
@@ -321,6 +345,7 @@ async function startRecording(tabId: number): Promise<RecorderStateValue> {
     entries: new Map(),
     commits: new Map(),
     workers: new Map(),
+    dialogs: new Map(),
     queue: [],
     viewports: new Map(),
     flushTimer: null,
@@ -467,6 +492,27 @@ chrome.webNavigation.onCreatedNavigationTarget.addListener((d) => {
   if (!current || !current.tabs.has(d.sourceTabId)) return;
   current.tabs.add(d.tabId);
   attach(current, d.tabId).catch(ignore);
+});
+
+/** A press while a start or stop is still in flight would start a second recording or stop twice. */
+let toggling = false;
+
+// The shortcut has no popup to show an error in, so the badge says it failed for a moment.
+chrome.commands.onCommand.addListener((command, tab) => {
+  if (command !== TOGGLE_COMMAND || toggling) return;
+  const action = recording ? stopRecording(null) : tab?.id !== undefined ? startRecording(tab.id) : null;
+  if (!action) return;
+  toggling = true;
+  action
+    .catch(async () => {
+      if (recording) return;
+      await chrome.action.setBadgeBackgroundColor({ color: "#d11" });
+      await chrome.action.setBadgeText({ text: "ERR" });
+      setTimeout(() => void chrome.action.setBadgeText({ text: recording ? "REC" : "" }), TOGGLE_ERROR_MS);
+    })
+    .finally(() => {
+      toggling = false;
+    });
 });
 
 void chrome.storage.session.setAccessLevel({ accessLevel: "TRUSTED_AND_UNTRUSTED_CONTEXTS" });

@@ -30,7 +30,9 @@ const checkoutPage = (frameOrigin) => page("주문 결제", `
 let csrf = "";
 fetch("/api/csrf").then((r) => r.json()).then((j) => { csrf = j.csrf; });
 const frame = document.getElementById("pg");
-document.getElementById("pay").addEventListener("click", () => frame.contentWindow.postMessage("pay", "*"));
+document.getElementById("pay").addEventListener("click", () => {
+  if (confirm("결제하시겠습니까?")) frame.contentWindow.postMessage("pay", "*");
+});
 addEventListener("message", async (event) => {
   if (event.data?.rects) window.__frameRects = event.data.rects;
   if (!event.data?.token) return;

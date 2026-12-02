@@ -168,19 +168,26 @@ pub fn classify(target: &Target) -> FieldKind {
     .filter(|c| c.is_alphanumeric())
     .flat_map(char::to_lowercase)
     .collect();
-    if let Some(found) = REGISTRY
-        .iter()
-        .find(|s| s.keywords.iter().any(|k| haystack.contains(k)))
-    {
+    // A lookup box ("고객 검색: 전화번호 또는 이메일") names an email without being a login.
+    let lookup = target.input_type.as_deref() == Some("search")
+        || target.role.as_deref() == Some("searchbox")
+        || LOOKUP_MARKERS.iter().any(|k| haystack.contains(k));
+    if let Some(found) = REGISTRY.iter().find(|s| {
+        !(lookup && s.kind == FieldKind::Username)
+            && s.keywords.iter().any(|k| haystack.contains(k))
+    }) {
         return found.kind;
     }
 
     match target.input_type.as_deref() {
         Some("password") => FieldKind::Password,
-        Some("email") => FieldKind::Username,
+        Some("email") if !lookup => FieldKind::Username,
         _ => FieldKind::Plain,
     }
 }
+
+/// Matched like `keywords`. Only `autocomplete` makes such a field a login.
+const LOOKUP_MARKERS: &[&str] = &["search", "keyword", "query", "검색", "조회"];
 
 #[cfg(test)]
 mod tests {
@@ -259,6 +266,27 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn lookup_boxes_naming_an_email_stay_plain() {
+        let customer = field(|t| {
+            t.id = Some("_R_pdav5ubtqamiuumivb_-keyword".into());
+            t.label = Some("고객 검색 *".into());
+            t.placeholder = Some("전화번호 또는 이메일 입력".into());
+            t.autocomplete = Some("off".into());
+        });
+        assert_eq!(classify(&customer), FieldKind::Plain);
+        let typed = field(|t| {
+            t.input_type = Some("email".into());
+            t.role = Some("searchbox".into());
+        });
+        assert_eq!(classify(&typed), FieldKind::Plain);
+        let declared = field(|t| {
+            t.autocomplete = Some("username".into());
+            t.label = Some("회원 검색".into());
+        });
+        assert_eq!(classify(&declared), FieldKind::Username);
     }
 
     #[test]

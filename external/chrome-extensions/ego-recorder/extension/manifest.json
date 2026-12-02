@@ -8,6 +8,12 @@
   "host_permissions": ["<all_urls>"],
   "background": { "service_worker": "background.js", "type": "module" },
   "action": { "default_popup": "popup.html", "default_title": "ego-recorder" },
+  "commands": {
+    "toggle-recording": {
+      "suggested_key": { "default": "Alt+Shift+R" },
+      "description": "현재 탭 녹화 시작·종료"
+    }
+  },
   "content_scripts": [
     {
       "matches": ["<all_urls>"],

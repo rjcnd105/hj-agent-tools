@@ -95,6 +95,8 @@ type HeldGesture = { kind: "drag" | "touch" | "tap"; target: Element; message: C
 let heldGesture: HeldGesture | null = null;
 /** Which of a click and the gesture before it to post, decided once the page's handlers ran. */
 let pendingClick: (() => void) | null = null;
+/** The element the last primary press landed on, which the click that follows it was aimed at. */
+let pressed: Element | null = null;
 let viewportTimer: ReturnType<typeof setTimeout> | null = null;
 const inflight = new Set<Promise<unknown>>();
 
@@ -410,7 +412,12 @@ document.addEventListener(
   "click",
   (event) => {
     if (!active || !event.isTrusted) return;
-    const raw = targetOf(event);
+    const released = targetOf(event);
+    const press = pressed;
+    pressed = null;
+    // A click goes to the nearest element holding both press and release. When the press opened a
+    // menu, as a MUI Select does on mousedown, the release lands on its backdrop and the click on body.
+    const raw = released && press?.isConnected && released !== press && released.contains(press) ? press : released;
     if (!raw) return;
     flushInput();
     settleClick();
@@ -631,6 +638,7 @@ document.addEventListener(
     // A new press ends the wait for the last gesture's click: whatever it clicks is its own.
     if (event.isTrusted) releaseGesture();
     const hit = targetOf(event);
+    pressed = event.isTrusted && event.button === 0 ? hit : null;
     if (!event.isTrusted || event.pointerType !== "mouse" || event.button !== 0 || !hit) return;
     const element = clickable(hit);
     const { clientX: x, clientY: y } = event;

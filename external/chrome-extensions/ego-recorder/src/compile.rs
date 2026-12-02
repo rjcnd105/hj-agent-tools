@@ -122,6 +122,9 @@ fn step_json(step: &Step) -> Result<String> {
     if let Some(delta) = step.delta {
         object.insert("delta".into(), delta.into());
     }
+    if !step.dialogs.is_empty() {
+        object.insert("dialogs".into(), serde_json::to_value(&step.dialogs)?);
+    }
     Ok(serde_json::Value::Object(object).to_string())
 }
 
@@ -167,6 +170,7 @@ mod tests {
             gesture: None,
             follows: false,
             delta: None,
+            dialogs: vec![],
         };
         let mut pay = step(
             5,

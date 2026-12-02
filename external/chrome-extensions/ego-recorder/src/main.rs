@@ -64,6 +64,9 @@ enum Command {
         /// Keep the recorded pauses between steps, N times faster. Without it, no pauses
         #[arg(long, value_name = "N", value_parser = parse_speed)]
         speed: Option<f64>,
+        /// Run in a new window in front, to watch the run. A test closes it at the end
+        #[arg(long)]
+        show: bool,
     },
     /// Run a script for real, including the payment. Its output also goes to a log that
     /// `ego-rec list` names
@@ -77,6 +80,9 @@ enum Command {
         /// Keep the recorded pauses between steps, N times faster. Without it, no pauses
         #[arg(long, value_name = "N", value_parser = parse_speed)]
         speed: Option<f64>,
+        /// Run in a new window in front, to watch the run. It stays open on the result
+        #[arg(long)]
+        show: bool,
     },
     /// Check or read a recording's input values
     Input {
@@ -90,6 +96,8 @@ enum Command {
     },
     /// Delete a recording and the saved values only it uses
     Rm { id: String },
+    /// Rename a recording, as `list` and the popup show it
+    Rename { id: String, name: String },
 }
 
 #[derive(Subcommand)]
@@ -174,15 +182,21 @@ fn run_cli(cli: Cli) -> Result<i32> {
             file,
             params,
             speed,
+            show,
         } => {
-            return runner::execute(&store, &vault, &file, &params, true, speed, None);
+            let playback = runner::Playback { speed, show };
+            return runner::execute(&store, &vault, &file, &params, true, playback, None);
         }
         Command::Run {
             file,
             params,
             again,
             speed,
-        } => return runner::run(&store, &vault, &file, &params, again, speed),
+            show,
+        } => {
+            let playback = runner::Playback { speed, show };
+            return runner::run(&store, &vault, &file, &params, again, playback);
+        }
         Command::Input { command } => print!("{}", input_command(&store, &vault, command)?),
         Command::Install { dry_run } => {
             let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
@@ -192,6 +206,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
             );
         }
         Command::Rm { id } => view::delete(&store, &vault, &id)?,
+        Command::Rename { id, name } => view::rename(&store, &id, &name)?,
     }
     Ok(0)
 }

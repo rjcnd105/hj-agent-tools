@@ -98,6 +98,18 @@ let recording = false;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// ego lite orders only the windows the user can see on screen; an agent's own space stays off it.
+const ONSCREEN_JXA = `ObjC.import("CoreGraphics");
+const list = ObjC.castRefToObject($.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly | $.kCGWindowListExcludeDesktopElements, 0));
+const ids = [];
+for (let i = 0; i < list.count; i++) {
+  const w = list.objectAtIndex(i);
+  if (ObjC.unwrap(w.objectForKey("kCGWindowLayer")) === 0 && ObjC.unwrap(w.objectForKey("kCGWindowOwnerName")) === "ego lite") ids.push(ObjC.unwrap(w.objectForKey("kCGWindowNumber")));
+}
+ids.join(",");`;
+/** The ids of ego lite's windows on screen, sorted. */
+const onscreenWindows = () => execFileSync("osascript", ["-l", "JavaScript", "-e", ONSCREEN_JXA]).toString().trim().split(",").filter(Boolean).sort().join(",");
+
 async function until(probe, label, timeout = 15_000) {
   const deadline = Date.now() + timeout;
   let failure;
@@ -159,7 +171,7 @@ const extensionWorkerListed = async () =>
 async function openPopup() {
   const page = await task.newPage();
   await page.goto(`${POPUP}?tab=${recordedTabId}`);
-  await until(() => page.evaluate(() => document.querySelector("#start, #stop") !== null), "popup render");
+  await until(() => page.evaluate(() => document.querySelector("#record") !== null), "popup render");
   return page;
 }
 
@@ -169,8 +181,8 @@ async function openPopup() {
  */
 async function startOwnRecording(label) {
   const popup = await openPopup();
-  await click(popup, "#start");
-  await until(() => popup.evaluate(() => document.querySelector("#stop") !== null), `recording state for ${label}`);
+  await click(popup, "#record[aria-pressed=false]");
+  await until(() => popup.evaluate(() => document.querySelector("#record[aria-pressed=true]") !== null), `recording state for ${label}`);
   recording = true;
   const answer = await popup.evaluate(() => chrome.runtime.sendMessage({ to: "state" }));
   await popup.close();
@@ -291,10 +303,10 @@ async function preflight() {
   await tab.goto(POPUP).catch(() =>
     problem(`the extension is not loaded in ego lite. At chrome://extensions, load the unpacked folder\n  ${DIST}`),
   );
-  await until(() => tab.evaluate(() => document.querySelector("#start, #stop") !== null), "popup render");
+  await until(() => tab.evaluate(() => document.querySelector("#record") !== null), "popup render");
   await sleep(1000);
   const state = await tab.evaluate(() => ({
-    recording: document.querySelector("#stop") !== null,
+    recording: document.querySelector("#record[aria-pressed=true]") !== null,
     message: document.querySelector("#message").hidden ? "" : document.querySelector("#message").innerText,
   }));
   if (state.message) problem(`the popup reports: ${state.message}`);
@@ -346,6 +358,7 @@ async function main() {
   check(workerGone === 0, `service worker stayed listed through ${measured.swIdleSeconds}s of idle recording`, measured.swMissingPolls);
 
   await click(tab, "#pay");
+  await until(() => tab.acceptDialog(), "the pay confirm");
   await until(() => tab.evaluate(() => document.querySelector("#receipt").textContent !== ""), "receipt", 20_000);
   check(mock.state.charges === 1, "recorded session charged once", mock.state.charges);
   measured.recordingSeconds = Math.round((Date.now() - recordingStarted) / 1000);
@@ -354,8 +367,8 @@ async function main() {
   check((await badge(popup)) === "REC", "the toolbar badge reads REC while recording");
   await click(popup, "#goal");
   await popup.keyboard.insertText("E2E 결제 자동화");
-  await click(popup, "#stop");
-  await until(() => popup.evaluate(() => document.querySelector("#start") !== null), "idle state in the popup", 20_000);
+  await click(popup, "#record[aria-pressed=true]");
+  await until(() => popup.evaluate(() => document.querySelector("#record[aria-pressed=false]") !== null), "idle state in the popup", 20_000);
   recording = false;
   await ownRecording(popup, rec, "the checkout recording");
   const item = `li[data-rec="${rec}"]`;
@@ -388,6 +401,8 @@ async function main() {
   check(csrfDep && api("/api/csrf")?.id === csrfDep.from.id, "assertion 2: the charge's CSRF field traces back to the csrf response", JSON.stringify(charge));
   const payStep = flow.steps.find((s) => s.at_most_once);
   check(payStep?.expect?.response?.url.includes("/api/charge"), "the Pay click is at_most_once and expects the charge response", JSON.stringify(payStep));
+  const confirmed = payStep?.dialogs ?? [];
+  check(confirmed.length === 1 && confirmed[0].kind === "confirm" && confirmed[0].message === "결제하시겠습니까?" && confirmed[0].accept, "the Pay click carries the confirm the user accepted", JSON.stringify(confirmed));
   const inputKeys = flow.inputs.map((i) => i.key).sort();
   check(JSON.stringify(inputKeys) === JSON.stringify([...SENSITIVE_KEYS].sort()), "flow inputs are the five sensitive fields", inputKeys);
   const qtyParam = flow.params.find((p) => p.recorded_value === "3");
@@ -485,9 +500,12 @@ async function main() {
   const skipped = (n) => flow.login && n >= flow.login.from && n <= flow.login.to;
   const paced = flow.steps.filter((s) => !skipped(s.n)).reduce((sum, s) => sum + Math.min(s.gap_ms ?? 0, 30_000), 0) / SPEED;
   popup = await openPopup();
+  // The list arrives from the host after the popup renders.
+  await until(() => popup.evaluate((sel) => document.querySelector(sel) !== null, item), "the popup row");
   const runButton = `${item} .run`;
   const rowText = () => popup.evaluate((sel) => document.querySelector(sel).innerText, item);
   check((await rowText()).includes(path.basename(scriptPath)), "the popup row names the linked script", await rowText());
+  check((await popup.evaluate((sel) => document.querySelector(sel)?.textContent, `${item} .run-show`)) === "실행 및 보기", "each row offers 실행 및 보기 beside 실행", await rowText());
   await popup.evaluate((sel) => {
     const select = document.querySelector(sel);
     select.value = "4";
@@ -532,6 +550,19 @@ async function main() {
 
   check(keychainHasItems(), "the Keychain holds this recording's items before delete");
   popup = await openPopup();
+  const newName = "체크아웃 · 카드 결제";
+  await click(popup, `${item} .rename`);
+  await popup.evaluate((sel) => document.querySelector(sel).select(), `${item} .title-edit`);
+  await popup.keyboard.type(newName);
+  await popup.keyboard.press("Enter");
+  const renamed = await until(
+    async () => {
+      const shown = await popup.evaluate((sel) => document.querySelector(sel)?.textContent, `${item} .title`);
+      return shown === newName && shown;
+    },
+    "the renamed row",
+  ).catch(() => null);
+  check(renamed === newName && egoRecSync("list").includes(newName), "the popup renames a recording, and list shows the new name");
   const removeButton = `${item} .delete`;
   await click(popup, removeButton);
   check((await popup.evaluate((sel) => document.querySelector(sel).textContent, removeButton)) === "정말 삭제" && fs.existsSync(dir), "delete asks in-page before removing anything");
@@ -621,8 +652,8 @@ async function gestures() {
   );
 
   const popup = await openPopup();
-  await click(popup, "#stop");
-  await until(() => popup.evaluate(() => document.querySelector("#start") !== null), "idle state after the gallery", 20_000);
+  await click(popup, "#record[aria-pressed=true]");
+  await until(() => popup.evaluate(() => document.querySelector("#record[aria-pressed=false]") !== null), "idle state after the gallery", 20_000);
   recording = false;
   await ownRecording(popup, rec, "the gallery recording");
   await popup.close();
@@ -720,8 +751,8 @@ async function traversal() {
   check(recorded.path === "/hist/a" && recorded.ahead === 2, "Back while recording leaves two entries ahead", JSON.stringify(recorded));
 
   const popup = await openPopup();
-  await click(popup, "#stop");
-  await until(() => popup.evaluate(() => document.querySelector("#start") !== null), "idle state after the history recording", 20_000);
+  await click(popup, "#record[aria-pressed=true]");
+  await until(() => popup.evaluate(() => document.querySelector("#record[aria-pressed=false]") !== null), "idle state after the history recording", 20_000);
   recording = false;
   await ownRecording(popup, rec, "the history recording");
   await popup.close();
@@ -740,11 +771,18 @@ async function traversal() {
   const script = path.join(tmp, "automations", `ego-rec-e2e-history-${new URL(mock.origin).port}.mjs`);
   egoRecSync("compile", rec, "-o", script);
   historyScriptSpace = JSON.parse(/const SCRIPT = ("[^"]+");/.exec(fs.readFileSync(script, "utf8"))[1]);
-  const tested = await egoRec(["test", script]);
+  // The user may open windows of their own meanwhile, so the check follows the ids the run added.
+  const before = onscreenWindows();
+  const opened = new Set();
+  const sampler = setInterval(() => onscreenWindows().split(",").filter((id) => id && !before.split(",").includes(id)).forEach((id) => opened.add(id)), 300);
+  const tested = await egoRec(["test", script, "--show"]).finally(() => clearInterval(sampler));
+  // The browser closes the window a moment after the test exits.
+  const closed = await until(() => onscreenWindows() === before, "the shown window to close", 5000).then(() => true, () => false);
   const replayed = mock.state.history[1];
   measured.historyReplayed = replayed;
   check(tested.code === 0 && replayed, "the history replay exits 0 and reports", `code ${tested.code}\n${tested.output}`);
   check(replayed?.path === "/hist/a" && replayed.ahead === recorded.ahead, "the replay moves Back through history, leaving the entries ahead", `recorded ${JSON.stringify(recorded)} replayed ${JSON.stringify(replayed)}\n${tested.output}`);
+  check(opened.size > 0 && closed, "with --show the replay runs in a new window on screen, which the test closes", `on screen: before ${before}, opened ${[...opened]}, after ${onscreenWindows()}`);
 }
 
 /** Each step stands alone, so one failure cannot leave the rest of the test's state behind. */
@@ -759,8 +797,8 @@ async function cleanup() {
   if (recording) {
     await attempt("stop recording", async () => {
       const popup = await openPopup();
-      await click(popup, "#stop");
-      await until(() => popup.evaluate(() => document.querySelector("#start") !== null), "idle state", 20_000);
+      await click(popup, "#record[aria-pressed=true]");
+      await until(() => popup.evaluate(() => document.querySelector("#record[aria-pressed=false]") !== null), "idle state", 20_000);
       await popup.close();
     });
   }

@@ -265,6 +265,21 @@ pub struct ViewportEvent {
     pub user_agent: Option<String>,
 }
 
+/// A native `alert`, `confirm`, `prompt`, or `beforeunload` dialog in a tab's top frame, as the
+/// user answered it. `t` is when it opened.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DialogEvent {
+    pub t: f64,
+    pub tab: i32,
+    pub kind: String,
+    pub message: String,
+    /// OK, as opposed to Cancel.
+    pub accept: bool,
+    /// What the user typed into a prompt.
+    pub text: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -276,6 +291,7 @@ pub enum CaptureEvent {
     Drag(DragGesture),
     Touch(TouchGesture),
     Viewport(ViewportEvent),
+    Dialog(DialogEvent),
     Shot {
         t: f64,
         tab: i32,
@@ -304,6 +320,10 @@ pub enum Request {
     Delete {
         rec: String,
     },
+    Rename {
+        rec: String,
+        title: String,
+    },
     InputStatus {
         rec: String,
     },
@@ -313,11 +333,14 @@ pub enum Request {
         value: String,
         persist: bool,
     },
-    /// Starts `ego-rec run` on the recording's script in the background. `speed` as in `--speed`.
+    /// Starts `ego-rec run` on the recording's script in the background. `speed` and `show` as in
+    /// `--speed` and `--show`.
     Run {
         rec: String,
         again: bool,
         speed: Option<f64>,
+        #[serde(default)]
+        show: bool,
     },
 }
 

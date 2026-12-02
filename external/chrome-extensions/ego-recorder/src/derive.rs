@@ -3,7 +3,7 @@
 use crate::classify::spec_for_key;
 use crate::flow::*;
 use crate::noise;
-use crate::wire::{ActionEvent, ActionKind, NavEvent, Target, WheelSample};
+use crate::wire::{ActionEvent, ActionKind, DialogEvent, NavEvent, Target, WheelSample};
 use url::Url;
 
 /// CSS pixels one wheel line or page stands for, as Chromium scrolls them.
@@ -51,6 +51,7 @@ struct Draft {
     gesture: Option<Gesture>,
     follows: bool,
     delta: Option<i32>,
+    dialogs: Vec<Dialog>,
 }
 
 impl Draft {
@@ -155,6 +156,7 @@ pub fn derive(meta: &Meta, events: &[Stored], shots: &[u64]) -> Flow {
             gesture: draft.gesture.clone(),
             follows: draft.follows,
             delta: draft.delta,
+            dialogs: draft.dialogs.clone(),
         });
     }
     let login = login_block(&steps);
@@ -307,11 +309,29 @@ fn draft_steps(meta: &Meta, ordered: &[&Stored]) -> Vec<Draft> {
                     },
                 ));
             }
+            Stored::Dialog { event, .. } => attach_dialog(&mut drafts, event),
             Stored::Net(_) | Stored::Viewport { .. } => {}
         }
     }
     drop_tabs_that_only_move_focus(&mut drafts);
     drafts
+}
+
+/// A dialog belongs to the tab's last step that could have opened it, which a wheel gesture cannot.
+/// One in a tab with no step yet is dropped: the step that opened the tab runs on its opener.
+fn attach_dialog(drafts: &mut [Draft], event: &DialogEvent) {
+    let opener = drafts
+        .iter_mut()
+        .rev()
+        .find(|d| d.tab == event.tab && (d.kind != StepKind::Gesture || d.acts_at().is_some()));
+    if let Some(draft) = opener {
+        draft.dialogs.push(Dialog {
+            kind: event.kind.clone(),
+            message: event.message.clone(),
+            accept: event.accept,
+            text: event.text.clone(),
+        });
+    }
 }
 
 /// A navigation the page made: the last click, key press, or choice in its tab caused it, else a
@@ -394,6 +414,7 @@ fn goto_draft(t: f64, seq: u64, tab: i32, url: &str) -> Draft {
         gesture: None,
         follows: false,
         delta: None,
+        dialogs: Vec::new(),
     }
 }
 
@@ -411,6 +432,7 @@ fn gesture_draft(t: f64, seq: u64, tab: i32, target: &Target, gesture: Gesture) 
         gesture: Some(gesture),
         follows: false,
         delta: None,
+        dialogs: Vec::new(),
     }
 }
 
@@ -520,6 +542,7 @@ fn action_draft(event: &ActionEvent, seq: u64, kind: StepKind, value: Option<Str
         gesture: None,
         follows: false,
         delta: None,
+        dialogs: Vec::new(),
     }
 }
 
@@ -541,7 +564,7 @@ fn drop_tabs_that_only_move_focus(drafts: &mut Vec<Draft>) {
         let moves_on = drafts
             .get(i + 1)
             .is_some_and(|d| matches!(d.kind, StepKind::Fill | StepKind::Select | StepKind::Click));
-        if is_tab && moves_on {
+        if is_tab && moves_on && drafts[i].dialogs.is_empty() {
             drafts.remove(i);
         } else {
             i += 1;
@@ -781,14 +804,16 @@ fn step_value(
 }
 
 fn param_name(target: &Target, params: &[Param]) -> String {
+    let id = target.id.as_deref().filter(|id| !is_generated_id(id));
     let source = [
-        &target.name_attr,
-        &target.id,
-        &target.label,
-        &target.placeholder,
+        target.name_attr.as_deref(),
+        id,
+        target.label.as_deref(),
+        target.placeholder.as_deref(),
     ]
-    .iter()
-    .find_map(|v| v.as_deref())
+    .into_iter()
+    .flatten()
+    .next()
     .unwrap_or("field");
     let base: String = source
         .chars()
@@ -893,9 +918,20 @@ fn is_generated_id(id: &str) -> bool {
     id.contains(':')
         || longest_digit_run >= 3
         || (id.len() >= 8 && digits * 3 >= id.len())
-        || ["ember", "react-", "mui-", "radix-", "headlessui-", "__next"]
-            .iter()
-            .any(|p| id.starts_with(p))
+        || [
+            "ember",
+            "react-",
+            "mui-",
+            "radix-",
+            "headlessui-",
+            "__next",
+            "_r_",
+            "_R_",
+            "«r",
+            "«R",
+        ]
+        .iter()
+        .any(|p| id.starts_with(p))
 }
 
 /// Replaces per-run path segments and all query values with `{}`.
@@ -932,8 +968,13 @@ pub fn url_template(raw: &str) -> String {
 fn is_opaque_segment(segment: &str) -> bool {
     let digits = segment.chars().filter(char::is_ascii_digit).count();
     let all_hex = segment.len() >= 16 && segment.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+    // A code such as `2612020SDDH44E140X1`: a third or more digits among letters, no word.
+    let coded = segment.len() >= 8
+        && digits * 3 >= segment.len()
+        && segment.chars().all(|c| c.is_ascii_alphanumeric());
     (!segment.is_empty() && digits == segment.len())
         || all_hex
+        || coded
         || segment.contains("{{")
         || segment.contains("%7B%7B")
 }
@@ -1079,6 +1120,23 @@ mod tests {
         assert_eq!(kinds, vec![StepKind::Goto, StepKind::Fill]);
         assert_eq!(flow.steps[1].value, Some(StepValue::Param("qty".into())));
         assert_eq!(flow.params[0].recorded_value, "123");
+    }
+
+    #[test]
+    fn a_framework_id_never_names_a_param() {
+        let search = target("#k", |t| {
+            t.id = Some("_R_pdav5ubtqamiuumivb_-keyword".into());
+            t.label = Some("고객 검색 *".into());
+        });
+        let events = vec![action(
+            1,
+            1.0,
+            ActionKind::Input,
+            search,
+            Some("01012345678"),
+        )];
+        let flow = derive(&meta(), &events, &[]);
+        assert_eq!(flow.params[0].name, "고객_검색");
     }
 
     #[test]
@@ -1473,6 +1531,7 @@ mod tests {
             "input-8123",
             "a1b2c3d4e5",
             "react-select-2",
+            "_R_pdav5ubtqamiuumivb_-keyword",
         ] {
             assert!(is_generated_id(generated), "{generated}");
         }
@@ -1811,6 +1870,49 @@ mod tests {
         assert!(flow.steps[1].at_most_once && !flow.steps[2].at_most_once);
     }
 
+    fn dialog(seq: u64, t: f64, kind: &str, message: &str, accept: bool) -> Stored {
+        Stored::Dialog {
+            seq,
+            event: DialogEvent {
+                t,
+                tab: 1,
+                kind: kind.into(),
+                message: message.into(),
+                accept,
+                text: None,
+            },
+        }
+    }
+
+    #[test]
+    fn dialogs_belong_to_the_step_that_opened_them_in_order() {
+        let events = vec![
+            action(1, 1000.0, ActionKind::Click, button("#save", "저장"), None),
+            wheel_over(2, 1100.0, button(".list", "List"), false),
+            dialog(3, 1200.0, "confirm", "저장하시겠습니까?", true),
+            dialog(4, 2500.0, "alert", "저장되었습니다", true),
+            action(5, 3000.0, ActionKind::Click, button("#back", "목록"), None),
+            dialog(6, 3100.0, "confirm", "나가시겠습니까?", false),
+        ];
+        let flow = derive(&meta(), &events, &[]);
+        let answers = |n: usize| -> Vec<(String, bool)> {
+            flow.steps[n]
+                .dialogs
+                .iter()
+                .map(|d| (d.message.clone(), d.accept))
+                .collect()
+        };
+        assert_eq!(
+            answers(1),
+            vec![
+                ("저장하시겠습니까?".into(), true),
+                ("저장되었습니다".into(), true)
+            ]
+        );
+        assert!(answers(2).is_empty());
+        assert_eq!(answers(3), vec![("나가시겠습니까?".into(), false)]);
+    }
+
     fn wheel_over(seq: u64, t: f64, target: Target, modified: bool) -> Stored {
         Stored::Wheel {
             seq,
@@ -1895,6 +1997,14 @@ mod tests {
         assert_eq!(
             url_template("https://a.test/o/123/x?k=v&z=1"),
             "https://a.test/o/{}/x?k={}&z={}"
+        );
+        assert_eq!(
+            url_template("https://a.test/ko/tickets/2612020SDDH44E140X1"),
+            "https://a.test/ko/tickets/{}"
+        );
+        assert_eq!(
+            url_template("https://a.test/v2/orders/new"),
+            "https://a.test/v2/orders/new"
         );
     }
 }

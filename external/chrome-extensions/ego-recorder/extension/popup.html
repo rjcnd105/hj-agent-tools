@@ -8,12 +8,14 @@
   body { width: 360px; padding: 12px; }
   #control { display: grid; gap: 8px; margin-bottom: 12px; }
   #control button { width: 100%; padding: 7px 10px; }
+  #control .hint { margin: 0; font-size: 12px; }
   ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
   #list { gap: 10px; }
   .site summary { cursor: pointer; font-weight: 600; overflow-wrap: anywhere; }
   .site ul { margin-top: 6px; }
   li[data-rec] { border-top: 1px solid var(--line); padding-top: 8px; display: grid; gap: 4px; }
   .title { font-weight: 600; overflow-wrap: anywhere; }
+  .title-edit { font: inherit; font-weight: 600; padding: 2px 4px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: inherit; }
   .chips { display: flex; flex-wrap: wrap; gap: 4px; }
   .chip { font-size: 11px; padding: 1px 6px; border-radius: 10px; border: 0; }
   .chip.saved { background: var(--ok-bg); cursor: default; }
