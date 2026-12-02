@@ -751,9 +751,12 @@ if (typeof CONFIG !== "undefined") {
       await Promise.all(
         slots.map(async (slot) => {
           try {
-            if (slot.spec.needsNetwork) {
-              await slot.page.cdp("Network.enable").catch(() => {});
-            }
+            // A stuck site service worker (seen on reddit.com and x.com) holds
+            // the navigation uncommitted until the timeout, so load past it.
+            await slot.page.cdp("Network.enable").catch(() => {});
+            await slot.page
+              .cdp("Network.setBypassServiceWorker", { bypass: true })
+              .catch(() => {});
             await slot.page.goto(slot.spec.url(CONFIG), {
               timeout: navTimeout,
               waitUntil: "domcontentloaded",
