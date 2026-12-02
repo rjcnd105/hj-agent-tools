@@ -10,7 +10,7 @@ import {
 import {
   MAX_ROLE_INSTANCES, MAX_TOTAL_ROLES, ROLE_CARDINALITIES,
   FLOW_PO, availableParents, buildLaunchArgs, buildLaunchNotice, buildMachineSetupPrompt, buildModelSyncPrompt, buildOnboardingPrompt, buildPresetEditPrompt, collectSubDescendants, deriveSliceBoard, describeFlow, describeRoleCommand, describeRoleFlowSentence, describeTerminalHarness, formatCommandInput, formatValidationError, formDraftToPreset, groupRuns, groupRunsByParent, newPresetSkeleton,
-  defaultEditScope, nextScaledRoleId, normalizePresetFromEdit, overlayBadge, overlayDocChips, overlayOf, overlayRemoveArgs, overlaySummaryChips, pairAnchorOf, pairBundleOf, parentRunsToFlowGraph, parseTerminalFooterModel, pickDefaultParent, pickFocusedParent, preparePresetForEdit, presetSaveArgs, presetToFlowGraph, presetToFormDraft, projectFormPreset, removedOverlayRoles, resolveSpaceCwd, roleActivity, roleCardinality, roleLaunchUnits, roleLiveInstances, roleOverlayMark, sortPresets, splitModelEffort, wouldCreateAfterCycle,
+  defaultEditScope, nextScaledRoleId, normalizePresetFromEdit, overlayBadge, overlayDocChips, overlayOf, overlayRemoveArgs, overlaySummaryChips, overlayVersionChip, pairAnchorOf, pairBundleOf, parentRunsToFlowGraph, parseTerminalFooterModel, pickDefaultParent, pickFocusedParent, preparePresetForEdit, presetSaveArgs, presetToFlowGraph, presetToFormDraft, projectFormPreset, removedOverlayRoles, resolveSpaceCwd, roleActivity, roleCardinality, roleLaunchUnits, roleLiveInstances, roleOverlayMark, sortPresets, splitModelEffort, updateProjectNoticeLines, wouldCreateAfterCycle,
 } from "./model.js";
 // Copied from herdr/lib/mod-config.js by `just herdr-mods`.
 import { createModConfig, expandHome, posInt } from "./mod-config.js";
@@ -100,6 +100,16 @@ function action(t, id, label, click, { selected = false, primary = false, danger
       .active(s => s.opacity(0.75)).focus(s => s.border_color(t.working)).on_click(click))
     .child(typeof label === "string" ? div().min_w(0).truncate().child(label) : label);
 }
+// Compact row-level button (Run, md, Update).
+function miniButton(t, id, label, click, { disabled = false, tooltip = null } = {}) {
+  return Button.new(id).flex().flex_none().h(20).px(6).items_center().rounded(5)
+    .border_1().border_color(t.border).bg(t.background).text_size(10).text_color(t.dim).disabled(disabled)
+    .when(Boolean(tooltip), btn => btn.tooltip(tooltip))
+    .when(!disabled, btn => btn.cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground)).on_click(click))
+    .child(label);
+}
+// Compact version label (v2, v2.1).
+const versionLabel = (t, label, color = t.dim) => div().flex_none().rounded(4).px(4).bg(t.selected).text_size(9).text_color(color).child(label);
 const badge = (t, label, color = t.muted) => div().flex_none().rounded(8).px(6).bg(t.selected).text_size(11).text_color(color).child(label);
 const projectBadge = (t, overlay) => {
   const spec = overlayBadge(overlay);
@@ -1196,6 +1206,26 @@ export default class Team extends View {
         if (context === this.context) this.notice = { error: message(error) };
       } finally {
         this.scaffolding = false;
+        if (context === this.context) this.refresh(cx);
+        cx.notify();
+      }
+    });
+  }
+
+  updateDocs(item, cx) {
+    const context = this.context;
+    if (checking() || this.updatingDocs || !context.cwd) return;
+    this.updatingDocs = true;
+    this.notice = null;
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const result = parseResult(await team(["update-project", item.id, "--cwd", context.cwd, "--json"]));
+        if (context === this.context) this.notice = { lines: updateProjectNoticeLines(result) };
+      } catch (error) {
+        if (context === this.context) this.notice = { error: message(error) };
+      } finally {
+        this.updatingDocs = false;
         if (context === this.context) this.refresh(cx);
         cx.notify();
       }
@@ -2543,6 +2573,7 @@ export default class Team extends View {
     const { parent: selectedParent } = this.resolveParent(space, allPanes, allTerminals);
     const initDisabled = !this.context.cwd || Boolean(this.scaffolding);
     const soloDisabled = !this.context.cwd || Boolean(this.launching) || overlay.state === "broken";
+    const versionChip = overlayVersionChip(overlay, item.globalVersion ?? 1);
     return root.child(body
       .child(v_flex().gap(8)
         .child(v_flex().gap(6)
@@ -2556,7 +2587,7 @@ export default class Team extends View {
               .child("흐름도")))
           .when(Boolean(preset.description), el => el.child(div().text_size(11).line_height("15px").text_color(t.dim).child(preset.description))))
         .child(chips().children([...harnesses.values()].map(({ harness, count }) => harnessBadge(t, harness, count)))))
-      .when(hasProject, el => el.child(h_flex().gap(6).items_center().min_w(0)
+      .when(hasProject, el => el.child(v_flex().gap(4).min_w(0).child(h_flex().gap(6).items_center().min_w(0)
         .child(caption(t, "Project").flex_none())
         .when(Boolean(overlayBadge(overlay)), row => row.child(projectBadge(t, overlay)))
         .when(overlay.state === "none", row => row.child(meta(t, "오버라이드 없음").flex_1().min_w(0).truncate()))
@@ -2567,7 +2598,15 @@ export default class Team extends View {
         .when(overlay.state === "none" || (overlay.state === "config" && !hasDocs), row => row.child(action(t, "init-docs", this.scaffolding ? "Creating…" : "Init docs/", (_e, cx) => this.initDocs(item, cx), { disabled: initDisabled })))
         .when(overlay.state === "docs" || overlay.state === "config", row => row.child(action(t, "open-overlay", "Open", () => openTarget(overlay.dir))))
         .when(overlay.state === "config" || overlay.state === "broken", row => row.child(action(t, "open-overlay-config", "preset.json", () => openTarget(`${overlay.dir}/preset.json`))))
-        .when(overlay.state !== "none", row => row.child(action(t, "remove-overlay", "Remove…", (_e, cx) => this.removeOverlay(item, cx), { disabled: Boolean(this.planningRemoval) })))))
+        .when(overlay.state !== "none", row => row.child(action(t, "remove-overlay", "Remove…", (_e, cx) => this.removeOverlay(item, cx), { disabled: Boolean(this.planningRemoval) }))))
+        // Versions sit on their own line so the Project actions keep their width.
+        .child(h_flex().gap(6).items_center().min_w(0)
+          .child(hoverTip(t, "global-version", versionLabel(t, `global v${item.globalVersion ?? 1}`),
+            "전역 프리셋 버전 · 저장할 때 내용이 바뀌면 올라갑니다"))
+          .when(Boolean(versionChip), row => row.child(hoverTip(t, "overlay-version",
+            versionLabel(t, `project ${versionChip.label}`, versionChip.tone === "warn" ? t.ansi3 : t.dim), versionChip.tip)))
+          .when(Boolean(overlay.outdated), row => row.child(miniButton(t, "update-docs", this.updatingDocs ? "Updating…" : "Update",
+            (_e, cx) => this.updateDocs(item, cx), { disabled: !this.context.cwd || Boolean(this.updatingDocs) }))))))
       .child(this.launchBar(t, item, space, allPanes, allTerminals))
       .child(v_flex().gap(4).child(caption(t, "Role preview"))
         .children(roles.map(({ role, harness, mark, hasDoc, unit }) => v_flex().gap(4).py(8).border_b(1).border_color(t.border)
@@ -2577,15 +2616,12 @@ export default class Team extends View {
             .child(meta(t, role.title).flex_1().min_w(0).truncate())
             .when(Boolean(mark), el => el.child(div().flex_none().text_size(10).text_color(t.dim).child(mark.glyph === "+" ? "project"
               : `project: ${[...(mark.defaultOff ? ["기본 해제"] : []), ...mark.fields.filter(field => !(mark.defaultOff && field === "default"))].join(", ")}`)))
-            .when(hasDoc, el => el.child(action(t, `open-role-doc-${role.id}`, "md", () => openTarget(`${overlay.dir}/roles/${role.id}.md`))))
+            .when(hasDoc, el => el.child(miniButton(t, `open-role-doc-${role.id}`, "md", () => openTarget(`${overlay.dir}/roles/${role.id}.md`))))
             // A flow 1:1 group member runs with its whole group, the same unit as the Runs tab's single-member list.
-            .child(Button.new(`run-solo-${role.id}`).flex().flex_none().h(20).px(6).items_center().rounded(5)
-              .border_1().border_color(t.border).bg(t.background).text_size(10).text_color(t.dim).disabled(soloDisabled)
-              .when(unit.ids.length > 1, btn => btn.tooltip(`1:1 그룹 함께 실행: ${unit.ids.join(" ↔ ")}`))
-              .when(!soloDisabled, btn => btn.cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
-                .on_click((_e, cx) => this.launch(item, selectedParent, cx, { roles: unit.ids,
-                  withServers: Boolean(unit.roles.some(r => r.ownServer) && preset.servers?.length) })))
-              .child(unit.ids.length > 1 ? "Run 1:1" : "Run")))
+            .child(miniButton(t, `run-solo-${role.id}`, unit.ids.length > 1 ? "Run 1:1" : "Run",
+              (_e, cx) => this.launch(item, selectedParent, cx, { roles: unit.ids,
+                withServers: Boolean(unit.roles.some(r => r.ownServer) && preset.servers?.length) }),
+              { disabled: soloDisabled, tooltip: unit.ids.length > 1 ? `1:1 그룹 함께 실행: ${unit.ids.join(" ↔ ")}` : null })))
           .child(chips().items_center().min_w(0)
             .child(pairAnchorOf(role)
               ? hoverTip(t, `preview-pair-${role.id}`, badge(t, `1:1 ↔ ${pairAnchorOf(role)}`, t.ansi6),

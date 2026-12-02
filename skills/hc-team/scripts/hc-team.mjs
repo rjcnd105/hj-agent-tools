@@ -55,6 +55,7 @@ export const PRESET_JSON_SCHEMA = {
   properties: {
     schemaVersion: { type: 'integer', const: 1 },
     id: { type: 'string', pattern: presetId },
+    version: { type: 'integer', minimum: 1, $comment: 'Global preset version; absent means 1. `preset save --update` bumps it when the content changes.' },
     name: { ...string, maxLength: 80 },
     description: { type: 'string', maxLength: 400, default: '' },
     po: { ...string, maxLength: 1500, $comment: 'Preset-specific operating protocol for the parent (PO) agent; shown in PO.md and the launch notification.' },
@@ -145,7 +146,9 @@ function validateShape(schema, value, path, issues) {
   if (!matchesType) return add(`Expected ${Array.isArray(schema.type) ? schema.type.join(' or ') : schema.type}`);
   if (schema.const !== undefined && value !== schema.const) add(`Must equal ${schema.const}`);
   const effType = Array.isArray(schema.type) ? typeof value : schema.type;
-  if (effType === 'string') {
+  if (effType === 'integer') {
+    if (value < schema.minimum) add(`Must be at least ${schema.minimum}`);
+  } else if (effType === 'string') {
     const length = [...value].length;
     if (length < schema.minLength) add('Must not be empty');
     if (length > schema.maxLength) add(`Must be at most ${schema.maxLength} characters`);
@@ -266,12 +269,22 @@ function checked(preset, context = 'Invalid preset', routes = null) {
   return applyDefaults(PRESET_JSON_SCHEMA, preset);
 }
 
+// Overlay bookkeeping, not preset fields: `version` counts revisions of this project override itself and
+// `baseVersion` records the global preset version it was last synced with (init-project/update-project).
+const overlayMetaKeys = ['version', 'baseVersion'];
+const positiveInt = value => Number.isInteger(value) && value >= 1 ? value : null;
+const overlayBody = overlay => isObject(overlay)
+  ? Object.fromEntries(Object.entries(overlay).filter(([key]) => !overlayMetaKeys.includes(key))) : overlay;
+const globalVersionOf = preset => positiveInt(preset?.version) ?? 1;
+
 export function mergePresetOverlay(globalPreset, overlayPreset) {
   const merged = structuredClone(globalPreset);
   if (!isObject(overlayPreset)) throw new CliError('Invalid overlay', [{ path: '', message: 'Expected object' }]);
   const issues = [];
   for (const [key, value] of Object.entries(overlayPreset)) {
-    if (value === null && ['description', 'po', 'preview', 'servers'].includes(key)) {
+    if (overlayMetaKeys.includes(key)) {
+      if (positiveInt(value) === null) issues.push({ path: `/${key}`, message: 'Must be an integer of at least 1' });
+    } else if (value === null && ['description', 'po', 'preview', 'servers'].includes(key)) {
       delete merged[key];
     } else if (key === 'name' || key === 'description' || key === 'po') {
       merged[key] = value;
@@ -500,14 +513,14 @@ async function readGlobalPreset(id) {
   const globalPreset = parseJson(bytes, path);
   checked(globalPreset, `Invalid preset ${id}`);
   if (globalPreset.id !== id) throw new CliError(`Preset ID must match the filename: ${id}.json`);
-  return { globalPreset, globalSha: sha256(bytes) };
+  return { globalPreset, globalSha: sha256(bytes), globalVersion: globalVersionOf(globalPreset) };
 }
 
 async function readOverlay(id, root, globalPreset) {
   const dir = root ? overlayPath(root, id) : null;
   const configPath = dir && join(dir, 'preset.json');
   const info = { state: 'none', dir, configPath, exists: false, overlaySha: null, overlayPreset: null,
-    mergedPreset: globalPreset, summary: null, docs: null, error: null };
+    mergedPreset: globalPreset, summary: null, docs: null, error: null, version: null, baseVersion: null, outdated: false };
   try {
     if (!dir || !await statFile(dir)) return info;
     const entries = await readdir(dir, { withFileTypes: true });
@@ -523,6 +536,8 @@ async function readOverlay(id, root, globalPreset) {
       const bytes = await readBytes(configPath);
       info.overlaySha = sha256(bytes);
       info.overlayPreset = parseJson(bytes, configPath);
+      info.version = positiveInt(info.overlayPreset?.version);
+      info.baseVersion = positiveInt(info.overlayPreset?.baseVersion);
       info.mergedPreset = mergePresetOverlay(globalPreset, info.overlayPreset);
       checked(info.mergedPreset, `Invalid merged preset ${id}`);
     }
@@ -535,15 +550,17 @@ async function readOverlay(id, root, globalPreset) {
     info.cause = cause;
     info.error = { path: configPath, message: listError(id, configPath, cause).message };
   }
+  // A broken preset.json has no readable version; it needs a repair, not an update.
+  info.outdated = (info.state === 'docs' || info.state === 'config') && info.baseVersion !== globalVersionOf(globalPreset);
   return info;
 }
 
 async function getPreset(id, projectRoot, useOverlay = true, tolerateBroken = false) {
   const global = await readGlobalPreset(id);
-  const { state, dir, summary, docs, error, cause, exists, mergedPreset } =
+  const { state, dir, summary, docs, error, cause, exists, mergedPreset, version, baseVersion, outdated } =
     await readOverlay(id, useOverlay ? projectRoot : null, global.globalPreset);
   if (cause && !tolerateBroken) throw cause;
-  return { ...global, overlayDir: dir, hasOverlay: exists, overlay: { state, dir, summary, docs, error },
+  return { ...global, overlayDir: dir, hasOverlay: exists, overlay: { state, dir, summary, docs, error, version, baseVersion, outdated },
     preset: applyDefaults(PRESET_JSON_SCHEMA, mergedPreset ?? global.globalPreset) };
 }
 
@@ -642,33 +659,106 @@ async function assertProjectPaths(root, paths, exact = false) {
   return realRoot;
 }
 
-async function initProject(id, root) {
-  assertPresetId(id);
-  const dir = overlayPath(root, id);
-  await assertProjectPaths(root, [join(root, 'docs'), dirname(dir), dir, join(dir, 'roles'), join(dir, 'tools')]);
-  const { preset, overlayDir } = await getPreset(id, root);
-  const files = [
-    ['preset.json', '{}\n'],
+// Starter docs for the roles a project launches; preset.json is written by its callers.
+function overlayDocTemplates(preset) {
+  return [
     ['shared.md', `# ${preset.name} — shared project context\n\nLink to project conventions, required checks, and shared context.\n`],
     ...preset.roles.map(role => [`roles/${role.id}.md`, `# ${role.title}\n\n${
-      role.id.includes('qa') || role.skills.some(skill => qaSkills.has(skill))
+      role.id.includes('qa') || (role.skills ?? []).some(skill => qaSkills.has(skill))
         ? qaTemplate()
         : '## Verified Commands & Process\nRecord exact working CLI commands, scripts, flags, and known gotchas so future runs execute without trial-and-error.\n\n## Ownership & Checkpoints\nAdd ownership boundaries, checkpoints, and relevant project links.'}\n`]),
     ['tools/README.md', '# Project-local helpers\n\nDocument the purpose and invocation of any executable helper scripts placed here.\n'],
   ];
+}
+
+// Create each missing file; never overwrite an existing one.
+async function writeNewFiles(dir, files) {
   const created = [], skipped = [];
   for (const [name, content] of files) {
-    const path = join(overlayDir, name);
+    const path = join(dir, name);
     await mkdir(dirname(path), { recursive: true });
     try {
-      await writeFile(path, content, { flag: 'wx' });
+      await writeFile(path, content, { flag: 'wx', mode: 0o644 });
       created.push(name);
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
       skipped.push(name);
     }
   }
+  return { created, skipped };
+}
+
+async function initProject(id, root) {
+  assertPresetId(id);
+  const dir = overlayPath(root, id);
+  await assertProjectPaths(root, [join(root, 'docs'), dirname(dir), dir, join(dir, 'roles'), join(dir, 'tools')]);
+  const { preset, overlayDir, globalVersion } = await getPreset(id, root);
+  const { created, skipped } = await writeNewFiles(overlayDir, [
+    ['preset.json', pretty({ version: 1, baseVersion: globalVersion })],
+    ...overlayDocTemplates(preset),
+  ]);
   return { overlayDir, created, skipped };
+}
+
+// A row is stale when it targets a global role or server that no longer exists and cannot stand alone as a new row.
+function staleOverlayRows(globalPreset, body) {
+  const stale = { roles: [], servers: [] };
+  for (const key of ['roles', 'servers']) {
+    if (!Array.isArray(body[key])) continue;
+    const ids = new Set((globalPreset[key] ?? []).map(row => row.id));
+    const complete = row => key === 'roles'
+      ? typeof row.title === 'string' && typeof row.instructions === 'string' && (row.route != null || row.command != null)
+      : Array.isArray(row.command);
+    stale[key] = body[key].filter(row => isObject(row) && !ids.has(row.id) && (row.remove === true || !complete(row))).map(row => row.id);
+  }
+  return stale;
+}
+
+// Sync a project override to the current global preset version. The override's own content is kept; only
+// missing starter docs are added, and stale rows are removed only with --prune.
+async function updateProject(id, root, options) {
+  assertPresetId(id);
+  const dir = overlayPath(root, id);
+  const { globalPreset, globalVersion } = await readGlobalPreset(id);
+  await assertProjectPaths(root, [join(root, 'docs'), dirname(dir), dir, join(dir, 'roles'), join(dir, 'tools')]);
+  if (!await statFile(dir)) throw new CliError(`No project override for ${id}; run hc-team init-project ${id} first`);
+  const configPath = join(dir, 'preset.json');
+  const bytes = await readBytes(configPath, true);
+  const raw = bytes === undefined ? {} : parseJson(bytes, configPath);
+  if (!isObject(raw)) throw new CliError(`Invalid project override ${configPath}: expected an object; repair it with overlay save`);
+  const previousVersion = positiveInt(raw.version), previousBaseVersion = positiveInt(raw.baseVersion);
+  const body = overlayBody(raw);
+  const stale = staleOverlayRows(globalPreset, body);
+  const staleCount = stale.roles.length + stale.servers.length;
+  const kept = { ...body };
+  for (const key of ['roles', 'servers']) {
+    if (!stale[key].length) continue;
+    kept[key] = body[key].filter(row => !stale[key].includes(row?.id));
+    if (!kept[key].length) delete kept[key];
+  }
+  let merged = globalPreset;
+  try { merged = mergePresetOverlay(globalPreset, kept); } catch { /* Fall back to global roles for starter docs. */ }
+  const missing = [];
+  for (const file of overlayDocTemplates(merged)) if (!await statFile(join(dir, file[0]))) missing.push(file);
+  const known = new Set([...globalPreset.roles, ...(Array.isArray(kept.roles) ? kept.roles : [])].map(row => row?.id));
+  const orphanDocs = (await readdir(join(dir, 'roles')).catch(() => []))
+    .filter(name => name.endsWith('.md') && !known.has(name.slice(0, -3))).sort().map(name => `roles/${name}`);
+  const prune = Boolean(options.prune) && staleCount > 0;
+  const rebased = previousBaseVersion !== globalVersion;
+  const changed = bytes === undefined || previousVersion === null || rebased || missing.length > 0 || prune;
+  // The override counts revisions within its base (shown as v<base>.<version>), so catching up restarts it at 1.
+  const version = !changed ? previousVersion : rebased ? 1 : (previousVersion ?? 0) + 1;
+  const dryRun = Boolean(options['dry-run']);
+  let created = missing.map(([name]) => name);
+  if (changed && !dryRun) {
+    ({ created } = await writeNewFiles(dir, missing));
+    const data = pretty({ version, baseVersion: globalVersion, ...(prune ? kept : body) });
+    const written = await atomicWrite(configPath, data, bytes === undefined ? { mode: 0o644 }
+      : { replace: true, expectedSha: sha256(bytes), mode: 0o644 });
+    if (!written) throw new CliError(`Conflict: ${configPath} was created concurrently; run update-project again`);
+  }
+  return { id, projectRoot: root, overlayDir: dir, dryRun, changed, globalVersion, previousBaseVersion, baseVersion: globalVersion,
+    previousVersion, version, created, stale, pruned: prune && !dryRun, orphanDocs };
 }
 
 async function showOverlay(id, root) {
@@ -692,7 +782,8 @@ async function saveOverlay(id, root, raw, options) {
   const alreadyExists = () => new CliError(`Project override ${id} already exists; pass --update to overwrite it`);
   if (exists && !options.update) throw alreadyExists();
   const { routes } = await loadRoutes();
-  let overlay = raw;
+  // The CLI owns the overlay's version fields; input values are only a fallback when repairing unreadable JSON.
+  let overlay = overlayBody(raw);
   if (options.merged) {
     checked(raw, 'Invalid preset', routes);
     overlay = diffPresetOverlay(global.globalPreset, raw);
@@ -707,9 +798,14 @@ async function saveOverlay(id, root, raw, options) {
   if (options.merged && !Object.keys(overlay).length && !exists && !options.update) {
     return { id, dir, path, written: false, overlaySha: null, state: await statFile(dir) ? 'docs' : 'none', summary };
   }
-  const data = pretty(overlay);
+  const previous = exists ? await readJson(path).catch(() => null) : null;
+  const prior = isObject(previous) ? previous : exists && !options.merged && isObject(raw) ? raw : {};
+  const priorVersion = positiveInt(prior.version) ?? (exists ? 1 : 0);
+  const version = isObject(previous) && isDeepStrictEqual(overlayBody(previous), overlay) ? Math.max(priorVersion, 1) : priorVersion + 1;
+  const baseVersion = positiveInt(prior.baseVersion) ?? (exists ? null : global.globalVersion);
+  const data = pretty({ version, ...(baseVersion ? { baseVersion } : {}), ...overlay });
   if (!await atomicWrite(path, data, { replace: options.update, expectedSha, mode: 0o644 })) throw alreadyExists();
-  return { id, dir, path, written: true, overlaySha: sha256(data), state: summary.count ? 'config' : 'docs', summary };
+  return { id, dir, path, written: true, overlaySha: sha256(data), state: summary.count ? 'config' : 'docs', summary, version, baseVersion };
 }
 
 // Hash all entries (including those omitted from the preview). Never descend through links.
@@ -3848,9 +3944,10 @@ async function presetInput(options, implicitStdin) {
   return parseJson(text, 'stdin');
 }
 
-const usage = `Usage: hc-team <schema|seed|preset|overlay|roles|routes|models|machine|init-project|launch|spawn|send|ready|status|stop|servers> [options]\n`
+const usage = `Usage: hc-team <schema|seed|preset|overlay|roles|routes|models|machine|init-project|update-project|launch|spawn|send|ready|status|stop|servers> [options]\n`
   + `Preset commands: list, get <id>, validate, save, delete <id>\n`
   + `Overlay: overlay show <id> | overlay save <id> (--json <text> | --file <path> | --stdin) [--merged] [--update --expected-sha <sha>] [--expected-global-sha <sha>] | overlay remove <id> [--config-only] [--yes [--expected-plan <sha>]] (all accept --cwd <dir>)\n`
+  + `Project: init-project <id> | update-project <id> [--prune] [--dry-run] (both accept --cwd <dir>)\n`
   + `Roles: roles [--cwd <dir>] [--json]\n`
   + `Routes: routes [--json] | routes save (--json <text> | --file <path> | --stdin) [--expected-sha <sha>]\n`
   + `Models: models save (--text <text> | --file <path> | --stdin) [--expected-sha <sha>]\n`
@@ -3933,7 +4030,7 @@ async function main(rawArgs) {
     'preset list': { cwd: 'value' }, 'preset get': { cwd: 'value', merged: 'flag' },
     'preset validate': inputSpec,
     'preset save': { ...inputSpec, update: 'flag', 'expected-id': 'value', 'expected-sha': 'value' },
-    'preset delete': {}, 'init-project': { cwd: 'value' },
+    'preset delete': {}, 'init-project': { cwd: 'value' }, 'update-project': { cwd: 'value', prune: 'flag', 'dry-run': 'flag' },
     'overlay show': { cwd: 'value' },
     'overlay save': { ...inputSpec, cwd: 'value', merged: 'flag', update: 'flag', 'expected-sha': 'value', 'expected-global-sha': 'value' },
     'overlay remove': { cwd: 'value', 'config-only': 'flag', yes: 'flag', 'expected-plan': 'value' },
@@ -3952,7 +4049,7 @@ async function main(rawArgs) {
     const jsonInput = ['overlay save', 'preset save', 'preset validate', 'routes save', 'machine save'].includes(action);
     const positional = parseOptions(args, specs[action], options, jsonInput);
     if (options.help) { process.stdout.write(usage); return; }
-    const min = ['send', 'ready'].includes(action) ? 2 : ['overlay show', 'overlay remove', 'overlay save', 'preset get', 'preset delete', 'init-project', 'launch', 'stop'].includes(action) ? 1 : 0;
+    const min = ['send', 'ready'].includes(action) ? 2 : ['overlay show', 'overlay remove', 'overlay save', 'preset get', 'preset delete', 'init-project', 'update-project', 'launch', 'stop'].includes(action) ? 1 : 0;
     const max = action === 'ready' ? Infinity : action === 'status' ? 1 : min;
     if (positional.length < min || positional.length > max) throw new CliError(`Usage: hc-team ${action}${min >= 1 ? ' <id>' : ''}${min === 2 ? ' "<summary>"' : ''} [options]`);
     const [id, summary] = positional;
@@ -4029,10 +4126,20 @@ async function main(rawArgs) {
             throw new CliError(`Conflict: expected preset ID ${expectedId}, got ${raw.id}`);
           }
           const path = presetPath(raw.id);
-          if (!await atomicWrite(path, pretty(raw), { replace: options.update, expectedSha })) {
+          // The CLI owns the global version: an update that changes the content bumps the stored version.
+          const stored = options.update ? await readJson(path, true).catch(() => undefined) : undefined;
+          const { version: _input, ...body } = raw;
+          let version = raw.version;
+          if (isObject(stored)) {
+            const { version: was, ...before } = stored;
+            const same = isDeepStrictEqual(applyDefaults(PRESET_JSON_SCHEMA, before), applyDefaults(PRESET_JSON_SCHEMA, body));
+            version = same ? positiveInt(was) ?? undefined : globalVersionOf(stored) + 1;
+          }
+          const next = version === undefined ? body : { schemaVersion: body.schemaVersion, id: body.id, version, ...body };
+          if (!await atomicWrite(path, pretty(next), { replace: options.update, expectedSha })) {
             throw new CliError(`Preset ${raw.id} already exists; pass --update to overwrite it`);
           }
-          result = { id: raw.id, path };
+          result = { id: raw.id, path, version: globalVersionOf(next) };
           output = `Saved ${raw.id}: ${path}`;
         } else {
           result = { valid: true, id: raw.id };
@@ -4135,6 +4242,21 @@ async function main(rawArgs) {
         result = await initProject(id, await getRoot(options.cwd));
         output = `${result.overlayDir}: ${result.created.length} created, ${result.skipped.length} unchanged`;
         break;
+      case 'update-project': {
+        result = await updateProject(id, await getRoot(options.cwd), options);
+        const { changed, previousVersion, version, previousBaseVersion, globalVersion, created, stale, pruned, orphanDocs } = result;
+        const v = (base, revision) => `v${base ?? '-'}.${revision ?? '-'}`;
+        const staleRows = [...stale.roles.map(row => `role ${row}`), ...stale.servers.map(row => `server ${row}`)];
+        output = [
+          `${result.dryRun ? 'Dry run: ' : ''}${result.overlayDir}: ${changed
+            ? `${v(previousBaseVersion, previousVersion)} → ${v(globalVersion, version)}`
+            : `up to date (${v(globalVersion, version)})`}`,
+          ...(created.length ? [`Created: ${created.join(', ')}`] : []),
+          ...(staleRows.length ? [`Stale overrides not in global v${globalVersion}: ${staleRows.join(', ')}${pruned ? ' (removed)' : ' (pass --prune to remove)'}`] : []),
+          ...(orphanDocs.length ? [`Role docs with no role (kept): ${orphanDocs.join(', ')}`] : []),
+        ].join('\n');
+        break;
+      }
       case 'launch':
         if (options.parent !== undefined && options['no-parent']) throw new CliError('Choose --parent or --no-parent');
         if (options.parent === '') throw new CliError('Parent address must not be empty');

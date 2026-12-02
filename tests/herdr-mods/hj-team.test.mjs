@@ -10,7 +10,7 @@ const source = await readFile(new URL("../../herdr/hj-team/model.js", import.met
 const teamModel = await import(`data:text/javascript;base64,${source.toString("base64")}`);
 const {
   FLOW_PO, availableParents, buildLaunchArgs, buildLaunchNotice, buildMachineSetupPrompt, buildModelSyncPrompt, buildOnboardingPrompt, buildPresetEditPrompt, deriveSliceBoard, describeFlow, describeRoleCommand, describeRoleFlowSentence, describeTerminalHarness, extractTerminalUrl, findAfterCycle, formatCommandInput, formatValidationError, formDraftToPreset, groupRuns, groupRunsByParent, newPresetSkeleton,
-  defaultEditScope, nextScaledRoleId, normalizePresetFromEdit, overlayBadge, overlayDocChips, overlayOf, overlayRemoveArgs, overlaySummaryChips, parentRunsToFlowGraph, parseCommandInput, parseTerminalFooterModel, pickDefaultParent, pickFocusedParent, preparePresetForEdit, presetSaveArgs, presetToFlowGraph, presetToFormDraft, projectFormPreset, removedOverlayRoles, resolveSpaceCwd, roleActivity, roleCardinality, roleLaunchUnits, roleLiveInstances, roleOverlayMark, sortPresets, splitModelEffort, wouldCreateAfterCycle,
+  defaultEditScope, nextScaledRoleId, normalizePresetFromEdit, overlayBadge, overlayDocChips, overlayOf, overlayRemoveArgs, overlaySummaryChips, overlayVersionChip, parentRunsToFlowGraph, parseCommandInput, parseTerminalFooterModel, pickDefaultParent, pickFocusedParent, preparePresetForEdit, presetSaveArgs, presetToFlowGraph, presetToFormDraft, projectFormPreset, removedOverlayRoles, resolveSpaceCwd, roleActivity, roleCardinality, roleLaunchUnits, roleLiveInstances, roleOverlayMark, sortPresets, splitModelEffort, updateProjectNoticeLines, wouldCreateAfterCycle,
 } = teamModel;
 
 const terminal = (address, fields = {}) => ({ address, state: "live", ...fields });
@@ -162,6 +162,31 @@ test("overlayOf and overlayBadge support all states and older CLI results", () =
   assert.deepEqual(overlayBadge({ state: "docs" }), { label: "docs", tone: "muted" });
   assert.deepEqual(overlayBadge(overlay), { label: "override 3", tone: "accent" });
   assert.deepEqual(overlayBadge({ state: "broken" }), { label: "override ⚠", tone: "danger" });
+  assert.deepEqual(overlayBadge({ state: "docs", outdated: true }), { label: "docs ↑", tone: "muted" });
+  assert.deepEqual(overlayBadge({ ...overlay, outdated: true }), { label: "override 3 ↑", tone: "accent" });
+});
+
+test("overlayVersionChip and updateProjectNoticeLines keep the override and global versions apart", () => {
+  assert.equal(overlayVersionChip({ state: "none" }, 2), null);
+  assert.equal(overlayVersionChip(null), null);
+  assert.equal(overlayVersionChip({ state: "broken", version: null, baseVersion: null, outdated: true }, 2), null);
+  assert.deepEqual(overlayVersionChip({ state: "config", version: 4, baseVersion: 2, outdated: false }, 2),
+    { label: "v2.4", tone: "muted", tip: "전역 v2 기준 · 이 프로젝트 override 4번째 수정" });
+  const behind = overlayVersionChip({ state: "docs", version: 4, baseVersion: 2, outdated: true }, 3);
+  assert.deepEqual([behind.label, behind.tone], ["v2.4", "warn"]);
+  assert.match(behind.tip, /v3\.1/);
+  assert.equal(overlayVersionChip({ state: "docs", version: null, baseVersion: null, outdated: true }, 3).label, "v—");
+  assert.equal(overlayVersionChip({ state: "docs", version: 2, baseVersion: null, outdated: true }, 3).label, "v—.2");
+  const result = { id: "web", changed: true, previousVersion: 2, version: 1, previousBaseVersion: 1, globalVersion: 3,
+    created: ["roles/qa.md"], stale: { roles: ["reviewer"], servers: ["mock"] }, orphanDocs: ["roles/reviewer.md"] };
+  assert.deepEqual(updateProjectNoticeLines(result), [
+    "v1.2 → v3.1",
+    "추가: roles/qa.md",
+    "전역에 없는 override: role reviewer, server mock · 정리하려면 hc-team update-project web --prune",
+    "역할이 없는 문서(유지): roles/reviewer.md",
+  ]);
+  assert.deepEqual(updateProjectNoticeLines({ ...result, changed: false, created: [], stale: { roles: [], servers: [] }, orphanDocs: [] }),
+    ["v3.1 · 최신"]);
 });
 
 test("overlaySummaryChips, overlayDocChips, and roleOverlayMark describe project changes", () => {
@@ -1255,6 +1280,50 @@ test("Team renderPresets shows project states and prevents every broken-overlay 
   panel.launch(panel.presets[0], null, ui.cx, { roles: ["dev"] });
   await ui.flush();
   assert.deepEqual(ui.calls, [], "programmatic and solo launch are also blocked for broken overrides");
+  delete globalThis.__teamTestMocks;
+});
+
+test("Team shows the global and override versions and syncs an outdated override with Update", async () => {
+  const ui = await mockTeamView();
+  ui.setProps({});
+  const preset = { id: "a", name: "A", roles: [{ id: "dev", title: "Dev", command: ["pi"] }] };
+  const result = { id: "a", changed: true, previousVersion: 1, version: 1, previousBaseVersion: 1, globalVersion: 2,
+    created: ["roles/dev.md"], stale: { roles: [], servers: [] }, orphanDocs: [] };
+  ui.setResponder(args => {
+    if (args[0] === "update-project") return { code: 0, stdout: JSON.stringify(result) };
+    if (args[0] === "preset") return { code: 0, stdout: JSON.stringify({ presets: [], projectRoot: "/p", errors: [] }) };
+    return { code: 0, stdout: "{}" };
+  });
+  const panel = new ui.Team();
+  Object.assign(panel, { context: { cwd: "/p" }, projectRoot: "/p", selectedId: "a", lastUsed: {}, presetErrors: [],
+    routesDoc: { routes: {} }, roles: new Set(["dev"]), roleCounts: new Map(), lastRoleCounts: new Map() });
+  const render = outdated => {
+    ui.nodes.length = 0;
+    panel.presets = [{ id: "a", name: "A", roleCount: 1, preset, globalPreset: preset, globalSha: "g", globalVersion: 2, overlay: {
+      state: "docs", dir: "/p/docs/agent-presets/a", summary: null, docs: { shared: true, roles: ["dev"], tools: [], other: 0 },
+      error: null, version: 1, baseVersion: outdated ? 1 : 2, outdated } }];
+    panel.renderPresets(ui.theme, null, [], []);
+    return {
+      button: id => ui.nodes.find(node => node.id === id),
+      strings: ui.nodes.flatMap(node => node.children.filter(child => typeof child === "string")),
+    };
+  };
+  const current = render(false);
+  assert.ok(current.strings.includes("global v2"));
+  assert.ok(current.strings.includes("project v2.1"));
+  assert.ok(current.strings.includes("docs"));
+  assert.equal(current.button("update-docs"), undefined);
+  assert.ok(current.button("open-role-doc-dev"));
+  const behind = render(true);
+  assert.ok(behind.strings.includes("global v2"));
+  assert.ok(behind.strings.includes("project v1.1"));
+  assert.ok(behind.strings.includes("docs ↑"));
+  assert.equal(behind.button("update-docs").disabled, false);
+  behind.button("update-docs").click(null, ui.cx);
+  await ui.flush();
+  assert.deepEqual(ui.calls[0].args.slice(-5), ["update-project", "a", "--cwd", "/p", "--json"]);
+  assert.deepEqual(panel.notice, { lines: ["v1.1 → v2.1", "추가: roles/dev.md"] });
+  assert.equal(panel.updatingDocs, false);
   delete globalThis.__teamTestMocks;
 });
 

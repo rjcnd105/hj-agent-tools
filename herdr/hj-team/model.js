@@ -1906,10 +1906,38 @@ export function overlayOf(item) {
 }
 
 export function overlayBadge(overlay) {
-  if (overlay?.state === "docs") return { label: "docs", tone: "muted" };
-  if (overlay?.state === "config") return { label: `override ${overlay.summary?.count ?? 0}`, tone: "accent" };
+  const behind = overlay?.outdated ? " ↑" : "";
+  if (overlay?.state === "docs") return { label: `docs${behind}`, tone: "muted" };
+  if (overlay?.state === "config") return { label: `override ${overlay.summary?.count ?? 0}${behind}`, tone: "accent" };
   if (overlay?.state === "broken") return { label: "override ⚠", tone: "danger" };
   return null;
+}
+
+// An override version reads v<base>.<revision>: the global version it is synced with, then its own revision count.
+export function overrideVersionLabel(baseVersion, version) {
+  return baseVersion || version ? `v${baseVersion || "—"}.${version || "—"}` : "v—";
+}
+
+export function overlayVersionChip(overlay, globalVersion = 1) {
+  if (overlay?.state !== "docs" && overlay?.state !== "config") return null;
+  const label = overrideVersionLabel(overlay.baseVersion, overlay.version);
+  return overlay.outdated
+    ? { label, tone: "warn",
+      tip: `전역 프리셋이 v${globalVersion}입니다. Update를 누르면 override 내용은 그대로 두고 v${globalVersion}.1로 맞춥니다(빠진 role 문서만 추가).` }
+    : { label, tone: "muted",
+      tip: `전역 v${overlay.baseVersion} 기준 · 이 프로젝트 override ${overlay.version}번째 수정` };
+}
+
+export function updateProjectNoticeLines(result) {
+  const stale = [...result.stale.roles.map(id => `role ${id}`), ...result.stale.servers.map(id => `server ${id}`)];
+  return [
+    result.changed
+      ? `${overrideVersionLabel(result.previousBaseVersion, result.previousVersion)} → ${overrideVersionLabel(result.globalVersion, result.version)}`
+      : `${overrideVersionLabel(result.globalVersion, result.version)} · 최신`,
+    ...(result.created.length ? [`추가: ${result.created.join(", ")}`] : []),
+    ...(stale.length ? [`전역에 없는 override: ${stale.join(", ")} · 정리하려면 hc-team update-project ${result.id} --prune`] : []),
+    ...(result.orphanDocs.length ? [`역할이 없는 문서(유지): ${result.orphanDocs.join(", ")}`] : []),
+  ];
 }
 
 export function overlaySummaryChips(summary, max = 6) {

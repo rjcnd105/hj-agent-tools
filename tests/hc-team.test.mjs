@@ -363,6 +363,81 @@ test('init-project finds the Git root and is idempotent, with QA sections by ID 
   assert.deepEqual(box.json(['preset', 'get', 'example', '--merged', '--cwd', subdir]), item.preset);
 });
 
+test('preset save bumps the global version only on content changes; update-project syncs the override under its own version', t => {
+  const box = sandbox(t);
+  execFileSync('git', ['init', '-q', box.cwd]);
+  const update = body => box.json(['preset', 'save', '--json', JSON.stringify(body), '--update']);
+  const get = () => box.json(['preset', 'get', 'example']);
+  box.save(preset({ roles: [role('dev'), role('reviewer')] }));
+  assert.equal(get().version, undefined);
+  // Unchanged content and spelled-out defaults keep the version; a real change bumps it from the implicit 1.
+  assert.equal(update(get()).version, 1);
+  assert.equal(update({ ...get(), roles: get().roles.map(row => ({ ...row, default: true })) }).version, 1);
+  assert.equal(update({ ...get(), version: 9 }).version, 1);
+  assert.equal(get().version, undefined);
+  assert.equal(update({ ...get(), description: 'v2' }).version, 2);
+  assert.equal(get().version, 2);
+
+  const missing = box.command(['update-project', 'example', '--json']);
+  assert.equal(missing.status, 1);
+  assert.match(JSON.parse(missing.stdout).error.message, /No project override for example; run hc-team init-project example first/);
+  const init = box.json(['init-project', 'example']);
+  const configPath = join(init.overlayDir, 'preset.json');
+  assert.deepEqual(readJson(configPath), { version: 1, baseVersion: 2 });
+  const current = box.json(['update-project', 'example']);
+  assert.equal(current.changed, false);
+  assert.equal(current.version, 1);
+  assert.deepEqual(current.created, []);
+  assert.equal(box.json(['overlay', 'show', 'example']).outdated, false);
+
+  // The project edits its override (override v2), then the global preset moves to v3 with a new role.
+  const shown = box.json(['overlay', 'show', 'example']);
+  box.json(['overlay', 'save', 'example', '--json', JSON.stringify({ description: 'Project', roles: [{ id: 'dev', default: false }] }),
+    '--update', '--expected-sha', shown.overlaySha]);
+  assert.deepEqual(readJson(configPath), { version: 2, baseVersion: 2, description: 'Project', roles: [{ id: 'dev', default: false }] });
+  update({ ...get(), roles: [...get().roles, role('qa')] });
+  const outdated = box.json(['overlay', 'show', 'example']);
+  assert.deepEqual([outdated.version, outdated.baseVersion, outdated.outdated], [2, 2, true]);
+  const [listed] = box.json(['preset', 'list']).presets;
+  assert.deepEqual([listed.globalVersion, listed.overlay.version, listed.overlay.baseVersion, listed.overlay.outdated], [3, 2, 2, true]);
+
+  const before = readFileSync(configPath, 'utf8');
+  const dry = box.json(['update-project', 'example', '--dry-run']);
+  // Catching up to a new global version restarts the override revision: v2.2 → v3.1.
+  assert.deepEqual([dry.dryRun, dry.changed, dry.previousVersion, dry.version, dry.previousBaseVersion, dry.baseVersion], [true, true, 2, 1, 2, 3]);
+  assert.deepEqual(dry.created, ['roles/qa.md']);
+  assert.equal(readFileSync(configPath, 'utf8'), before);
+  assert.equal(existsSync(join(init.overlayDir, 'roles/qa.md')), false);
+
+  const synced = box.json(['update-project', 'example']);
+  assert.deepEqual([synced.changed, synced.version, synced.baseVersion], [true, 1, 3]);
+  assert.deepEqual(synced.created, ['roles/qa.md']);
+  assert.match(readFileSync(join(init.overlayDir, 'roles/qa.md'), 'utf8'), /Key User Journeys/);
+  assert.deepEqual(readJson(configPath), { version: 1, baseVersion: 3, description: 'Project', roles: [{ id: 'dev', default: false }] });
+  assert.equal(box.json(['overlay', 'show', 'example']).outdated, false);
+  assert.equal(box.json(['update-project', 'example']).changed, false);
+  assert.match(box.run(['update-project', 'example']).stdout, /up to date \(v3\.1\)/);
+
+  // Removing a global role leaves the override's partial row stale and its doc orphaned until --prune.
+  const shown2 = box.json(['overlay', 'show', 'example']);
+  box.json(['overlay', 'save', 'example', '--json', JSON.stringify({ description: 'Project', roles: [{ id: 'dev', default: false }, { id: 'reviewer', default: false }] }),
+    '--update', '--expected-sha', shown2.overlaySha]);
+  update({ ...get(), roles: get().roles.filter(row => row.id !== 'reviewer') });
+  const stale = box.json(['update-project', 'example']);
+  assert.deepEqual([stale.previousBaseVersion, stale.previousVersion, stale.baseVersion, stale.version], [3, 2, 4, 1]);
+  assert.deepEqual(stale.stale, { roles: ['reviewer'], servers: [] });
+  assert.equal(stale.pruned, false);
+  assert.deepEqual(stale.orphanDocs, ['roles/reviewer.md']);
+  assert.deepEqual(readJson(configPath).roles, [{ id: 'dev', default: false }, { id: 'reviewer', default: false }]);
+  assert.match(box.run(['update-project', 'example']).stdout, /role reviewer \(pass --prune to remove\)/);
+  const pruned = box.json(['update-project', 'example', '--prune']);
+  // Same base: pruning is another revision of v4.
+  assert.deepEqual([pruned.pruned, pruned.version, pruned.baseVersion], [true, 2, 4]);
+  assert.match(box.run(['update-project', 'example']).stdout, /up to date \(v4\.2\)/);
+  assert.deepEqual(readJson(configPath), { version: 2, baseVersion: 4, description: 'Project', roles: [{ id: 'dev', default: false }] });
+  assert.ok(existsSync(join(init.overlayDir, 'roles/reviewer.md')));
+});
+
 test('launch dry-run resolves argv and Codex flags before --; only queries hc to validate an implicit parent', t => {
   const box = sandbox(t);
   const codexDir = join(box.home, '.cache/.bun/bin');
@@ -588,7 +663,7 @@ test('overlay show and preset list report none, docs, config, and broken without
   const baseline = list().presets[0];
   assert.equal(baseline.overlayDir, dir);
   assert.equal(baseline.hasOverlay, false);
-  assert.deepEqual(baseline.overlay, { state: 'none', dir, summary: null, docs: null, error: null });
+  assert.deepEqual(baseline.overlay, { state: 'none', dir, summary: null, docs: null, error: null, version: null, baseVersion: null, outdated: false });
   assert.deepEqual(baseline.preset.roles[0].command, ['node', 'implement']);
 
   mkdirSync(dir, { recursive: true });
@@ -653,6 +728,7 @@ test('overlay show and preset list report none, docs, config, and broken without
   writeFileSync(configPath, JSON.stringify(invalid));
   const broken = show();
   assert.equal(broken.state, 'broken');
+  assert.equal(broken.outdated, false, 'a broken override needs a repair, not an update');
   assert.deepEqual(broken.overlayPreset, invalid);
   assert.equal(broken.overlaySha, sha(configPath));
   assert.equal(broken.mergedPreset, null);
@@ -743,7 +819,9 @@ test('overlay save validates raw input, requires reviewed SHAs, and writes repos
   assert.equal(saved.written, true);
   assert.equal(saved.state, 'config');
   assert.equal(saved.overlaySha, sha(path));
-  assert.equal(readFileSync(path, 'utf8'), `${JSON.stringify(raw, null, 2)}\n`);
+  assert.equal(readFileSync(path, 'utf8'), `${JSON.stringify({ version: 1, baseVersion: 1, ...raw }, null, 2)}\n`);
+  assert.equal(saved.version, 1);
+  assert.equal(saved.baseVersion, 1);
   assert.equal(statSync(path).mode & 0o777, 0o644);
   assert.deepEqual(readdirSync(dirname(path)), ['preset.json']);
 
@@ -769,13 +847,17 @@ test('overlay save validates raw input, requires reviewed SHAs, and writes repos
 
   const updated = runUpdate(['--update', '--expected-sha', saved.overlaySha]);
   assert.equal(updated.status, 0, updated.stdout);
-  assert.deepEqual(readJson(path), update);
+  assert.deepEqual(readJson(path), { version: 2, baseVersion: 1, ...update });
   assert.notEqual(JSON.parse(updated.stdout).overlaySha, saved.overlaySha);
   const inputPath = join(box.cwd, 'override-input.json');
   const fromFile = { po: 'Read the project instructions.' };
   writeFileSync(inputPath, JSON.stringify(fromFile));
-  box.json(['overlay', 'save', 'example', '--file', inputPath, '--update', '--expected-sha', JSON.parse(updated.stdout).overlaySha]);
-  assert.deepEqual(readJson(path), fromFile);
+  const fromFileSaved = box.json(['overlay', 'save', 'example', '--file', inputPath, '--update', '--expected-sha', JSON.parse(updated.stdout).overlaySha]);
+  assert.deepEqual(readJson(path), { version: 3, baseVersion: 1, ...fromFile });
+  // Input version fields are ignored, and an unchanged body keeps the version.
+  box.json(['overlay', 'save', 'example', '--json', JSON.stringify({ version: 40, baseVersion: 40, ...fromFile }),
+    '--update', '--expected-sha', fromFileSaved.overlaySha]);
+  assert.deepEqual(readJson(path), { version: 3, baseVersion: 1, ...fromFile });
 });
 
 test('overlay save can repair malformed JSON using its reviewed overlay SHA', t => {
@@ -790,7 +872,7 @@ test('overlay save can repair malformed JSON using its reviewed overlay SHA', t 
   assert.equal(broken.overlaySha, sha(path));
   box.json(['overlay', 'save', 'example', '--stdin', '--update', '--expected-sha', broken.overlaySha],
     { input: JSON.stringify({ description: 'Repaired' }) });
-  assert.deepEqual(readJson(path), { description: 'Repaired' });
+  assert.deepEqual(readJson(path), { version: 2, description: 'Repaired' });
   assert.equal(box.json(['overlay', 'show', 'example']).state, 'config');
 });
 
@@ -821,7 +903,8 @@ test('overlay save --merged round-trips full presets and skips an empty diff on 
       { ...baseRuntime.roles[0], id: 'qa', title: 'qa', instructions: 'Implement qa.' },
     ],
   });
-  assert.deepEqual(readJson(path), { description: 'Project details', roles: [{ id: 'dev', default: false, skills: ['project-skill'] }, target.roles[1]] });
+  assert.deepEqual(readJson(path), { version: 1, baseVersion: 1, description: 'Project details',
+    roles: [{ id: 'dev', default: false, skills: ['project-skill'] }, target.roles[1]] });
 });
 
 test('overlay save --merged preserves unrelated role overrides; raw updates replace the entire file', t => {
@@ -849,7 +932,7 @@ test('overlay save --merged preserves unrelated role overrides; raw updates repl
   const replacement = { description: 'Raw replacement' };
   box.json(['overlay', 'save', 'example', '--stdin', '--update', '--expected-sha', after.overlaySha],
     { input: JSON.stringify(replacement) });
-  assert.deepEqual(readJson(path), replacement);
+  assert.deepEqual(readJson(path), { version: 3, baseVersion: 1, ...replacement });
   const replaced = box.json(['overlay', 'show', 'example']);
   assert.equal(replaced.mergedPreset.roles[0].route, 'implement');
   assert.deepEqual(replaced.mergedPreset.roles.map(row => row.id), ['dev', 'reviewer']);
