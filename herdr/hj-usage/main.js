@@ -1,9 +1,21 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, Popover } from "gpui-base";
-import { checking, exec, home, nextCommand, notify, props, readTextFile, theme, window } from "herdr";
-import { createModConfig, expandHome } from "./mod-config.js";
-import { DEFAULT_AZURE_SERVICES, FAILURE_LABELS, PROVIDERS, ageLabel, azureQueryWindow, begin, due, encodeCache, fail,
+import { checking, exec, focused, home, nextCommand, notify, props, readTextFile, shared, spaces, theme, watchFolder, window } from "herdr";
+import { createModConfig, expandHome, SETTINGS_REV } from "./mod-config.js";
+import { projectLocation } from "./mod-project.js";
+import { defaultsOf } from "./mod-settings.js";
+import declaration from "./settings.js";
+import { FAILURE_LABELS, PROVIDERS, ageLabel, azureQueryWindow, begin, due, encodeCache, fail,
   initialState, money, parseEnvFile, peak, resetLabel, restoreCache, succeed, summary } from "./model.js";
+
+const modConfig = createModConfig({
+  settings: declaration, home, exec, readTextFile, checking,
+  where: () => projectLocation(spaces(), focused()), revision: () => shared(SETTINGS_REV),
+  // Do not surface malformed files' contents in provider logs.
+  onLoadError() {},
+});
+/** @type {({ enabled: boolean } & Record<string, any>) | null} */
+let usageConfig = null;
 
 const ICONS = "mods/hj-usage";
 const TICK_MS = 30_000;
@@ -12,8 +24,7 @@ const OPENROUTER_URL = "https://openrouter.ai/api/v1";
 const CODEX_URL = "https://chatgpt.com/backend-api/wham";
 const AZURE_ARM_URL = "https://management.azure.com";
 const AZURE_COST_API_VERSION = "2023-11-01";
-const DEFAULT_KEY_FILE = "~/.config/sops-nix/secrets/rendered/env/OPENROUTER_API_KEY.env";
-const DEFAULT_AZURE_CREDENTIALS_FILE = "~/.config/sops-nix/secrets/rendered/env/AZURE_COST.env";
+const usageDefaults = defaultsOf(declaration);
 const CLOSED = Symbol("Panel closed");
 const SOURCE_ERROR = Symbol("Source error");
 const CACHE_KEY = "usage-sections-v1";
@@ -49,10 +60,9 @@ async function bearerJson(io, url, token, headers = {}, init = {}) {
   throw "failed";
 }
 
-async function cliUsage(io, configured, command, args, timeout) {
+async function cliUsage(io, command, args, timeout) {
   const cwd = home();
   const opts = { cwd, timeout };
-  if (configured) return io.exec(expandHome(configured, cwd), args, opts);
   const withMise = () => io.exec(`${cwd}/.local/bin/mise`, ["exec", "--", command, ...args], opts);
   if (io.cliModes.get(command) === "mise") return withMise();
   if (io.cliModes.get(command) === "direct") return io.exec(command, args, opts);
@@ -80,8 +90,7 @@ const LOADERS = {
     }) ?? {};
   },
   async codex(io) {
-    const { codex: { authFile } } = await io.config();
-    const auth = JSON.parse(await io.read(expandHome(authFile || "~/.codex/auth.json", home())) ?? "null");
+    const auth = JSON.parse(await io.read(`${home()}/.codex/auth.json`) ?? "null");
     if (!auth || (auth.auth_mode && auth.auth_mode !== "chatgpt")) throw "auth";
     const { access_token: token, account_id } = auth.tokens ?? {};
     // The CLI owns token rotation. Never refresh or write back auth.json.
@@ -90,14 +99,12 @@ const LOADERS = {
     }) ?? {};
   },
   async antigravity(io) {
-    const { antigravity: { command } } = await io.config();
-    const result = await cliUsage(io, command, "agy", ["-p", "/usage"], 25_000);
+    const result = await cliUsage(io, "agy", ["-p", "/usage"], 25_000);
     if (result.code !== 0) throw "failed";
     return { text: result.stdout };
   },
   async opencode(io) {
-    const { opencode: { command } } = await io.config();
-    const result = await cliUsage(io, command, "opencode", ["api", "GET", "/api/experimental/usage/limits"], 15_000);
+    const result = await cliUsage(io, "opencode", ["api", "GET", "/api/experimental/usage/limits"], 15_000);
     if (result.code !== 0) throw "failed";
     return JSON.parse(result.stdout) ?? {};
   },
@@ -113,7 +120,7 @@ const LOADERS = {
       }
     };
     const [key, managementKey] = await Promise.all([
-      keyFrom(openrouter?.keyFile || DEFAULT_KEY_FILE, "OPENROUTER_API_KEY"),
+      keyFrom(openrouter.keyFile, "OPENROUTER_API_KEY"),
       openrouter?.managementKeyFile
         ? keyFrom(openrouter.managementKeyFile, "OPENROUTER_MANAGEMENT_KEY", "OPENROUTER_API_KEY")
         : null,
@@ -127,16 +134,15 @@ const LOADERS = {
     return { key: keyData, credits, activity, [SOURCE_ERROR]: ["auth", "rate", "failed"].find((kind) => failures.includes(kind)) };
   },
   async azure(io) {
-    const { azure = {} } = await io.config();
-    const readEnv = async (path) => {
-      try {
-        return await io.read(expandHome(path, home()));
-      } catch (error) {
-        if (error === CLOSED) throw error;
-        return null;
-      }
-    };
-    const envText = await readEnv(azure.credentialsFile || DEFAULT_AZURE_CREDENTIALS_FILE);
+    const { azure } = await io.config();
+    const own = home();
+    const credentialsPath = expandHome(azure.credentialsFile, own);
+    let envText;
+    try {
+      envText = await io.read(credentialsPath);
+    } catch (error) {
+      if (error === CLOSED) throw error;
+    }
     const tenantId = parseEnvFile(envText, "AZURE_TENANT_ID");
     const clientId = parseEnvFile(envText, "AZURE_CLIENT_ID");
     const clientSecret = parseEnvFile(envText, "AZURE_CLIENT_SECRET");
@@ -146,7 +152,8 @@ const LOADERS = {
 
     let token;
     let scope;
-    if (azure.credentialsFile || hasSp) {
+    // The default dotenv is optional. A different location opts into service principal auth.
+    if (hasSp || credentialsPath !== expandHome(usageDefaults.azure.credentialsFile, own)) {
       if (!tenantId || !clientId || !clientSecret || !/^[A-Za-z0-9.-]+$/.test(tenantId)) throw "auth";
       scope = normalizeAzureScope(azure.scope || envScope, azure.subscriptionId || envSubscription);
       if (!scope) throw "auth";
@@ -167,7 +174,7 @@ const LOADERS = {
       if (azure.subscriptionId && /^[A-Za-z0-9-]+$/.test(azure.subscriptionId)) args.push("--subscription", azure.subscriptionId);
       let result;
       try {
-        result = await cliUsage(io, azure.command, "az", args, 15_000);
+        result = await cliUsage(io, "az", args, 15_000);
       } catch (error) {
         if (error === CLOSED) throw error;
         if (isStartFailure(error)) throw "auth";
@@ -185,7 +192,7 @@ const LOADERS = {
     }
     if (!token || !scope) throw "auth";
 
-    const services = azure.services ?? DEFAULT_AZURE_SERVICES;
+    const { services } = azure;
     const { from, to } = azureQueryWindow(Date.now());
     const payload = {
       type: "ActualCost",
@@ -233,12 +240,36 @@ export default class Usage extends View {
     this.stats = { fetch: 0, exec: 0, read: 0, cacheReads: 0, cacheWrites: 0, panelBuilds: 0, ticks: 0 };
     this.panelGen = 0;
     this.open = false;
+    this.wantOpen = false;
     this.timer = null;
-    this.configPromise = null;
     this.cliModes = new Map();
     this.cacheLoaded = false;
     this.cacheDirty = false;
     this.lastManualAt = -Infinity;
+  }
+
+  mountConfig(cx) {
+    if (checking() || this.configMounted) return;
+    this.configMounted = true;
+    const syncPanel = ({ config }, cx) => {
+      this.setPanelOpen(this.wantOpen && config.enabled, cx);
+      cx.notify();
+    };
+    modConfig.mount(this, cx, {
+      watchFolder,
+      shown: () => window()?.visible !== false,
+      onConfig({ config }) { usageConfig = config; },
+      onReady: syncPanel,
+      onChange: syncPanel,
+    });
+  }
+
+  close() {
+    this.timer?.cancel();
+    this.timer = null;
+    this.open = false;
+    this.panelGen++;
+    modConfig.unmount(this);
   }
 
   listen(cx) {
@@ -261,7 +292,7 @@ export default class Usage extends View {
 
   io(gen) {
     const call = (name, fn) => (...args) => {
-      if (!this.open || gen !== this.panelGen || window()?.visible === false) throw CLOSED;
+      if (!usageConfig?.enabled || !modConfig.isCurrent() || !this.open || gen !== this.panelGen || window()?.visible === false) throw CLOSED;
       this.stats[name]++;
       return fn(...args);
     };
@@ -274,38 +305,7 @@ export default class Usage extends View {
       },
       cliModes: this.cliModes,
     };
-    io.config = () => {
-      if (!this.configPromise) {
-        const reader = createModConfig({ mod: "hj-usage", envVars: [], home, exec: io.exec, readTextFile: io.read, checking });
-        this.configPromise = reader.load().catch((error) => {
-          if (error === CLOSED) {
-            this.configPromise = null;
-            throw error;
-          }
-          // Malformed config is ignored for this view; don't log its bytes or keep retrying.
-          return { config: {} };
-        }).then(({ config }) => {
-          const select = (id, name) => typeof config?.[id]?.[name] === "string" ? config[id][name] : undefined;
-          const selectList = (id, name) => Array.isArray(config?.[id]?.[name])
-            ? config[id][name].filter((item) => typeof item === "string" && item.trim()).map((item) => item.trim())
-            : undefined;
-          return {
-            openrouter: { keyFile: select("openrouter", "keyFile"), managementKeyFile: select("openrouter", "managementKeyFile") },
-            codex: { authFile: select("codex", "authFile") },
-            antigravity: { command: select("antigravity", "command") },
-            opencode: { command: select("opencode", "command") },
-            azure: {
-              credentialsFile: select("azure", "credentialsFile"),
-              subscriptionId: select("azure", "subscriptionId"),
-              scope: select("azure", "scope"),
-              services: selectList("azure", "services"),
-              command: select("azure", "command"),
-            },
-          };
-        });
-      }
-      return this.configPromise;
-    };
+    io.config = () => usageConfig;
     return io;
   }
 
@@ -334,7 +334,7 @@ export default class Usage extends View {
   }
 
   refresh(cx, force = false) {
-    if (!this.open || window()?.visible === false) return;
+    if (!modConfig.isCurrent() || !this.open || window()?.visible === false) return;
     const now = Date.now();
     const panelGen = this.panelGen;
     const io = this.io(panelGen);
@@ -398,6 +398,12 @@ export default class Usage extends View {
   }
 
   setOpen(open, cx) {
+    this.wantOpen = open;
+    this.mountConfig(cx);
+    this.setPanelOpen(open && modConfig.isCurrent() && usageConfig?.enabled === true, cx);
+  }
+
+  setPanelOpen(open, cx) {
     if (this.open === open) return;
     this.open = open;
     this.panelGen++;
@@ -477,8 +483,15 @@ export default class Usage extends View {
 
   render(cx) {
     if (!this.isStatus) return div();
+    this.mountConfig(cx);
+    modConfig.wake(this, cx);
     this.listen(cx);
+    if (!checking() && !modConfig.isCurrent()) return div();
     const t = theme();
+    const config = usageConfig ?? (checking() ? usageDefaults : null);
+    if (!config) return div();
+    if (!config.enabled) return div().px(4).text_size(10).text_color(t.muted)
+      .tooltip("Usage is disabled.").accessibility_label("Usage is disabled.").child("Off");
     const now = Date.now();
     const max = peak(this.states, now);
     if (this.open && this.paused && window()?.visible !== false) {

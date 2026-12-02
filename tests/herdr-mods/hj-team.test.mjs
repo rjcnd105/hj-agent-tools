@@ -4,13 +4,19 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import declaration from "../../herdr/hj-team/settings.js";
+import { SETTINGS_REV } from "../../herdr/lib/mod-config.js";
+import { projectLocation } from "../../herdr/lib/mod-project.js";
+import { defaultsOf } from "../../herdr/lib/mod-settings.js";
 
 // Load the mod's ESM as-is on Node 20, without a package.json in the mod folder.
 const source = await readFile(new URL("../../herdr/hj-team/model.js", import.meta.url));
 const teamModel = await import(`data:text/javascript;base64,${source.toString("base64")}`);
+const modelPool = await import("../../skills/hc-team/scripts/model-pool.mjs");
+const { buildLaunchModalCatalog, previewLaunchModels } = modelPool;
 const {
-  FLOW_PO, availableParents, buildLaunchArgs, buildLaunchNotice, buildMachineSetupPrompt, buildModelSyncPrompt, buildOnboardingPrompt, buildPresetEditPrompt, deriveSliceBoard, describeFlow, describeRoleCommand, describeRoleFlowSentence, describeTerminalHarness, extractTerminalUrl, findAfterCycle, formatCommandInput, formatValidationError, formDraftToPreset, groupRuns, groupRunsByParent, newPresetSkeleton,
-  defaultEditScope, nextScaledRoleId, normalizePresetFromEdit, overlayBadge, overlayDocChips, overlayOf, overlayRemoveArgs, overlaySummaryChips, overlayVersionChip, parentRunsToFlowGraph, parseCommandInput, parseTerminalFooterModel, pickDefaultParent, pickFocusedParent, preparePresetForEdit, presetSaveArgs, presetToFlowGraph, presetToFormDraft, projectFormPreset, removedOverlayRoles, resolveSpaceCwd, roleActivity, roleCardinality, roleLaunchUnits, roleLiveInstances, roleOverlayMark, sortPresets, splitModelEffort, updateProjectNoticeLines, wouldCreateAfterCycle,
+  FLOW_PO, availableParents, buildLaunchArgs, buildLaunchNotice, buildMachineSetupPrompt, buildModelSyncPrompt, buildOnboardingPrompt, buildPresetEditPrompt, buildTabLookup, deriveSliceBoard, describeFlow, describeRoleCommand, describeRoleFlowSentence, describeTerminalHarness, extractTerminalUrl, findAfterCycle, formatCommandInput, formatValidationError, formDraftToPreset, groupRuns, groupRunsByParent, newPresetSkeleton,
+  defaultEditScope, nextScaledRoleId, normalizePresetFromEdit, overlayBadge, overlayDocChips, overlayOf, overlayRemoveArgs, overlaySummaryChips, overlayVersionChip, parentRunsToFlowGraph, parseCommandInput, parseTerminalFooterModel, pickDefaultParent, pickFocusedParent, preparePresetForEdit, presetSaveArgs, presetToFlowGraph, presetToFormDraft, projectFormPreset, removedOverlayRoles, resolveSpaceCwd, roleActivity, roleCardinality, roleLaunchUnits, roleLiveInstances, roleOverlayMark, sortPresets, splitModelEffort, terminalDisplayName, updateProjectNoticeLines, wouldCreateAfterCycle,
 } = teamModel;
 
 const terminal = (address, fields = {}) => ({ address, state: "live", ...fields });
@@ -50,7 +56,7 @@ test("roleActivity prefers incoming task or live title while working/blocked, an
       labels: teamLabels("run001", {
         "hc.team.role": "dev",
         "hc.team.last": "handoff|web-qa|Old handoff",
-        "hc.team.task": "parent|handoff|Implement PSR-1307 checkbox",
+        "hc.team.task": "parent|handoff|Implement ABC-1307 checkbox",
       }),
     }),
     terminal("t05", {
@@ -68,11 +74,11 @@ test("roleActivity prefers incoming task or live title while working/blocked, an
     }),
   ]);
   assert.equal(run.roles[0].title, undefined);
-  assert.equal(roleActivity(run.roles[0]), "← parent: Implement PSR-1307 checkbox");
+  assert.equal(roleActivity(run.roles[0]), "← parent: Implement ABC-1307 checkbox");
   assert.equal(roleActivity(run.roles[1]), "Auditing auth flow");
   assert.equal(roleActivity(run.roles[2]), "result → parent: QA passed");
   // When done with no outgoing send yet, falls back to the last received task.
-  assert.equal(roleActivity({ ...run.roles[0], status: "done", last: null }), "← parent: Implement PSR-1307 checkbox");
+  assert.equal(roleActivity({ ...run.roles[0], status: "done", last: null }), "← parent: Implement ABC-1307 checkbox");
 });
 
 test("roleCardinality and scaled instance helpers map 1 고정 / 1~N / 0~1 / 0~N and next IDs", () => {
@@ -178,14 +184,13 @@ test("overlayVersionChip and updateProjectNoticeLines keep the override and glob
   assert.equal(overlayVersionChip({ state: "docs", version: null, baseVersion: null, outdated: true }, 3).label, "v—");
   assert.equal(overlayVersionChip({ state: "docs", version: 2, baseVersion: null, outdated: true }, 3).label, "v—.2");
   const result = { id: "web", changed: true, previousVersion: 2, version: 1, previousBaseVersion: 1, globalVersion: 3,
-    created: ["roles/qa.md"], stale: { roles: ["reviewer"], servers: ["mock"] }, orphanDocs: ["roles/reviewer.md"] };
+    stale: { roles: ["reviewer"], servers: ["mock"] }, orphanDocs: ["roles/reviewer.md"] };
   assert.deepEqual(updateProjectNoticeLines(result), [
     "v1.2 → v3.1",
-    "추가: roles/qa.md",
     "전역에 없는 override: role reviewer, server mock · 정리하려면 hc-team update-project web --prune",
     "역할이 없는 문서(유지): roles/reviewer.md",
   ]);
-  assert.deepEqual(updateProjectNoticeLines({ ...result, changed: false, created: [], stale: { roles: [], servers: [] }, orphanDocs: [] }),
+  assert.deepEqual(updateProjectNoticeLines({ ...result, changed: false, stale: { roles: [], servers: [] }, orphanDocs: [] }),
     ["v3.1 · 최신"]);
 });
 
@@ -624,10 +629,10 @@ test("deriveSliceBoard matches CLI parity fixture and groupRunsByParent aggregat
     S8: { phase: "reviewing", upstream: null, verdicts: {} },
   });
   assert.equal(board.slices.find(s => s.id === "S3").lineage, "S1 ✓ › S3");
-  assert.deepEqual(board.needsHuman.map(s => s.id), ["S4", "S5"]);
+  assert.deepEqual(board.needsHuman.map(s => s.id), ["S5", "S4"]);
   assert.deepEqual(board.inProgress.map(s => s.id), ["S6", "S8", "S2"]);
   assert.equal(board.hiddenInProgressCount, 1);
-  assert.deepEqual(board.counts, { needsHuman: 2, fixing: 1, active: 3, done: 2 });
+  assert.deepEqual(board.counts, { needsHuman: 2, humanItems: 0, fixing: 1, active: 3, done: 2 });
 
   const grouped = groupRunsByParent(
     [{ runId: "r1", parent: "tpo", roles: [{ id: "builder", status: "blocked" }], servers: [] }],
@@ -782,25 +787,28 @@ test("parentRunsToFlowGraph maps runs, inferred runs and direct sub-agents onto 
     [["sub/t200", "working", "Searching auth", "Claude"]]);
   assert.ok(!graph.edges.some(e => e.from.startsWith("sub/") || e.to.startsWith("sub/")));
 
-  // Slice traffic: S2 active from the PO, S6 fixing on the builder → critic curve (reversed), S8 under review behind it.
+  // Slice traffic: S2 active from the PO, S6 fixing on builder-2 → critic curve (reversed), S8 under review behind it.
   const edge = id => graph.edges.find(e => e.id === id);
   assert.deepEqual(edge("r1:po>architect").data, { kind: "event", emphasis: "live", arrow: "to", priority: 2, label: "S2" });
   assert.equal(edge("r1:po>architect").rank, false);
-  assert.deepEqual(edge("r1:rev:builder>critic").data, { kind: "rev", emphasis: "fail", arrow: "from", priority: 0, label: "S6 ✗ r1 +1" });
+  assert.deepEqual(edge("r1:rev:builder-2>critic").data, { kind: "rev", emphasis: "fail", arrow: "from", priority: 0, label: "S6 ✗ r1 +1" });
   assert.equal(edge("r1:take:architect>builder").rank, true);
   assert.equal(edge("r1:take:architect>builder").data.emphasis, undefined);
-  // Cards: needs-human wins over fixing; the idle reviewer of a 7-minute-old review reads as stalled.
+  // Cards: builder shows needs-human, builder-2 shows fixing; the idle reviewer of a 7-minute-old review reads as stalled.
   assert.equal(node("r1/builder").data.status, "blocked");
   assert.equal(node("r1/builder").data.metric, "⏸ 확인 필요");
-  assert.deepEqual(node("r1/builder").data.segments, ["done", "need", "need", "fail", "todo", "live"]);
+  assert.deepEqual(node("r1/builder").data.segments, ["done", "need", "need"]);
+  assert.equal(node("r1/builder-2").data.fixing, true);
+  assert.equal(node("r1/builder-2").data.metric, "✗ critic");
+  assert.deepEqual(node("r1/builder-2").data.segments, ["live", "fail", "todo"]);
   assert.equal(node("r1/critic").data.stalled, true);
   assert.equal(node("r1/critic").data.metric, "S8 r1");
   assert.equal(node("r1/architect").data.phase, "작업 중");
   assert.equal(node(FLOW_PO).data.needs, 1);
   assert.deepEqual(graph.dock.map(row => [row.id, row.status]), [
-    ["r1/builder", "blocked"], ["r1/critic", "blocked"], ["r1/architect", "working"], ["r9/dev", "working"], ["sub/t200", "working"],
+    ["r1/builder", "blocked"], ["r1/builder-2", "blocked"], ["r1/critic", "blocked"], ["r1/architect", "working"], ["r9/dev", "working"], ["sub/t200", "working"],
   ]);
-  assert.deepEqual(graph.summary, { working: 3, need: 1, fixing: 0, idle: 3, done: 0, runs: 2, subAgents: 1, roles: 7 });
+  assert.deepEqual(graph.summary, { working: 3, need: 1, humanItems: 0, fixing: 1, idle: 2, done: 0, runs: 2, subAgents: 1, roles: 7 });
   assert.deepEqual(layoutFlow(graph).dropped, []);
 
   const fresh = parentRunsToFlowGraph({ parent: "t114", runs: runs.slice(1), presetsById: { pipe: { roles: pipelineRoles } },
@@ -1088,6 +1096,7 @@ async function mockTeamView() {
     const state = { id, children: [], disabled: false, click: null };
     nodes.push(state);
     const proxy = new Proxy(state, { get(_target, key) {
+      if (key === "id") return value => { state.id = value; return proxy; };
       if (key === "when") return (condition, callback) => { if (condition) callback(proxy); return proxy; };
       if (key === "child") return value => { state.children.push(value); return proxy; };
       if (key === "children") return values => { state.children.push(...values); return proxy; };
@@ -1107,33 +1116,46 @@ async function mockTeamView() {
   };
   const themeValue = new Proxy({}, { get: () => "#aaa" });
   const cx = { notify() {}, spawn(fn) { const job = Promise.resolve().then(() => fn(cx)); pending.push(job); return job; } };
+  let currentTerminals = [];
   const mocks = {
     kit: { View: class {}, div: () => node(), image: () => node(), svg: () => node() },
     base: { h_flex: () => node(), v_flex: () => node(), Button: { new: id => node(id) },
       HoverCard: { new: id => node(id) }, InputState: inputState, EditorState: inputState,
       Input: { new: () => node() }, Editor: { new: () => node() }, Scrollbar: { vertical: () => node() } },
     herdr: { checking: () => false, closeOverlay: id => closed.push(id),
-      exec: async (bin, args) => { calls.push({ bin, args }); return responder(args); },
+      exec: async (bin, args) => {
+        if (bin === "which" && args[0] === "hc-team") return { code: 0, stdout: "/hc-team\n" };
+        calls.push({ bin, args });
+        return responder(args);
+      },
       focused: () => null, hc: async () => ({ code: 0 }), home: () => "/Users/test", layout: () => ({}),
       openOverlay: value => opened.push(value), panes: () => [], props: () => currentProps,
       readTextFile: async () => null, run() {}, setShared: (key, value) => store.set(key, value),
-      settings: () => ({ font_family: "mono" }), shared: key => store.get(key), spaces: () => [], terminals: () => [],
+      settings: () => ({ font_family: "mono" }), shared: key => store.get(key), spaces: () => [], terminals: () => currentTerminals,
       theme: () => themeValue, watchFolder: dir => watcher(dir), window: () => ({ visible: true }) },
     model: teamModel,
-    config: { createModConfig: ({ defaults }) => ({ loadSafe: async () => ({ dir: "/presets", config: { ...defaults, hcTeamBin: "/hc-team" } }) }),
-      expandHome: value => value, posInt: (value, fallback) => value ?? fallback },
-    shown: { shownIn: () => true }, flow: { createFlowCanvas: () => ({}), flowGlyph() {}, flowTheme: () => ({}) },
+    modelPool,
+    config: { createModConfig: ({ settings }) => {
+      const result = { dir: "/presets", config: defaultsOf(settings) };
+      return { isCurrent: () => true, mount(_view, _cx, options) { options.onConfig(result); }, wake() {}, unmount() {} };
+    }, expandHome: value => value, SETTINGS_REV },
+    project: { projectLocation }, engine: { defaultsOf }, declaration,
+    shown: { shownIn: () => true },
+    flow: { createFlowCanvas: () => ({ render: () => node("flow-canvas"), selected: () => null, select() {}, centerOn() {}, dispose() {} }), flowGlyph() {}, flowTheme: () => ({}) },
   };
-  const modules = { "gpui-kit": "kit", "gpui-base": "base", herdr: "herdr", "./model.js": "model",
-    "./mod-config.js": "config", "./shown.js": "shown", "./flow-canvas.js": "flow" };
+  const modules = { "gpui-kit": "kit", "gpui-base": "base", herdr: "herdr", "./model.js": "model", "./model-pool.js": "modelPool",
+    "./mod-config.js": "config", "./mod-project.js": "project", "./mod-settings.js": "engine", "./shown.js": "shown", "./flow-canvas.js": "flow" };
   const transformed = main.replace(/import\s*\{([^}]+)\}\s*from\s*"([^"]+)";/g, (_match, names, path) => {
     assert.ok(modules[path], `unknown import ${path}`);
     return `const {${names.replace(/\s+as\s+/g, ": ")}} = globalThis.__teamTestMocks.${modules[path]};`;
-  });
+  }).replace('import declaration from "./settings.js";', 'const declaration = globalThis.__teamTestMocks.declaration;');
   globalThis.__teamTestMocks = mocks;
   const { default: Team } = await import(`data:text/javascript;base64,${Buffer.from(transformed).toString("base64")}#${Math.random()}`);
+  // Calls opened from the real Team panel already share its mounted settings snapshot.
+  new Team().init(null, cx);
   return { Team, nodes, calls, opened, closed, store, cx, theme: themeValue,
     setProps(value) { currentProps = value; }, setResponder(value) { responder = value; }, setWatcher(value) { watcher = value; },
+    setTerminals(value) { currentTerminals = value; },
     async flushNext() { if (pending.length) await pending.shift(); },
     async flush() { while (pending.length) await pending.shift(); } };
 }
@@ -1222,29 +1244,20 @@ test("Team project edit preserves untouched fields, shows validation errors, and
   delete globalThis.__teamTestMocks;
 });
 
-test("Team resets overlay watch on initDocs and dialog revision before refresh", async () => {
+test("Team resets overlay watch on a dialog revision before refresh", async () => {
   const ui = await mockTeamView();
   ui.setProps({});
-  ui.setResponder(args => {
-    assert.equal(args[0], "init-project");
-    return { code: 0, stdout: JSON.stringify({ overlayDir: "/p/docs/agent-presets/a" }) };
-  });
   const panel = new ui.Team();
   panel.context = { key: JSON.stringify(["space", "/p"]), cwd: "/p" };
   panel.selectSignal = null;
   panel.revision = { count: 0 };
   let canceled = 0, refreshed = 0;
-  panel.overlayWatch = { dir: "/p/docs/agent-presets", pending: { cancel() { canceled++; } } };
   panel.refresh = () => { refreshed++; assert.equal(panel.overlayWatch, null); };
-  panel.initDocs({ id: "a" }, ui.cx);
-  await ui.flush();
-  assert.equal(canceled, 1);
-  assert.equal(refreshed, 1);
   panel.overlayWatch = { dir: "/p/docs/agent-presets", pending: { cancel() { canceled++; } } };
   ui.store.set("hj-team.presets-revision", { count: 1, saved: false, cwd: "/p", notice: "Project override removed · a" });
   panel.syncPresets({ id: "space", folder: "/p", tabs: [] }, [], [], ui.cx);
-  assert.equal(canceled, 2);
-  assert.equal(refreshed, 2);
+  assert.equal(canceled, 1);
+  assert.equal(refreshed, 1);
   assert.deepEqual(panel.notice, { lines: ["Project override removed · a"] });
   delete globalThis.__teamTestMocks;
 });
@@ -1267,7 +1280,7 @@ test("Team renderPresets shows project states and prevents every broken-overlay 
     panel.renderPresets(ui.theme, null, [], []);
     const button = id => ui.nodes.find(node => node.id === id);
     const strings = ui.nodes.flatMap(node => node.children.filter(child => typeof child === "string"));
-    assert.equal(Boolean(button("init-docs")), state === "none" || state === "config");
+    assert.equal(button("init-docs"), undefined, "a project override is written by a project edit, never scaffolded");
     assert.equal(Boolean(button("open-overlay")), state === "docs" || state === "config");
     assert.equal(Boolean(button("open-overlay-config")), state === "config" || state === "broken");
     assert.equal(Boolean(button("remove-overlay")), state !== "none");
@@ -1288,7 +1301,7 @@ test("Team shows the global and override versions and syncs an outdated override
   ui.setProps({});
   const preset = { id: "a", name: "A", roles: [{ id: "dev", title: "Dev", command: ["pi"] }] };
   const result = { id: "a", changed: true, previousVersion: 1, version: 1, previousBaseVersion: 1, globalVersion: 2,
-    created: ["roles/dev.md"], stale: { roles: [], servers: [] }, orphanDocs: [] };
+    stale: { roles: [], servers: [] }, orphanDocs: [] };
   ui.setResponder(args => {
     if (args[0] === "update-project") return { code: 0, stdout: JSON.stringify(result) };
     if (args[0] === "preset") return { code: 0, stdout: JSON.stringify({ presets: [], projectRoot: "/p", errors: [] }) };
@@ -1322,17 +1335,16 @@ test("Team shows the global and override versions and syncs an outdated override
   behind.button("update-docs").click(null, ui.cx);
   await ui.flush();
   assert.deepEqual(ui.calls[0].args.slice(-5), ["update-project", "a", "--cwd", "/p", "--json"]);
-  assert.deepEqual(panel.notice, { lines: ["v1.1 → v2.1", "추가: roles/dev.md"] });
+  assert.deepEqual(panel.notice, { lines: ["v1.1 → v2.1"] });
   assert.equal(panel.updatingDocs, false);
   delete globalThis.__teamTestMocks;
 });
 
-test("Team refresh rearms a canceled overlay watch after init, parks after removal, and rearms after re-init", async () => {
+test("Team refresh rearms a canceled overlay watch after a project save, parks after removal, and rearms after the next save", async () => {
   const ui = await mockTeamView();
   ui.setProps({});
   const preset = { id: "a", name: "A", roles: [{ id: "dev", title: "Dev", command: ["pi"] }] };
   ui.setResponder(args => {
-    if (args[0] === "init-project") return { code: 0, stdout: JSON.stringify({ overlayDir: "/p/docs/agent-presets/a" }) };
     if (args[0] === "preset") return { code: 0, stdout: JSON.stringify({ presets: [{ id: "a", name: "A", preset }], projectRoot: "/p", errors: [] }) };
     return { code: 0, stdout: "{}" };
   });
@@ -1348,12 +1360,15 @@ test("Team refresh rearms a canceled overlay watch after init, parks after remov
   Object.assign(panel, { context: { key: JSON.stringify(["space", "/p"]), cwd: "/p" }, lastUsed: {},
     selectSignal: null, revision: { count: 0 }, roles: new Set(), roleCounts: new Map(), lastRoleCounts: new Map(), presets: [] });
   panel.overlayWatch = { dir: "/p/docs/agent-presets", parked: Date.now(), failed: true };
-  panel.initDocs({ id: "a" }, ui.cx);
-  await ui.flushNext(); // init
+  const saved = count => {
+    ui.store.set("hj-team.presets-revision", { count, saved: true, cwd: "/p" });
+    panel.syncPresets({ id: "space", folder: "/p", tabs: [] }, [], [], ui.cx);
+  };
+  saved(1); // the edit dialog wrote the project's first override file
   await ui.flushNext(); // first refresh
   assert.ok(panel.overlayWatch.pending, "existing folder has a pending watch on first refresh");
   exists = false;
-  ui.store.set("hj-team.presets-revision", { count: 1, saved: false });
+  ui.store.set("hj-team.presets-revision", { count: 2, saved: false });
   panel.syncPresets({ id: "space", folder: "/p", tabs: [] }, [], [], ui.cx);
   await ui.flushNext(); // canceled old watch
   await ui.flushNext(); // refresh after removal
@@ -1362,8 +1377,7 @@ test("Team refresh rearms a canceled overlay watch after init, parks after remov
   assert.equal(panel.overlayWatch.failed, true);
   assert.ok(panel.overlayWatch.parked);
   exists = true;
-  panel.initDocs({ id: "a" }, ui.cx);
-  await ui.flushNext();
+  saved(3);
   await ui.flushNext();
   assert.ok(panel.overlayWatch.pending, "re-created folder is watched without waiting 30 seconds");
   panel.watchDirectory("overlayWatch", null, ui.cx);
@@ -1455,4 +1469,534 @@ test("Team single-member launches (Runs list and Role preview Run) launch a flow
     assert.equal(launch[launch.indexOf("--roles") + 1], expected);
   }
   delete globalThis.__teamTestMocks;
+});
+
+test("terminalDisplayName matches Herdr tab task titles instead of bare claudeCode or antigravity names", async () => {
+  const space = {
+    id: "sp1", active: true,
+    tabs: [
+      { id: "tab1", name: "Claude Code", named: false, active: true },
+      { id: "tab2", name: "Antigravity", named: false },
+      { id: "tab3", name: "결제 리팩터링", named: true },
+      { id: "tab4", name: "Claude Code", named: false },
+      { id: "tab5", name: "123", named: true },
+    ],
+  };
+  const allPanes = [
+    { pane: "p1", tab: "tab1", terminal: "t1", title: "✳ hj-team 모달 구현", program: { key: "claude", name: "Claude Code", agent: true } },
+    { pane: "p2", tab: "tab2", terminal: "t2", title: "✦ Fix carousel scroll", program: { key: "antigravity", name: "Antigravity", agent: true } },
+    { pane: "p3", tab: "tab3", terminal: "t3", title: "✳ Something else", program: { key: "claude", name: "Claude Code", agent: true } },
+    { pane: "p4", tab: "tab4", terminal: "t4", title: "✳ Claude Code", program: { key: "claude", name: "Claude Code", agent: true } },
+    { pane: "p5", tab: "tab5", terminal: "t5", title: "✳ PR 123", program: { key: "claude", name: "Claude Code", agent: true } },
+  ];
+  const terms = [
+    terminal("t1", { name: "claudeCode", title: "✳ hj-team 모달 구현", program: { key: "claude", name: "Claude Code", agent: true } }),
+    terminal("t2", { name: "antigravity", title: "✦ Fix carousel scroll", program: { key: "antigravity", name: "Antigravity", agent: true } }),
+    terminal("t3", { name: "claudeCode", title: "✳ Something else", program: { key: "claude", name: "Claude Code", agent: true } }),
+    terminal("t4", { name: "claudeCode", title: "✳ Claude Code", program: { key: "claude", name: "Claude Code", agent: true } }),
+    terminal("t5", { name: "explorer", title: "✳ Searching auth", program: { key: "claude", name: "Claude Code", agent: true } }),
+    terminal("t6", { name: "claudeCode", title: "✳ PR 123", program: { key: "claude", name: "Claude Code", agent: true } }),
+  ];
+  const lookup = buildTabLookup([space], [...allPanes.slice(0, 4), { ...allPanes[4], terminal: "t6" }]);
+  assert.equal(terminalDisplayName(terms[0], lookup), "hj-team 모달 구현");
+  assert.equal(terminalDisplayName(terms[1], lookup), "Fix carousel scroll");
+  assert.equal(terminalDisplayName(terms[2], lookup), "결제 리팩터링");
+  assert.equal(terminalDisplayName(terms[3], lookup), "claudeCode");
+  assert.equal(terminalDisplayName(terms[4], lookup), "explorer");
+  assert.equal(terminalDisplayName(terms[5], lookup), "123", "numeric tab name matches hj-tabs without stripping");
+
+  // Runs tab parent card and Presets LaunchBar parent label show task names rather than claudeCode/antigravity.
+  const ui = await mockTeamView();
+  ui.setProps({});
+  const panel = new ui.Team();
+  const runTerms = [
+    terms[0], terms[1],
+    terminal("t10", { labels: teamLabels("run001", { "hc.team.parent": "t1", "hc.team.role": "dev" }) }),
+    terminal("t11", { labels: teamLabels("run002", { "hc.team.parent": "t2", "hc.team.role": "qa" }) }),
+  ];
+  Object.assign(panel, { context: { cwd: "/p" }, lastUsed: {}, sliceBoards: new Map(), presets: [] });
+  panel.renderRuns(ui.theme, groupRuns(runTerms), space, allPanes, runTerms);
+  const runStrings = ui.nodes.flatMap(n => n.children.filter(c => typeof c === "string"));
+  assert.ok(runStrings.includes("hj-team 모달 구현 · t1"));
+  assert.ok(runStrings.includes("Fix carousel scroll · t2"));
+  assert.ok(!runStrings.some(s => s.startsWith("claudeCode ·") || s.startsWith("antigravity ·")));
+  delete globalThis.__teamTestMocks;
+});
+
+test("Launch modal filters models by checked providers, previews role fallbacks, and launches with allow flags + dynamic models", async () => {
+  const routesDoc = {
+    reviewed: "2026-12-03",
+    models: {
+      "claude-fable-5-2": { harness: "claude", command: ["claude", "--model", "claude-fable-5-2"], effortFlag: "--effort", efforts: ["low", "medium", "high", "xhigh"], tier: 3 },
+      "claude-opus-5-5": { harness: "claude", command: ["claude", "--model", "claude-opus-5-5"], effortFlag: "--effort", efforts: ["low", "medium", "high", "xhigh"], tier: 2 },
+      "gpt-6.2-astra": { harness: "pi", command: ["pi-bolt", "--provider", "openai", "--model", "gpt-6.2-astra"], effortFlag: "--thinking", efforts: ["low", "medium", "high", "xhigh"], readOnlyArgs: ["--exclude-tools", "edit,write"], tier: 3 },
+      "gpt-6.2-sol": { harness: "pi", command: ["pi-bolt", "--provider", "openai", "--model", "gpt-6.2-sol"], effortFlag: "--thinking", efforts: ["low", "medium", "high", "xhigh"], readOnlyArgs: ["--exclude-tools", "edit,write"], tier: 2 },
+      "gemini-4-neon": { harness: "agy", command: ["agy", "--model", "gemini-4-neon-{effort}"], efforts: ["low", "medium", "high", "xhigh"], tier: 3 },
+    },
+    routes: {
+      plan: { command: ["claude", "--model", "claude-fable-5-2", "--effort", "xhigh"], fallbacks: [{ model: "claude-opus-5-5", effort: "xhigh" }, { model: "gemini-4-neon", effort: "xhigh" }, { model: "gpt-6.2-astra", effort: "xhigh" }, { model: "gpt-6.2-sol", effort: "xhigh" }] },
+      implement: { command: ["pi-bolt", "--provider", "openai", "--model", "gpt-6.2-sol", "--thinking", "high"], fallbacks: [{ model: "gpt-6.2-astra", effort: "medium" }] },
+      "browser-qa": { command: ["agy", "--model", "gemini-4-neon-medium"], fallbacks: [{ model: "gpt-6.2-sol", effort: "medium" }] },
+      report: { command: ["claude", "--model", "claude-opus-5-5", "--effort", "medium"], fallbacks: [{ model: "gpt-6.2-sol", effort: "medium", note: "Claude Artifact 미지원 · 마크다운 보고" }] },
+    },
+  };
+  const preset = {
+    id: "squad", name: "Squad",
+    roles: [
+      { id: "advisor", title: "Advisor", route: "plan", readOnly: true, command: routesDoc.routes.plan.command },
+      { id: "dev", title: "Dev", route: "implement", command: routesDoc.routes.implement.command },
+      { id: "web-qa", title: "QA", route: "browser-qa", readOnly: true, verify: true, command: routesDoc.routes["browser-qa"].command },
+      { id: "reporter", title: "Reporter", route: "report", readOnly: true, command: routesDoc.routes.report.command },
+    ],
+  };
+
+  // Pure model preview: keeping only Pi + Astra/Sol maps high-reasoning advisor to gpt-6.2-astra xhigh and leaves dev intact.
+  const { catalog, harnesses } = buildLaunchModalCatalog({ routesDoc, preset });
+  assert.deepEqual(harnesses.map(h => h.id), ["claude", "pi", "agy"]);
+  const piOnly = previewLaunchModels({
+    roles: preset.roles, allRoles: preset.roles, routesDoc, catalog,
+    enabledHarnesses: new Set(["pi"]),
+    enabledModels: new Set(Object.keys(catalog)),
+    describeCommand: describeRoleCommand,
+  });
+  assert.deepEqual(piOnly.allowHarnesses, ["pi"]);
+  assert.deepEqual(piOnly.allowModels, ["pi:gpt-6.2-astra", "pi:gpt-6.2-sol"]);
+  assert.equal(piOnly.changedCount, 3);
+  const byId = Object.fromEntries(piOnly.entries.map(e => [e.role.id, e.result]));
+  assert.deepEqual(byId.advisor.command, ["pi-bolt", "--provider", "openai", "--model", "gpt-6.2-astra", "--thinking", "xhigh"]);
+  assert.equal(byId.dev.replaced, false);
+  assert.deepEqual(byId["web-qa"].command, ["pi-bolt", "--provider", "openai", "--model", "gpt-6.2-sol", "--thinking", "medium", "--exclude-tools", "edit,write"]);
+  assert.equal(byId.reporter.note, "Claude Artifact 미지원 · 마크다운 보고");
+
+  // UI flow: Presets Launch opens modal -> uncheck Claude & Antigravity -> non-Pi models disabled -> Launch sends flags.
+  const ui = await mockTeamView();
+  ui.setProps({});
+  ui.setResponder(() => ({ code: 0, stdout: JSON.stringify({ runId: "abc123", roles: [{ id: "advisor", sent: true }], servers: [] }) }));
+  const poTerm = terminal("tpo", { program: { key: "claude", name: "Claude", agent: true } });
+  const space = { id: "sp1", active: true, tabs: [{ id: "tab1", active: true }] };
+  const spacePanes = [{ pane: "p1", tab: "tab1", terminal: "tpo", cwd: "/p" }];
+  ui.setTerminals([poTerm]);
+  const panel = new ui.Team();
+  Object.assign(panel, {
+    context: { cwd: "/p" }, projectRoot: "/p", selectedId: "squad", lastUsed: {}, presetErrors: [],
+    routesDoc, roles: new Set(["advisor", "dev", "web-qa", "reporter"]), roleCounts: new Map(), lastRoleCounts: new Map(),
+    presets: [{ id: "squad", name: "Squad", roleCount: 4, preset, globalPreset: preset, overlay: { state: "none" } }],
+  });
+  panel.renderPresets(ui.theme, space, spacePanes, [poTerm]);
+  ui.nodes.find(n => n.id === "launch").click(null, ui.cx);
+  assert.equal(ui.opened.length, 1);
+  assert.equal(ui.opened[0].props.dialog, "launch");
+
+  // Dynamic models is disabled when no parent is selected.
+  const noParentProps = { ...ui.opened[0].props, parent: null, overlay: "no-parent-ov" };
+  ui.setProps(noParentProps);
+  const noParentModal = new ui.Team();
+  noParentModal.init(null, ui.cx);
+  ui.nodes.length = 0;
+  noParentModal.dialog(ui.theme, noParentProps, ui.cx);
+  assert.equal(noParentModal.launchDynamicModels, false);
+  assert.equal(ui.nodes.find(n => n.id === "launch-dynamic-models").disabled, true);
+
+  // With parent: Dynamic models defaults to false (opt-in) and can be toggled on before confirm.
+  const dialogProps = { ...ui.opened[0].props, parent: "tpo", overlay: "launch-ov" };
+  ui.setProps(dialogProps);
+  const modal = new ui.Team();
+  modal.init(null, ui.cx);
+  assert.equal(modal.launchDynamicModels, false, "Dynamic models is opt-in by default");
+  ui.nodes.length = 0;
+  modal.dialog(ui.theme, dialogProps, ui.cx);
+  assert.equal(ui.nodes.find(n => n.id === "launch-model-claude-claude-fable-5-2").disabled, false);
+
+  // Uncheck claude and agy -> only pi remains checked; claude & agy models become disabled.
+  ui.nodes.find(n => n.id === "launch-harness-claude").click(null, ui.cx);
+  ui.nodes.find(n => n.id === "launch-harness-agy").click(null, ui.cx);
+  ui.nodes.length = 0;
+  modal.dialog(ui.theme, dialogProps, ui.cx);
+  assert.equal(ui.nodes.find(n => n.id === "launch-model-claude-claude-fable-5-2").disabled, true);
+  assert.equal(ui.nodes.find(n => n.id === "launch-model-agy-gemini-4-neon").disabled, true);
+  assert.equal(ui.nodes.find(n => n.id === "launch-model-pi-gpt-6.2-astra").disabled, false);
+  assert.equal(ui.nodes.find(n => n.id === "launch-model-pi-gpt-6.2-sol").disabled, false);
+
+  // Unchecking every Pi model disables Launch confirmation until a model is checked again.
+  ui.nodes.find(n => n.id === "launch-model-pi-gpt-6.2-astra").click(null, ui.cx);
+  ui.nodes.find(n => n.id === "launch-model-pi-gpt-6.2-sol").click(null, ui.cx);
+  ui.nodes.length = 0;
+  modal.dialog(ui.theme, dialogProps, ui.cx);
+  assert.equal(ui.nodes.find(n => n.id === "launch-confirm").disabled, true);
+
+  // Re-check Astra and Sol, opt in to Dynamic models, and confirm Launch.
+  ui.nodes.find(n => n.id === "launch-model-pi-gpt-6.2-astra").click(null, ui.cx);
+  ui.nodes.find(n => n.id === "launch-model-pi-gpt-6.2-sol").click(null, ui.cx);
+  ui.nodes.find(n => n.id === "launch-dynamic-models").click(null, ui.cx);
+  ui.nodes.length = 0;
+  // Pass parent:null for confirmLaunchInDialog space check (mockTeamView spaces() is empty); verify dynamicModels via direct state + args.
+  assert.equal(modal.launchDynamicModels, true);
+  const confirmProps = { ...dialogProps, parent: "tpo" };
+  // Stub available parent in active space by verifying buildLaunchArgs via preview + confirm when parent is null vs present.
+  modal.dialog(ui.theme, { ...confirmProps, parent: null }, ui.cx);
+  assert.equal(ui.nodes.find(n => n.id === "launch-confirm").disabled, false);
+  ui.nodes.find(n => n.id === "launch-confirm").click(null, ui.cx);
+  await ui.flush();
+
+  const launchCall = ui.calls.at(-1).args;
+  assert.equal(launchCall[launchCall.indexOf("--allow-harnesses") + 1], "pi");
+  assert.equal(launchCall[launchCall.indexOf("--allow-models") + 1], "pi:gpt-6.2-astra,pi:gpt-6.2-sol");
+  assert.equal(launchCall.includes("--dynamic-models"), false, "no-parent launch omits --dynamic-models");
+  assert.deepEqual(ui.closed, ["launch-ov"]);
+  assert.equal(ui.store.get("hj-team.launch-result").success, true);
+  assert.ok(buildLaunchArgs({ presetId: "squad", cwd: "/p", parent: "tpo", dynamicModels: true }).includes("--dynamic-models"));
+  delete globalThis.__teamTestMocks;
+});
+
+test("deriveSliceBoard preserves parallel rework, handles awaiting-po & explicit close, and Flow right sidebar + Runs UI show live & ended human items", async () => {
+  const events = [
+    // S1: Curator ready to parent without needsOperator -> done.
+    { ts: "2026-12-03T01:00:00Z", from: "parent", to: "curator", kind: "handoff", slice: "S1", summary: "Curate" },
+    { ts: "2026-12-03T01:00:10Z", from: "curator", to: "parent", kind: "ready", slice: "S1", round: 1, summary: "Done" },
+    // S2 fails reviewer, PO dispatches S3 -> S2 STAYS fixing (no auto-superseding!).
+    { ts: "2026-12-03T01:01:00Z", from: "parent", to: "dev", kind: "handoff", slice: "S2", summary: "Parallel rework" },
+    { ts: "2026-12-03T01:01:10Z", from: "dev", to: "reviewer", kind: "ready", slice: "S2", round: 1 },
+    { ts: "2026-12-03T01:01:20Z", from: "reviewer", to: "dev", kind: "review", slice: "S2", round: 1, verdict: "fail", summary: "Failed" },
+    { ts: "2026-12-03T01:02:00Z", from: "parent", to: "dev", kind: "handoff", slice: "S3", summary: "Next slice" },
+    // S4 fails web-qa, plain parent `result` does NOT close S4, then explicit `kind:"close"` closes S4 (counts.closed, not counts.done!).
+    { ts: "2026-12-03T01:03:00Z", from: "parent", to: "dev-2", kind: "handoff", slice: "S4", summary: "Withdrawn" },
+    { ts: "2026-12-03T01:03:10Z", from: "dev-2", to: "web-qa", kind: "ready", slice: "S4", round: 1 },
+    { ts: "2026-12-03T01:03:20Z", from: "web-qa", to: "dev-2", kind: "review", slice: "S4", round: 1, verdict: "fail", summary: "Login required" },
+    { ts: "2026-12-03T01:03:25Z", from: "web-qa", to: "parent", kind: "human-need", humanId: "H1", category: "auth", slice: "S4", summary: "어드민 SSO 로그인 필요", action: "브라우저에서 로그인", impact: "결제 화면 QA 보류", url: "https://admin.example.com/login" },
+    { ts: "2026-12-03T01:03:30Z", from: "parent", to: "dev-2", kind: "result", slice: "S4", summary: "Technical answer only" },
+    { ts: "2026-12-03T01:03:35Z", from: "parent", to: "dev-2", kind: "close", slice: "S4", summary: "PO withdrew S4" },
+    // S5 ready with offline configured reviewer -> awaiting-po (neither done nor needs-human).
+    { ts: "2026-12-03T01:04:00Z", from: "parent", to: "dev-2", kind: "handoff", slice: "S5", summary: "Offline reviewer" },
+    { ts: "2026-12-03T01:04:10Z", from: "dev-2", to: "parent", kind: "ready", slice: "S5", round: 1, missingReviewers: ["reviewer"] },
+  ].map(x => JSON.stringify(x)).join("\n");
+
+  const board = deriveSliceBoard(events, { hasParent: true });
+  assert.deepEqual(board.needsHuman, []);
+  assert.equal(board.slices.find(s => s.id === "S2").phase, "fixing");
+  assert.equal(board.slices.find(s => s.id === "S4").phase, "done");
+  assert.equal(board.slices.find(s => s.id === "S4").outcome, "closed");
+  assert.equal(board.slices.find(s => s.id === "S5").phase, "awaiting-po");
+  assert.equal(board.counts.fixing, 1);
+  assert.equal(board.counts.done, 1, "closed S4 does not inflate passed/delivered done count");
+  assert.equal(board.counts.closed, 1);
+  assert.equal(board.counts.humanItems, 1);
+  assert.equal(board.previewUrl, null, "human-need login URL does not override slice previewUrl");
+
+  // Legacy --no-parent ready without needsOperator still stays needs-human when hasParent is false.
+  const noParentBoard = deriveSliceBoard(
+    JSON.stringify({ ts: "2026-12-03T01:00:10Z", from: "dev", to: "parent", kind: "ready", slice: "S1", round: 1 }),
+    { hasParent: false },
+  );
+  assert.equal(noParentBoard.needsHuman.length, 1);
+  assert.equal(noParentBoard.needsHuman[0].phase, "needs-human");
+
+  // human-need on a round-cap blocked slice never clears blocked state.
+  const capBoard = deriveSliceBoard([
+    { ts: "2026-12-03T01:00:00Z", from: "parent", to: "dev", kind: "handoff", slice: "S1", summary: "Cap" },
+    { ts: "2026-12-03T01:00:10Z", from: "system", to: "parent", kind: "blocked", slice: "S1", reason: "round-cap" },
+    { ts: "2026-12-03T01:00:15Z", from: "parent", to: "parent", kind: "human-need", humanId: "H1", category: "other", slice: "S1", summary: "Need input" },
+  ].map(x => JSON.stringify(x)).join("\n"), { hasParent: true });
+  assert.equal(capBoard.slices[0].phase, "needs-human");
+
+  const poTerm = terminal("tpo", { status: "idle", name: "PO", program: { key: "claude", name: "Claude", agent: true } });
+  const devTerm = terminal("tdev", { status: "working", labels: teamLabels("run001", { "hc.team.parent": "tpo", "hc.team.role": "dev" }) });
+  const dev2Term = terminal("tdev2", { status: "idle", labels: teamLabels("run001", { "hc.team.parent": "tpo", "hc.team.role": "dev-2" }) });
+  const qaTerm = terminal("tqa", { status: "idle", labels: teamLabels("run001", { "hc.team.parent": "tpo", "hc.team.role": "web-qa" }) });
+  const allTerms = [poTerm, devTerm, dev2Term, qaTerm];
+  const runs = groupRuns(allTerms);
+  const endedItem = {
+    id: "H9", runId: "old999", parent: "tpo", category: "secret", from: "dev", slice: "S2", slices: ["S2"],
+    summary: "외부 API 토큰 필요", action: "토큰 발급", impact: "동기화 기능 보류", resolved: false, live: false,
+  };
+
+  const grouped = groupRunsByParent(runs, new Map(allTerms.map(x => [x.address, x])), new Map([["run001", board]]), allTerms, null, [endedItem]);
+  assert.equal(grouped[0].humanItemsCount, 2);
+  assert.equal(grouped[0].endedHumanItems.length, 1);
+
+  // Per-instance command override in metasByRun updates only dev-2 node harness, leaving dev on template command.
+  const graph = parentRunsToFlowGraph({
+    parent: "tpo", parentTerm: poTerm, runs, sliceBoards: new Map([["run001", board]]),
+    presetsById: { "web-squad": { roles: [{ id: "dev", scalable: true, command: ["pi-bolt", "--model", "gpt-6.2-sol"] }] } },
+    metasByRun: new Map([["run001", { parent: "tpo", instanceCommands: { "dev-2": ["claude", "--model", "claude-fable-5-2"] } }]]),
+    endedHumanItems: [endedItem],
+  });
+  assert.equal(graph.nodes.find(n => n.id === "run001/dev").data.harness.model, "gpt-6.2-sol");
+  assert.equal(graph.nodes.find(n => n.id === "run001/dev-2").data.harness.model, "claude-fable-5-2");
+  assert.equal(graph.humanItems.length, 2);
+  assert.equal(graph.humanItems[1].ended, true);
+
+  // Flow window renders flush right sidebar (toggled ONLY from top header — no inner dropdown collapse button) and shows accurate toast.
+  const ui = await mockTeamView();
+  ui.setTerminals(allTerms);
+  let resolveCount = 0;
+  ui.setResponder(args => {
+    if (args[0] === "human" && args[1] === "list") return { code: 0, stdout: JSON.stringify({ items: [] }) };
+    resolveCount++;
+    return { code: 0, stdout: JSON.stringify({ id: args[2], resolved: true, dismissed: args.includes("--dismiss"), parentNotified: resolveCount === 1 ? false : true }) };
+  });
+  const flowProps = { dialog: "run-flow", parent: "tpo", presets: {}, overlay: "flow-ov" };
+  ui.setProps(flowProps);
+  const flowWin = new ui.Team();
+  flowWin.init(null, ui.cx);
+  flowWin.runFlowKey = "tpo|run001";
+  flowWin.runFlowIds = ["run001"];
+  flowWin.sliceBoards = new Map([["run001", board]]);
+  flowWin.endedHumanItems = [endedItem];
+  try {
+    ui.nodes.length = 0;
+    flowWin.renderRunFlowWindow(ui.theme, flowProps, ui.cx);
+    assert.ok(ui.nodes.some(n => n.id === "run-flow-human-panel"), "right sidebar mounts open by default");
+    assert.equal(ui.nodes.some(n => n.id === "run-flow-human-collapse"), false, "no inner dropdown-like collapse button inside sidebar");
+    assert.ok(ui.nodes.some(n => n.id === "flow-human-card-run001-H1"));
+    assert.ok(ui.nodes.some(n => n.id === "flow-human-card-old999-H9"), "ended run human item also appears in right sidebar");
+
+    // Top header button toggles right sidebar closed and open.
+    ui.nodes.find(n => n.id === "run-flow-human-toggle").click(null, ui.cx);
+    ui.nodes.length = 0;
+    flowWin.renderRunFlowWindow(ui.theme, flowProps, ui.cx);
+    assert.equal(ui.nodes.some(n => n.id === "run-flow-human-panel"), false);
+    ui.nodes.find(n => n.id === "run-flow-human-toggle").click(null, ui.cx);
+    ui.nodes.length = 0;
+    flowWin.renderRunFlowWindow(ui.theme, flowProps, ui.cx);
+    assert.equal(ui.nodes.some(n => n.id === "run-flow-human-panel"), true);
+
+    // Resolving H1 when parentNotified:false reports accurate toast instead of claiming PO was notified.
+    ui.nodes.find(n => n.id === "flow-human-resolve-run001-H1").click(null, ui.cx);
+    await ui.flush();
+    assert.equal(flowWin.flowLastToast, "H1 해결됨 (PO 알림 미전송)");
+    assert.equal(flowWin.sliceBoards.get("run001").humanItems.length, 0);
+
+    // Resolving ended item H9 clears it optimistically from endedHumanItems.
+    ui.nodes.find(n => n.id === "flow-human-resolve-old999-H9").click(null, ui.cx);
+    await ui.flush();
+    assert.equal(flowWin.flowLastToast, "H9 해결됨 · PO 알림");
+    assert.equal(flowWin.endedHumanItems.length, 0);
+
+    // Runs tab renders both live & ended human items and supports dismiss (✕).
+    ui.setProps({});
+    const panel = new ui.Team();
+    panel.init(null, ui.cx);
+    panel.expandedRunParents.add("tpo");
+    panel.sliceBoards = new Map([["run001", board]]);
+    panel.endedHumanItems = [endedItem];
+    ui.nodes.length = 0;
+    panel.renderRuns(ui.theme, runs, null, [], allTerms);
+    assert.ok(ui.nodes.some(n => n.id === "runs-human-card-run001-H1"));
+    assert.ok(ui.nodes.some(n => n.id === "runs-ended-human-card-old999-H9"));
+    ui.nodes.find(n => n.id === "runs-human-dismiss-run001-H1").click(null, ui.cx);
+    await ui.flush();
+    assert.deepEqual(ui.calls.at(-1).args, ["human", "resolve", "H1", "--run", "run001", "--dismiss", "--json"]);
+    assert.equal(panel.sliceBoards.get("run001").humanItems.length, 0);
+  } finally {
+    delete globalThis.__teamTestMocks;
+  }
+});
+
+test("renderRuns keeps run roles collapsed by default (with and without slices), surfaces blocked roles, and toggles on click", async () => {
+  const poTerm = terminal("tpo", { status: "idle", name: "PO", program: { key: "claude", name: "Claude", agent: true } });
+  const devTerm = terminal("tdev", { status: "idle", labels: teamLabels("run001", { "hc.team.parent": "tpo", "hc.team.role": "dev" }) });
+  const qaBlockedTerm = terminal("tqa", { status: "blocked", labels: teamLabels("run001", { "hc.team.parent": "tpo", "hc.team.role": "web-qa" }) });
+  const curTerm = terminal("tcur", { status: "idle", labels: teamLabels("run002", { "hc.team.parent": "tpo", "hc.team.role": "curator" }) });
+  const srvTerm = terminal("tsrv", {
+    status: "idle",
+    labels: teamLabels("run002", { "hc.team.parent": "tpo", "hc.team.server": "preview" }),
+  });
+  const allTerms = [poTerm, devTerm, qaBlockedTerm, curTerm, srvTerm];
+  const runs = groupRuns(allTerms);
+  const board = deriveSliceBoard(
+    JSON.stringify({ ts: "2026-12-03T01:00:00Z", from: "parent", to: "dev", kind: "handoff", slice: "S1", summary: "Work" }),
+    { hasParent: true },
+  );
+
+  const ui = await mockTeamView();
+  ui.setTerminals(allTerms);
+  ui.setProps({});
+  const panel = new ui.Team();
+  panel.init(null, ui.cx);
+  panel.expandedRunParents.add("tpo");
+  panel.sliceBoards = new Map([["run001", board]]);
+  try {
+    // Default state: both runs start collapsed; only blocked roles are shown immediately.
+    ui.nodes.length = 0;
+    panel.renderRuns(ui.theme, runs, null, [], allTerms);
+    const toggle1 = ui.nodes.find(n => n.id === "run-roles-toggle-run001");
+    const toggle2 = ui.nodes.find(n => n.id === "run-roles-toggle-run002");
+    assert.deepEqual(toggle1.children, ["역할 2 ▸"]);
+    assert.deepEqual(toggle2.children, ["역할 1 ▸"]);
+    assert.equal(ui.nodes.some(n => n.id === "run-terminal-tdev"), false, "non-blocked role hidden by default");
+    assert.equal(ui.nodes.some(n => n.id === "run-terminal-tqa"), true, "blocked role surfaced while collapsed");
+    assert.equal(ui.nodes.some(n => n.id === "run-terminal-tcur"), false, "no-slice run role hidden by default");
+    assert.equal(ui.nodes.some(n => n.id === "run-terminal-tsrv"), false, "no-slice run server hidden by default");
+
+    // Clicking toggle expands run001 and run002 roles/servers.
+    toggle1.click(null, ui.cx);
+    toggle2.click(null, ui.cx);
+    ui.nodes.length = 0;
+    panel.renderRuns(ui.theme, runs, null, [], allTerms);
+    assert.deepEqual(ui.nodes.find(n => n.id === "run-roles-toggle-run001").children, ["역할 2 ▾"]);
+    assert.deepEqual(ui.nodes.find(n => n.id === "run-roles-toggle-run002").children, ["역할 1 ▾"]);
+    assert.equal(ui.nodes.some(n => n.id === "run-terminal-tdev"), true);
+    assert.equal(ui.nodes.some(n => n.id === "run-terminal-tqa"), true);
+    assert.equal(ui.nodes.some(n => n.id === "run-terminal-tcur"), true);
+    assert.equal(ui.nodes.some(n => n.id === "run-terminal-tsrv"), true);
+
+    // Clicking toggle again collapses run001 back to blocked-only.
+    ui.nodes.find(n => n.id === "run-roles-toggle-run001").click(null, ui.cx);
+    ui.nodes.length = 0;
+    panel.renderRuns(ui.theme, runs, null, [], allTerms);
+    assert.deepEqual(ui.nodes.find(n => n.id === "run-roles-toggle-run001").children, ["역할 2 ▸"]);
+    assert.equal(ui.nodes.some(n => n.id === "run-terminal-tdev"), false);
+    assert.equal(ui.nodes.some(n => n.id === "run-terminal-tqa"), true);
+  } finally {
+    delete globalThis.__teamTestMocks;
+  }
+});
+
+test("Runs hides internal in-progress/done slices, renders interactive decision cards (options + inline reply), and keeps ✕ close for needs-human slices", async () => {
+  const closedWithLateEvents = deriveSliceBoard([
+    { ts: "2026-12-03T01:00:00Z", from: "parent", to: "dev", kind: "handoff", slice: "S4", summary: "Old work" },
+    { ts: "2026-12-03T01:01:00Z", from: "dev", to: "reviewer", kind: "ready", slice: "S4", round: 1 },
+    { ts: "2026-12-03T01:02:00Z", from: "reviewer", to: "dev", kind: "review", slice: "S4", round: 1, verdict: "fail", summary: "Failed r1" },
+    { ts: "2026-12-03T01:03:00Z", from: "parent", to: "dev", kind: "close", slice: "S4", summary: "PO closed S4" },
+    { ts: "2026-12-03T01:04:00Z", from: "system", to: "parent", kind: "blocked", slice: "S4", reason: "round-cap" },
+  ].map(x => JSON.stringify(x)).join("\n"), { hasParent: true });
+  assert.equal(closedWithLateEvents.counts.fixing, 0);
+  assert.equal(closedWithLateEvents.counts.needsHuman, 0);
+  assert.equal(closedWithLateEvents.counts.closed, 1);
+  assert.equal(closedWithLateEvents.slices[0].phase, "done");
+  assert.equal(closedWithLateEvents.slices[0].outcome, "closed");
+  assert.equal(closedWithLateEvents.slices[0].failNote, null);
+
+  const poTerm = terminal("tpo", { status: "idle", name: "PO", program: { key: "claude", name: "Claude", agent: true } });
+  const devTerm = terminal("tdev", { status: "working", labels: teamLabels("run001", { "hc.team.parent": "tpo", "hc.team.role": "dev" }) });
+  const revTerm = terminal("trev", { status: "idle", labels: teamLabels("run001", { "hc.team.parent": "tpo", "hc.team.role": "reviewer" }) });
+  const allTerms = [poTerm, devTerm, revTerm];
+  const runs = groupRuns(allTerms);
+  const board = deriveSliceBoard([
+    // Internal passed slice (should NOT render "✓ 완료" in Runs)
+    { ts: "2026-12-03T01:00:00Z", from: "parent", to: "dev", kind: "handoff", slice: "S1", summary: "Done slice" },
+    { ts: "2026-12-03T01:01:00Z", from: "dev", to: "reviewer", kind: "ready", slice: "S1", round: 1 },
+    { ts: "2026-12-03T01:02:00Z", from: "reviewer", to: "dev", kind: "review", slice: "S1", round: 1, verdict: "pass", summary: "OK" },
+    { ts: "2026-12-03T01:02:01Z", from: "system", to: "parent", kind: "result", slice: "S1", round: 1, settled: true, verdicts: { reviewer: "pass" } },
+    // Internal fixing & active slices (should NOT clutter Runs)
+    { ts: "2026-12-03T02:00:00Z", from: "parent", to: "dev", kind: "handoff", slice: "S60", summary: "Internal rework" },
+    { ts: "2026-12-03T02:01:00Z", from: "dev", to: "reviewer", kind: "ready", slice: "S60", round: 1 },
+    { ts: "2026-12-03T02:02:00Z", from: "reviewer", to: "dev", kind: "review", slice: "S60", round: 1, verdict: "fail", summary: "Perf issue" },
+    { ts: "2026-12-03T02:03:00Z", from: "parent", to: "dev", kind: "handoff", slice: "S61", summary: "Active work" },
+    // Genuine round-cap blocked slice (SHOULD render under 확인 필요 with ✕ close)
+    { ts: "2026-12-03T02:04:00Z", from: "parent", to: "dev", kind: "handoff", slice: "S62", summary: "Round-cap slice" },
+    { ts: "2026-12-03T02:05:00Z", from: "system", to: "parent", kind: "blocked", slice: "S62", reason: "round-cap" },
+    // Rich human decision item with options + recommendation + resume packet
+    {
+      ts: "2026-12-03T02:06:00Z", from: "parent", to: "human", kind: "human-need", humanId: "H1", category: "decision", slice: "S61",
+      summary: "티켓 연결 시 브랜치 이름을 자동 생성할까요?",
+      context: "사용자가 하루 수십 번 티켓에서 바로 작업 브랜치를 만듭니다.",
+      options: [
+        { id: "A", label: "자동 생성", detail: "티켓 키+슬러그로 즉시 생성" },
+        { id: "B", label: "매번 직접 입력", detail: "다이얼로그에서 이름 확인 후 생성" },
+      ],
+      recommend: "A — 마찰을 가장 크게 줄입니다",
+      resume: "target=dev, files=work.rs, if A -> auto-slugify",
+    },
+    // Non-option item to verify inline custom reply
+    {
+      ts: "2026-12-03T02:07:00Z", from: "parent", to: "human", kind: "human-need", humanId: "H2", category: "verify",
+      summary: "실제 사내 Jira 연결 확인",
+      context: "토큰 발급 후 연결 테스트가 필요합니다.",
+    },
+  ].map(x => JSON.stringify(x)).join("\n"), { hasParent: true });
+
+  const ui = await mockTeamView();
+  ui.setTerminals(allTerms);
+  ui.setProps({});
+  ui.setResponder(args => {
+    if (args[0] === "close") return { code: 0, stdout: JSON.stringify({ runId: "run001", slice: args[1], closed: true, outcome: "closed" }) };
+    return { code: 0, stdout: JSON.stringify({ runId: "run001", item: { id: args[2], resolved: true }, parentNotified: true }) };
+  });
+  const panel = new ui.Team();
+  panel.init(null, ui.cx);
+  panel.presets = [{
+    id: "web-squad",
+    preset: { id: "web-squad", roles: [{ id: "dev" }, { id: "reviewer", readOnly: true, verify: true, after: ["dev"] }] },
+  }];
+  panel.expandedRunParents.add("tpo");
+  panel.sliceBoards = new Map([["run001", board]]);
+  try {
+    ui.nodes.length = 0;
+    panel.renderRuns(ui.theme, runs, null, [], allTerms);
+
+    // Internal in-progress slices, pipeline strip, fixing badge, and done/closed badges must NOT appear in Runs.
+    assert.equal(ui.nodes.some(n => n.id === "sl-focus-run001-S60"), false, "internal fixing slice hidden from Runs");
+    assert.equal(ui.nodes.some(n => n.id === "sl-focus-run001-S61"), false, "internal active slice hidden from Runs");
+    assert.equal(ui.nodes.some(n => n.id === "run-chain-run001-0-0-dev"), false, "internal pipeline strip hidden from Runs");
+    assert.equal(ui.nodes.some(n => n.id === "pg-fix-tpo"), false, "internal fixing count badge hidden from parent header");
+    assert.equal(ui.nodes.some(n => n.children.some(c => typeof c === "string" && (c.startsWith("✓ 완료") || c.startsWith("종료 ")))), false, "done/closed badges hidden from Runs");
+
+    // Genuine human decisions (H1, H2) and needs-human slice (S62) DO appear.
+    assert.ok(ui.nodes.some(n => n.id === "runs-human-card-run001-H1"));
+    assert.ok(ui.nodes.some(n => n.id === "runs-human-opt-run001-H1-A"), "decision option A renders");
+    assert.ok(ui.nodes.some(n => n.id === "runs-human-opt-run001-H1-B"), "decision option B renders");
+    assert.equal(ui.nodes.some(n => n.id === "runs-human-resolve-run001-H1"), false, "option card omits ambiguous generic resolve button");
+    assert.ok(ui.nodes.some(n => n.id === "runs-human-resolve-run001-H2"), "non-option card keeps resolve button");
+    assert.ok(ui.nodes.some(n => n.id === "sl-close-run001-S62"), "needs-human slice keeps 1-click close button");
+
+    // Clicking option A resolves H1 with --choice A --notify-parent.
+    ui.nodes.find(n => n.id === "runs-human-opt-run001-H1-A").click(null, ui.cx);
+    await ui.flush();
+    assert.deepEqual(ui.calls.at(-1).args, ["human", "resolve", "H1", "자동 생성", "--run", "run001", "--choice", "A", "--notify-parent", "--json"]);
+    assert.equal(panel.sliceBoards.get("run001").humanItems.some(h => h.id === "H1"), false);
+
+    // Opening inline custom reply on H2 and submitting sends the user's text to PO.
+    ui.nodes.find(n => n.id === "runs-human-reply-toggle-run001-H2").click(null, ui.cx);
+    panel.humanReplyInputs.get("run001:H2").set_value("토큰 등록 완료, dev-3 계속 진행해줘");
+    ui.nodes.length = 0;
+    panel.renderRuns(ui.theme, runs, null, [], allTerms);
+    ui.nodes.find(n => n.id === "runs-human-reply-send-run001-H2").click(null, ui.cx);
+    await ui.flush();
+    assert.deepEqual(ui.calls.at(-1).args, ["human", "resolve", "H2", "토큰 등록 완료, dev-3 계속 진행해줘", "--run", "run001", "--notify-parent", "--json"]);
+    assert.equal(panel.humanReplyInputs.has("run001:H2"), false, "reply input released after submit");
+
+    // Closing needs-human S62 removes it cleanly.
+    ui.nodes.find(n => n.id === "sl-close-run001-S62").click(null, ui.cx);
+    await ui.flush();
+    assert.deepEqual(ui.calls.at(-1).args, ["close", "S62", "Closed from Herdr Runs panel", "--run", "run001", "--from", "operator", "--json"]);
+    assert.equal(panel.sliceBoards.get("run001").counts.needsHuman, 0);
+  } finally {
+    delete globalThis.__teamTestMocks;
+  }
+});
+
+test("deriveSliceBoard counts >=3 decisions without duplicates, preserves importance, and Runs renders decision log button + importance badge", async () => {
+  const jsonl = [
+    JSON.stringify({ ts: "2026-12-03T01:00:00Z", from: "parent", to: "log", kind: "decision", decisionId: "D1", importance: 3, decidedBy: "po", summary: "페이징 50건", decision: "50건" }),
+    JSON.stringify({ ts: "2026-12-03T01:01:00Z", from: "advisor", to: "log", kind: "decision", decisionId: "D2", importance: 6, decidedBy: "advisor", summary: "캐시 TTL", decision: "5분" }),
+    JSON.stringify({ ts: "2026-12-03T01:02:00Z", from: "parent", to: "human", kind: "human-need", humanId: "H1", category: "decision", importance: 9, summary: "영구 삭제 정책", options: [{ id: "A", label: "휴지통" }, { id: "B", label: "즉시 삭제" }] }),
+    JSON.stringify({ ts: "2026-12-03T01:03:00Z", from: "dev", to: "human", kind: "human-need", humanId: "H2", category: "auth", summary: "SSO 로그인" }),
+  ].join("\n");
+  const board = deriveSliceBoard(jsonl, { hasParent: true });
+  assert.equal(board.decisionCount, 3, "counts D1, D2, and decision H1 (excludes plain auth H2 without importance)");
+  assert.equal(board.humanItems.find(h => h.id === "H1").importance, 9);
+
+  const poTerm = terminal("tpo", { status: "idle", name: "PO", program: { key: "claude", name: "Claude", agent: true } });
+  const devTerm = terminal("tdev", { status: "idle", labels: teamLabels("run001", { "hc.team.parent": "tpo", "hc.team.role": "dev" }) });
+  const allTerms = [poTerm, devTerm];
+  const runs = groupRuns(allTerms);
+
+  const ui = await mockTeamView();
+  ui.setTerminals(allTerms);
+  try {
+    const panel = new ui.Team();
+    panel.init(null, ui.cx);
+    panel.expandedRunParents = new Set(["tpo"]);
+    panel.sliceBoards = new Map([["run001", board]]);
+    ui.nodes.length = 0;
+    panel.renderRuns(ui.theme, runs, null, [], allTerms);
+
+    const logBtn = ui.nodes.find(n => n.id === "run-decisions-run001");
+    assert.ok(logBtn, "decision log button renders when decisionCount > 0");
+    assert.ok(logBtn.children.includes("결정 로그 3"));
+    assert.ok(ui.nodes.some(n => n.children.includes("중요도 9/10")), "importance badge renders on decision card");
+  } finally {
+    delete globalThis.__teamTestMocks;
+  }
 });

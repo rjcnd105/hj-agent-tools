@@ -1,23 +1,26 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { parseSettings } from "../../herdr/lib/mod-settings.js";
 
 const source = await readFile(new URL("../../herdr/lib/hj-config.js", import.meta.url));
 const { HJ_CONFIG, clickName, matchesAny, modifiersMatch, openInApp, patternError } =
   await import(`data:text/javascript;base64,${source.toString("base64")}`);
 
-test("validate leaves the browser unset, turns Option-click on, and cleans keys and patterns", () => {
-  assert.deepEqual(HJ_CONFIG.validate({}),
+const validate = (raw) => parseSettings(HJ_CONFIG.settings, raw);
+
+test("the declaration leaves the browser unset, turns Option-click on, and cleans keys and patterns", () => {
+  assert.deepEqual(validate({}),
     { links: { browser: "", agentsClick: true, agentsModifiers: ["alt"], patterns: [] } });
   assert.deepEqual(
-    HJ_CONFIG.validate({ links: { browser: "  Safari ", agentsClick: false, agentsModifiers: ["platform", "fn", "control", "control"],
+    validate({ links: { browser: "  Safari ", agentsClick: false, agentsModifiers: ["platform", "fn", "control", "control"],
       patterns: [" localhost ", "", 3, "localhost", "dev\\."] }, other: 1 }),
     { links: { browser: "Safari", agentsClick: false, agentsModifiers: ["control", "platform"], patterns: ["localhost", "dev\\."] } },
   );
-  assert.deepEqual(HJ_CONFIG.validate({ links: { browser: " ", agentsClick: "yes", agentsModifiers: "alt", patterns: "x" } }).links,
+  assert.deepEqual(validate({ links: { browser: " ", agentsClick: "yes", agentsModifiers: "alt", patterns: "x" } }).links,
     { browser: "", agentsClick: true, agentsModifiers: ["alt"], patterns: [] });
   // No keys is a choice (a plain click), not a missing setting.
-  assert.deepEqual(HJ_CONFIG.validate({ links: { agentsModifiers: [] } }).links.agentsModifiers, []);
+  assert.deepEqual(validate({ links: { agentsModifiers: [] } }).links.agentsModifiers, []);
 });
 
 test("modifiersMatch wants exactly the chosen keys and ignores Fn", () => {

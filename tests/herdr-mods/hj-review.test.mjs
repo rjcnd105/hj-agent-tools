@@ -342,7 +342,7 @@ test("places name the line or range, and removed lines", () => {
 });
 
 const REVIEW = {
-  agent: { id: "a1b2c3", to: "a1b2c3", label: "Comment sicko PSR-1299" },
+  agent: { id: "a1b2c3", to: "a1b2c3", label: "Comment sicko ABC-1299" },
   root: "/repo.feature-x",
   branch: "feature-x",
   base: "0123456789abcdef",
@@ -358,7 +358,7 @@ test("a worktree review tells the parent whom to pass it to, then numbers each n
   ];
   const text = feedback({ ...REVIEW, comments, note: " Run the tests too. " });
   assert.equal(text, [
-    "Human review feedback for your subagent Comment sicko PSR-1299 (a1b2c3).",
+    "Human review feedback for your subagent Comment sicko ABC-1299 (a1b2c3).",
     'Send everything below the line to it with SendMessage (to: "a1b2c3"), unchanged; that also resumes it if it has finished. When it replies, check that it answered each numbered note.',
     "=".repeat(40),
     "Review of /repo.feature-x (branch feature-x): everything since 0123456789, its merge-base with IE-ticket, committed and uncommitted.",

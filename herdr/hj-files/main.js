@@ -1,37 +1,32 @@
 // A lazy file browser for the focused pane's folder, with bounded read-only previews.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
-import { spaces, panes, focused, exec, home, checking, readTextFile, watchFolder, theme, settings, window, layout, openOverlay } from "herdr";
+import { spaces, panes, focused, exec, home, checking, readTextFile, shared, watchFolder, theme, settings, window, layout, openOverlay } from "herdr";
 // Copied from herdr/lib/mod-config.js by `just herdr-mods`.
-import { createModConfig, posInt } from "./mod-config.js";
+// Copied from herdr/lib/file-icons.js the same way; its glyphs are in the hj-icons mod.
+import { fileIcon } from "./file-icons.js";
+import { createModConfig, SETTINGS_REV } from "./mod-config.js";
+import { projectLocation } from "./mod-project.js";
+import { defaultsOf } from "./mod-settings.js";
+import declaration from "./settings.js";
 import { shownIn } from "./shown.js";
 
-const DEFAULT_CONFIG = {
-  pollMs: 10000,
-  perFolderLimit: 500,
-  totalLimit: 5000,
-  menuMod: "hj-menu",
-};
 const modConfig = createModConfig({
-  mod: "hj-files",
-  envVars: ["HERDR_MOD_HJ_FILES_DIR"],
-  defaults: DEFAULT_CONFIG,
-  validate(parsed) {
-    return {
-      pollMs: posInt(parsed?.pollMs, DEFAULT_CONFIG.pollMs, 1000),
-      perFolderLimit: posInt(parsed?.perFolderLimit, DEFAULT_CONFIG.perFolderLimit, 1),
-      totalLimit: posInt(parsed?.totalLimit, DEFAULT_CONFIG.totalLimit, 1),
-      menuMod: typeof parsed?.menuMod === "string" && parsed.menuMod.trim() ? parsed.menuMod.trim() : DEFAULT_CONFIG.menuMod,
-    };
-  },
-  home, exec, readTextFile, checking,
+  settings: declaration, home, exec, readTextFile, checking,
+  where: () => projectLocation(spaces(), focused()), revision: () => shared(SETTINGS_REV),
 });
-let filesConfig = { ...DEFAULT_CONFIG };
+const POLL_MS = 10_000, PER_FOLDER_LIMIT = 500, TOTAL_LIMIT = 5_000;
+let filesConfig = defaultsOf(declaration);
+const canPoll = () => filesConfig.enabled && modConfig.isCurrent();
 const mountConfig = (view, cx) => modConfig.mount(view, cx, {
   watchFolder,
   shown: () => shownIn(layout(), "hj-files"),
   onConfig({ config }) { filesConfig = config; },
-  onChange(_result, cx) { cx.notify(); },
+  onReady(_result, cx) { cx.notify(); },
+  onChange({ config }, cx) {
+    if (!config.enabled) view.stopPolling();
+    cx.notify();
+  },
 });
 
 function location() {
@@ -74,22 +69,33 @@ export default class Files extends View {
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
     if (checking()) return;
     mountConfig(this, cx);
-    this.refresh(cx);
-    this.poll(cx);
+    if (canPoll()) {
+      this.refresh(cx);
+      this.poll(cx);
+    }
   }
 
   // A tick that finds the panel hidden ends the timer; the render that shows it starts it again.
   poll(cx) {
-    this.pollTimer = cx.timer.after(filesConfig.pollMs, (cx) => {
+    if (!canPoll()) return;
+    const timer = this.pollTimer = cx.timer.after(POLL_MS, (cx) => {
+      if (this.pollTimer !== timer) return;
       this.pollTimer = null;
+      if (!canPoll()) return;
       if (window()?.active !== false && !this.loading) this.refresh(cx);
       if (!this.stale) this.poll(cx);
     });
   }
 
-  close() {
+  stopPolling() {
     this.pollTimer?.cancel?.();
+    this.pollTimer = null;
+    this.stale = true;
     this.unwatch();
+  }
+
+  close() {
+    this.stopPolling();
     modConfig.unmount(this);
     this.code?.release(); this.code = null;
   }
@@ -118,21 +124,25 @@ export default class Files extends View {
   }
 
   current(context) {
-    return this.context === context && key() === context.key;
+    return canPoll() && this.context === context && key() === context.key;
   }
 
   async loadFolder(path, context) {
+    if (!this.current(context)) return;
     const { on, cwd: root } = context;
-    const perFolder = filesConfig.perFolderLimit, total = filesConfig.totalLimit;
+    const perFolder = PER_FOLDER_LIMIT, total = TOTAL_LIMIT;
     const entries = await directory(path ? `${root}/${path}` : root, on, perFolder);
     if (!this.current(context) || (path && !this.folders.has(path))) return;
     const used = [...this.entries.entries()].filter(([p]) => p !== path).reduce((n, [, e]) => n + e.length, 0);
-    this.entries.set(path, entries.slice(0, Math.max(0, Math.min(perFolder, total - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name)));
+    const kept = entries.slice(0, Math.max(0, Math.min(perFolder, total - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
+    // Picked once here, not in rows(): every draw makes every row again.
+    for (const entry of kept) if (!entry.dir) entry.icon = fileIcon(entry.name);
+    this.entries.set(path, kept);
     if (entries.length > perFolder || used + entries.length > total) this.limited = true;
   }
 
   refresh(cx) {
-    if (checking()) return;
+    if (checking() || !canPoll()) return;
     // A hidden panel lets go of its watch and timer: render refreshes and restarts them when it shows.
     if (!shownIn(layout(), "hj-files")) { this.stale = true; this.unwatch(); return; }
     this.stale = false;
@@ -155,12 +165,14 @@ export default class Files extends View {
           if (!this.current(context)) return;
           await this.loadFolder(path, context);
         }
+        if (!this.current(context)) return;
         const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
+        if (!this.current(context)) return;
         const marks = {};
         if (top?.code === 0) {
           // Writes nothing under .git (index lock, fsmonitor cookie): the folder watch would refresh again.
           const status = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], { cwd, on }).catch(() => null);
-          if (status?.code === 0) for (const entry of status.stdout.split("\0").filter(Boolean).slice(0, filesConfig.totalLimit)) {
+          if (status?.code === 0) for (const entry of status.stdout.split("\0").filter(Boolean).slice(0, TOTAL_LIMIT)) {
             const xy = entry.slice(0, 2);
             marks[`${top.stdout.trim()}/${entry.slice(3)}`] = xy === "??" || xy.includes("A") ? "A" : xy.includes("U") ? "U" : xy.includes("D") ? "D" : "M";
           }
@@ -200,6 +212,7 @@ export default class Files extends View {
     const context = this.context, root = this.root, on = this.on;
     cx.spawn(async cx => {
       try {
+        if (!this.current(context)) return;
         const text = await readTextFile(`${root}/${path}`, { on });
         if (this.file !== path || !this.current(context)) return;
         if (text === null) { this.fileError = "This file is no longer available"; return; }
@@ -214,8 +227,15 @@ export default class Files extends View {
     });
   }
 
+  back(cx) {
+    if (!this.file) return;
+    this.code?.blur?.();
+    this.show(null);
+    cx.notify();
+  }
+
   rows(prefix, depth, out, t) {
-    const total = filesConfig.totalLimit;
+    const total = TOTAL_LIMIT;
     if (out.length >= total || depth > 40) return out;
     const context = this.context;
     for (const entry of this.entries.get(prefix) ?? []) {
@@ -227,10 +247,11 @@ export default class Files extends View {
           if (!context?.cwd || context.on || !this.current(context) || window()?.platform !== "macos") return;
           cx.stop_propagation();
           const at = e.position;
-          openOverlay({ mod: filesConfig.menuMod, kind: "popup", width: 160, height: 44, at, props: { path: `${context.cwd}/${path}`, origin: at } });
+          openOverlay({ mod: "hj-menu", kind: "popup", width: 160, height: 44, at, props: { path: `${context.cwd}/${path}`, origin: at } });
         })
-        .child(entry.dir ? svg(`mods/hj-files/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
-        .child(svg(`mods/hj-files/${entry.dir ? "folder" : "file"}.svg`).size(14).flex_none().text_color(t.muted))
+        // A folder's chevron sits where a file's icon does: it already says folder, and open or shut.
+        .child(entry.dir ? svg(`mods/hj-files/chevron-${open ? "down" : "right"}.svg`).size(14).flex_none().text_color(t.muted)
+          : svg(entry.icon.path).size(14).flex_none().text_color(t[entry.icon.color]).opacity(entry.icon.opacity))
         .child(div().flex_1().min_w(0).truncate().child(entry.name))
         .when(Boolean(mark), el => el.child(div().text_size(11).text_color(mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked).child(mark))));
       if (entry.dir && open) this.rows(path, depth + 1, out, t);
@@ -246,17 +267,20 @@ export default class Files extends View {
     const zoom = Number(settings().zoom) || 1, b = e.bounds;
     // Below the button with right edges aligned; at the pointer before the button is painted.
     const at = b ? { x: Math.max(0, b.x + b.width - 160 * zoom), y: b.y + b.height + 4 * zoom } : e.position;
-    openOverlay({ mod: filesConfig.menuMod, kind: "popup", width: 160, height: 44, at, props: { path, origin: at } });
+    openOverlay({ mod: "hj-menu", kind: "popup", width: 160, height: 44, at, props: { path, origin: at } });
   }
 
   render(cx) {
     modConfig.wake(this, cx);
+    if (!checking() && !modConfig.isCurrent()) { this.stopPolling(); return div(); }
+    if (!filesConfig.enabled) return div().p(8).text_color(theme().muted).child("Files is disabled.");
     if (key() !== this.context?.key || this.stale) this.refresh(cx);
     if (!this.pollTimer && !checking()) this.poll(cx);
     const t = theme();
     return v_flex().id("files").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
+      .when(Boolean(this.file), el => el.on_mouse_down("back", (_e, cx) => { cx.stop_propagation(); this.back(cx); }))
       .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
-        .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => { this.show(null); cx.notify(); }).child("←")))
+        .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => this.back(cx)).child("←")))
         .child(div().font_semibold().child("Files"))
         .child(div().flex_1().min_w(0).truncate().text_right().text_size(12).text_color(t.dim).child(this.file ?? this.root?.split(/[\\/]/).pop() ?? ""))
         // Open With runs /usr/bin/open on this Mac, so remote folders get no button.
@@ -265,7 +289,7 @@ export default class Files extends View {
           .child(svg("mods/hj-files/ellipsis-vertical.svg").size(14).text_color(t.muted)))))
       .when(!this.file, el => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], t))
         .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
-        .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child(`File list limited to ${filesConfig.perFolderLimit.toLocaleString()} entries per folder and ${filesConfig.totalLimit.toLocaleString()} total`)))))
+        .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child(`File list limited to ${PER_FOLDER_LIMIT.toLocaleString()} entries per folder and ${TOTAL_LIMIT.toLocaleString()} total`)))))
       .when(Boolean(this.file), el => el.child(this.code ? Editor.new(this.code).flex_1().min_h(0) : div().p(12).text_color(t.dim).child(this.fileError || "Loading file…")));
   }
 }

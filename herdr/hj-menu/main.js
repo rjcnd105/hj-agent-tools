@@ -3,30 +3,17 @@
 // The popup is 31px per row plus 13 tall: 44 for Open With alone, 75 with one action.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, v_virtual_list, VirtualListScrollHandle, Scrollbar } from "gpui-base";
-import { props, theme, settings, home, checking, readTextFile, writeTextFile, exec, notify, openOverlay, closeOverlay } from "herdr";
+import { props, theme, settings, home, checking, readTextFile, writeTextFile, exec, notify, openOverlay, closeOverlay, shared } from "herdr";
 // Copied from herdr/lib/mod-config.js by `just herdr-mods`.
-import { createModConfig } from "./mod-config.js";
+import { createModConfig, SETTINGS_REV } from "./mod-config.js";
+import { defaultsOf } from "./mod-settings.js";
+import declaration from "./settings.js";
 
-const MOD = "hj-menu";
-const DEFAULT_EDITORS = [
-  { label: "Zed", bundle: "dev.zed.Zed-Preview" },
-  { label: "Cursor", bundle: "com.todesktop.230313mzl4w4u92" },
-];
+const DEFAULT_CONFIG = defaultsOf(declaration);
 const modConfig = createModConfig({
-  mod: MOD,
-  envVars: ["HERDR_MOD_HJ_MENU_DIR"],
-  file: "editors.json",
-  defaults: { editors: DEFAULT_EDITORS },
-  validate(parsed) {
-    const editors = parsed?.editors;
-    if (!Array.isArray(editors) || !editors.every(item =>
-      typeof item?.label === "string" && item.label.trim() &&
-      typeof item.bundle === "string" && /^[a-zA-Z0-9.-]+$/.test(item.bundle))) {
-      throw new Error('Expected an "editors" array of { "label", "bundle" } entries.');
-    }
-    return { editors };
-  },
-  home, exec, readTextFile, checking,
+  settings: declaration, home, exec, readTextFile, checking, revision: () => shared(SETTINGS_REV),
+  // The parent popup reports a load error only if the user opens the submenu.
+  onLoadError() {},
 });
 const GROUP = { label: "Open With" };
 const CONFIG = { label: "Config" };
@@ -39,19 +26,14 @@ const rootHeight = rows => rows * ROW + 2 * (PAD + 1) + 1;
 const roots = new Map();
 let escapeBound = false;
 
-async function loadEditors() {
-  return (await modConfig.load()).config.editors;
-}
-
 async function ensureConfig() {
-  const dir = await modConfig.resolveDir();
-  const path = `${dir}/editors.json`;
+  const path = await modConfig.resolvePath();
   // Leave existing files alone, including ones that could not be read.
   if (await readTextFile(path).catch(() => undefined) !== null) return path;
-  const made = await exec("/bin/mkdir", ["-p", dir]);
+  const made = await exec("/bin/mkdir", ["-p", await modConfig.resolveDir()]);
   if (made.code !== 0) throw new Error(made.stderr.trim() || `mkdir exited ${made.code}`);
   try {
-    await writeTextFile(path, JSON.stringify({ editors: DEFAULT_EDITORS }, null, 2) + "\n", null);
+    await writeTextFile(path, JSON.stringify(DEFAULT_CONFIG, null, 2) + "\n", null);
   } catch (err) {
     // Another instance may have created it while we were preparing the directory.
     if (await readTextFile(path) === null) throw err;
@@ -113,16 +95,15 @@ export default class FileMenu extends View {
     const seq = this.groupSeq ?? 0;
     cx.spawn(async () => {
       try {
-        let error;
-        // Read once per parent menu, not on each mouse move or render.
-        if (!this.submenu) {
-          let editors;
-          try { editors = await loadEditors(); }
-          catch (err) { editors = DEFAULT_EDITORS; error = err; }
-          this.submenu = [...editors, CONFIG];
-        }
+        // The root render starts the read; hovering joins it without starting another load.
+        const snapshot = await this.editorSnapshot;
         if (roots.get(this.data.overlay) !== this || this.dismissed || (this.groupSeq ?? 0) !== seq) return;
-        if (error) notify({ title: "Could not read Open With config", body: `Using defaults. ${error.message ?? error}`, level: "error" });
+        this.submenu = [...(snapshot?.config.editors ?? DEFAULT_CONFIG.editors), CONFIG];
+        const error = snapshot?.error;
+        if (error && this.reportedSnapshot !== snapshot) {
+          this.reportedSnapshot = snapshot;
+          notify({ title: "Could not read Open With config", body: `Using defaults. ${error.message ?? error}`, level: "error" });
+        }
 
         const zoom = Number(settings().zoom) || 1;
         const edge = (PAD + 1) * zoom;
@@ -141,7 +122,7 @@ export default class FileMenu extends View {
         const popupHeight = Math.min(wantedHeight, SUB_MAX_ROWS * ROW + chrome, Math.max(2, Math.floor(height / zoom)));
         const listHeight = hasEditors && popupHeight < wantedHeight ? Math.max(1, popupHeight - chrome - ROW) : null;
         this.group = openOverlay({
-          mod: MOD, kind: "popup", width: SUB_WIDTH, height: popupHeight,
+          mod: declaration.mod, kind: "popup", width: SUB_WIDTH, height: popupHeight,
           at: { x: right + SUB_WIDTH * zoom <= width ? right : Math.max(0, left), y: Math.max(0, bounds.y - edge) },
           props: { parent: this.data.overlay, path: this.data.path, listHeight },
         });
@@ -193,7 +174,8 @@ export default class FileMenu extends View {
     cx.stop_propagation();
   }
 
-  render() {
+  render(cx) {
+    if (!this.data.parent) this.editorSnapshot = modConfig.sync(cx, { force: !this.editorSnapshot });
     const t = theme();
     const row = (item, i) => h_flex().id(`row-${i}`).h(ROW).flex_none().px(INSET).gap(9).rounded(7).items_center()
       .when(i === this.at, el => el.bg(t.selected))

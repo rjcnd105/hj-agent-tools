@@ -309,7 +309,7 @@ function syncFreshData(L, graph) {
 export function createFlowCanvas({ id = "flow", minZoom = 0.25, maxZoom = 1.75 } = {}) {
   const s = {
     selectedId: null, zoom: 1, panX: 0, panY: 0, vw: 0, vh: 0, userMoved: false, fitted: false,
-    dockExpanded: false, lastDockCount: 0,
+    dockOpen: true, dockExpanded: false, lastDockCount: 0,
     geomKey: null, layout: null, layers: new Map(), grid: null, drag: null, zoomDrag: null, zoomDragged: false, wheel: 0, pinch: null, fallback: [860, 460],
   };
   const uiZoom = () => Number(settings()?.zoom) || 1;
@@ -340,6 +340,8 @@ export function createFlowCanvas({ id = "flow", minZoom = 0.25, maxZoom = 1.75 }
     get selectedId() { return s.selectedId; },
     get zoom() { return s.zoom; },
     get layout() { return s.layout; },
+    get dockOpen() { return s.dockOpen; },
+    setDockOpen(open) { s.dockOpen = Boolean(open); },
     select(nodeId) { s.selectedId = nodeId ?? null; },
     selected() { return s.selectedId && s.layout ? s.layout.node(s.selectedId) : null; },
     fit() {
@@ -878,11 +880,34 @@ export function createFlowCanvas({ id = "flow", minZoom = 0.25, maxZoom = 1.75 }
   }
 
   function renderDock(cid, rows, ft, spec, goLive, stop) {
+    const topStatus = rows.find(r => r.status === "blocked" || r.status === "error")?.status ?? rows[0]?.status ?? "working";
+    const dockLabel = `활성 ${rows.length}`;
+    if (!s.dockOpen) {
+      const pillBorder = topStatus === "blocked" ? ft.blockedStroke : topStatus === "error" ? ft.failStroke : ft.hair;
+      return Button.new(`${cid}-dock-open`).absolute().right(12).top(12).h(28).px(9).gap(6)
+        .flex().items_center().rounded(9).bg(ft.card).border_1().border_color(pillBorder).shadow_sm()
+        .cursor_pointer().hover(st => st.bg(ft.hover))
+        .tooltip("플로팅 열기")
+        .on_mouse_down("left", stop)
+        .on_click((_e, cx) => { s.dockOpen = true; cx.notify(); })
+        .child(flowGlyph(ft, topStatus, 0.85))
+        .child(div().text_size(11).font_semibold().text_color(ft.ink).child(dockLabel))
+        .child(div().text_size(10).text_color(ft.dim).child("▾"));
+    }
     const cap = s.dockExpanded ? rows.length : (size().vw < 780 ? 2 : 4);
     const shown = rows.slice(0, cap);
-    return v_flex().absolute().right(12).top(12).w(252).p(5).gap(2).rounded(9)
+    return v_flex().id(`${cid}-dock-panel`).absolute().right(12).top(12).w(252).p(5).gap(2).rounded(9)
       .bg(ft.card).border_1().border_color(ft.hair).shadow_sm()
       .on_mouse_down("left", stop)
+      .child(Button.new(`${cid}-dock-close`).flex().w_full().min_w(0).h(22).px(6).gap(6).items_center().rounded(6)
+        .cursor_pointer().hover(st => st.bg(ft.hover))
+        .tooltip("플로팅 닫기")
+        .on_mouse_down("left", stop)
+        .on_click((_e, cx) => { s.dockOpen = false; cx.notify(); })
+        .child(flowGlyph(ft, topStatus, 0.8))
+        .child(div().flex_1().min_w(0).truncate().text_size(10.5).font_semibold().text_color(ft.muted).child(dockLabel))
+        .child(div().flex_none().text_size(10.5).text_color(ft.dim).child("✕")))
+      .child(div().w_full().h(1).bg(ft.hair))
       .children(shown.map(row => h_flex().w_full().min_w(0).gap(4).items_center()
         .child(Button.new(`${cid}-dock-${row.id}`).flex().flex_1().min_w(0).px(6).py(4).rounded(6)
           .cursor_pointer().hover(st => st.bg(ft.hover)).on_mouse_down("left", stop)

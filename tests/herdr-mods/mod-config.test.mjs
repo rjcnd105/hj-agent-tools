@@ -1,10 +1,6 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import test from "node:test";
-
-const source = await readFile(new URL("../../herdr/lib/mod-config.js", import.meta.url));
-const { createModConfig, expandHome, normalizeDir } =
-  await import(`data:text/javascript;base64,${source.toString("base64")}`);
+import { createModConfig, expandHome, normalizeDir } from "../../herdr/lib/mod-config.js";
 
 test("expandHome and normalizeDir handle ~, relative paths, and trailing slashes", () => {
   assert.equal(expandHome("~", "/Users/hj"), "/Users/hj");
@@ -74,6 +70,114 @@ test("createModConfig falls back to ~/.herdr/<mod>, validates JSON, and isolates
   assert.equal(safe.exists, false);
   assert.equal(safe.config.colors.dark.rest, "#33435a");
   assert.ok(safe.error);
+});
+
+test("declaration owns path, defaults and parsing; broken settings reach loadSafe unchanged", async () => {
+  const error = new Error("Expected editors array");
+  const decl = { mod: "example", envVars: ["EXAMPLE_DIR"], file: "editors.json", enable: true, fields: [
+    { key: "editors", type: "custom", default: [], parse: (value) => {
+      if (!Array.isArray(value)) throw error;
+      return value;
+    } },
+  ] };
+  let raw = null;
+  const path = "/home/agent/example/editors.json";
+  const cfg = createModConfig({ settings: decl, mod: "ignored", file: "ignored.json", defaults: { ignored: true },
+    validate: () => assert.fail("legacy validator ran"), home: () => "/home/agent",
+    exec: async (_cmd, args) => { assert.deepEqual(args, ["EXAMPLE_DIR"]); return { code: 0, stdout: "~/example\n" }; },
+    readTextFile: async (file) => { assert.equal(file, path); return raw; },
+  });
+  assert.equal(await cfg.resolvePath(), path);
+  assert.deepEqual((await cfg.load()).config, { enabled: true, editors: [] });
+  raw = '{"enabled":false,"editors":["Zed"],"unknown":true}';
+  assert.deepEqual(await cfg.load(), { dir: "/home/agent/example", path, raw,
+    config: { enabled: false, editors: ["Zed"] }, exists: true });
+  raw = "{}";
+  await assert.rejects(cfg.load(), (caught) => caught === error);
+  const safe = await cfg.loadSafe();
+  assert.equal(safe.error, error);
+  assert.deepEqual(safe.config, { enabled: true, editors: [] });
+  raw = "[]";
+  await assert.rejects(cfg.load(), /isn't a JSON object/);
+});
+
+const global = { scope: "global" };
+
+function writable(raw = null) {
+  const path = "/home/agent/.herdr/sample/config.json";
+  const writes = [], commands = [];
+  const io = {
+    home: () => "/home/agent",
+    exec: async (cmd, args) => { commands.push([cmd, args]); return { code: 0 }; },
+    readTextFile: async (file) => { assert.equal(file, path); return raw; },
+    writeTextFile: async (file, text, expected) => {
+      assert.equal(file, path);
+      writes.push({ text, expected });
+      await io.concurrent?.(writes.length);
+      if (raw !== expected) throw new Error("CAS snapshot changed");
+      raw = text;
+    },
+  };
+  const cfg = createModConfig({ mod: "sample", ...io });
+  return { cfg, io, writes, commands, get raw() { return raw; }, set raw(value) { raw = value; } };
+}
+
+test("global save creates the file, preserves null, and resetting its last key leaves an empty object", async () => {
+  const file = writable();
+  await file.cfg.save({ "nested.path": null }, global);
+  assert.deepEqual(JSON.parse(file.raw), { nested: { path: null } });
+  assert.equal(file.writes[0].expected, null);
+  assert.deepEqual(file.commands, [["/bin/mkdir", ["-p", "/home/agent/.herdr/sample"]]]);
+  await file.cfg.save({ "nested.path": undefined }, global);
+  assert.equal(file.raw, "{}\n");
+  assert.equal(file.commands.length, 1);
+});
+
+test("CAS retries over external changes and preserves unfamiliar keys at every level", async () => {
+  const file = writable('{"other":2,"colors":{"dark":{"text":"old"}}}');
+  const external = '{"other":2,"future":3,"colors":{"dark":{"text":"ext","future":4}}}';
+  file.io.concurrent = (attempt) => { if (attempt === 1) file.raw = external; };
+  await file.cfg.save({ "colors.dark.text": "new", name: "settings" }, global);
+  assert.equal(file.writes.length, 2);
+  assert.equal(file.writes[1].expected, external);
+  assert.deepEqual(JSON.parse(file.raw), { other: 2, future: 3, colors: { dark: { text: "new", future: 4 } }, name: "settings" });
+});
+
+test("global save serializes callers and a rejected write does not poison the queue", async () => {
+  const file = writable("{}");
+  let started, resume;
+  const firstAttempt = new Promise((go) => { started = go; });
+  const gate = new Promise((go) => { resume = go; });
+  file.io.concurrent = async (attempt) => {
+    if (attempt === 1) { started(); await gate; }
+    if (attempt <= 2) file.raw = JSON.stringify({ external: attempt });
+  };
+  const first = assert.rejects(file.cfg.save({ failed: true }, global), /CAS snapshot changed/);
+  const second = file.cfg.save({ kept: true }, global);
+  await firstAttempt;
+  assert.equal(file.writes.length, 1);
+  resume();
+  await Promise.all([first, second]);
+  assert.equal(file.writes.length, 3);
+  assert.deepEqual(JSON.parse(file.raw), { external: 2, kept: true });
+});
+
+test("global save refuses broken or non-object files, other scopes, and check-time side effects", async () => {
+  for (const raw of ["", "{ bad", '"text"', "false", "0", "null", "[]"]) {
+    const file = writable(raw);
+    await assert.rejects(file.cfg.save({ edit: true }, global));
+    assert.equal(file.raw, raw);
+    assert.deepEqual(file.writes, []);
+    assert.deepEqual(file.commands, []);
+  }
+  const file = writable("{}");
+  await assert.rejects(file.cfg.save({ edit: true }, { scope: "project" }), /Unsupported settings scope: project/);
+  const checking = createModConfig({ mod: "sample", checking: () => true,
+    readTextFile: () => assert.fail("read while checking"), exec: () => assert.fail("exec while checking"),
+    writeTextFile: () => assert.fail("write while checking"),
+  });
+  await checking.save({ edit: true }, global);
+  assert.equal(file.raw, "{}");
 });
 
 test("createModConfig mount notifies every mounted view on config change and recovers after watch failure", async () => {
@@ -180,4 +284,96 @@ test("createModConfig parks the watch while the mod is hidden and wake() resumes
   await flush();
   assert.equal(watches, 1);
   cfg.unmount(view);
+});
+
+test("isCurrent gates work until the context reload finishes, even when file bytes do not change", async () => {
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  let rev = 0, reads = 0, changes = 0, ready = 0;
+  const cfg = createModConfig({ mod: "example", home: () => "/home/agent", revision: () => rev,
+    readTextFile: async () => { reads++; return "{}"; },
+  });
+  const cx = { spawn(fn) { void fn(cx); } }, view = {};
+  assert.equal(cfg.isCurrent(), false);
+  cfg.mount(view, cx, { shown: () => false, onChange: () => changes++, onReady: () => ready++ });
+  await flush();
+  assert.equal(cfg.isCurrent(), true);
+  assert.deepEqual([reads, changes, ready], [1, 1, 0]);
+  rev++;
+  const update = cfg.sync(cx);
+  assert.equal(cfg.isCurrent(), false);
+  assert.equal(reads, 1, "checking readiness does not start I/O");
+  await update;
+  assert.equal(cfg.isCurrent(), true);
+  assert.deepEqual([reads, changes, ready], [2, 1, 1]);
+  await cfg.sync(cx);
+  assert.deepEqual([reads, changes, ready], [2, 1, 1]);
+  cfg.unmount(view);
+});
+
+test("revision-only sync shares its snapshot with unmounted callers and can explicitly reload hand edits", async () => {
+  let raw = "{}", readCount = 0, rev = 0, jobs = 0;
+  const cfg = createModConfig({ settings: { mod: "example", fields: [{ key: "entries", type: "custom", default: [] }] },
+    home: () => "/home/agent", readTextFile: async () => { readCount++; return raw; }, revision: () => rev,
+    exec: () => assert.fail("there is no Project or environment path to resolve"), onLoadError() {},
+  });
+  const cx = { spawn(fn) { jobs++; void fn(cx); } };
+  const first = cfg.sync(cx);
+  const same = cfg.sync(cx);
+  assert.equal(readCount, 0);
+  assert.equal(jobs, 1);
+  assert.strictEqual(await first, await same);
+  assert.strictEqual(await cfg.sync(cx), await first);
+  assert.equal(readCount, 1);
+
+  raw = '{"entries":["example"]}';
+  assert.deepEqual((await cfg.sync(cx, { force: true })).config, { entries: ["example"] });
+  assert.equal(readCount, 2);
+  raw = "null";
+  rev++;
+  assert.equal((await cfg.sync(cx)).error.code, "INVALID_SETTINGS_JSON");
+  assert.equal(readCount, 3);
+});
+
+test("a first broken settings file publishes defaults once, then notifies again on repair", async () => {
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  for (const invalid of ["{ invalid", "null"]) {
+    let raw = invalid, signal;
+    const configs = [], changed = [], folderChanges = [];
+    const cfg = createModConfig({ settings: { mod: "example", enable: true, fields: [] }, home: () => "/home/agent",
+      readTextFile: async () => raw, onLoadError() {},
+    });
+    const view = {}, cx = { spawn(fn) { void fn(cx); } };
+    cfg.mount(view, cx, {
+      watchFolder: () => {
+        const pending = new Promise((resolve) => { signal = resolve; });
+        pending.cancel = () => signal([]);
+        return pending;
+      },
+      onConfig: (result) => configs.push(result),
+      onChange: (result, owner) => { assert.equal(owner, cx); changed.push(result); },
+      onFolderChange: (result, owner) => { assert.equal(owner, cx); folderChanges.push(result); },
+    });
+    await flush();
+    assert.equal(configs.length, 1);
+    assert.deepEqual(configs[0].config, { enabled: true });
+    assert.ok(configs[0].error);
+    assert.deepEqual(changed, configs);
+    assert.deepEqual(folderChanges, []);
+
+    signal(["config.json"]);
+    await flush();
+    assert.equal(configs.length, 1);
+    assert.equal(changed.length, 1);
+    assert.equal(folderChanges.length, 1, "folder events are not deduped by settings bytes");
+
+    raw = "{}";
+    signal(["config.json"]);
+    await flush();
+    assert.equal(configs.length, 2);
+    assert.deepEqual(configs[1].config, { enabled: true });
+    assert.equal(configs[1].error, undefined);
+    assert.deepEqual(changed, configs);
+    assert.equal(folderChanges.length, 2);
+    cfg.unmount(view);
+  }
 });

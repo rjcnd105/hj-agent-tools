@@ -6,12 +6,15 @@
 // - Any other checkout: its uncommitted changes since HEAD. The comments go to the agent in `terminal`.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, InputState, Input } from "gpui-base";
-import { props, theme, settings, fonts, exec, hc, home, readTextFile, writeTextFile, checking, closeOverlay } from "herdr";
+import { props, theme, settings, fonts, exec, hc, home, readTextFile, writeTextFile, checking, closeOverlay, focused, spaces, shared, setShared } from "herdr";
 import { isLine, parseDiff, addedRows, parseFiles, painter, pieces, unligature, cells, wrap, range, anchor, anchorRow, moved, place, feedback } from "./model.js";
 import { languageOf, spanner } from "./syntax.js";
 import { Scroller } from "./scroller.js";
 // Copied from herdr/lib/mod-config.js by `just herdr-mods`.
-import { createModConfig } from "./mod-config.js";
+import { createModConfig, SETTINGS_REV } from "./mod-config.js";
+import { projectLocation } from "./mod-project.js";
+import { defaultsOf, resolve } from "./mod-settings.js";
+import declaration from "./settings.js";
 
 // Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie). A path is a path,
 // not a pattern (`[id].tsx`), and a blank context line keeps its leading space.
@@ -29,52 +32,21 @@ const HINT = "Click a line to comment · drag or shift-click for a range · ⌘-
 // One per agent session and folder; an empty one is dropped when its window closes.
 const drafts = new Map();
 
-// Settings in ~/.herdr/hj-review/config.json (HERDR_MOD_HJ_REVIEW_DIR moves it), changed from the
-// title bar's gear. Read when a window opens; the window writes what it changes. The line height is
-// a multiple of the font size; a null font is the app's own.
-const DEFAULT_CONFIG = { codeFontSize: 13, codeLineHeight: 1.8, codeFontFamily: null };
-const FONT_MIN = 9, FONT_MAX = 24, LINE_MIN = 1.2, LINE_MAX = 2.4;
-const tenth = (n) => Math.round(n * 10) / 10;
-// A number held to [lo, hi], or the default when it isn't a number.
-const within = (value, lo, hi, fallback) => {
-  const n = typeof value === "number" || (typeof value === "string" && value.trim()) ? Number(value) : NaN;
-  return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fallback;
-};
+// The title bar's gear edits the same settings file as Mod Configs.
+const DEFAULT_CONFIG = defaultsOf(declaration);
+const fontSizeField = declaration.fields.find(({ key }) => key === "codeFontSize");
+const lineHeightField = declaration.fields.find(({ key }) => key === "codeLineHeight");
 const modConfig = createModConfig({
-  mod: "hj-review",
-  envVars: ["HERDR_MOD_HJ_REVIEW_DIR"],
-  defaults: DEFAULT_CONFIG,
-  validate: (parsed) => {
-    const family = parsed?.codeFontFamily;
-    return {
-      codeFontSize: Math.round(within(parsed?.codeFontSize, FONT_MIN, FONT_MAX, DEFAULT_CONFIG.codeFontSize)),
-      codeLineHeight: tenth(within(parsed?.codeLineHeight, LINE_MIN, LINE_MAX, DEFAULT_CONFIG.codeLineHeight)),
-      codeFontFamily: typeof family === "string" && family.trim() ? family.trim() : null,
-    };
+  settings: declaration, home, exec, readTextFile, writeTextFile, checking,
+  where: () => projectLocation(spaces(), focused()), revision: () => shared(SETTINGS_REV),
+  onConfig({ config, raw, path }, cx) {
+    // The gear still edits Global; the diff follows Project > Global > Default.
+    globalConfig = raw ? resolve(declaration, JSON.parse(raw), null) : DEFAULT_CONFIG;
+    configPath = path;
+    apply(config);
+    cx.notify();
   },
-  home, exec, readTextFile, checking,
 });
-// Writes go one at a time, each over what the one before wrote.
-let saving = Promise.resolve();
-async function saveConfig(change) {
-  const dir = await modConfig.resolveDir(), path = await modConfig.resolvePath();
-  // A second try when another writer got in between: the change goes over what that one wrote.
-  for (let tries = 2; ; tries--) {
-    const raw = await readTextFile(path), kept = raw?.trim() ? JSON.parse(raw) : {};
-    // A file that isn't a JSON object is the person's to fix, not ours to overwrite.
-    if (!kept || typeof kept !== "object" || Array.isArray(kept)) throw new Error(`${path} isn't a JSON object`);
-    if (raw === null) {
-      const made = await exec("/bin/mkdir", ["-p", dir]);
-      if (made.code !== 0) throw new Error(made.stderr.trim() || `mkdir exited ${made.code}`);
-    }
-    try {
-      await writeTextFile(path, JSON.stringify({ ...kept, ...change }, null, 2) + "\n", raw);
-      return;
-    } catch (e) {
-      if (tries === 1) throw e;
-    }
-  }
-}
 
 // The diff's sizes follow its text size: a code row (its line height), a header, a comment line (a
 // little under a row, never so short it clips the text), a mono character (most mono fonts are 0.6
@@ -87,6 +59,7 @@ function metrics({ codeFontSize: size, codeLineHeight: lh }) {
 // Every window draws with the settings read or set last. A new font alone keeps the sizes, so the
 // windows don't lay their rows out again.
 let C = DEFAULT_CONFIG, M = metrics(C);
+let globalConfig = DEFAULT_CONFIG, configPath;
 function apply(next) {
   if (next.codeFontSize !== C.codeFontSize || next.codeLineHeight !== C.codeLineHeight) M = metrics(next);
   C = next;
@@ -154,16 +127,6 @@ export default class Review extends View {
     }
     if (checking()) return;
     this.handle.focus();
-    // The saved settings, when they aren't the ones the last window drew with: read after the writes
-    // under way, and dropped if a setting changed meanwhile, which is newer.
-    cx.spawn(async (cx) => {
-      await saving;
-      const seen = C, { config, path } = await modConfig.loadSafe();
-      this.configPath = path;
-      if (this.closed || C !== seen || sameConfig(config, C)) return;
-      apply(config);
-      cx.notify();
-    });
     this.load(cx);
   }
 
@@ -687,18 +650,12 @@ export default class Review extends View {
     this.notice = null; this.listGone(); this.layout(); cx.notify();
   }
 
-  // A setting takes effect here at once (render lays the items out again), then in config.json.
   setConfig(change, cx) {
-    const next = { ...C, ...change };
-    if (sameConfig(next, C)) return;
-    apply(next);
-    cx.notify();
-    if (checking()) return;
-    const write = saving.then(() => saveConfig(change));
-    saving = write.catch(() => {});
+    if (checking() || sameConfig({ ...globalConfig, ...change }, globalConfig)) return;
     cx.spawn(async (cx) => {
       try {
-        await write;
+        await modConfig.save(change, { scope: "global" });
+        setShared(SETTINGS_REV, (Number(shared(SETTINGS_REV)) || 0) + 1);
       } catch (e) {
         if (this.closed) return;
         this.notice = { text: `Settings not saved: ${e?.message ?? e}`, error: true };
@@ -740,8 +697,8 @@ export default class Review extends View {
 
   // The gear's panel, over the window: a press outside it closes it. Its wheel stays in it.
   settingsView(t) {
-    const { codeFontSize: size, codeLineHeight: lh, codeFontFamily: family } = C;
-    const app = settings().font_family ?? "JetBrains Mono", path = this.configPath ?? "", own = home();
+    const { codeFontSize: size, codeLineHeight: lh, codeFontFamily: family } = globalConfig;
+    const app = settings().font_family ?? "JetBrains Mono", path = configPath ?? "", own = home();
     const shown = path.startsWith(`${own}/`) ? `~${path.slice(own.length)}` : path;
     const stepper = (id, label, value, down, up) => h_flex().gap(6).items_center()
       .child(div().flex_1().text_color(t.muted).child(label))
@@ -752,11 +709,13 @@ export default class Review extends View {
     return div().absolute().inset_0().on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.toggleSettings(cx); })
       .child(v_flex().id("review-settings-panel").absolute().top(44).right(12).w(280).p(12).gap(10).rounded(8)
         .bg(t.popover).border_1().border_color(t.border).shadow_lg().text_size(12).on_mouse_down("left", stop).on_scroll_wheel(stop)
-        .child(div().font_semibold().child("Review settings"))
-        .child(stepper("review-font-size", "Code font size", String(size),
-          size > FONT_MIN && set({ codeFontSize: size - 1 }), size < FONT_MAX && set({ codeFontSize: size + 1 })))
-        .child(stepper("review-line-height", "Line height", lh.toFixed(1),
-          lh > LINE_MIN && set({ codeLineHeight: tenth(lh - 0.1) }), lh < LINE_MAX && set({ codeLineHeight: tenth(lh + 0.1) })))
+        .child(div().font_semibold().child("Global Review settings"))
+        .child(stepper("review-font-size", fontSizeField.label, String(size),
+          size > fontSizeField.min && set({ codeFontSize: size - fontSizeField.step }),
+          size < fontSizeField.max && set({ codeFontSize: size + fontSizeField.step })))
+        .child(stepper("review-line-height", lineHeightField.label, lh.toFixed(1),
+          lh > lineHeightField.min && set({ codeLineHeight: lineHeightField.parse(lh - lineHeightField.step, lineHeightField) }),
+          lh < lineHeightField.max && set({ codeLineHeight: lineHeightField.parse(lh + lineHeightField.step, lineHeightField) })))
         .child(h_flex().gap(8).items_center()
           .child(div().flex_none().text_color(t.muted).child("Code font"))
           .child(h_flex().id("review-font-family").flex_1().min_w(0).h(26).pl(8).pr(4).gap(4).items_center().rounded(6).border_1()
@@ -766,7 +725,7 @@ export default class Review extends View {
         .when(Boolean(this.fontsOpen), (e) => e.child(this.fontList(t, family, app)))
         .child(h_flex().gap(8).items_center().text_size(11).text_color(t.dim)
           .child(div().flex_1().min_w(0).truncate().child(shown))
-          .when(!sameConfig(C, DEFAULT_CONFIG), (e) => e.child(div().id("review-settings-reset").flex_none().cursor_pointer().text_color(t.muted)
+          .when(!sameConfig(globalConfig, DEFAULT_CONFIG), (e) => e.child(div().id("review-settings-reset").flex_none().cursor_pointer().text_color(t.muted)
             .hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => this.setConfig(DEFAULT_CONFIG, cx)).child("Reset")))));
   }
 
@@ -927,6 +886,8 @@ export default class Review extends View {
   }
 
   render(cx) {
+    modConfig.sync(cx, { force: !this.configStarted });
+    this.configStarted = true;
     const t = theme(), p = this.p, unsent = this.unsent(), count = unsent.length, sentCount = this.draft.comments.length - count;
     // Other code settings: every item's height with them.
     if (this.metrics !== M) { this.metrics = M; this.layout(); }

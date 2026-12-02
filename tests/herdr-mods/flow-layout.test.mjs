@@ -553,3 +553,104 @@ test("trimSharedLead leaves each stretch of a shared trunk to one polyline", asy
   const side = [[56, 70], [200, 70]];
   assert.equal(trimSharedLead(side, [advisor]), side, "same start, different direction: untouched");
 });
+
+test("flow-canvas floating dock toggles open and closed cleanly", async () => {
+  const nodes = [];
+  const makeNode = (kind, id = null) => {
+    const rec = { kind, id, children: [], onClick: null };
+    nodes.push(rec);
+    const proxy = new Proxy(rec, {
+      get(target, prop) {
+        if (prop === "id") return val => { target.id = val; return proxy; };
+        if (prop === "child") return c => { if (c != null) target.children.push(c); return proxy; };
+        if (prop === "children") return list => { if (Array.isArray(list)) target.children.push(...list.filter(x => x != null)); return proxy; };
+        if (prop === "when") return (cond, fn) => (cond ? fn(proxy) : proxy);
+        if (prop === "on_click") return fn => { target.onClick = fn; return proxy; };
+        if (prop === "click") return (e, cx) => target.onClick?.(e, cx);
+        if (prop === "build") return () => ({});
+        if (prop in target) return target[prop];
+        return () => proxy;
+      },
+    });
+    return proxy;
+  };
+  const pathStub = () => new Proxy({}, { get: (_t, p) => (p === "build" ? () => ({}) : () => pathStub()) });
+  const PathBuilderStub = Object.assign(function PathBuilder() { return pathStub(); }, { stroke: pathStub, fill: pathStub });
+  const hadWindow = Object.prototype.hasOwnProperty.call(globalThis, "window");
+  const prevWindow = globalThis.window;
+  globalThis.window = { paint_path: () => makeNode("paint") };
+  globalThis.__flowCanvasTestMocks = {
+    gpuiKit: { div: () => makeNode("div"), image: () => makeNode("image"), svg: () => makeNode("svg"), PathBuilder: PathBuilderStub },
+    gpuiBase: { h_flex: () => makeNode("h_flex"), v_flex: () => makeNode("v_flex"), Button: { new: id => makeNode("button", id) } },
+    herdr: { settings: () => ({ zoom: 1 }) },
+  };
+  const canvasSource = (await readFile(new URL("../../herdr/lib/flow-canvas.js", import.meta.url), "utf8"))
+    .replace(/import \{[^}]+\} from "gpui-kit";/, 'const { div, image, svg, PathBuilder } = globalThis.__flowCanvasTestMocks.gpuiKit;')
+    .replace(/import \{[^}]+\} from "gpui-base";/, 'const { h_flex, v_flex, Button } = globalThis.__flowCanvasTestMocks.gpuiBase;')
+    .replace(/import \{[^}]+\} from "herdr";/, 'const { settings } = globalThis.__flowCanvasTestMocks.herdr;')
+    .replace('from "./flow-layout.js";', `from "data:text/javascript;base64,${source.toString("base64")}";`);
+  const { createFlowCanvas } = await import(`data:text/javascript;base64,${Buffer.from(canvasSource).toString("base64")}`);
+  try {
+    const canvas = createFlowCanvas({ id: "run-flow" });
+    const theme = { background: "#ffffff", chrome: "#f5f5f5", foreground: "#111111", muted: "#666666", dim: "#999999", border: "#dddddd", hover: "#eeeeee", selected: "#e5e5e5", working: "#2e7d32", blocked: "#d32f2f", ansi1: "#d32f2f", ansi2: "#2e7d32", ansi3: "#ed6c02", ansi4: "#0288d1", ansi6: "#00838f" };
+    const graph = {
+      nodes: [{ id: "dev", w: 200, h: 80 }, { id: "dev-2", w: 200, h: 80 }],
+      edges: [],
+      groups: [],
+    };
+    const spec = {
+      graph,
+      theme,
+      node: n => ({ title: n.id, status: "working" }),
+      edge: () => ({}),
+      dock: [
+        { id: "dev", status: "working", title: "dev", tag: "#c7ff6c", text: "S1 working" },
+        { id: "dev-2", status: "working", title: "dev-2", tag: "#c7ff6c", text: "S2 working" },
+      ],
+    };
+    let notified = 0;
+    const cx = { notify: () => { notified++; }, stop_propagation: () => {} };
+
+    // Starts open with panel, rows, and close header button.
+    nodes.length = 0;
+    canvas.render(cx, spec);
+    assert.equal(canvas.dockOpen, true);
+    assert.ok(nodes.some(n => n.id === "run-flow-dock-panel"));
+    assert.ok(nodes.some(n => n.id === "run-flow-dock-dev"));
+    const closeBtn = nodes.find(n => n.id === "run-flow-dock-close");
+    assert.ok(closeBtn);
+
+    // Clicking close hides panel & rows and shows compact collapsed pill.
+    closeBtn.onClick(null, cx);
+    assert.equal(canvas.dockOpen, false);
+    assert.equal(notified, 1);
+    nodes.length = 0;
+    canvas.render(cx, spec);
+    assert.equal(nodes.some(n => n.id === "run-flow-dock-panel"), false);
+    assert.equal(nodes.some(n => n.id === "run-flow-dock-dev"), false);
+    const openPill = nodes.find(n => n.id === "run-flow-dock-open");
+    assert.ok(openPill);
+    assert.ok(nodes.some(n => n.children.includes("활성 2")));
+
+    // Clicking collapsed pill reopens panel & rows.
+    openPill.onClick(null, cx);
+    assert.equal(canvas.dockOpen, true);
+    assert.equal(notified, 2);
+    nodes.length = 0;
+    canvas.render(cx, spec);
+    assert.ok(nodes.some(n => n.id === "run-flow-dock-panel"));
+    assert.ok(nodes.some(n => n.id === "run-flow-dock-dev"));
+
+    // Programmatic setDockOpen works too.
+    canvas.setDockOpen(false);
+    assert.equal(canvas.dockOpen, false);
+    nodes.length = 0;
+    canvas.render(cx, spec);
+    assert.equal(nodes.some(n => n.id === "run-flow-dock-panel"), false);
+    assert.ok(nodes.some(n => n.id === "run-flow-dock-open"));
+  } finally {
+    delete globalThis.__flowCanvasTestMocks;
+    if (hadWindow) globalThis.window = prevWindow;
+    else delete globalThis.window;
+  }
+});

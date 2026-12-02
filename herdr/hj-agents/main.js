@@ -9,39 +9,25 @@
 // Agents in grouped or priority views; parents take their most urgent sub-agent's place.
 
 import { View, div, image, svg } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, Scrollbar } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, checking, exec, home, readTextFile, watchFolder } from "herdr";
-import { buildAgentMenuItems, buildAgentRows, buildClosePlan, buildShellServerGroups, countServerRows, openUrlCommand, shortUrl, worktreeName } from "./model.js";
+import { buildAgentMenuItems, buildAgentRows, buildClosePlan, buildShellServerGroups, countServerRows, liveChildren, openUrlCommand, shortUrl, worktreeName } from "./model.js";
 // Copied from herdr/lib/mod-config.js by `just herdr-mods`.
-import { createModConfig, expandHome, posInt } from "./mod-config.js";
+import { createModConfig, SETTINGS_REV } from "./mod-config.js";
+import { projectLocation } from "./mod-project.js";
+import { defaultsOf } from "./mod-settings.js";
+import declaration from "./settings.js";
 import { HJ_CONFIG, modifiersMatch, openInApp } from "./hj-config.js";
 import { shownIn } from "./shown.js";
 
-const DEFAULT_CONFIG = {
-  serverPollMs: 12000,
-  serverRefreshMs: 2000,
-  narrowSidebarPx: 160,
-  serversEnabled: true,
-  hcTeamBin: null,
-};
+const where = () => projectLocation(spaces(), focused());
 const modConfig = createModConfig({
-  mod: "hj-agents",
-  envVars: ["HERDR_MOD_HJ_AGENTS_DIR"],
-  defaults: DEFAULT_CONFIG,
-  validate(parsed) {
-    return {
-      serverPollMs: posInt(parsed?.serverPollMs, DEFAULT_CONFIG.serverPollMs, 2000),
-      serverRefreshMs: posInt(parsed?.serverRefreshMs, DEFAULT_CONFIG.serverRefreshMs, 500),
-      narrowSidebarPx: posInt(parsed?.narrowSidebarPx, DEFAULT_CONFIG.narrowSidebarPx, 44),
-      serversEnabled: typeof parsed?.serversEnabled === "boolean" ? parsed.serversEnabled : DEFAULT_CONFIG.serversEnabled,
-      hcTeamBin: typeof parsed?.hcTeamBin === "string" && parsed.hcTeamBin.trim() ? parsed.hcTeamBin.trim() : null,
-    };
-  },
-  home, exec, readTextFile, checking,
+  settings: declaration, home, exec, readTextFile, checking, where, revision: () => shared(SETTINGS_REV),
 });
-// HJ Config's Links settings, read on each Option-click (the dialog owns that file).
-const hjConfig = createModConfig({ ...HJ_CONFIG, home, exec, readTextFile, checking });
-let agentsConfig = { ...DEFAULT_CONFIG };
+// Links settings are read for the active Project on click; they don't need a render-time watch.
+const hjConfig = createModConfig({ ...HJ_CONFIG, home, exec, readTextFile, checking, where });
+const SERVER_POLL_MS = 12_000, SERVER_REFRESH_MS = 2_000, NARROW_SIDEBAR_PX = 160;
+let agentsConfig = defaultsOf(declaration);
 const mountConfig = (view, cx) => modConfig.mount(view, cx, {
   watchFolder,
   shown: () => shownIn(layout(), "hj-agents"),
@@ -59,20 +45,24 @@ function find(node, id) {
 }
 
 // The sidebar's rail goes by its width, not a flag: dragging its edge narrows it too.
-const narrow = () => (find(layout(), "sidebar")?.size?.px ?? Infinity) < agentsConfig.narrowSidebarPx;
+// Render passes the layout it already read: every layout() call copies the whole tree into JS.
+const narrow = (tree = layout()) => (find(tree, "sidebar")?.size?.px ?? Infinity) < NARROW_SIDEBAR_PX;
 
 const SERVER_HEADER_PX = 30, SERVER_ROW_PX = 23, SERVER_BODY_PADDING = 4;
 let snapshot = { byTerminal: {}, detached: [] }, snapshotVersion = 0;
 let rawJson = "", inFlight = false, lastPollAt = 0, backoffUntil = 0;
 let latestTerminalKey = null, scannedTerminalKey = null;
+// The navigation order last handed to the host, which keeps it until the next call.
+let agentOrderKey = null;
 
-function pollAllowed(now = Date.now()) {
-  return agentsConfig.serversEnabled && !checking() && now >= backoffUntil && !narrow() && window()?.active !== false;
+// `collapsed`: the sidebar's state when the caller already knows it, so no second layout() read.
+function pollAllowed(now = Date.now(), collapsed) {
+  return agentsConfig.serversEnabled && !checking() && now >= backoffUntil && !(collapsed ?? narrow()) && window()?.active !== false;
 }
 
 async function pollServers(cx) {
   const now = Date.now();
-  if (inFlight || now - lastPollAt < agentsConfig.serverRefreshMs || !pollAllowed(now)) return;
+  if (inFlight || now - lastPollAt < SERVER_REFRESH_MS || !pollAllowed(now)) return;
   inFlight = true;
   lastPollAt = now;
   scannedTerminalKey = latestTerminalKey;
@@ -82,11 +72,7 @@ async function pollServers(cx) {
     // Pass it so the scanner doesn't filter out detached listeners we can place.
     const folders = spaces().filter((s) => !s.machine && s.folder).map((s) => s.folder);
     if (folders.length) args.push("--spaces", JSON.stringify([...new Set(folders)]));
-    const commands = [
-      ...(agentsConfig.hcTeamBin ? [expandHome(agentsConfig.hcTeamBin, home())] : []),
-      "hc-team",
-      `${home()}/.local/bin/hc-team`,
-    ];
+    const commands = ["hc-team", `${home()}/.local/bin/hc-team`];
     for (const command of commands) {
       let stdout, next;
       try {
@@ -234,11 +220,10 @@ export default class Agents extends View {
   // render that shows the block again starts it. A hidden sidebar costs no scan and no repaint.
   wake(cx) {
     if (checking() || props()?.sortMenu || props()?.agentMenu) return;
-    modConfig.wake(this, cx);
     const servers = props()?.view === "servers";
     const shown = () => shownIn(layout(), "hj-agents", (p) => (p?.view === "servers") === servers);
     if (!this.serverTimer) {
-      this.serverTimer = cx.timer.after(servers ? agentsConfig.serverRefreshMs : agentsConfig.serverPollMs, (cx) => {
+      this.serverTimer = cx.timer.after(servers ? SERVER_REFRESH_MS : SERVER_POLL_MS, (cx) => {
         this.serverTimer = null;
         if (!shown()) return;
         if (!servers) {
@@ -246,7 +231,7 @@ export default class Agents extends View {
         } else {
           if (this.seenVersion !== snapshotVersion || this.seenFolded !== Boolean(shared("servers.folded"))) cx.notify();
           // Normally Agents scans. A standalone Servers copy can bootstrap the snapshot.
-          if (snapshotVersion === 0 && pollAllowed() && Date.now() - lastPollAt >= agentsConfig.serverPollMs) cx.spawn(pollServers);
+          if (snapshotVersion === 0 && pollAllowed() && Date.now() - lastPollAt >= SERVER_POLL_MS) cx.spawn(pollServers);
         }
         this.wake(cx);
       });
@@ -270,16 +255,17 @@ export default class Agents extends View {
     // Ignore cursor, selection, and title updates: they don't change the scan.
     latestTerminalKey = JSON.stringify([
       list.map((a) => [a.address, a.status]),
-      all.map((t) => [t.address, t.state, t.pid, t.parent, t.cwd, t.status, t.labels?.["hj.url"], t.labels?.["hj.urls"]]),
+      all.map((t) => [t.address, t.state, t.pid, t.parent, t.labels?.["hc.team.parent"], t.cwd, t.status, t.labels?.["hj.url"], t.labels?.["hj.urls"]]),
     ]);
-    if (latestTerminalKey === scannedTerminalKey || this.serverRefreshQueued || !pollAllowed()) return;
+    // Render calls this only while the sidebar is wide.
+    if (latestTerminalKey === scannedTerminalKey || this.serverRefreshQueued || !pollAllowed(Date.now(), false)) return;
     this.serverRefreshQueued = true;
     cx.spawn(async (cx) => {
       try {
         // Start after the render, and coalesce changes that arrive during a scan.
         do {
-          await cx.sleep(Math.max(inFlight ? 250 : 0, lastPollAt + agentsConfig.serverRefreshMs - Date.now()));
-        } while (pollAllowed() && latestTerminalKey !== scannedTerminalKey && (inFlight || Date.now() - lastPollAt < agentsConfig.serverRefreshMs));
+          await cx.sleep(Math.max(inFlight ? 250 : 0, lastPollAt + SERVER_REFRESH_MS - Date.now()));
+        } while (pollAllowed() && latestTerminalKey !== scannedTerminalKey && (inFlight || Date.now() - lastPollAt < SERVER_REFRESH_MS));
       } finally {
         this.serverRefreshQueued = false;
       }
@@ -479,7 +465,7 @@ export default class Agents extends View {
         // (links.browser) when one is set and links.agentsClick is on; a browser that won't open falls
         // back to the default one. The keys are read now, before the event goes.
         const m = e.modifiers ?? {}, held = { control: m.control, alt: m.alt, shift: m.shift, platform: m.platform };
-        hjConfig.loadSafe()
+        return hjConfig.loadSafe()
           .then(({ config: { links } }) => links.agentsClick && links.browser && modifiersMatch(links.agentsModifiers, held)
             ? openInApp(exec, links.browser, url).catch((err) => {
               console.warn(`hj-agents: could not open server URL in ${links.browser}, using the default browser: ${err.message}`);
@@ -542,13 +528,18 @@ export default class Agents extends View {
         .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none())
         .child("Servers")
         .child(div().text_color(t.dim).child(String(total))))
-      .when(!folded, (el) => el.child(v_flex().id("servers-list").flex_1().min_h(0).px(8).pb(SERVER_BODY_PADDING)
-        .overflow_y_scrollbar().children(groups.flatMap((g) => [
-          h_flex().id(`servers-space-${g.space?.id ?? "unassigned"}`).px(8).h(SERVER_ROW_PX).flex_none().items_center()
-            .text_size(11).font_medium().text_color(t.dim)
-            .child(div().min_w(0).truncate().child(g.space?.name || g.space?.id || "No space")),
-          ...this.shellRows(t, g, false, SERVER_ROW_PX),
-        ]))));
+      .when(!folded, (el) => el.child(
+        v_flex().relative().flex_1().min_h(0)
+          .child(v_flex().id("servers-list").size_full().pl(8).pr(18).pb(SERVER_BODY_PADDING)
+            .overflow_y_scroll().children(groups.flatMap((g) => [
+              h_flex().id(`servers-space-${g.space?.id ?? "unassigned"}`).px(8).h(SERVER_ROW_PX).flex_none().items_center()
+                .text_size(11).font_medium().text_color(t.dim)
+                .child(div().min_w(0).truncate().child(g.space?.name || g.space?.id || "No space")),
+              ...this.shellRows(t, g, false, SERVER_ROW_PX),
+            ])))
+          .child(div().absolute().inset_0().opacity(0.4)
+            .child(Scrollbar.vertical("servers-list").absolute().inset_0())),
+      ));
   }
 
   subRow(t, s, shown, compact) {
@@ -596,12 +587,15 @@ export default class Agents extends View {
   }
 
   render(cx) {
+    modConfig.wake(this, cx);
     const t = theme();
     if (props()?.sortMenu) return this.sortMenu(t);
     if (props()?.agentMenu) return this.agentMenu(t);
     this.wake(cx);
     if (props()?.view === "servers") return this.renderServers(t);
-    const collapsed = narrow();
+    // Read the layout once: narrow() and the Servers block lookup both walk it.
+    const tree = layout();
+    const collapsed = narrow(tree);
     const sort = sortOf();
     let list = agents();
     this.listed = new Map(list.map((a) => [a.address, a.status]));
@@ -615,7 +609,8 @@ export default class Agents extends View {
     }
     // A kept sub-agent (one with a pane) is in agents() too: where a tree shows
     // it, it gets no row of its own, unless it's pinned.
-    const trees = new Map(list.map((a) => [a.address, buildAgentRows(a.address, all, snapshot.byTerminal, this.expandedServers)]));
+    const kidsByParent = liveChildren(all);
+    const trees = new Map(list.map((a) => [a.address, buildAgentRows(a.address, kidsByParent, snapshot.byTerminal, this.expandedServers)]));
     const subsByAgent = new Map([...trees].map(([addr, rows]) => [addr, rows.filter((row) => row.kind === "sub")]));
     const nested = new Set(collapsed ? [] : [...subsByAgent.values()].flatMap((subs) => subs.map((s) => s.t.address)));
     list = list.filter((a) => a.pinned || !nested.has(a.address));
@@ -631,7 +626,12 @@ export default class Agents extends View {
     const pinned = list.filter((a) => a.pinned);
     const rest = list.filter((a) => !a.pinned);
     list = [...pinned, ...rest];
-    setAgentOrder(list.map((a) => a.address));
+    // The host keeps the last order; hand it over only when it changes.
+    const order = list.map((a) => a.address), orderKey = order.join("\n");
+    if (orderKey !== agentOrderKey) {
+      agentOrderKey = orderKey;
+      setAgentOrder(order);
+    }
 
     const withKids = (a, i) => {
       const children = collapsed ? [] : trees.get(a.address);
@@ -674,7 +674,7 @@ export default class Agents extends View {
     const leads = leadPanes(panes());
     const allSpaces = spaces();
     const tabs = new Map(allSpaces.flatMap(s => s.tabs).map(tab => [tab.id, tab]));
-    const serversBlock = find(layout(), "servers");
+    const serversBlock = find(tree, "servers");
     const standalone = collapsed ? [] : buildShellServerGroups(all, this.listed.keys(), allSpaces, snapshot.byTerminal, snapshot.detached, this.expandedServers, serversBlock ? Infinity : undefined);
     if (serversBlock && !checking()) this.syncServersBlock(serversBlock, standalone, collapsed);
     const shellGroups = serversBlock ? [] : standalone;
@@ -751,8 +751,10 @@ export default class Agents extends View {
         .cursor_pointer()
         .hover((s) => s.bg(t.hover))
         .on_hover((on, cx) => {
-          if (on) this.hovered = a.address;
-          else if (this.hovered === a.address) this.hovered = null;
+          // Only the pin button depends on this: redraw when the hovered row changes, not on every crossing.
+          const next = on ? a.address : this.hovered === a.address ? null : this.hovered;
+          if (next === this.hovered) return;
+          this.hovered = next;
           cx.notify();
         })
         .on_click(() => run("pane.focus", { pane: a.pane }))
@@ -868,7 +870,28 @@ export default class Agents extends View {
       .when(list.length === 0 && shellGroups.length === 0 && !collapsed, (el) =>
         el.child(div().px(12).text_size(12).text_color(t.dim).child("No agent status yet. Agents show up here when they report their status. Older versions and agents inside tmux may not.")),
       )
-      .child(v_flex().id("ag-list").flex_1().min_h(0).px(collapsed ? 0 : 8).overflow_y_scrollbar().mode("always").children(rows))
+      .child(
+        v_flex()
+          .relative()
+          .flex_1()
+          .min_h(0)
+          .child(
+            v_flex()
+              .id("ag-list")
+              .size_full()
+              .pl(collapsed ? 0 : 8)
+              .pr(collapsed ? 0 : 18)
+              .overflow_y_scroll()
+              .children(rows),
+          )
+          .child(
+            div()
+              .absolute()
+              .inset_0()
+              .opacity(0.4)
+              .child(Scrollbar.vertical("ag-list").mode("always").absolute().inset_0()),
+          ),
+      )
       .when(collapsed, (el) =>
         el.child(
           h_flex()

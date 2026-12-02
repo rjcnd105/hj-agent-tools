@@ -61,19 +61,77 @@ function parseTask(value) {
   return from && kind && summary.length ? { from, kind, summary: summary.join("|") } : null;
 }
 
+const GENERIC_AGENT_NAME_RE = /^(claude\s*code|claude|codex|pi(?:-bolt)?|antigravity|agy|opencode|terminal|shell)$/i;
+
+function isGenericAgentName(name, prog = "", progKey = "") {
+  const s = String(name ?? "").trim();
+  if (!s) return true;
+  const low = s.toLowerCase();
+  if (prog && low === String(prog).toLowerCase()) return true;
+  if (progKey && low === String(progKey).toLowerCase()) return true;
+  return GENERIC_AGENT_NAME_RE.test(s);
+}
+
 // Extract a meaningful live terminal title (e.g. Claude's active task title), ignoring boilerplate
 // titles such as program names, paths, addresses, or default "π - <folder>" headers.
-function liveTitle(terminal) {
-  const raw = typeof terminal.title === "string" ? terminal.title : "";
-  if (!raw.trim()) return null;
-  const stripped = raw.replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
-  const folder = terminal.cwd ? terminal.cwd.replace(/[\\/]+$/, "").split(/[\\/]/).pop() : "";
-  const prog = terminal.program?.name ?? "";
-  const key = terminal.program?.key ?? "";
-  if (!stripped || stripped === terminal.address || stripped === terminal.name || stripped === prog || stripped.toLowerCase() === key.toLowerCase()) return null;
-  if (/^[~/]|^[A-Za-z]:\\/.test(raw.replace(/^[^\p{L}\p{N}~/]+/u, "")) || stripped.includes("@")) return null;
-  if (folder && (stripped === folder || stripped === `π - ${folder}` || stripped === `- ${folder}` || stripped.endsWith(` - ${folder}`))) return null;
-  return stripped;
+function liveTitle(terminal, pane = null) {
+  const check = raw => {
+    if (typeof raw !== "string" || !raw.trim()) return null;
+    const stripped = raw.replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
+    const cwd = terminal?.foreground?.cwd ?? terminal?.cwd ?? pane?.cwd ?? "";
+    const folder = cwd ? cwd.replace(/[\\/]+$/, "").split(/[\\/]/).pop() : "";
+    const prog = pane?.program?.name ?? terminal?.program?.name ?? "";
+    const key = pane?.program?.key ?? terminal?.program?.key ?? "";
+    if (!stripped || stripped === terminal?.address || stripped === pane?.terminal || stripped === terminal?.name) return null;
+    if (isGenericAgentName(stripped, prog, key)) return null;
+    if (/^[~/]|^[A-Za-z]:\\/.test(raw.replace(/^[^\p{L}\p{N}~/]+/u, "")) || stripped.includes("@")) return null;
+    if (folder && (stripped === folder || stripped === `π - ${folder}` || stripped === `- ${folder}` || stripped.endsWith(` - ${folder}`))) return null;
+    return stripped;
+  };
+  return check(pane?.title) ?? check(terminal?.title);
+}
+
+/** Build fast pane-by-terminal and tab-by-id lookup maps from Herdr spaces() and panes(). */
+export function buildTabLookup(allSpaces = [], allPanes = []) {
+  const tabById = new Map();
+  for (const sp of allSpaces ?? []) {
+    for (const tab of sp?.tabs ?? []) if (tab?.id) tabById.set(tab.id, tab);
+  }
+  const paneByTerm = new Map();
+  for (const pane of allPanes ?? []) {
+    if (pane?.terminal) paneByTerm.set(pane.terminal, pane);
+  }
+  return { tabById, paneByTerm };
+}
+
+/**
+ * Display name for a terminal matching Herdr's tab bar (hj-tabs): explicit user-given tab name
+ * first, then the agent's live task title when tabbed or generically named (e.g. "claudeCode",
+ * "antigravity"), falling back to a custom terminal name or program name.
+ */
+export function terminalDisplayName(terminal, { spaces = null, panes = null, paneByTerm = null, tabById = null } = {}) {
+  if (!terminal) return "";
+  let pMap = paneByTerm, tMap = tabById;
+  if ((!pMap || !tMap) && (spaces || panes)) {
+    const built = buildTabLookup(spaces ?? [], panes ?? []);
+    pMap ??= built.paneByTerm;
+    tMap ??= built.tabById;
+  }
+  const pane = terminal.address ? pMap?.get(terminal.address) : null;
+  const tab = pane?.tab ? tMap?.get(pane.tab) : null;
+  const prog = pane?.program?.name ?? terminal.program?.name ?? "";
+  const progKey = String(pane?.program?.key ?? terminal.program?.key ?? "").toLowerCase();
+  const isAgent = Boolean(pane?.program?.agent || terminal.program?.agent || KNOWN_AGENT_RE.test(progKey || prog));
+  if (tab?.named && tab.name && tab.name !== prog && !isGenericAgentName(tab.name, prog, progKey)) {
+    return tab.name;
+  }
+  if (isAgent) {
+    const live = liveTitle(terminal, pane);
+    if (live && (tab || isGenericAgentName(terminal.name, prog, progKey))) return live;
+  }
+  if (!isGenericAgentName(terminal.name, prog, progKey)) return terminal.name;
+  if (tab?.named && tab.name) return tab.name;
+  return terminal.name || prog || "";
 }
 
 export function roleActivity(entry) {
@@ -910,9 +968,9 @@ export function collectSubDescendants(rootAddrs, allTerminals = []) {
  * color from terminals and events.jsonl slices), plus a SUB-AGENTS · DIRECT region for the PO's
  * own child agents, servers and scripts. Reads only what it is given; `now` dates the "정체?" check.
  */
-export function parentRunsToFlowGraph({ parent, parentTerm = null, runs = [], subAgents = [], presetsById = {}, presetsByRun = null, liveByAddr = null, probedModels = null, serversByTerminal = null, worktreesByCwd = null, paneByTerm = null, sliceBoards = null, now = Date.now() } = {}) {
-  const nodes = [], edges = [], groups = [], lanes = [], dock = [];
-  const summary = { working: 0, need: 0, fixing: 0, idle: 0, done: 0, runs: runs.length, subAgents: subAgents.length, roles: 0 };
+export function parentRunsToFlowGraph({ parent, parentTerm = null, runs = [], subAgents = [], presetsById = {}, presetsByRun = null, metasByRun = null, liveByAddr = null, probedModels = null, serversByTerminal = null, worktreesByCwd = null, paneByTerm = null, tabById = null, sliceBoards = null, endedHumanItems = [], now = Date.now() } = {}) {
+  const nodes = [], edges = [], groups = [], lanes = [], dock = [], humanItems = [];
+  const summary = { working: 0, need: 0, humanItems: 0, fixing: 0, idle: 0, done: 0, runs: runs.length, subAgents: subAgents.length, roles: 0 };
   const poHarness = mergeProbedHarness(describeTerminalHarness(parentTerm), parent ? lookup(probedModels, parent) : null);
   const poCwd = parentTerm?.foreground?.cwd || parentTerm?.cwd || null;
   const poPane = parent ? lookup(paneByTerm, parent) : null;
@@ -921,14 +979,14 @@ export function parentRunsToFlowGraph({ parent, parentTerm = null, runs = [], su
     id: FLOW_PO, w: 172, h: 54, band: 0, rank: 0,
     data: {
       kind: "po", address: parent ?? null, alive: Boolean(parentTerm), status: parentTerm ? termStatus(parentTerm.status) : "idle",
-      name: parentTerm?.name || parentTerm?.program?.name || "", program: parentTerm?.program?.name ?? "",
+      name: terminalDisplayName(parentTerm, { paneByTerm, tabById }) || parentTerm?.name || parentTerm?.program?.name || "", program: parentTerm?.program?.name ?? "",
       harness: poHarness, turn: parentTerm?.turn ?? null, worktree: poWorktree, cwd: poCwd, needs: 0, orphanedNeeds: [],
     },
   };
   nodes.push(po);
   const attention = run => {
     const board = lookup(sliceBoards, run.runId);
-    if ((board?.counts?.needsHuman ?? 0) > 0 || run.roles.some(r => r.status === "blocked")) return 0;
+    if ((board?.counts?.needsHuman ?? 0) > 0 || (board?.humanItems?.length ?? 0) > 0 || run.roles.some(r => r.status === "blocked")) return 0;
     if (run.roles.some(r => r.status === "working")) return 1;
     return 2;
   };
@@ -937,6 +995,7 @@ export function parentRunsToFlowGraph({ parent, parentTerm = null, runs = [], su
     const runId = run.runId;
     const gid = `run:${runId}`;
     const runPreset = lookup(presetsByRun, runId) ?? lookup(presetsById, run.presetId);
+    const runMeta = lookup(metasByRun, runId);
     const templates = (runPreset?.roles ?? []).filter(r => r && typeof r.id === "string" && r.id.trim());
     const inferred = templates.length === 0;
     const rg = presetRoleGraph(templates);
@@ -951,6 +1010,18 @@ export function parentRunsToFlowGraph({ parent, parentTerm = null, runs = [], su
     const board = lookup(sliceBoards, runId);
     const slices = board?.slices ?? [];
     const sliceById = new Map(slices.map(sl => [sl.id, sl]));
+    const roleAddrById = new Map((run.roles ?? []).map(r => [r.id, r.address]));
+    for (const item of board?.humanItems ?? []) {
+      humanItems.push({
+        ...item,
+        runId,
+        presetId: run.presetId ?? null,
+        ownerAddress: (item.from && roleAddrById.get(item.from)) || parent || null,
+      });
+      summary.humanItems++;
+      summary.need++;
+      po.data.needs++;
+    }
     const instances = run.roles.map((entry, index) => {
       const { template, ord } = inferred ? { template: null, ord: 1 } : templateFor(templates, entry.id);
       const tIndex = template ? templates.indexOf(template) : templates.length;
@@ -1174,9 +1245,11 @@ export function parentRunsToFlowGraph({ parent, parentTerm = null, runs = [], su
       const reviewingNow = reviewingList[0] ?? null;
       const revHist = reviewedHistory.get(entry.id) ?? [];
       const stalled = stalledRoles.has(entry.id);
-      const phase = needs ? "확인 필요" : stalled ? "정체?" : fixing ? "수정 중" : status === "working" ? (reviewingNow ? "검토 중" : "작업 중") : null;
+      const awaitingPo = open.some(sl => sl.phase === "awaiting-po");
+      const phase = needs ? "확인 필요" : stalled ? "정체?" : fixing ? "수정 중" : awaitingPo ? "검토자 대기" : status === "working" ? (reviewingNow ? "검토 중" : "작업 중") : null;
+      const instCommand = runMeta?.instanceCommands?.[entry.id] ?? null;
       const harness = mergeProbedHarness(
-        template ? describeRoleCommand(template.command, template.routeError) : describeTerminalHarness(liveTerm ?? entry),
+        instCommand ? describeRoleCommand(instCommand, null) : template ? describeRoleCommand(template.command, template.routeError) : describeTerminalHarness(liveTerm ?? entry),
         lookup(probedModels, entry.address),
       );
       const isVerifierView = Boolean(template?.verify) || (mine.length === 0 && revHist.length > 0);
@@ -1410,11 +1483,11 @@ export function parentRunsToFlowGraph({ parent, parentTerm = null, runs = [], su
       const status = !isAgent && rawStatus === "idle" ? "listening" : rawStatus;
       const url = subUrlByAddr.get(term.address) ?? extractTerminalUrl(term);
       const harness = mergeProbedHarness(describeTerminalHarness(term), lookup(probedModels, term.address));
-      const rawTitle = liveTitle(term) || (typeof term.title === "string" && term.title.trim() ? term.title.trim() : null);
-      const title = (!isAgent && url) ? url.replace(/^https?:\/\//, "") : rawTitle;
-      const name = term.name || term.program?.name || harness?.name || term.address;
-      const subCwd = term.foreground?.cwd || term.cwd || null;
       const subPane = lookup(paneByTerm, term.address);
+      const rawTitle = liveTitle(term, subPane) || (typeof term.title === "string" && term.title.trim() ? term.title.trim() : null);
+      const title = (!isAgent && url) ? url.replace(/^https?:\/\//, "") : rawTitle;
+      const name = terminalDisplayName(term, { paneByTerm, tabById }) || term.name || term.program?.name || harness?.name || term.address;
+      const subCwd = term.foreground?.cwd || term.cwd || null;
       const subWorktree = inferWorktreeLabel(subCwd, poCwd, worktreesByCwd, subPane);
       nodes.push({
         id: `sub/${term.address}`, group: gid, w: 228, h: 85, band: isAgent ? 0 : 1,
@@ -1444,28 +1517,148 @@ export function parentRunsToFlowGraph({ parent, parentTerm = null, runs = [], su
     });
     summary.subAgents = subAgents.length + directServers.length;
   }
+  const liveRunIdSet = new Set(ordered.map(r => r.runId));
+  for (const item of endedHumanItems ?? []) {
+    if (!item || item.resolved || liveRunIdSet.has(item.runId)) continue;
+    humanItems.push({
+      ...item,
+      ended: true,
+      ownerAddress: parent || null,
+    });
+    summary.humanItems++;
+    summary.need++;
+    po.data.needs++;
+  }
   dock.sort((a, b) => a.rank - b.rank);
-  return { nodes, edges, groups, lanes, dock: dock.map(({ rank: _rank, ...row }) => row), summary, errors: [] };
+  return { nodes, edges, groups, lanes, dock: dock.map(({ rank: _rank, ...row }) => row), humanItems, summary, errors: [] };
+}
+
+export const HUMAN_CATEGORY_META = {
+  auth: { label: "로그인", glyph: "🔐" },
+  secret: { label: "시크릿", glyph: "🔑" },
+  permission: { label: "권한", glyph: "🛡" },
+  decision: { label: "결정", glyph: "⚖" },
+  verify: { label: "검증", glyph: "👁" },
+  other: { label: "확인", glyph: "📌" },
+};
+
+const HUMAN_CATEGORIES = new Set(Object.keys(HUMAN_CATEGORY_META));
+const PO_GUIDANCE_KINDS = new Set(["handoff", "review", "result", "ask"]);
+
+const normalizeHumanOptions = raw => {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  raw.forEach((entry, idx) => {
+    if (!entry || typeof entry !== "object") return;
+    const label = typeof entry.label === "string" ? entry.label.trim() : "";
+    if (!label) return;
+    const id = typeof entry.id === "string" && entry.id.trim() ? entry.id.trim() : String.fromCharCode(65 + (idx % 26));
+    const detail = typeof entry.detail === "string" && entry.detail.trim() ? entry.detail.trim() : null;
+    out.push({ id, label, ...(detail ? { detail } : {}) });
+  });
+  return out;
+};
+
+export function deriveHumanItems(events = []) {
+  const map = new Map();
+  for (const event of events) {
+    if (!event || typeof event !== "object") continue;
+    if (event.kind === "human-need" && typeof event.humanId === "string" && /^H[1-9]\d*$/.test(event.humanId)) {
+      const sliceVal = typeof event.slice === "string" && /^S[1-9]\d*$/.test(event.slice) ? event.slice : null;
+      const opts = normalizeHumanOptions(event.options);
+      const existing = map.get(event.humanId);
+      if (existing && !existing.resolved) {
+        if (sliceVal && !existing.slices.includes(sliceVal)) existing.slices.push(sliceVal);
+        if (!existing.slice && sliceVal) existing.slice = sliceVal;
+        if (event.summary) existing.summary = event.summary;
+        if (HUMAN_CATEGORIES.has(event.category) && (event.category !== "other" || existing.category === "other")) {
+          existing.category = event.category;
+        }
+        if (event.context) existing.context = event.context;
+        if (opts.length) existing.options = opts;
+        if (event.recommend) existing.recommend = event.recommend;
+        if (event.resume) existing.resume = event.resume;
+        if (event.resumeFile) existing.resumeFile = event.resumeFile;
+        if (event.action) existing.action = event.action;
+        if (event.impact) existing.impact = event.impact;
+        if (event.url) existing.url = event.url;
+        if (event.artifact) existing.artifact = event.artifact;
+        if (Number.isInteger(event.importance)) existing.importance = event.importance;
+        if (event.dedupeKey) existing.dedupeKey = event.dedupeKey;
+        existing.updatedAt = event.ts ?? existing.updatedAt;
+      } else {
+        map.set(event.humanId, {
+          id: event.humanId,
+          category: HUMAN_CATEGORIES.has(event.category) ? event.category : "other",
+          importance: Number.isInteger(event.importance) ? event.importance : null,
+          summary: event.summary ?? "",
+          context: event.context ?? null,
+          options: opts,
+          recommend: event.recommend ?? null,
+          resume: event.resume ?? null,
+          resumeFile: event.resumeFile ?? null,
+          action: event.action ?? null,
+          impact: event.impact ?? null,
+          from: event.from ?? null,
+          slice: sliceVal,
+          slices: sliceVal ? [sliceVal] : [],
+          dedupeKey: typeof event.dedupeKey === "string" && event.dedupeKey.trim() ? event.dedupeKey.trim() : null,
+          url: event.url ?? null,
+          artifact: event.artifact ?? null,
+          createdAt: event.ts ?? null,
+          updatedAt: event.ts ?? null,
+          resolved: false,
+          dismissed: false,
+          resolvedAt: null,
+          resolvedBy: null,
+          choice: null,
+          resolution: null,
+        });
+      }
+      continue;
+    }
+    if (event.kind === "human-resolve" && typeof event.humanId === "string") {
+      const item = map.get(event.humanId);
+      if (item && !item.resolved) {
+        item.resolved = true;
+        item.dismissed = Boolean(event.dismissed);
+        item.resolvedAt = event.ts ?? null;
+        item.resolvedBy = event.from ?? "human";
+        item.choice = typeof event.choice === "string" && event.choice.trim() ? event.choice.trim() : null;
+        item.resolution = event.summary ?? null;
+        item.updatedAt = event.ts ?? item.updatedAt;
+      }
+    }
+  }
+  return [...map.values()];
 }
 
 const PHASE_PRIORITY = {
   "needs-human": 0,
   fixing: 1,
-  reviewing: 2,
-  active: 3,
-  queued: 4,
-  done: 5,
+  "awaiting-po": 2,
+  reviewing: 3,
+  active: 4,
+  queued: 5,
+  done: 6,
 };
 
-export function deriveSliceBoard(jsonlText, maxVisible = 3) {
+export function deriveSliceBoard(jsonlText, maxVisibleOrOpts = 3, extraOpts = {}) {
+  const opts = maxVisibleOrOpts && typeof maxVisibleOrOpts === "object"
+    ? maxVisibleOrOpts
+    : { maxVisible: maxVisibleOrOpts, ...extraOpts };
+  const maxVisible = Number.isFinite(opts.maxVisible) ? opts.maxVisible : 3;
+  const hasParent = opts.hasParent ?? null;
   const map = new Map();
   const touched = new Map();
   const recentEvents = [];
+  const parsedEvents = [];
   let latestPreviewUrl = null;
   for (const line of String(jsonlText ?? "").split("\n")) {
     if (!line.trim()) continue;
     let event;
     try { event = JSON.parse(line); } catch { continue; }
+    parsedEvents.push(event);
     if (event && typeof event === "object" && event.kind) {
       const ev = {
         ts: event.ts ?? null, from: event.from ?? "", to: event.to ?? "", kind: event.kind,
@@ -1481,12 +1674,27 @@ export function deriveSliceBoard(jsonlText, maxVisible = 3) {
         recentEvents.push(ev);
       }
     }
-    if (typeof event?.url === "string" && event.url) latestPreviewUrl = event.url;
+    if (event?.kind !== "human-need" && typeof event?.url === "string" && event.url) latestPreviewUrl = event.url;
+    if (event?.kind === "human-need" || event?.kind === "human-resolve" || event?.kind === "decision") continue;
     if (typeof event?.slice !== "string" || !/^S[1-9]\d*$/.test(event.slice)) continue;
     const id = event.slice;
     const at = Date.parse(event.ts);
     if (Number.isFinite(at) && at > (touched.get(id) ?? -Infinity)) touched.set(id, at);
     let slice = map.get(id);
+    if (event.kind === "close" && slice) {
+      if (!slice.closed) {
+        slice.closed = true;
+        slice.outcome = "closed";
+        slice.closeReason = event.summary ?? null;
+        slice.blocked = false;
+        slice.blockedReason = null;
+        slice.needsOperator = false;
+        slice.missingReviewers = [];
+        slice.state = "settled";
+      }
+      continue;
+    }
+    if (slice?.closed) continue;
     if (event.kind === "handoff" && event.from === "parent") {
       if (!slice) {
         slice = {
@@ -1502,8 +1710,12 @@ export function deriveSliceBoard(jsonlText, maxVisible = 3) {
           round: 0,
           roundsSincePo: 0,
           closed: false,
+          outcome: null,
+          closeReason: null,
           blocked: false,
           blockedReason: null,
+          needsOperator: false,
+          missingReviewers: [],
           url: null,
           diff: null,
           stat: null,
@@ -1523,15 +1735,17 @@ export function deriveSliceBoard(jsonlText, maxVisible = 3) {
           slice.roundsSincePo = 0;
           slice.blocked = false;
           slice.blockedReason = null;
+          slice.needsOperator = false;
         }
         if (event.accept) slice.accept = event.accept;
       }
       continue;
     }
-    if (event.from === "parent" && !event.auto && slice) {
+    if (event.from === "parent" && !event.auto && PO_GUIDANCE_KINDS.has(event.kind) && slice) {
       slice.roundsSincePo = 0;
       slice.blocked = false;
       slice.blockedReason = null;
+      slice.needsOperator = false;
       continue;
     }
     if (event.kind === "blocked" && slice) {
@@ -1554,8 +1768,12 @@ export function deriveSliceBoard(jsonlText, maxVisible = 3) {
           round: 0,
           roundsSincePo: 0,
           closed: false,
+          outcome: null,
+          closeReason: null,
           blocked: false,
           blockedReason: null,
+          needsOperator: false,
+          missingReviewers: [],
           url: null,
           diff: null,
           stat: null,
@@ -1578,15 +1796,24 @@ export function deriveSliceBoard(jsonlText, maxVisible = 3) {
         slice.state = "ready";
         slice.blocked = false;
         slice.blockedReason = null;
+        slice.needsOperator = false;
+        slice.missingReviewers = [];
       }
       if (event.url !== undefined) slice.url = event.url;
       if (event.diff) slice.diff = event.diff;
       if (event.stat) slice.stat = event.stat;
       if (event.artifact) slice.artifact = event.artifact;
       if (event.nextAccept) slice.nextAccept = event.nextAccept;
+      if (event.needsOperator) slice.needsOperator = true;
+      if (Array.isArray(event.missingReviewers) && event.missingReviewers.length) {
+        slice.missingReviewers = [...event.missingReviewers];
+      }
       if (event.handedOff) {
         slice.handedOff = true;
         slice.closed = true;
+        slice.outcome = slice.outcome ?? "delivered";
+        slice.needsOperator = false;
+        slice.missingReviewers = [];
         slice.state = "settled";
         slice.settledRound = Math.max(slice.settledRound, r);
       }
@@ -1596,20 +1823,23 @@ export function deriveSliceBoard(jsonlText, maxVisible = 3) {
       }
       continue;
     }
-    if ((event.verdict === "pass" || event.verdict === "fail") && slice) {
+    if ((event.verdict === "pass" || event.verdict === "fail") && slice && !slice.closed) {
       const r = Number.isInteger(event.round) && event.round > 0 ? event.round : slice.round;
       if (r === slice.round) {
         slice.verdicts[event.from] = { verdict: event.verdict, summary: event.summary ?? "" };
       }
       continue;
     }
-    if (event.settled === true && slice) {
+    if (event.settled === true && slice && !slice.closed) {
       const r = Number.isInteger(event.round) && event.round > 0 ? event.round : slice.round;
       slice.settledRound = Math.max(slice.settledRound, r);
       if (slice.settledRound >= slice.round && slice.round > 0) {
         slice.state = "settled";
         const vals = Object.values(event.verdicts ?? {});
-        if (vals.length > 0 && vals.every(v => v === "pass")) slice.closed = true;
+        if (vals.length > 0 && vals.every(v => v === "pass")) {
+          slice.closed = true;
+          slice.outcome = "passed";
+        }
       }
     }
   }
@@ -1617,16 +1847,38 @@ export function deriveSliceBoard(jsonlText, maxVisible = 3) {
   for (const s of all) {
     const verdictList = Object.values(s.verdicts);
     const anyFail = verdictList.some(v => v.verdict === "fail");
-    if (s.blocked) s.phase = "needs-human";
-    else if (s.closed || s.handedOff) s.phase = "done";
+    if (s.closed || s.handedOff) s.phase = "done";
+    else if (s.blocked) s.phase = "needs-human";
     else if (s.state === "settled") s.phase = anyFail ? "fixing" : "done";
     else if (s.state === "ready") {
       if (anyFail) s.phase = "fixing";
       else if (s.verifiers.length > 0) s.phase = "reviewing";
-      else s.phase = "needs-human";
+      else if (s.missingReviewers.length > 0) s.phase = "awaiting-po";
+      else if (s.needsOperator || hasParent === false) s.phase = "needs-human";
+      else s.phase = "done";
     } else if (s.state === "active") s.phase = "active";
     else s.phase = "queued";
   }
+  const allHumanItems = deriveHumanItems(parsedEvents);
+  const humanItems = allHumanItems.filter(item => !item.resolved);
+  const resolvedHumanCount = allHumanItems.length - humanItems.length;
+  const linkedDecisionHumans = new Set();
+  let explicitDecisionCount = 0;
+  for (const event of parsedEvents) {
+    if (event?.kind === "decision" && typeof event.decisionId === "string" && /^D[1-9]\d*$/.test(event.decisionId)) {
+      const imp = Number.isInteger(event.importance) ? event.importance : 3;
+      if (imp < 3) continue;
+      explicitDecisionCount++;
+      if (typeof event.humanId === "string" && /^H[1-9]\d*$/.test(event.humanId)) linkedDecisionHumans.add(event.humanId);
+    }
+  }
+  const humanDecisionCount = allHumanItems.filter(item => {
+    if (linkedDecisionHumans.has(item.id) && item.dismissed) return false;
+    if (item.category !== "decision") return false;
+    if (Number.isInteger(item.importance) && item.importance < 3) return false;
+    return true;
+  }).length;
+  const decisionCount = explicitDecisionCount + humanDecisionCount;
   const lineageCache = new Map();
   const lineageLabel = slice => {
     if (lineageCache.has(slice.id)) return lineageCache.get(slice.id);
@@ -1635,7 +1887,7 @@ export function deriveSliceBoard(jsonlText, maxVisible = 3) {
     let cur = slice;
     while (cur && !seen.has(cur.id)) {
       seen.add(cur.id);
-      parts.unshift(cur === slice ? cur.id : `${cur.id}${cur.phase === "done" ? " ✓" : ""}`);
+      parts.unshift(cur === slice ? cur.id : `${cur.id}${cur.phase === "done" && cur.outcome !== "closed" ? " ✓" : ""}`);
       cur = cur.upstream ? map.get(cur.upstream) : null;
     }
     const label = parts.join(" › ");
@@ -1644,7 +1896,7 @@ export function deriveSliceBoard(jsonlText, maxVisible = 3) {
   };
   const slices = all.map(s => {
     const checks = s.verifiers.map(v => ({ id: v, verdict: s.verdicts[v]?.verdict ?? null, summary: s.verdicts[v]?.summary ?? "" }));
-    const failCheck = checks.find(c => c.verdict === "fail") ?? null;
+    const failCheck = s.closed ? null : (checks.find(c => c.verdict === "fail") ?? null);
     return {
       id: s.id,
       owner: s.owner,
@@ -1656,6 +1908,9 @@ export function deriveSliceBoard(jsonlText, maxVisible = 3) {
       lineage: lineageLabel(s),
       state: s.state,
       phase: s.phase,
+      outcome: s.outcome ?? null,
+      closeReason: s.closeReason ?? null,
+      missingReviewers: s.missingReviewers ?? [],
       round: s.round,
       url: s.url,
       diff: s.diff,
@@ -1674,7 +1929,8 @@ export function deriveSliceBoard(jsonlText, maxVisible = 3) {
   const allInProgress = openSorted.filter(s => s.phase !== "needs-human");
   const inProgress = allInProgress.slice(0, maxVisible);
   const hiddenInProgressCount = Math.max(0, allInProgress.length - inProgress.length);
-  const settledCount = slices.length - openRaw.length;
+  const closedCount = slices.filter(s => s.phase === "done" && s.outcome === "closed").length;
+  const settledCount = slices.filter(s => s.phase === "done" && s.outcome !== "closed").length;
   const visible = openRaw.slice(0, maxVisible).map(s => ({
     id: s.id,
     owner: s.owner,
@@ -1687,17 +1943,24 @@ export function deriveSliceBoard(jsonlText, maxVisible = 3) {
   const hiddenOpenCount = Math.max(0, openRaw.length - visible.length);
   const counts = {
     needsHuman: needsHuman.length,
+    humanItems: humanItems.length,
     fixing: allInProgress.filter(s => s.phase === "fixing").length,
-    active: allInProgress.filter(s => s.phase === "reviewing" || s.phase === "active" || s.phase === "queued").length,
+    active: allInProgress.filter(s => s.phase === "reviewing" || s.phase === "active" || s.phase === "queued" || s.phase === "awaiting-po").length,
     done: settledCount,
+    ...(closedCount > 0 ? { closed: closedCount } : {}),
   };
   return {
     previewUrl: latestPreviewUrl,
     visible,
     hiddenOpenCount,
     settledCount,
+    closedCount,
     slices,
     needsHuman,
+    humanItems,
+    resolvedHumanCount,
+    allHumanItems,
+    decisionCount,
     inProgress,
     hiddenInProgressCount,
     counts,
@@ -1705,7 +1968,7 @@ export function deriveSliceBoard(jsonlText, maxVisible = 3) {
   };
 }
 
-export function groupRunsByParent(runs, liveByAddr = null, sliceBoards = null, allTerminals = [], serversByTerminal = null) {
+export function groupRunsByParent(runs, liveByAddr = null, sliceBoards = null, allTerminals = [], serversByTerminal = null, endedHumanItems = []) {
   const groups = new Map();
   const ensure = parent => {
     const key = parent ?? "__none__";
@@ -1716,12 +1979,14 @@ export function groupRunsByParent(runs, liveByAddr = null, sliceBoards = null, a
         runs: [],
         subs: [],
         servers: [],
+        endedHumanItems: [],
         subCount: 0,
         serverCount: 0,
         roleCount: 0,
         workingCount: 0,
         blockedCount: 0,
         needsHumanCount: 0,
+        humanItemsCount: 0,
         fixingCount: 0,
         activeSliceCount: 0,
       });
@@ -1730,7 +1995,9 @@ export function groupRunsByParent(runs, liveByAddr = null, sliceBoards = null, a
   };
   const liveMap = new Map((allTerminals ?? []).filter(t => t?.state === "live").map(t => [t.address, t]));
   const roleToParent = new Map();
+  const liveRunIds = new Set();
   for (const run of runs ?? []) {
+    liveRunIds.add(run.runId);
     const parent = run.parent ?? null;
     const bucket = ensure(parent);
     bucket.runs.push(run);
@@ -1745,10 +2012,19 @@ export function groupRunsByParent(runs, liveByAddr = null, sliceBoards = null, a
     }
     const board = sliceBoards instanceof Map ? sliceBoards.get(run.runId) : sliceBoards?.[run.runId];
     if (board?.counts) {
-      bucket.needsHumanCount += board.counts.needsHuman ?? 0;
+      const hCount = board.humanItems?.length ?? board.counts.humanItems ?? 0;
+      bucket.humanItemsCount += hCount;
+      bucket.needsHumanCount += (board.counts.needsHuman ?? 0) + hCount;
       bucket.fixingCount += board.counts.fixing ?? 0;
       bucket.activeSliceCount += board.counts.active ?? 0;
     }
+  }
+  for (const item of endedHumanItems ?? []) {
+    if (!item || item.resolved || liveRunIds.has(item.runId)) continue;
+    const bucket = ensure(item.parent ?? null);
+    bucket.endedHumanItems.push(item);
+    bucket.humanItemsCount++;
+    bucket.needsHumanCount++;
   }
   const rootOf = addr => {
     let cur = addr;
@@ -1923,7 +2199,7 @@ export function overlayVersionChip(overlay, globalVersion = 1) {
   const label = overrideVersionLabel(overlay.baseVersion, overlay.version);
   return overlay.outdated
     ? { label, tone: "warn",
-      tip: `전역 프리셋이 v${globalVersion}입니다. Update를 누르면 override 내용은 그대로 두고 v${globalVersion}.1로 맞춥니다(빠진 role 문서만 추가).` }
+      tip: `전역 프리셋이 v${globalVersion}입니다. Update를 누르면 override 내용은 그대로 두고 v${globalVersion}.1로 맞춥니다.` }
     : { label, tone: "muted",
       tip: `전역 v${overlay.baseVersion} 기준 · 이 프로젝트 override ${overlay.version}번째 수정` };
 }
@@ -1934,7 +2210,6 @@ export function updateProjectNoticeLines(result) {
     result.changed
       ? `${overrideVersionLabel(result.previousBaseVersion, result.previousVersion)} → ${overrideVersionLabel(result.globalVersion, result.version)}`
       : `${overrideVersionLabel(result.globalVersion, result.version)} · 최신`,
-    ...(result.created.length ? [`추가: ${result.created.join(", ")}`] : []),
     ...(stale.length ? [`전역에 없는 override: ${stale.join(", ")} · 정리하려면 hc-team update-project ${result.id} --prune`] : []),
     ...(result.orphanDocs.length ? [`역할이 없는 문서(유지): ${result.orphanDocs.join(", ")}`] : []),
   ];
@@ -2005,7 +2280,7 @@ export function sortPresets(presets, lastUsedMap = {}) {
     || a.name.localeCompare(b.name));
 }
 
-export function buildLaunchArgs({ presetId, cwd, parent, selectedRoles, roleCounts, task, withServers, runId, notifyParent, noPair = false }) {
+export function buildLaunchArgs({ presetId, cwd, parent, selectedRoles, roleCounts, task, withServers, runId, notifyParent, noPair = false, allowHarnesses = null, allowModels = null, dynamicModels = false }) {
   const roleTokens = (selectedRoles ?? []).map(id => {
     const count = Number(roleCounts?.[id] ?? 1);
     return count > 1 ? `${id}=${count}` : id;
@@ -2016,6 +2291,9 @@ export function buildLaunchArgs({ presetId, cwd, parent, selectedRoles, roleCoun
     ...(roleTokens.length ? ["--roles", roleTokens.join(",")] : []),
     ...(task ? [`--task=${task}`] : []), ...(withServers ? ["--with-servers"] : []),
     ...(noPair ? ["--no-pair"] : []),
+    ...(allowHarnesses?.length ? ["--allow-harnesses", allowHarnesses.join(",")] : []),
+    ...(allowModels?.length ? ["--allow-models", allowModels.join(",")] : []),
+    ...(dynamicModels ? ["--dynamic-models"] : []),
     ...(notifyParent ? ["--notify-parent"] : []),
   ];
 }
@@ -2279,7 +2557,7 @@ export function buildModelSyncPrompt({ request, modelsPath, routesPath }) {
     `절차:`,
     `1. 로컬 CLI(pi --list-models, agy models, claude/codex --help 등)로 실제 사용 가능한 모델과 플래그를 확인한다.`,
     `2. 웹 검색으로 최신 커뮤니티 평가·강점·약점을 날짜와 함께 조사해 _models.md에 추가 또는 갱신한다.`,
-    `3. 공통 역할 라우팅(_routes.json) 변경이 필요하면 route별 이전->이후 변경안과 영향 역할(hc-team routes)을 제안하고, 승인 후 hc-team routes save로 저장한다.`,
+    `3. 공통 역할 라우팅(_routes.json) 변경이 필요하면 models 카탈로그와 route별 command·fallbacks의 이전->이후 변경안 및 영향 역할(hc-team routes)을 제안하고, 승인 후 hc-team routes save로 저장한다.`,
   ].join("\n");
 }
 
@@ -2304,7 +2582,7 @@ export function buildPresetEditPrompt({ presetId, presetName, presetsDir, overla
       `절차:`,
       `1. \`${cli} overlay show ${presetId} --cwd ${cwd} --json\`으로 mergedPreset, globalSha, overlaySha를 읽는다.`,
       `2. ${save}`,
-      `3. 규칙·명령·URL·도메인 맥락은 shared.md, roles/<role>.md, tools/에 직접 쓴다. 파일이 없으면 먼저 \`${cli} init-project ${presetId} --cwd ${cwd}\`를 실행한다.`,
+      `3. 규칙·명령·URL·도메인 맥락은 쓸 내용이 있을 때만 ${dir}/ 아래 shared.md, roles/<role>.md, tools/에 쓴다. 쓰는 파일만 만들고, 빈 틀이나 자리표시 문구는 두지 않는다.`,
       `4. 전역 프리셋(${globalPath})은 수정하지 않는다.`,
       `5. \`${cli} overlay show ${presetId} --cwd ${cwd} --json\`의 state·summary에서 요청한 변경이 반영되고 기존 변경이 남아 있는지 확인하고, \`${cli} launch ${presetId} --cwd ${cwd} --dry-run --json\`으로 검증한다.`,
     ].join("\n");

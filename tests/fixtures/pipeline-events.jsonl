@@ -10,15 +10,15 @@
 {"ts":"2026-11-27T00:00:09.000Z","from":"builder","to":"critic","kind":"ready","slice":"S3","round":1,"summary":"Implemented login","diff":"/tmp/run/slices/S3/r1.diff","url":"http://localhost:3000/login"}
 {"ts":"2026-11-27T00:00:10.000Z","from":"critic","to":"builder","kind":"review","slice":"S3","round":1,"verdict":"pass","summary":"Tests green"}
 {"ts":"2026-11-27T00:00:11.000Z","from":"system","to":"parent","kind":"result","slice":"S3","round":1,"settled":true,"verdicts":{"critic":"pass"},"summary":"critic ✓"}
-{"ts":"2026-11-27T00:00:12.000Z","from":"parent","to":"builder","kind":"handoff","slice":"S4","summary":"Retry heavy task","accept":"No race condition"}
-{"ts":"2026-11-27T00:00:13.000Z","from":"builder","to":"critic","kind":"ready","slice":"S4","round":1,"summary":"Attempt 1","diff":"/tmp/run/slices/S4/r1.diff"}
-{"ts":"2026-11-27T00:00:14.000Z","from":"critic","to":"builder","kind":"review","slice":"S4","round":1,"verdict":"fail","summary":"Still racy"}
-{"ts":"2026-11-27T00:00:15.000Z","from":"system","to":"parent","kind":"blocked","slice":"S4","reason":"round-cap","summary":"S4 hit 3-round cap"}
-{"ts":"2026-11-27T00:00:16.000Z","from":"parent","to":"builder","kind":"handoff","slice":"S5","summary":"Solo tweak","accept":"Title updated"}
-{"ts":"2026-11-27T00:00:17.000Z","from":"builder","to":"parent","kind":"ready","slice":"S5","round":1,"summary":"Updated title","diff":"/tmp/run/slices/S5/r1.diff","url":"http://localhost:3000"}
-{"ts":"2026-11-27T00:00:18.000Z","from":"parent","to":"builder","kind":"handoff","slice":"S6","summary":"Button a11y","accept":"aria-label present"}
-{"ts":"2026-11-27T00:00:19.000Z","from":"builder","to":"critic","kind":"ready","slice":"S6","round":1,"summary":"Added button","diff":"/tmp/run/slices/S6/r1.diff"}
-{"ts":"2026-11-27T00:00:20.000Z","from":"critic","to":"builder","kind":"review","slice":"S6","round":1,"verdict":"fail","summary":"aria-label missing"}
-{"ts":"2026-11-27T00:00:21.000Z","from":"parent","to":"builder","kind":"handoff","slice":"S7","summary":"Queued task","accept":"Footer renders","queued":true}
-{"ts":"2026-11-27T00:00:22.000Z","from":"parent","to":"builder","kind":"handoff","slice":"S8","summary":"Pending review","accept":"Header renders"}
-{"ts":"2026-11-27T00:00:23.000Z","from":"builder","to":"critic","kind":"ready","slice":"S8","round":1,"summary":"Header done","diff":"/tmp/run/slices/S8/r1.diff"}
+{"ts":"2026-11-27T00:00:12.000Z","from":"parent","to":"builder","kind":"handoff","slice":"S5","summary":"Solo tweak","accept":"Title updated"}
+{"ts":"2026-11-27T00:00:13.000Z","from":"builder","to":"parent","kind":"ready","slice":"S5","round":1,"summary":"Updated title","diff":"/tmp/run/slices/S5/r1.diff","url":"http://localhost:3000","needsOperator":true}
+{"ts":"2026-11-27T00:00:14.000Z","from":"parent","to":"builder","kind":"handoff","slice":"S4","summary":"Retry heavy task","accept":"No race condition"}
+{"ts":"2026-11-27T00:00:15.000Z","from":"builder","to":"critic","kind":"ready","slice":"S4","round":1,"summary":"Attempt 1","diff":"/tmp/run/slices/S4/r1.diff"}
+{"ts":"2026-11-27T00:00:16.000Z","from":"critic","to":"builder","kind":"review","slice":"S4","round":1,"verdict":"fail","summary":"Still racy"}
+{"ts":"2026-11-27T00:00:17.000Z","from":"system","to":"parent","kind":"blocked","slice":"S4","reason":"round-cap","summary":"S4 hit 3-round cap"}
+{"ts":"2026-11-27T00:00:18.000Z","from":"parent","to":"builder-2","kind":"handoff","slice":"S8","summary":"Pending review","accept":"Header renders"}
+{"ts":"2026-11-27T00:00:19.000Z","from":"builder-2","to":"critic","kind":"ready","slice":"S8","round":1,"summary":"Header done","diff":"/tmp/run/slices/S8/r1.diff"}
+{"ts":"2026-11-27T00:00:20.000Z","from":"parent","to":"builder-2","kind":"handoff","slice":"S6","summary":"Button a11y","accept":"aria-label present"}
+{"ts":"2026-11-27T00:00:21.000Z","from":"builder-2","to":"critic","kind":"ready","slice":"S6","round":1,"summary":"Added button","diff":"/tmp/run/slices/S6/r1.diff"}
+{"ts":"2026-11-27T00:00:22.000Z","from":"critic","to":"builder-2","kind":"review","slice":"S6","round":1,"verdict":"fail","summary":"aria-label missing"}
+{"ts":"2026-11-27T00:00:23.000Z","from":"parent","to":"builder-2","kind":"handoff","slice":"S7","summary":"Queued task","accept":"Footer renders","queued":true}

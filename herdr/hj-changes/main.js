@@ -1,41 +1,30 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
-import { spaces, panes, agents, focused, exec, hc, home, checking, window, layout, readTextFile, watchFolder, theme, settings, openOverlay } from "herdr";
+import { spaces, panes, agents, focused, exec, hc, home, checking, window, layout, readTextFile, shared, watchFolder, theme, settings, openOverlay } from "herdr";
 import { MAIN, projectSlug, parseSession, parseMeta, shortLabels, promptWorktree, parseWorktreeList, worktreeTargets, visibleTargets, pickTarget, countEntries } from "./model.js";
 // Copied from herdr/lib/mod-config.js by `just herdr-mods`.
-import { createModConfig, expandHome, posInt } from "./mod-config.js";
+import { createModConfig, SETTINGS_REV } from "./mod-config.js";
+import { projectLocation } from "./mod-project.js";
+import { defaultsOf } from "./mod-settings.js";
+import declaration from "./settings.js";
 import { shownIn } from "./shown.js";
 
-const DEFAULT_CONFIG = {
-  pollMs: 10000,
-  maxWorktrees: 8,
-  statusJobs: 4,
-  claudeDir: null,
-  menuMod: "hj-menu",
-  reviewMod: "hj-review",
-};
 const modConfig = createModConfig({
-  mod: "hj-changes",
-  envVars: ["HERDR_MOD_HJ_CHANGES_DIR"],
-  defaults: DEFAULT_CONFIG,
-  validate(parsed) {
-    return {
-      pollMs: posInt(parsed?.pollMs, DEFAULT_CONFIG.pollMs, 1000),
-      maxWorktrees: posInt(parsed?.maxWorktrees, DEFAULT_CONFIG.maxWorktrees, 1),
-      statusJobs: posInt(parsed?.statusJobs, DEFAULT_CONFIG.statusJobs, 1),
-      claudeDir: typeof parsed?.claudeDir === "string" && parsed.claudeDir.trim() ? parsed.claudeDir.trim() : null,
-      menuMod: typeof parsed?.menuMod === "string" && parsed.menuMod.trim() ? parsed.menuMod.trim() : DEFAULT_CONFIG.menuMod,
-      reviewMod: typeof parsed?.reviewMod === "string" && parsed.reviewMod.trim() ? parsed.reviewMod.trim() : DEFAULT_CONFIG.reviewMod,
-    };
-  },
-  home, exec, readTextFile, checking,
+  settings: declaration, home, exec, readTextFile, checking,
+  where: () => projectLocation(spaces(), focused()), revision: () => shared(SETTINGS_REV),
 });
-let changesConfig = { ...DEFAULT_CONFIG };
+const POLL_MS = 10_000, STATUS_JOBS = 8;
+let changesConfig = defaultsOf(declaration);
+const canPoll = () => changesConfig.enabled && modConfig.isCurrent();
 const mountConfig = (view, cx) => modConfig.mount(view, cx, {
   watchFolder,
   shown: () => shownIn(layout(), "hj-changes"),
   onConfig({ config }) { changesConfig = config; },
-  onChange(_result, cx) { cx.notify(); },
+  onReady(_result, cx) { cx.notify(); },
+  onChange({ config }, cx) {
+    if (!config.enabled) view.stopPolling();
+    cx.notify();
+  },
 });
 
 function location() {
@@ -46,7 +35,7 @@ function location() {
   return { cwd: pane?.cwd || f?.cwd || space?.folder, on, terminal: f?.shown || pane?.terminal || f?.terminal || null };
 }
 const key = () => JSON.stringify(location());
-const claudeDir = () => changesConfig.claudeDir ? expandHome(changesConfig.claudeDir, home()) : `${home()}/.claude`;
+const claudeDir = () => `${home()}/.claude`;
 // The agent app a terminal runs ("claude-code", "pi", …), or null for a shell.
 const appOf = (terminal) => panes().find((p) => p.terminal === terminal)?.app ?? agents().find((a) => a.address === terminal)?.app ?? null;
 const isClaude = (terminal) => appOf(terminal) === "claude-code";
@@ -97,23 +86,34 @@ export default class Changes extends View {
     this.picks = new Map(); this.sessions = new Map(); this.metas = new Map(); this.found = new Map();
     if (checking()) return;
     mountConfig(this, cx);
-    this.refresh(cx);
-    this.poll(cx);
+    if (canPoll()) {
+      this.refresh(cx);
+      this.poll(cx);
+    }
   }
 
   // A tick while a load runs is dropped, not queued: a slow repo must not keep the panel loading.
   // A tick that finds the panel hidden ends the timer; the render that shows it starts it again.
   poll(cx) {
-    this.pollTimer = cx.timer.after(changesConfig.pollMs, (cx) => {
+    if (!canPoll()) return;
+    const timer = this.pollTimer = cx.timer.after(POLL_MS, (cx) => {
+      if (this.pollTimer !== timer) return;
       this.pollTimer = null;
+      if (!canPoll()) return;
       if (window()?.active !== false && !this.loading && !this.busy) this.refresh(cx);
       if (!this.stale) this.poll(cx);
     });
   }
 
-  close() {
+  stopPolling() {
     this.pollTimer?.cancel?.();
+    this.pollTimer = null;
+    this.stale = true;
     this.unwatch();
+  }
+
+  close() {
+    this.stopPolling();
     modConfig.unmount(this);
     this.input.release();
   }
@@ -126,7 +126,7 @@ export default class Changes extends View {
     this.watched = root;
     cx.spawn(async (cx) => {
       try {
-        while (this.watchToken === token) {
+        while (this.watchToken === token && canPoll()) {
           this.watching = watchFolder(root);
           await this.watching;
           if (this.watchToken === token) this.refresh(cx, false);
@@ -142,19 +142,23 @@ export default class Changes extends View {
   // The session behind the focused Claude terminal, and its subagents' worktrees that still exist.
   // Throws when a lookup fails, so the caller keeps what it shows instead of dropping the targets.
   async discover(terminal) {
+    if (!canPoll()) return null;
+    const command = (...args) => canPoll() ? exec(...args) : Promise.reject(new Error("Changes settings changed"));
     const claude = claudeDir();
     let pid = null;
     try { pid = JSON.parse((await hc(["get", terminal, "--json"])).stdout)?.foreground?.pid ?? null; } catch {}
+    if (!canPoll()) return null;
     let session = pid ? parseSession(await readTextFile(`${claude}/sessions/${pid}.json`).catch(() => null)) : null;
+    if (!canPoll()) return null;
     // A `!` command inside Claude is the foreground for a moment: keep the last session.
     if (session) this.sessions.set(terminal, session); else session = this.sessions.get(terminal) ?? null;
     if (!session) return null;
     // Claude names the project folder by slug; for a folder it names otherwise, find the session's
     // transcript once. Only a hit is kept: the transcript may not exist yet.
     let project = `${claude}/projects/${projectSlug(session.cwd)}`;
-    if ((await exec("test", ["-d", project])).code !== 0) {
+    if ((await command("test", ["-d", project])).code !== 0) {
       if (!this.found.has(session.sessionId)) {
-        const r = await exec("find", [`${claude}/projects`, "-mindepth", "2", "-maxdepth", "2", "-name", `${session.sessionId}.jsonl`]);
+        const r = await command("find", [`${claude}/projects`, "-mindepth", "2", "-maxdepth", "2", "-name", `${session.sessionId}.jsonl`]);
         const hit = r.code === 0 ? r.stdout.split("\n").find(Boolean) : null;
         if (hit) this.found.set(session.sessionId, hit.slice(0, hit.lastIndexOf("/")));
       }
@@ -163,8 +167,9 @@ export default class Changes extends View {
     }
     const dir = `${project}/${session.sessionId}/subagents`, metas = [];
     // No folder yet means no subagents yet.
-    const ls = await exec("ls", ["-t", dir]);
+    const ls = await command("ls", ["-t", dir]);
     for (const name of ls.code === 0 ? ls.stdout.split("\n") : []) {
+      if (!canPoll()) return null;
       if (!name.endsWith(".meta.json")) continue;
       const path = `${dir}/${name}`;
       // Finished metas and team members' don't change; a running one gets `finished` when it ends,
@@ -174,7 +179,7 @@ export default class Changes extends View {
         meta = parseMeta(name, await readTextFile(path).catch(() => null));
         // Without a worktree of its own, a subagent may be sent to one: its prompt, the transcript's first line, names it.
         if (meta && !meta.path) {
-          const r = await exec("head", ["-n", "1", path.replace(/\.meta\.json$/, ".jsonl")]).catch(() => null);
+          const r = await command("head", ["-n", "1", path.replace(/\.meta\.json$/, ".jsonl")]).catch(() => null);
           meta.prompt = r?.code === 0 ? r.stdout.slice(0, PROMPT_CHARS) : "";
         }
         // A prompt not written yet is read again.
@@ -183,21 +188,21 @@ export default class Changes extends View {
       if (meta) metas.push(meta);
     }
     if (!metas.length) return { session, visible: [], mainCount: null };
-    const list = await exec("git", [...READ, "worktree", "list", "--porcelain"], { cwd: session.cwd });
+    const list = await command("git", [...READ, "worktree", "list", "--porcelain"], { cwd: session.cwd });
     if (list.code !== 0) throw new Error(list.stderr);
     const worktrees = parseWorktreeList(list.stdout);
     // The session's own checkout is `main`, never a target.
     const others = [...worktrees.keys()].filter((p) => p !== session.cwd && !session.cwd.startsWith(`${p}/`));
     const targets = worktreeTargets(metas.map((m) => m.path ? m : { ...m, path: promptWorktree(m.prompt, others) }), worktrees);
     const count = async (folder) => {
-      const r = await exec("git", [...READ, ...STATUS], { cwd: folder }).catch(() => null);
+      const r = await command("git", [...READ, ...STATUS], { cwd: folder }).catch(() => null);
       return r?.code === 0 ? countEntries(r.stdout) : null;
     };
     // Every live worktree is counted (a running one may be the oldest), a few `git status` at a time.
     const counts = {};
     let next = 0;
-    const worker = async () => { while (next < targets.length) { const t = targets[next++]; counts[t.path] = await count(t.path); } };
-    const [mainCount] = await Promise.all([count(session.cwd), ...Array.from({ length: Math.min(changesConfig.statusJobs, targets.length) }, worker)]);
+    const worker = async () => { while (canPoll() && next < targets.length) { const t = targets[next++]; counts[t.path] = await count(t.path); } };
+    const [mainCount] = await Promise.all([count(session.cwd), ...Array.from({ length: Math.min(STATUS_JOBS, targets.length) }, worker)]);
     return { session, visible: shortLabels(visibleTargets(targets, counts).slice(0, changesConfig.maxWorktrees)), mainCount };
   }
 
@@ -217,7 +222,7 @@ export default class Changes extends View {
 
   // `discover`: also look for the session's worktrees (focus change, timer), not only reread the shown one.
   refresh(cx, discover = true) {
-    if (checking()) return;
+    if (checking() || !canPoll()) return;
     // A hidden panel lets go of its watch and timer: render refreshes and restarts them when it shows.
     if (!shownIn(layout(), "hj-changes")) { this.stale = true; this.unwatch(); return; }
     this.stale = false;
@@ -231,14 +236,16 @@ export default class Changes extends View {
     if (!cwd) return;
     this.loading = true;
     let selected = this.selected;
+    const current = () => canPoll() && key() === context;
     cx.spawn(async (cx) => {
       try {
+        if (!current()) return;
         if (discover) {
           // Local Claude terminals only: a remote one ("machine/t…") has its sessions on that machine.
           const claude = !on && terminal && !terminal.includes("/") && isClaude(terminal);
           // undefined: the lookup failed, so the targets shown stay; null: no session.
           const found = claude ? await this.discover(terminal).catch(() => undefined) : null;
-          if (key() !== context) return;
+          if (!current()) return;
           if (found !== undefined) { this.session = found?.session ?? null; this.targets = found?.visible ?? []; this.mainCount = found?.mainCount ?? null; }
           const next = pickTarget(this.targets, this.session ? this.picks.get(this.session.sessionId) : null);
           if (next !== this.selected) this.switchTarget(next);
@@ -247,9 +254,12 @@ export default class Changes extends View {
         // `main` is the session's own folder, which a shown terminal (terminal.show) may not share with the pane.
         const folder = selected === MAIN ? this.session?.cwd ?? cwd : selected;
         const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd: folder, on });
-        if (key() !== context || this.selected !== selected) return;
+        if (!current() || this.selected !== selected) return;
         if (top.code !== 0) { this.root = null; this.files = []; this.setLines([]); this.open = null; this.unwatch(); this.error = "Not a git repository"; return; }
-        const root = top.stdout.trim(), git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
+        const root = top.stdout.trim(), git = (args) => {
+          if (!current()) throw new Error("Changes settings changed");
+          return exec("git", [...READ, ...args], { cwd: root, on });
+        };
         const status = await git(STATUS);
         if (status.code !== 0) throw new Error(status.stderr);
         const head = await git(["rev-parse", "--verify", "HEAD"]);
@@ -273,7 +283,7 @@ export default class Changes extends View {
           const stat = stats[path] ?? { add: 0, del: 0 };
           files.push({ path, status: s, fresh, ...stat });
         }
-        if (key() !== context || this.selected !== selected) return;
+        if (!current() || this.selected !== selected) return;
         this.root = root; this.on = on; this.hasHead = head.code === 0; this.files = files; this.limited = entries.length > 1000; this.error = null;
         this.watch(root, cx);
         if (this.open && !files.some((f) => f.path === this.open)) { this.open = null; this.setLines([]); }
@@ -285,7 +295,7 @@ export default class Changes extends View {
         }
       } catch (e) {
         // A failed read shows the error, not the last list: the commit (`add -A`) would take changes no longer shown.
-        if (key() === context && this.selected === selected) { this.root = null; this.files = []; this.open = null; this.setLines([]); this.unwatch(); this.error = String(e); }
+        if (current() && this.selected === selected) { this.root = null; this.files = []; this.open = null; this.setLines([]); this.unwatch(); this.error = String(e); }
       }
       finally {
         this.loading = false;
@@ -296,6 +306,7 @@ export default class Changes extends View {
   }
 
   async load(path, context) {
+    if (!canPoll() || key() !== context) return;
     const file = this.files.find((f) => f.path === path), root = this.root, on = this.on;
     if (!file) return;
     let lines;
@@ -337,7 +348,7 @@ export default class Changes extends View {
   active() { return this.targets.find((t) => t.path === this.selected) ?? null; }
 
   commit(cx) {
-    if (!this.message.trim() || !this.root || this.busy || this.loading || this.context !== key() || this.active()?.running) return;
+    if (!canPoll() || !this.message.trim() || !this.root || this.busy || this.loading || this.context !== key() || this.active()?.running) return;
     const root = this.root, on = this.on, context = this.context, selected = this.selected, message = this.message.trim();
     // After a switch the draft and the note belong to the other target.
     const same = () => key() === context && this.selected === selected;
@@ -368,7 +379,7 @@ export default class Changes extends View {
         agent: { id: target.agentId, to: target.name || target.agentId, label: target.label },
       }
       : this.root && { ...common, root: this.root, sessionId: session?.sessionId ?? null };
-    return props ? { mod: changesConfig.reviewMod, kind: "window", key: "hj-review", width: 0.86, height: 0.86, props } : null;
+    return props ? { mod: "hj-review", kind: "window", key: "hj-review", width: 0.86, height: 0.86, props } : null;
   }
 
   // Right-click a worktree chip: Review it, or Open With.
@@ -379,8 +390,8 @@ export default class Changes extends View {
     // Open With runs /usr/bin/open: elsewhere the menu would hold Review alone.
     if (window()?.platform !== "macos") return void openOverlay(review);
     const at = e.position;
-    openOverlay({ mod: changesConfig.menuMod, kind: "popup", width: 160, height: 75, at,
-      props: { path: target.path, origin: at, actions: [{ label: "Review", icon: `mods/${changesConfig.reviewMod}/review.svg`, overlay: review }] } });
+    openOverlay({ mod: "hj-menu", kind: "popup", width: 160, height: 75, at,
+      props: { path: target.path, origin: at, actions: [{ label: "Review", icon: "mods/hj-review/review.svg", overlay: review }] } });
   }
 
   chip(id, label, count, running, t, target = null) {
@@ -402,6 +413,8 @@ export default class Changes extends View {
 
   render(cx) {
     modConfig.wake(this, cx);
+    if (!checking() && !modConfig.isCurrent()) { this.stopPolling(); return div(); }
+    if (!changesConfig.enabled) return div().p(8).text_color(theme().muted).child("Changes is disabled.");
     if (key() !== this.context || this.stale) this.refresh(cx);
     if (!this.pollTimer && !checking()) this.poll(cx);
     const t = theme(), add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
@@ -419,7 +432,7 @@ export default class Changes extends View {
         .when(Boolean(this.root && !this.on), (e) => e.child(div().id("changes-review").size(24).flex().flex_none().items_center().justify_center().rounded(6)
           .cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(this.active() ? "Review this worktree" : "Review these changes")
           .on_click((_e, cx) => { const review = this.reviewOverlay(this.active()); if (review) openOverlay(review); })
-          .child(svg(`mods/${changesConfig.reviewMod}/review.svg`).size(14).text_color(t.muted)))))
+          .child(svg("mods/hj-review/review.svg").size(14).text_color(t.muted)))))
       // One chip per subagent worktree, plus the session's own checkout; shown only when there is a worktree.
       // Wrapped, not scrolled sideways: a team of 6+ would otherwise hide most chips past the panel edge.
       .when(this.targets.length > 0, (el) => el.child(h_flex().id("changes-targets").flex_none().flex_wrap().px(8).py(6).gap(6).items_center().border_b(1).border_color(t.border)
@@ -436,7 +449,7 @@ export default class Changes extends View {
             if (!root || on || f.status === "D" || !current() || window()?.platform !== "macos") return;
             cx.stop_propagation();
             const path = `${root}/${f.path}`, at = e.position;
-            const showMenu = () => openOverlay({ mod: changesConfig.menuMod, kind: "popup", width: 160, height: 44, at, props: { path, origin: at } });
+            const showMenu = () => openOverlay({ mod: "hj-menu", kind: "popup", width: 160, height: 44, at, props: { path, origin: at } });
             if (f.status !== "U") showMenu();
             else cx.spawn(async () => {
               // "U" also includes delete/delete conflicts with no file on disk.

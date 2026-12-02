@@ -35,11 +35,11 @@ test("meta: Claude's worktree, running until finished; a team member is never ru
 });
 
 test("prompt names one worktree: longest path first, no partial names, none when several", () => {
-  const paths = ["/repo.feature-PSR-1303-ie-티켓-요청-정보", "/repo.feature-PSR-1305-회수", "/repo.a", "/repo.a-2"];
-  assert.equal(promptWorktree("Work only in `/repo.feature-PSR-1303-ie-티켓-요청-정보`. Branch: feature/PSR-1303.", paths), "/repo.feature-PSR-1303-ie-티켓-요청-정보");
+  const paths = ["/repo.feature-ABC-1303-ie-티켓-요청-정보", "/repo.feature-ABC-1305-회수", "/repo.a", "/repo.a-2"];
+  assert.equal(promptWorktree("Work only in `/repo.feature-ABC-1303-ie-티켓-요청-정보`. Branch: feature/ABC-1303.", paths), "/repo.feature-ABC-1303-ie-티켓-요청-정보");
   assert.equal(promptWorktree('{"content":"cd /repo.a-2/src && edit"}', paths), "/repo.a-2");
   assert.equal(promptWorktree("see /repo.ab/x", paths), null);
-  assert.equal(promptWorktree("compare /repo.a and /repo.feature-PSR-1305-회수", paths), null);
+  assert.equal(promptWorktree("compare /repo.a and /repo.feature-ABC-1305-회수", paths), null);
   assert.equal(promptWorktree("research only", paths), null);
   assert.equal(promptWorktree("", paths), null);
 });
@@ -52,14 +52,14 @@ test("meta label falls back to the whole description, then the agent id", () => 
 
 test("short labels drop the leading words a target shares with another", () => {
   const short = (...labels) => shortLabels(labels.map((label) => ({ label }))).map((t) => t.short);
-  assert.deepEqual(short("Comment sicko PSR-1299", "Comment sicko PSR-1301"), ["PSR-1299", "PSR-1301"]);
+  assert.deepEqual(short("Comment sicko ABC-1299", "Comment sicko ABC-1301"), ["ABC-1299", "ABC-1301"]);
   // A batch loses its shared words next to labels that don't share them.
-  assert.deepEqual(short("ie-1309-diagnosis", "Comment sicko PSR-1299", "Comment sicko base layers"), ["ie-1309-diagnosis", "PSR-1299", "base layers"]);
+  assert.deepEqual(short("ie-1309-diagnosis", "Comment sicko ABC-1299", "Comment sicko base layers"), ["ie-1309-diagnosis", "ABC-1299", "base layers"]);
   assert.deepEqual(short("Fix login", "Fix logout", "Add tests"), ["login", "logout", "Add tests"]);
   // At least one word stays, even when one label is all shared words.
-  assert.deepEqual(short("Comment sicko", "Comment sicko PSR-1301"), ["sicko", "PSR-1301"]);
+  assert.deepEqual(short("Comment sicko", "Comment sicko ABC-1301"), ["sicko", "ABC-1301"]);
   assert.deepEqual(short("same", "same"), ["same", "same"]);
-  assert.deepEqual(short("Comment sicko PSR-1299"), ["Comment sicko PSR-1299"]);
+  assert.deepEqual(short("Comment sicko ABC-1299"), ["Comment sicko ABC-1299"]);
   assert.deepEqual(shortLabels([]), []);
 });
 

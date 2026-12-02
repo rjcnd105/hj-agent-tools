@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
+import { HJ_CONFIG, modifiersMatch, openInApp } from "../../herdr/lib/hj-config.js";
+import { createModConfig, SETTINGS_REV } from "../../herdr/lib/mod-config.js";
+import { projectLocation } from "../../herdr/lib/mod-project.js";
+import { defaultsOf } from "../../herdr/lib/mod-settings.js";
+import declaration from "../../herdr/hj-agents/settings.js";
 
 // Load the mod's ESM as-is on Node 20, without a package.json in the mod folder.
 const source = await readFile(new URL("../../herdr/hj-agents/model.js", import.meta.url));
@@ -11,6 +17,7 @@ const {
   buildShellServerGroups,
   collectDescendantAddresses,
   countServerRows,
+  liveChildren,
   openUrlCommand,
   shortUrl,
   worktreeName,
@@ -20,11 +27,57 @@ const terminal = (address, fields = {}) => ({ address, state: "live", ...fields 
 const server = (port, fields = {}) => ({ port, url: `http://localhost:${port}`, ...fields });
 const space = (id, folder, fields = {}) => ({ id, folder, ...fields });
 
+test("Agents server clicks follow the active Project's Links fields, but use the Global browser", async () => {
+  const source = await readFile(new URL("../../herdr/hj-agents/main.js", import.meta.url), "utf8");
+  const url = "http://localhost:8080", globalPath = "/home/user/.herdr/hj-config/config.json";
+  const projectPath = "/repo/.herdr/hj-config/config.json";
+  const calls = [], reads = [];
+  let cwd = "/repo", onClick, projectLinks = { agentsClick: false };
+  const ui = new Proxy({}, { get(_obj, method) {
+    if (method === "on_click") return fn => { onClick = fn; return ui; };
+    return () => ui;
+  } });
+  const Agents = runInNewContext(source.replace(/^import [^;]*;\n/gm, "").replace("export default class", "class") + "\nAgents", {
+    HJ_CONFIG, modifiersMatch, openInApp, createModConfig, SETTINGS_REV, projectLocation, defaultsOf, declaration,
+    openUrlCommand, shortUrl, View: class {}, h_flex: () => ui, v_flex: () => ui, div: () => ui, Scrollbar: { vertical: () => ui },
+    home: () => "/home/user", checking: () => false, window: () => ({ platform: "macos" }),
+    spaces: () => [{ id: "space", active: true, folder: "/fallback" }],
+    focused: () => ({ space: "space", pane: "pane", cwd }),
+    async readTextFile(path) {
+      reads.push(path);
+      if (path === globalPath) return JSON.stringify({ links: { agentsClick: true, agentsModifiers: ["alt"], browser: "Global Browser" } });
+      if (path === projectPath) return JSON.stringify({ links: projectLinks });
+      assert.fail(`unexpected config path: ${path}`);
+    },
+    async exec(cmd, args) {
+      if (cmd.endsWith("printenv")) return { code: 1, stdout: "" };
+      if (cmd === "git") {
+        if (args[1] !== "/repo") return { code: 128, stdout: "" };
+        return { code: 0, stdout: args[2] === "ls-files" ? "" : ["/repo", "", "0"].join("\0") };
+      }
+      calls.push([cmd, ...args]);
+      return { code: 0, stdout: "" };
+    },
+  });
+  new Agents().serverRow({}, { ownerKey: "server", srv: { port: 8080, url }, lines: [] });
+  assert.deepEqual(reads, [], "constructing the row does not read Links settings");
+  const click = async modifiers => { await onClick({ modifiers }, { stop_propagation() {} }); return calls.at(-1); };
+  assert.deepEqual(await click({ alt: true }), ["open", url]);
+  assert.deepEqual(reads, [globalPath, projectPath]);
+
+  projectLinks = { agentsModifiers: ["shift"], browser: "Ignored Project Browser" };
+  assert.deepEqual(await click({ alt: true }), ["open", url]);
+  assert.deepEqual(await click({ shift: true }), ["/usr/bin/open", "-a", "Global Browser", url]);
+
+  cwd = "/outside";
+  assert.deepEqual(await click({ alt: true }), ["/usr/bin/open", "-a", "Global Browser", url]);
+});
+
 test("parent, sibling and deeper sub-session servers share the same tree", () => {
   const all = [
     terminal("t114"),
-    terminal("t21", { name: "gmn-2094", parent: "t114" }),
-    terminal("t22", { name: "gmn-2004", parent: "t114" }),
+    terminal("t21", { name: "xyz-2094", parent: "t114" }),
+    terminal("t22", { name: "xyz-2004", parent: "t114" }),
     terminal("t23", { parent: "t21" }),
     terminal("t24", { parent: "t114", state: "exited" }),
   ];
@@ -35,7 +88,7 @@ test("parent, sibling and deeper sub-session servers share the same tree", () =>
     t23: [server(8002)],
     t24: [server(8003)],
   };
-  const rows = buildAgentRows("t114", all, servers, new Set());
+  const rows = buildAgentRows("t114", liveChildren(all), servers, new Set());
   assert.deepEqual(rows.map((r) => [r.kind, r.t?.address ?? r.ownerAddr, r.srv?.port ?? null, r.lines]), [
     ["server", "t114", 4431, ["├"]],
     ["server", "t114", 4437, ["├"]],
@@ -56,12 +109,12 @@ test("the default cap is three per owner; expanding one leaves the others capped
     t114: [server(3000), server(3001), server(3002), server(3003), server(3004)],
     t21: [server(4000), server(4001), server(4002), server(4003)],
   };
-  const collapsed = buildAgentRows("t114", all, servers, new Set());
+  const collapsed = buildAgentRows("t114", liveChildren(all), servers, new Set());
   assert.deepEqual(collapsed.filter((r) => r.kind === "more"), [
     { kind: "more", ownerKey: "t114", remaining: 2, lines: ["├"] },
     { kind: "more", ownerKey: "t21", remaining: 1, lines: ["", "└"] },
   ]);
-  const expanded = buildAgentRows("t114", all, servers, new Set(["t21"]));
+  const expanded = buildAgentRows("t114", liveChildren(all), servers, new Set(["t21"]));
   assert.deepEqual(expanded.filter((r) => r.kind === "more").map((r) => r.ownerKey), ["t114"]);
   assert.deepEqual(expanded.filter((r) => r.ownerAddr === "t21").map((r) => r.srv.port), [4000, 4001, 4002, 4003]);
   assert.deepEqual(expanded.at(-1).lines, ["", "└"]);
@@ -148,7 +201,7 @@ test("the Servers block counts space and owner headings plus visible rows", () =
 });
 
 test("platform commands keep the full URL, including scheme and port", () => {
-  const url = "https://productservice-local.systemiic.com:4437";
+  const url = "https://example.test:4437";
   assert.deepEqual(openUrlCommand("macos", url), { cmd: "open", args: [url] });
   assert.deepEqual(openUrlCommand("linux", url), { cmd: "xdg-open", args: [url] });
   assert.deepEqual(openUrlCommand("windows", url), { cmd: "cmd", args: ["/c", "start", "", url] });
@@ -271,4 +324,32 @@ test("buildAgentMenuItems builds copy-id/pin/close for parents and copy-id/park/
     ["close", "Close", "", true],
   ]);
   assert.deepEqual(parkedSubItems[1].command, { name: "terminal.keep", args: { terminal: "parked" } });
+});
+
+test("liveChildren groups reparented hc.team.parent terminals under the new live parent while close plan keeps process parent", () => {
+  const all = [
+    terminal("t26r", { name: "old-po" }),
+    terminal("t33t", { name: "new-po" }),
+    terminal("t-dead", { state: "finished" }),
+    terminal("role1", { name: "c7ff6c-dev", parent: "t26r", labels: { "hc.team.parent": "t33t" } }),
+    terminal("build1", { name: "cargo", parent: "role1" }),
+    terminal("stale-role", { name: "old-run", parent: "t26r", labels: { "hc.team.parent": "t-dead" } }),
+    terminal("other", { name: "other-run", parent: "t26r", labels: { "hc.team.parent": "t26r" } }),
+    terminal("cyc-a", { parent: "t33t", labels: { "hc.team.parent": "cyc-b" } }),
+    terminal("cyc-b", { parent: "t33t", labels: { "hc.team.parent": "cyc-a" } }),
+  ];
+  const kids = liveChildren(all);
+  assert.deepEqual(buildAgentRows("t33t", kids, {}, new Set()).map((r) => [r.t.address, r.lines]), [
+    ["role1", ["└"]],
+    ["build1", ["", "└"]],
+  ]);
+  assert.deepEqual(buildAgentRows("t26r", kids, {}, new Set()).map((r) => r.t.address), ["stale-role", "other"]);
+  assert.deepEqual(buildAgentRows("cyc-a", kids, {}, new Set()).map((r) => r.t.address), ["cyc-b"]);
+
+  const panes = [{ pane: "p-role1", terminal: "role1" }];
+  const menu = buildAgentMenuItems({ address: "role1", isSub: true }, { agents: [], terminals: all, panes });
+  assert.equal(menu.find((i) => i.id === "park")?.label, "Send back to new-po");
+
+  // Process-lifetime close plan still follows t.parent (herdr-core die_with_parent ownership).
+  assert.deepEqual(collectDescendantAddresses("t26r", all, panes), ["build1", "role1", "stale-role", "other"]);
 });

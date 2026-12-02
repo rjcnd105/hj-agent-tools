@@ -5,16 +5,6 @@ const MAX_RETRY = 30 * MINUTE;
 const ZERO_DECIMAL_CURRENCIES = new Set(["JPY", "KRW", "VND"]);
 const CURRENCY_SYMBOLS = { USD: "$", KRW: "₩", JPY: "¥", EUR: "€", GBP: "£" };
 
-export const DEFAULT_AZURE_SERVICES = [
-  "Foundry Tools",
-  "Foundry Models",
-  "Foundry IQ",
-  "Cognitive Services",
-  "Azure OpenAI",
-  "Azure AI Services",
-  "Azure Machine Learning",
-];
-
 export const FAILURE_LABELS = {
   auth: "Sign in",
   rate: "Rate limited",

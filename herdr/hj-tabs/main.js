@@ -13,38 +13,10 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, terminals, props, run, hc, exec, home, checking, openOverlay, theme, window, shared, layout, settings, readTextFile, watchFolder } from "herdr";
-// Copied from herdr/lib/mod-config.js by `just herdr-mods`.
-import { createModConfig, posNum } from "./mod-config.js";
-import { shownIn } from "./shown.js";
+import { spaces, panes, terminals, focused, props, run, hc, checking, openOverlay, theme, window, shared, layout, settings } from "herdr";
 
-const DEFAULT_CONFIG = {
-  subRowId: "hj-subtabs",
-  wheelFirstStepPx: 20,
-  wheelRepeatStepPx: 60,
-  wheelDebounceMs: 100,
-};
-const modConfig = createModConfig({
-  mod: "hj-tabs",
-  envVars: ["HERDR_MOD_HJ_TABS_DIR"],
-  defaults: DEFAULT_CONFIG,
-  validate(parsed) {
-    return {
-      subRowId: typeof parsed?.subRowId === "string" && parsed.subRowId.trim() ? parsed.subRowId.trim() : DEFAULT_CONFIG.subRowId,
-      wheelFirstStepPx: posNum(parsed?.wheelFirstStepPx, DEFAULT_CONFIG.wheelFirstStepPx),
-      wheelRepeatStepPx: posNum(parsed?.wheelRepeatStepPx, DEFAULT_CONFIG.wheelRepeatStepPx),
-      wheelDebounceMs: posNum(parsed?.wheelDebounceMs, DEFAULT_CONFIG.wheelDebounceMs, 0),
-    };
-  },
-  home, exec, readTextFile, checking,
-});
-let tabConfig = { ...DEFAULT_CONFIG };
-const mountConfig = (view, cx) => modConfig.mount(view, cx, {
-  watchFolder,
-  shown: () => shownIn(layout(), "hj-tabs"),
-  onConfig({ config }) { tabConfig = config; },
-  onChange(_result, cx) { cx.notify(); },
-});
+const SUB_ROW_ID = "hj-subtabs";
+const WHEEL_FIRST_STEP_PX = 20, WHEEL_REPEAT_STEP_PX = 60, WHEEL_DEBOUNCE_MS = 100;
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -74,7 +46,13 @@ function label(tab, lead) {
 // Who is whose sub-tab: for each sub-tab, its top super tab and the address of
 // the terminal its first pane answers to. A super is in the same space.
 function families(all, terms, spaceOf) {
-  const parent = new Map(terms.map((k) => [k.address, k.parent]));
+  const live = new Set(terms.filter((k) => k.state !== "finished" && k.state !== "exited").map((k) => k.address));
+  const parentOf = (k) => {
+    const teamParent = k.labels?.["hc.team.parent"];
+    if (teamParent && teamParent !== k.address && live.has(teamParent)) return teamParent;
+    return k.parent;
+  };
+  const parent = new Map(terms.map((k) => [k.address, parentOf(k)]));
   const tabOf = new Map(), first = new Map();
   for (const p of all) {
     if (!first.has(p.tab)) first.set(p.tab, p);
@@ -129,12 +107,13 @@ function placements(all, terms, sps, fam) {
   }
   const jobs = [];
   for (const k of terms) {
-    if (!k.parent || k.state !== "live" || k.address.includes("/") || k.labels?.[PLACED]) continue;
+    const parentAddr = fam.parent.get(k.address);
+    if (!parentAddr || k.state !== "live" || k.address.includes("/") || k.labels?.[PLACED]) continue;
     if (fam.tabOf.has(k.address) || asked.has(k.address) || failed.get(k.address) >= 2) continue;
     // Its nearest ancestor with a pane, or with one on the way, names the family.
     let home = null;
     const seen = new Set();
-    for (let up = k.parent; up && !seen.has(up) && !home; up = fam.parent.get(up)) {
+    for (let up = parentAddr; up && !seen.has(up) && !home; up = fam.parent.get(up)) {
       seen.add(up);
       home = fam.tabOf.get(up) ?? asked.get(up)?.top ?? null;
     }
@@ -153,17 +132,12 @@ function placements(all, terms, sps, fam) {
 }
 
 export default class Tabs extends View {
-  init(_props, cx) {
+  init() {
     this.pressed = null;
     this.scroll = ScrollHandle.new();
     try { this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}"); } catch { this.panels = {}; }
     if (!this.panels || typeof this.panels !== "object" || Array.isArray(this.panels)) this.panels = {};
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
-    mountConfig(this, cx);
-  }
-
-  close() {
-    modConfig.unmount(this);
   }
 
   // One tab per wheel notch. A touchpad or smooth-scrolling mouse sends many
@@ -181,8 +155,8 @@ export default class Tabs extends View {
     if (e.touch_phase === "started" || now - s.at > 250 || e.delta.y * s.acc < 0) Object.assign(s, { acc: 0, steps: 0 });
     s.at = now;
     s.acc += e.delta.y;
-    const need = s.steps ? tabConfig.wheelRepeatStepPx : tabConfig.wheelFirstStepPx;
-    if (Math.abs(s.acc) < need || now - s.last < tabConfig.wheelDebounceMs) return;
+    const need = s.steps ? WHEEL_REPEAT_STEP_PX : WHEEL_FIRST_STEP_PX;
+    if (Math.abs(s.acc) < need || now - s.last < WHEEL_DEBOUNCE_MS) return;
     s.acc -= Math.sign(s.acc) * need;
     s.steps++;
     s.last = now;
@@ -224,7 +198,7 @@ export default class Tabs extends View {
     // Asked already: the layout catches up a moment later.
     if (this.subAsked?.want === want && Date.now() - this.subAsked.at < 1000) return;
     this.subAsked = { want, at: Date.now() };
-    run(want ? "layout.show" : "layout.hide", { id: tabConfig.subRowId });
+    run(want ? "layout.show" : "layout.hide", { id: SUB_ROW_ID });
   }
 
   // The second row: "super", then the sub-tabs of the shown tab's family.
@@ -259,12 +233,11 @@ export default class Tabs extends View {
   }
 
   render(cx) {
-    modConfig.wake(this, cx);
     const t = theme();
     // One read of each live list per render.
     const sps = spaces(), all = panes(), terms = terminals();
     const space = sps.find(p => p.active);
-    const root = layout(), subRow = find(root, tabConfig.subRowId);
+    const root = layout(), subRow = find(root, SUB_ROW_ID);
     const spaceOf = new Map();
     for (const s of sps) for (const tab of s.tabs) spaceOf.set(tab.id, s.id);
     // Without the second row in this layout, every tab stays in the bar.

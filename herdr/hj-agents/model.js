@@ -8,12 +8,23 @@ function childrenByParent(allTerminals) {
   return byParent;
 }
 
-function liveChildren(allTerminals) {
+function displayParent(t, liveAddrs) {
+  const teamParent = t?.labels?.["hc.team.parent"];
+  if (teamParent && teamParent !== t.address && (!liveAddrs || liveAddrs.has(teamParent))) return teamParent;
+  return t?.parent || null;
+}
+
+/** Live terminals by display parent address (`hc.team.parent` when live, else `t.parent`). Build it once per render and hand it to buildAgentRows. */
+export function liveChildren(allTerminals) {
+  const liveAddrs = new Set();
+  for (const t of allTerminals) if (t?.state === "live" && t.address) liveAddrs.add(t.address);
   const byParent = new Map();
   for (const t of allTerminals) {
-    if (t.state !== "live" || !t.parent) continue;
-    if (!byParent.has(t.parent)) byParent.set(t.parent, []);
-    byParent.get(t.parent).push(t);
+    if (t.state !== "live") continue;
+    const parent = displayParent(t, liveAddrs);
+    if (!parent || parent === t.address) continue;
+    if (!byParent.has(parent)) byParent.set(parent, []);
+    byParent.get(parent).push(t);
   }
   return byParent;
 }
@@ -86,8 +97,10 @@ export function buildAgentMenuItems(target, { agents = [], terminals = [], panes
   ];
   if (target.isSub) {
     if (hasPane) {
-      const parentTerm = term?.parent ? (terminals ?? []).find((t) => t?.address === term.parent) : null;
-      const parentLabel = parentTerm?.name || parentTerm?.address || term?.parent || "parent";
+      const liveAddrs = new Set((terminals ?? []).filter((t) => t?.state === "live" && t.address).map((t) => t.address));
+      const parentAddr = displayParent(term, liveAddrs);
+      const parentTerm = parentAddr ? (terminals ?? []).find((t) => t?.address === parentAddr) : null;
+      const parentLabel = parentTerm?.name || parentTerm?.address || parentAddr || "parent";
       items.push({
         id: "park",
         label: `Send back to ${parentLabel}`,
@@ -130,13 +143,15 @@ function serverRows(servers, ownerKey, ownerAddr, expandedOwners, maxVisible, le
   return rows.map((row, i) => ({ ...row, lines: [...lead, hasNext || i < rows.length - 1 ? "├" : "└"] }));
 }
 
-export function buildAgentRows(agentAddr, allTerminals, serversByTerminal, expandedOwners, maxVisible = 3) {
-  const children = liveChildren(allTerminals);
+/** `children`: liveChildren() of every terminal, shared by all agents' rows. */
+export function buildAgentRows(agentAddr, children, serversByTerminal, expandedOwners, maxVisible = 3) {
   const rows = [];
+  const visited = new Set([agentAddr]);
   function append(ownerAddr, lead) {
-    const subs = children.get(ownerAddr) ?? [];
+    const subs = (children.get(ownerAddr) ?? []).filter((t) => t?.address && !visited.has(t.address));
     rows.push(...serverRows(serversByTerminal[ownerAddr] ?? [], ownerAddr, ownerAddr, expandedOwners, maxVisible, lead, subs.length > 0));
     for (const [i, t] of subs.entries()) {
+      visited.add(t.address);
       const last = i === subs.length - 1;
       rows.push({ kind: "sub", t, lines: [...lead, last ? "└" : "├"] });
       append(t.address, [...lead, last ? "" : "│"]);

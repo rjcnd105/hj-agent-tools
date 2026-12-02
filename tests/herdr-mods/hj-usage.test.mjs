@@ -3,7 +3,11 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import * as model from "../../herdr/hj-usage/model.js";
+import declaration from "../../herdr/hj-usage/settings.js";
 import { createModConfig, expandHome } from "../../herdr/lib/mod-config.js";
+import { defaultsOf } from "../../herdr/lib/mod-settings.js";
+
+const defaultAzureServices = defaultsOf(declaration).azure.services;
 
 const { PROVIDERS, ageLabel, begin, due, fail, initialState, parseEnvFile, peak, resetLabel, succeed, summary, usd } = model;
 
@@ -203,6 +207,8 @@ const hostTurn = () => new Promise((resolve) => setImmediate(resolve));
 async function viewHarness({ providers = [openrouter], storage = new Map(), readTextFile = dotenvAndConfig,
   fetch = openrouterFixture, exec = () => assert.fail("OpenRouter does not spawn a process") } = {}) {
   const source = await readFile(new URL("../../herdr/hj-usage/main.js", import.meta.url), "utf8");
+  const reader = createModConfig({ settings: declaration, home: () => "/test", exec, readTextFile, onLoadError() {} });
+  const snapshot = await reader.loadSafe();
   const jobs = [], timers = [], clicks = new Map(), urls = [], labels = [];
   let nowMs = now, visible = true;
   const cx = {
@@ -226,7 +232,12 @@ async function viewHarness({ providers = [openrouter], storage = new Map(), read
   }
   // As in hj-menu.test, inject the native host stand-ins around the actual view.
   const Usage = runInNewContext(source.replace(/^import [^;]*;\n/gm, "").replace("export default class", "class") + "\nUsage", {
-    ...model, PROVIDERS: providers, createModConfig, expandHome, View: class {}, Date: { now: () => nowMs },
+    ...model, PROVIDERS: providers, expandHome, declaration, defaultsOf, View: class {}, Date: { now: () => nowMs },
+    createModConfig: () => ({
+      isCurrent: () => true,
+      mount(_view, cx, options) { options.onConfig(snapshot); options.onChange(snapshot, cx); }, wake() {}, unmount() {},
+    }),
+    watchFolder() {},
     div: element, svg: element, v_flex: element, h_flex: element, Popover: { new: element },
     checking: () => false, props: () => ({ part: "status" }), theme: () => ({}),
     window: Object.assign(() => ({ visible, platform: "macos" }), { viewport_size: () => ({ height: 820 }) }),
@@ -250,7 +261,7 @@ test("the Herdr view is dormant until opened and stops its tick when closed", as
   view.setOpen(true, cx);
   await jobs[1];
   view.render(cx);
-  const opened = { fetch: 2, exec: 0, read: 2, cacheReads: 1, cacheWrites: 1, panelBuilds: 1, ticks: 0 };
+  const opened = { fetch: 2, exec: 0, read: 1, cacheReads: 1, cacheWrites: 1, panelBuilds: 1, ticks: 0 };
   assert.deepEqual(stats(), opened);
   assert.ok(storage.size, "successful usage got cached");
   clicks.get("usage-link-openrouter")(null, cx);
@@ -343,16 +354,16 @@ test("60-second watchdog retries only a stuck provider and ignores its late gene
   assert.equal(view.stats.fetch, 5, "two OpenRouter requests retried, not the Claude request");
 });
 
-test("close then immediate reopen recovers both providers without issuing old-generation IO", async () => {
-  let releaseConfig;
-  const config = new Promise((resolve) => { releaseConfig = resolve; });
+test("close then immediate reopen recovers both providers without rereading settings", async () => {
+  let releaseCredential;
+  const credential = new Promise((resolve) => { releaseCredential = resolve; });
   const io = [];
   const { view, cx, jobs } = await viewHarness({ providers: [openrouter, provider("codex")],
     readTextFile(path) {
       io.push(path);
-      if (path.endsWith("config.json")) return config;
+      if (path.endsWith("config.json")) return null;
       if (path.endsWith("auth.json")) return '{"tokens":{"access_token":"stub"}}';
-      return "OPENROUTER_API_KEY=fake";
+      return credential;
     },
     fetch: async (url) => url.includes("chatgpt.com")
       ? response({ rate_limit: { primary_window: { used_percent: 10 } } }) : openrouterFixture(url),
@@ -360,15 +371,15 @@ test("close then immediate reopen recovers both providers without issuing old-ge
   view.init();
   view.setOpen(true, cx);
   await hostTurn();
-  assert.equal(io.length, 1);
   view.setOpen(false, cx);
   view.setOpen(true, cx);
-  releaseConfig(null);
+  releaseCredential("OPENROUTER_API_KEY=fake");
   await jobs[0];
   await Promise.all(jobs.slice(1));
   assert.equal(view.states.openrouter.phase, "ready");
   assert.equal(view.states.codex.phase, "ready");
-  assert.equal(view.stats.read, 3, "config and each credential path were read once");
+  assert.equal(io.filter((path) => path.endsWith("config.json")).length, 1);
+  assert.equal(view.stats.read, io.length - 1, "provider stats exclude the settings snapshot");
   assert.equal(view.stats.fetch, 3);
 });
 
@@ -391,7 +402,7 @@ test("remembers the working CLI route and does not reread broken config on manua
   click(null, cx);
   await jobs.at(-1);
   assert.deepEqual(calls, ["agy", "/test/.local/bin/mise", "/test/.local/bin/mise"]);
-  assert.equal(view.stats.read, 1);
+  assert.equal(view.stats.read, 0);
   click(null, cx);
   assert.equal(calls.length, 3);
   advance(10_000);
@@ -582,11 +593,12 @@ test("Microsoft AI parses daily Azure Cost Management rows across month boundari
   assert.equal(azure.parse({ properties: {} }, dec2), null);
 });
 
-test("Microsoft AI uses az CLI when signed in and filters Cognitive Services by default", async () => {
+test("Microsoft AI uses az CLI when the default credentials file is absent and filters Cognitive Services", async () => {
   const requests = [];
   const execCalls = [];
+  const reads = [];
   const { view, cx, jobs, clicks, urls, labels } = await viewHarness({ providers: [provider("azure")],
-    readTextFile: async () => null,
+    readTextFile: async (path) => { reads.push(path); return null; },
     exec: async (command, args) => {
       execCalls.push([command, ...args]);
       return { code: 0, stdout: JSON.stringify({ accessToken: "az-tok", subscription: "sub-123" }) };
@@ -605,14 +617,15 @@ test("Microsoft AI uses az CLI when signed in and filters Cognitive Services by 
   view.setOpen(true, cx);
   await jobs[0];
   view.render(cx);
+  assert.deepEqual(reads, ["/test/.herdr/hj-usage/config.json", "/test/.config/sops-nix/secrets/rendered/env/AZURE_COST.env"]);
   assert.deepEqual(execCalls, [["az", "account", "get-access-token", "--resource", "https://management.azure.com/", "--output", "json"]]);
   assert.equal(requests.length, 1);
   assert.equal(requests[0].method, "POST");
   assert.equal(requests[0].url, "https://management.azure.com/subscriptions/sub-123/providers/Microsoft.CostManagement/query?api-version=2023-11-01");
   assert.equal(requests[0].auth, "Bearer az-tok");
-  assert.deepEqual(requests[0].body.dataset.filter, { dimensions: { name: "ServiceName", operator: "In", values: model.DEFAULT_AZURE_SERVICES } });
-  assert.ok(model.DEFAULT_AZURE_SERVICES.includes("Foundry Tools"));
-  assert.ok(model.DEFAULT_AZURE_SERVICES.includes("Foundry Models"));
+  assert.deepEqual(requests[0].body.dataset.filter, { dimensions: { name: "ServiceName", operator: "In", values: defaultAzureServices } });
+  assert.ok(defaultAzureServices.includes("Foundry Tools"));
+  assert.ok(defaultAzureServices.includes("Foundry Models"));
   assert.deepEqual(requests[0].body.timePeriod, { from: "2026-11-01T00:00:00Z", to: "2026-11-27T23:59:59Z" });
   assert.ok(labels.includes("Microsoft AI"));
   assert.ok(labels.includes("$0.50"));
@@ -655,6 +668,39 @@ test("Microsoft AI supports Service Principal dotenv credentials and custom scop
   assert.equal(JSON.parse(requests[1].body).dataset.filter, undefined);
   assert.ok(labels.includes("All"));
   assert.ok(labels.includes("₩4,200"));
+});
+
+test("Microsoft AI uses the default dotenv with SP keys but does not fall back if an override is absent", async () => {
+  const defaultPath = "/test/.config/sops-nix/secrets/rendered/env/AZURE_COST.env";
+  for (const override of [false, true]) {
+    const reads = [], requests = [], commands = [];
+    const { view, cx, jobs } = await viewHarness({ providers: [provider("azure")],
+      readTextFile: async (path) => {
+        reads.push(path);
+        if (path.endsWith("config.json")) return override ? '{"azure":{"credentialsFile":"~/missing.env"}}' : null;
+        if (path === defaultPath) return "AZURE_TENANT_ID=tenant-1\nAZURE_CLIENT_ID=client-1\nAZURE_CLIENT_SECRET=test-only\nAZURE_SUBSCRIPTION_ID=sub-1\n";
+        return null;
+      },
+      exec: async (command) => { commands.push(command); return { code: 1 }; },
+      fetch: async (url) => {
+        requests.push(url);
+        if (url.endsWith("/token")) return response({ access_token: "sp-token" });
+        return response({ properties: { columns: [{ name: "PreTaxCost" }, { name: "UsageDate" }], rows: [] } });
+      },
+    });
+    view.init();
+    view.setOpen(true, cx);
+    await jobs[0];
+    assert.equal(reads.at(-1), override ? "/test/missing.env" : defaultPath);
+    assert.deepEqual(commands, []);
+    if (override) {
+      assert.equal(view.states.azure.error, "auth");
+      assert.deepEqual(requests, []);
+    } else {
+      assert.equal(requests.length, 2);
+      assert.match(requests[0], /^https:\/\/login\.microsoftonline\.com\//);
+    }
+  }
 });
 
 test("Microsoft AI shows Sign in with Azure when unauthenticated and fails without retry on az timeout", async () => {

@@ -2,12 +2,17 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
+import { fileIcon } from "../../herdr/lib/file-icons.js";
+import { createModConfig, SETTINGS_REV } from "../../herdr/lib/mod-config.js";
+import { projectLocation } from "../../herdr/lib/mod-project.js";
+import { defaultsOf } from "../../herdr/lib/mod-settings.js";
+import filesDeclaration from "../../herdr/hj-files/settings.js";
+import menuDeclaration from "../../herdr/hj-menu/settings.js";
 
-const [menuSource, filesSource, configSource] = await Promise.all(
-  ["hj-menu/main.js", "hj-files/main.js", "lib/mod-config.js"].map((path) =>
+const [menuSource, filesSource] = await Promise.all(
+  ["hj-menu/main.js", "hj-files/main.js"].map((path) =>
     readFile(new URL(`../../herdr/${path}`, import.meta.url), "utf8")),
 );
-const { createModConfig } = await import(`data:text/javascript,${encodeURIComponent(configSource)}`);
 const configDir = "/home/test user/.herdr/hj-menu";
 const configPath = `${configDir}/editors.json`;
 const cwd = "/repo with spaces";
@@ -20,7 +25,7 @@ const editorConfig = (count) => JSON.stringify({ editors: Array.from({ length: c
 // Drive the actual view callbacks without macOS, GPUI, a user's config, or launching an editor.
 function harness({ text = editorConfig(2), read = () => text } = {}) {
   const rows = new Map(), live = new Map(), jobs = [], overlays = [], commands = [], writes = [], reads = [], reveals = [];
-  let props, list, inLayout = false, releases = 0, machine = null;
+  let props, list, inLayout = false, releases = 0, machine = null, rev = 0;
   const cx = { focus_handle: () => ({ focus() {} }), bind_keys() {}, notify() {}, stop_propagation() {}, spawn(fn) { jobs.push(fn(cx)); } };
   function element() {
     const el = new Proxy({ events: {} }, { get(target, method) {
@@ -42,7 +47,7 @@ function harness({ text = editorConfig(2), read = () => text } = {}) {
     view?.close();
   }
   const host = {
-    createModConfig, View: class {}, div: element, svg: element, h_flex: element, v_flex: element,
+    createModConfig, SETTINGS_REV, projectLocation, defaultsOf, fileIcon, View: class {}, div: element, svg: element, h_flex: element, v_flex: element,
     Scrollbar: { vertical: element }, VirtualListScrollHandle: { new: () => ({
       scroll_to_item: (i) => reveals.push(i), release() { releases++; },
     }) },
@@ -59,7 +64,8 @@ function harness({ text = editorConfig(2), read = () => text } = {}) {
       mouse_position: () => position, viewport_size: () => ({ width: 1000, height: 800 }),
     }),
     spaces: () => [{ id: "work", active: true, folder: cwd, machine }],
-    panes: () => [], focused: () => ({ pane: "p0", cwd }), notify() {},
+    panes: () => [], focused: () => ({ space: "work", pane: "p0", cwd }), notify() {},
+    shared: key => key === SETTINGS_REV ? rev : null,
     async readTextFile(path) { reads.push(path); return read(); },
     async writeTextFile(path, value, expected) { writes.push({ path, value, expected }); text = value; },
     async exec(command, args) {
@@ -69,10 +75,10 @@ function harness({ text = editorConfig(2), read = () => text } = {}) {
     openOverlay(spec) { const id = `popup-${overlays.length}`; overlays.push({ id, ...spec }); return id; }, closeOverlay,
   };
   // Herdr supplies these native imports. Inject only their stand-ins and the real config helper.
-  const load = (source, exports, filename) => runInNewContext(
-    source.replace(/^import .*;\n/gm, "").replace("export default class ", "class ") + `\n${exports}`, { ...host }, { filename },
+  const load = (source, exports, filename, bindings = {}) => runInNewContext(
+    source.replace(/^import .*;\n/gm, "").replace("export default class ", "class ") + `\n${exports}`, { ...host, ...bindings }, { filename },
   );
-  const Menu = load(menuSource, "FileMenu", "hj-menu/main.js");
+  const Menu = load(menuSource, "FileMenu", "hj-menu/main.js", { declaration: menuDeclaration });
   const mount = (data) => {
     props = data;
     const view = new Menu();
@@ -85,14 +91,17 @@ function harness({ text = editorConfig(2), read = () => text } = {}) {
     get list() { return list; }, get releases() { return releases; },
     mountRoot: (path = `${cwd}/${folder}`) => mount({ overlay: "root", path }),
     mountLast: () => { const { id, props: data } = overlays.at(-1); return mount({ overlay: id, ...data }); },
-    loadFiles: () => load(filesSource, "({ Files, key })", "hj-files/main.js"),
+    loadFiles: (bindings = {}) => load(filesSource, "({ Files, key })", "hj-files/main.js", {
+      declaration: filesDeclaration, createModConfig: () => ({ isCurrent: () => true }), ...bindings,
+    }),
     remote: () => { machine = "other-machine"; },
+    edit: (value, { bump = false } = {}) => { text = value; if (bump) rev++; },
     async settle() { while (jobs.length) await jobs.shift(); },
   };
 }
 
 function hoverOpenWith(h, root) {
-  root.render();
+  root.render(h.cx);
   h.rows.get("row-0").events.on_mouse_move({ bounds: { ...position, width: 140 } }, h.cx);
 }
 
@@ -101,7 +110,7 @@ test("hover coalesces a pending config read and reopening the child reuses the s
   const pending = new Promise((resolve) => { finishRead = resolve; });
   const h = harness({ read: () => pending });
   const root = h.mountRoot();
-  root.render();
+  root.render(h.cx);
   const hover = h.rows.get("row-0").events.on_mouse_move;
   for (let i = 0; i < 1000; i++) hover({ bounds: { ...position, width: 140 } }, h.cx);
   finishRead(editorConfig(2));
@@ -117,6 +126,32 @@ test("hover coalesces a pending config read and reopening the child reuses the s
   assert.deepEqual(h.reads, [configPath]);
   h.closeOverlay("root");
   assert.equal(h.live.size, 0);
+});
+
+test("Open With follows Global revisions and still reads hand edits on a new root", async () => {
+  const h = harness();
+  const root = h.mountRoot();
+  hoverOpenWith(h, root);
+  await h.settle();
+  h.mountLast().key({ key: "left" }, h.cx);
+  h.remote();
+  for (let i = 0; i < 4; i++) root.render(h.cx);
+  await h.settle();
+  assert.deepEqual(h.reads, [configPath], "Menu has no Project keys, so focus does not reload it");
+  assert.ok(!h.commands.some(([bin]) => bin === "git"));
+
+  h.edit(editorConfig(4), { bump: true });
+  hoverOpenWith(h, root);
+  await h.settle();
+  assert.equal(h.mountLast().items.length, 5, "the next submenu uses the new Global list");
+  assert.deepEqual(h.reads, [configPath, configPath]);
+
+  h.closeOverlay("root");
+  h.edit(editorConfig(1));
+  hoverOpenWith(h, h.mountRoot());
+  await h.settle();
+  assert.equal(h.mountLast().items.length, 2);
+  assert.deepEqual(h.reads, [configPath, configPath, configPath]);
 });
 
 test("closing the parent while settings load does not resurrect a submenu", async () => {
@@ -137,7 +172,7 @@ test("long lists virtualize just the editors and keyboard navigation wraps throu
   hoverOpenWith(h, h.mountRoot());
   await h.settle();
   const sub = h.mountLast();
-  sub.render();
+  sub.render(h.cx);
   assert.equal(h.list.count, 60);
   assert.equal(h.list.renderVisible({ start: 58, end: 60 }).length, 2);
   sub.key({ key: "up" }, h.cx); // first editor → Config, which is not a scroll index
@@ -158,7 +193,7 @@ test("clicking Config creates a missing file, but leaves a malformed user file i
     hoverOpenWith(h, h.mountRoot());
     await h.settle();
     const sub = h.mountLast();
-    sub.render();
+    sub.render(h.cx);
     h.rows.get(`row-${sub.items.length - 1}`).events.on_click({}, h.cx);
     await h.settle();
     assert.deepEqual(h.commands.at(-1), ["/usr/bin/open", "-t", configPath]);
@@ -193,10 +228,28 @@ test("Files opens the right-clicked folder as one argv entry and leaves left-cli
   assert.equal(h.overlays.length, 1);
 
   const root = h.mountLast();
+  root.render(h.cx);
   root.key({ key: "right" }, h.cx);
   await h.settle();
   h.mountLast().key({ key: "enter" }, h.cx);
   await h.settle();
   assert.deepEqual(h.commands.at(-1), ["/usr/bin/open", "-b", "local.test.editor0", `${cwd}/${folder}`]);
   assert.equal(h.live.size, 0);
+});
+
+test("Files picks a file's icon when its folder loads, not each time it draws", async () => {
+  const h = harness(), picked = [];
+  const { Files, key } = h.loadFiles({
+    fileIcon: (name) => { picked.push(name); return fileIcon(name); },
+    exec: async () => ({ code: 0, stdout: "f\0main.ts\0d\0src\0", stderr: "" }),
+  });
+  const files = new Files(), context = { key: key(), cwd, on: null };
+  Object.assign(files, { root: cwd, context, marks: {}, folders: new Set(), entries: new Map() });
+  await files.loadFolder("", context);
+  // Array.from: the entries come from the view's own realm, whose arrays are not this one's.
+  assert.deepEqual(Array.from(files.entries.get(""), (entry) => [entry.name, entry.icon?.path]),
+    [["src", undefined], ["main.ts", "mods/hj-icons/icons/typescript.svg"]]);
+  assert.equal(files.rows("", 0, [], {}).length, 2);
+  files.rows("", 0, [], {});
+  assert.deepEqual(picked, ["main.ts"]);
 });

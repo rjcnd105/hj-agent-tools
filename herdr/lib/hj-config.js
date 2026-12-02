@@ -16,27 +16,27 @@ export const MODIFIERS = [
 // links.agentsClick: a click on a server URL in hj-agents with exactly links.agentsModifiers held
 //   (MODIFIERS keys; none means a plain click) opens it there.
 // links.patterns: Cmd-clicked terminal URLs matching one of these (case-insensitive regex) open there.
-const DEFAULTS = { links: { browser: "", agentsClick: true, agentsModifiers: ["alt"], patterns: [] } };
-
-function validate(parsed) {
-  const links = parsed?.links && typeof parsed.links === "object" ? parsed.links : {};
-  const browser = typeof links.browser === "string" ? links.browser.trim() : "";
-  const patterns = Array.isArray(links.patterns)
-    ? links.patterns.filter((p) => typeof p === "string").map((p) => p.trim()).filter(Boolean)
-    : [];
-  return {
-    links: {
-      browser,
-      agentsClick: typeof links.agentsClick === "boolean" ? links.agentsClick : DEFAULTS.links.agentsClick,
-      agentsModifiers: Array.isArray(links.agentsModifiers)
-        ? MODIFIERS.map((m) => m.key).filter((key) => links.agentsModifiers.includes(key))
-        : DEFAULTS.links.agentsModifiers,
-      patterns: [...new Set(patterns)],
-    },
-  };
-}
-
-export const HJ_CONFIG = { mod: "hj-config", envVars: ["HERDR_MOD_HJ_CONFIG_DIR"], defaults: DEFAULTS, validate };
+export const HJ_CONFIG = { settings: {
+  mod: "hj-config", title: "Links", icon: "mods/hj-config/link.svg",
+  envVars: ["HERDR_MOD_HJ_CONFIG_DIR"], file: "config.json",
+  fields: [
+    { key: "links.browser", type: "path", nullable: true, default: "", label: "Browser", placeholder: "Your browser",
+      description: "The app these links open in. Enter an app name or path, or leave it blank to use your default browser.",
+      // The legacy file stores an unset browser as an empty string.
+      parse: (raw) => raw === null ? "" : typeof raw === "string" ? raw.trim() : undefined },
+    { key: "links.agentsClick", type: "bool", default: true, label: "Agents server links",
+      description: "Open server URLs in the browser above when you click with the selected modifier keys." },
+    { key: "links.agentsModifiers", type: "list", default: ["alt"], label: "Agents modifier keys",
+      description: "Hold exactly these keys to open a server URL there. With no keys selected, a plain click opens it there.",
+      options: MODIFIERS.map(({ key, symbol, label }) => ({ value: key, label: `${symbol} ${label}` })) },
+    { key: "links.patterns", type: "custom", default: [], label: "Terminal links",
+      description: "Cmd-click a terminal URL matching one of these case-insensitive regular expressions to open it in the browser above.",
+      parse(raw) {
+        if (!Array.isArray(raw)) return undefined;
+        return [...new Set(raw.filter((item) => typeof item === "string").map((item) => item.trim()).filter(Boolean))];
+      } },
+  ],
+} };
 
 /** Why a pattern can't be used, or null when it compiles. */
 export function patternError(pattern) {
