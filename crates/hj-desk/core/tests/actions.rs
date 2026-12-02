@@ -1,0 +1,1646 @@
+//! Runs menu items for real against throwaway git repositories. git, sh, rm
+//! and env (which only wraps git) run; hc, herdr-app, open, pbcopy and wt are
+//! recorded instead.
+
+use hj_desk_core::action::{Answers, BranchScope, Env, FieldKind, RefTarget, RepoEnv, Step, SuccessClass, Target, Tracking, menu, plan, success_class};
+use hj_desk_core::config::{Config, Desk, Project, Repo, ServerSpec};
+use hj_desk_core::exec::{self, Report, Services};
+use hj_desk_core::fixture;
+use hj_desk_core::forge::{Forge, ForgeRef, PrState};
+use hj_desk_core::git::{self, Change, RefKind};
+use hj_desk_core::herdr::Terminal;
+use hj_desk_core::run::{Cmd, Output, Runner, System};
+use hj_desk_core::ticket::{ReadOnlyTicketProvider, Status, StatusCategory, TicketKey, TicketProvider, Trackers};
+use hj_desk_core::undo;
+use hj_desk_core::workitem::{self, WorkItem};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+struct Recording {
+    seen: Mutex<Vec<Cmd>>,
+    worktree_reads: Mutex<BTreeMap<PathBuf, usize>>,
+    preset_launch: Option<Output>,
+    preset_label_failure: Option<String>,
+}
+
+impl Runner for Recording {
+    fn run(&self, cmd: &Cmd) -> anyhow::Result<Output> {
+        if cmd.program == "git"
+            && let [flag, repo, git_flag, op, list, format] = cmd.args.as_slice()
+            && [flag.as_str(), git_flag, op, list, format] == ["-C", "--no-optional-locks", "worktree", "list", "--porcelain"]
+        {
+            *self.worktree_reads.lock().unwrap().entry(PathBuf::from(repo)).or_default() += 1;
+        }
+        if matches!(cmd.program.as_str(), "git" | "sh" | "rm") {
+            return System.run(cmd);
+        }
+        self.seen.lock().unwrap().push(cmd.clone());
+        if cmd.program == "hc-team" && cmd.args.first().is_some_and(|arg| arg == "launch") {
+            return self.preset_launch.clone().ok_or_else(|| anyhow::anyhow!("no fixture response for preset launch"));
+        }
+        if cmd.program == "hc"
+            && let [verb, separator, address, ..] = cmd.args.as_slice()
+            && verb == "label"
+            && separator == "--"
+            && self.preset_label_failure.as_ref() == Some(address)
+        {
+            return Ok(Output { code: 3, stdout: String::new(), stderr: "terminal no longer exists".into() });
+        }
+        if *cmd == hj_desk_core::herdr::list_spaces_cmd() {
+            return Ok(Output { code: 2, stdout: String::new(), stderr: "herdr-app: no Herdr window (fixture)".into() });
+        }
+        Ok(Output { code: 0, stdout: String::new(), stderr: String::new() })
+    }
+}
+
+impl Recording {
+    fn lines(&self) -> Vec<String> {
+        self.seen.lock().unwrap().iter().map(Cmd::display).collect()
+    }
+}
+
+struct TestDesk {
+    root: PathBuf,
+    repo: PathBuf,
+    config: Config,
+    runner: Recording,
+    tickets: Arc<fixture::Tickets>,
+    forges: BTreeMap<String, Box<dyn Forge>>,
+    terminals: Vec<Terminal>,
+    items: Vec<WorkItem>,
+    statuses: BTreeMap<String, Vec<Status>>,
+}
+
+static NEXT: AtomicU32 = AtomicU32::new(0);
+
+fn sh(dir: &Path, script: &str) -> String {
+    let out = System.run(&Cmd::new("sh").args(["-ec", script]).cwd(dir)).unwrap();
+    assert_eq!(out.code, 0, "{script}\n{}", out.stderr);
+    out.stdout.trim().to_owned()
+}
+
+impl TestDesk {
+    /// A repository with `main` and `dev` pushed to a bare `origin` next to it.
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!("hj-desk-actions-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        sh(
+            &root,
+            "git init -q --bare origin.git
+             git init -q -b main app && cd app
+             git config user.email t@example.test && git config user.name T && git config commit.gpgsign false
+             echo one > a.txt && git add . && git commit -qm 'first'
+             git remote add origin ../origin.git && git push -q -u origin main
+             git branch dev && git push -q -u origin dev",
+        );
+        let repo = root.join("app");
+        let mut config = Config::default();
+        config.repos.push(Repo {
+            id: "app".into(),
+            path: repo.clone(),
+            projects: vec!["ABC".into()],
+            forge: None,
+            read_only: false,
+            base: Some("dev".into()),
+            server: Some(ServerSpec {
+                argv: vec!["pnpm".into(), "dev".into(), "--port".into(), "{port}".into()],
+                url: "https://app-local.test:{port}/".into(),
+                port: 3394,
+            }),
+            worktree: true,
+            start_server: true,
+        });
+        let abc = Project { key: "ABC".into(), on_start: Some("진행 중".into()), on_pr_opened: Some("리뷰 중".into()), ..Default::default() };
+        config.desks = vec![Desk { name: "acme".into(), projects: vec![abc], repos: vec!["app".into()], ..Default::default() }];
+        config.agents =
+            vec![hj_desk_core::herdr::AgentSpec { name: "claude".into(), argv: vec!["claude".into()], oneshot: vec![], view_limit: Default::default() }];
+        let mut forges: BTreeMap<String, Box<dyn Forge>> = BTreeMap::new();
+        forges.insert("app".into(), Box::new(fixture::Prs::default()));
+        Self {
+            root,
+            repo,
+            config,
+            runner: Recording::default(),
+            tickets: Arc::new(fixture::Tickets::demo()),
+            forges,
+            terminals: Vec::new(),
+            items: Vec::new(),
+            statuses: BTreeMap::new(),
+        }
+    }
+
+    fn repos(&self) -> Vec<RepoEnv> {
+        self.config
+            .repos
+            .iter()
+            .map(|repo| RepoEnv {
+                id: repo.id.clone(),
+                path: repo.path.clone(),
+                base: repo.base.clone().unwrap(),
+                forge: Some(ForgeRef::Bitbucket { workspace: "ws".into(), slug: repo.id.clone() }),
+                worktrees: git::worktrees(&System, &repo.path).unwrap(),
+                server: repo.server.clone(),
+                undo: undo::offers(&System, &repo.path).unwrap(),
+                tracking: Tracking::of(&git::branches(&System, &repo.path).unwrap(), &git::remotes(&System, &repo.path).unwrap()),
+            })
+            .collect()
+    }
+
+    fn add_start_repo(&mut self) -> PathBuf {
+        sh(
+            &self.root,
+            "git clone -q -b main origin.git api && cd api
+             git config user.email t@example.test && git config user.name T && git config commit.gpgsign false
+             git switch -qc release && git commit --allow-empty -qm 'release only' && git switch -q main",
+        );
+        let path = self.root.join("api");
+        self.config.repos.push(Repo { id: "api".into(), path: path.clone(), base: Some("release".into()), ..self.config.repos[0].clone() });
+        self.config.desks[0].repos.push("api".into());
+        path
+    }
+
+    /// Picks a menu item the way a click would: it must be offered and enabled.
+    fn pick(&self, target: &Target, id: &str, answers: &[(&str, &str)]) -> Report {
+        let repos = self.repos();
+        let env = Env {
+            config: &self.config,
+            repos: &repos,
+            terminals: &self.terminals,
+            herdr_spaces: &[],
+            items: &self.items,
+            statuses: &self.statuses,
+            use_wt: false,
+        };
+        let items = menu(target, &env);
+        let item = items
+            .iter()
+            .find(|item| item.id == id)
+            .unwrap_or_else(|| panic!("{id} is not offered; menu has {:?}", items.iter().map(|i| &i.id).collect::<Vec<_>>()));
+        assert_eq!(item.disabled, None, "{id} is disabled");
+        let mut filled: Answers = item.form.iter().map(|field| (field.key.to_owned(), field.initial.clone())).collect();
+        for (key, value) in answers {
+            assert!(filled.contains_key(*key), "{id} has no field {key}");
+            filled.insert((*key).into(), (*value).into());
+        }
+        // A form the plan refuses fails the same way a failed step does.
+        let steps = match plan(id, target, &filled, &env) {
+            Ok(steps) => steps,
+            Err(err) => {
+                return Report { failed: Some((id.to_owned(), err.to_string())), ..Report::default() };
+            }
+        };
+        let mut tickets = Trackers::default();
+        tickets.connect("acme", ["ABC", "PAY"], Ok(self.tickets.clone() as Arc<dyn TicketProvider>));
+        exec::run(&steps, &Services { runner: &self.runner, tickets: &tickets, forges: &self.forges })
+    }
+
+    fn ok(&self, target: &Target, id: &str, answers: &[(&str, &str)]) -> Report {
+        let report = self.pick(target, id, answers);
+        assert_eq!(report.failed, None, "{id}");
+        report
+    }
+
+    fn disabled(&self, target: &Target, id: &str) -> Option<String> {
+        let repos = self.repos();
+        let env = Env {
+            config: &self.config,
+            repos: &repos,
+            terminals: &self.terminals,
+            herdr_spaces: &[],
+            items: &self.items,
+            statuses: &self.statuses,
+            use_wt: false,
+        };
+        menu(target, &env).into_iter().find(|item| item.id == id).and_then(|item| item.disabled)
+    }
+
+    fn git(&self, script: &str) -> String {
+        sh(&self.repo, script)
+    }
+
+    fn branch(&self, name: &str) -> Target {
+        let all = git::branches(&System, &self.repo).unwrap();
+        let b = all.iter().find(|b| b.name == name).unwrap_or_else(|| panic!("no branch {name}"));
+        Target::Branch { repo: "app".into(), name: b.name.clone(), kind: b.kind.clone(), upstream: b.upstream.clone(), sha: b.sha.clone() }
+    }
+
+    fn commit(&self, rev: &str) -> Target {
+        let sha = self.git(&format!("git rev-parse {rev}"));
+        let is_head = sha == self.git("git rev-parse HEAD");
+        Target::Commit { repo: "app".into(), sha, subject: "s".into(), is_head }
+    }
+
+    fn drop_on(&self, dragged: RefTarget, onto: RefTarget) -> Target {
+        Target::Drop { repo: "app".into(), dragged, onto }
+    }
+
+    fn status_of(&self, key: &str) -> String {
+        self.tickets.ticket(&TicketKey::parse(key).unwrap()).unwrap().status.name
+    }
+}
+
+impl Drop for TestDesk {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn local(name: &str) -> RefTarget {
+    RefTarget::Branch { name: name.into(), kind: RefKind::Local }
+}
+
+fn remote(name: &str) -> RefTarget {
+    RefTarget::Branch { name: name.into(), kind: RefKind::Remote { remote: "origin".into() } }
+}
+
+#[test]
+fn ticked_tickets_become_one_branch_with_worktree_server_and_agent() {
+    let desk = TestDesk::new();
+    let tickets: Vec<_> = ["ABC-134", "ABC-135", "ABC-136"].iter().map(|k| desk.tickets.ticket(&TicketKey::parse(k).unwrap()).unwrap()).collect();
+    let target = Target::Tickets { tickets };
+    let task = format!("{}\n마지막 제약: SENTINEL", "조건".repeat(200));
+    let report = desk.ok(&target, "work.start:app", &[("agent", "claude"), ("task", &task)]);
+
+    let branch = "feature/ABC-134,ABC-135,ABC-136-fix-login-redirect-loop";
+    let trees = git::worktrees(&System, &desk.repo).unwrap();
+    let tree = trees.iter().find(|t| t.branch.as_deref() == Some(branch)).expect("the branch has its own worktree");
+    assert!(tree.path.join("a.txt").exists());
+    assert_eq!(desk.git(&format!("git rev-parse '{branch}'")), desk.git("git rev-parse dev"), "it starts from the base branch");
+    assert_eq!(desk.git("git branch --show-current"), "main", "the main checkout did not move");
+    for key in ["ABC-134", "ABC-135"] {
+        assert_eq!(desk.status_of(key), "진행 중");
+    }
+
+    let dir = tree.path.to_string_lossy().into_owned();
+    let lines = desk.runner.lines();
+    let server = lines.iter().find(|l| l.contains("hj.url=")).expect("a server was started");
+    assert!(
+        server.contains(&format!("--cwd {dir}")) && server.contains("hj.url=https://app-local.test:3394/") && server.ends_with("pnpm dev --port 3394"),
+        "{server}"
+    );
+    let agent = lines.iter().find(|l| l.contains("hj-desk.tickets=")).expect("an agent was started");
+    assert!(
+        agent.contains(&format!("--cwd {dir}")) && agent.contains("hj-desk.tickets=ABC-134,ABC-135,ABC-136") && agent.contains("ABC-135: Signup form"),
+        "{agent}"
+    );
+    let sent = desk.runner.seen.lock().unwrap();
+    let agent = sent.iter().find(|cmd| cmd.args.iter().any(|arg| arg.starts_with("hj-desk.tickets="))).unwrap();
+    assert_eq!(agent.args.last().unwrap().split_once("\nRequested task:\n").unwrap().1, task);
+    assert!(report.done.len() >= 6);
+}
+
+#[test]
+fn start_work_rejects_an_oversized_multibyte_task_before_side_effects() {
+    let desk = TestDesk::new();
+    let ticket = desk.tickets.ticket(&TicketKey::parse("ABC-134").unwrap()).unwrap();
+    let original_status = ticket.status.name.clone();
+    let target = Target::Ticket { ticket, transitions: Vec::new() };
+    let branch = "feature/ABC-134-oversized-task";
+    let task = format!("{}\n마지막 제약: SENTINEL", "조건".repeat(700));
+    let report = desk.pick(&target, "work.start:app", &[("agent", "claude"), ("task", &task), ("worktree", "true"), ("branch", branch)]);
+    let (failed_at, error) = report.failed.unwrap();
+    assert_eq!(failed_at, "work.start:app", "the plan itself must reject the task");
+    assert!(error.contains("shorten it to at most"), "{error}");
+    assert!(report.done.is_empty());
+    assert!(desk.runner.lines().is_empty(), "no Herdr or server command ran");
+    assert_eq!(desk.git(&format!("git branch --list '{branch}'")), "");
+    assert_eq!(git::worktrees(&System, &desk.repo).unwrap().len(), 1);
+    assert_eq!(desk.status_of("ABC-134"), original_status);
+}
+
+#[test]
+fn tickets_of_two_projects_on_one_branch_each_move_to_their_own_status() {
+    let mut desk = TestDesk::new();
+    desk.config.desks[0].projects.push(Project { key: "PAY".into(), on_start: Some("QA".into()), ..Default::default() });
+    let tickets: Vec<_> = ["ABC-134", "PAY-21"].iter().map(|k| desk.tickets.ticket(&TicketKey::parse(k).unwrap()).unwrap()).collect();
+    let target = Target::Tickets { tickets };
+    let repos = desk.repos();
+    let env =
+        Env { config: &desk.config, repos: &repos, terminals: &desk.terminals, herdr_spaces: &[], items: &desk.items, statuses: &desk.statuses, use_wt: false };
+    let items = menu(&target, &env);
+    let form = &items.iter().find(|item| item.id == "work.start:app").unwrap().form;
+    assert_eq!(form.iter().find(|field| field.key == "status").unwrap().label, "Move the tickets: ABC to 진행 중, PAY to QA");
+    let all = items.iter().find(|item| item.id == "tickets.status").unwrap();
+    assert_eq!(all.disabled.as_deref(), Some("tick tickets of one project"), "one status name cannot fit two workflows");
+
+    desk.ok(&target, "work.start:app", &[("worktree", "false"), ("server", "false")]);
+    assert_eq!((desk.status_of("ABC-134"), desk.status_of("PAY-21")), ("진행 중".to_owned(), "QA".to_owned()));
+    assert!(!desk.tickets.transition_to(&TicketKey::parse("PAY-21").unwrap(), "dev 반영").unwrap(), "PAY has no such status");
+}
+
+#[test]
+fn moving_ticked_tickets_offers_the_statuses_of_their_project() {
+    let mut desk = TestDesk::new();
+    let tickets: Vec<_> = ["ABC-134", "ABC-135"].iter().map(|k| desk.tickets.ticket(&TicketKey::parse(k).unwrap()).unwrap()).collect();
+    let target = Target::Tickets { tickets };
+    let field = |desk: &TestDesk| {
+        let repos = desk.repos();
+        let env = Env {
+            config: &desk.config,
+            repos: &repos,
+            terminals: &desk.terminals,
+            herdr_spaces: &[],
+            items: &desk.items,
+            statuses: &desk.statuses,
+            use_wt: false,
+        };
+        menu(&target, &env).into_iter().find(|item| item.id == "tickets.status").unwrap().form.remove(0)
+    };
+
+    let typed = field(&desk);
+    assert_eq!(
+        (typed.kind.clone(), typed.label.as_str(), typed.initial.as_str()),
+        (FieldKind::Text, "ABC status name", "진행 중"),
+        "the tracker has not answered yet"
+    );
+
+    // The tracker lists a workflow in its own order; the menu reads from to-do to done.
+    let status = |name: &str, category| Status { name: name.into(), category };
+    desk.statuses.insert(
+        "ABC".into(),
+        vec![
+            status("완료", StatusCategory::Done),
+            status("진행 중", StatusCategory::InProgress),
+            status("할 일", StatusCategory::Todo),
+            status("리뷰 중", StatusCategory::InProgress),
+        ],
+    );
+    let picked = field(&desk);
+    let names = ["할 일", "진행 중", "리뷰 중", "완료"].map(str::to_owned).to_vec();
+    assert_eq!((picked.kind.clone(), picked.label.as_str(), picked.initial.as_str()), (FieldKind::Choice(names), "ABC status", "진행 중"));
+
+    desk.config.desks[0].projects[0].on_start = Some("Doing".into());
+    assert_eq!(field(&desk).initial, "할 일", "a start status the workflow lacks is not offered");
+
+    desk.ok(&target, "tickets.status", &[("status", "리뷰 중")]);
+    assert_eq!((desk.status_of("ABC-134"), desk.status_of("ABC-135")), ("리뷰 중".to_owned(), "리뷰 중".to_owned()));
+}
+
+#[test]
+fn start_work_without_a_worktree_checks_out_in_place_and_respects_unticked_boxes() {
+    let desk = TestDesk::new();
+    let ticket = desk.tickets.ticket(&TicketKey::parse("ABC-140").unwrap()).unwrap();
+    let target = Target::Ticket { ticket, transitions: Vec::new() };
+    desk.ok(
+        &target,
+        "work.start:app",
+        &[("worktree", "false"), ("server", "false"), ("status", "false"), ("agent", "none"), ("branch", "feature/ABC-140_custom")],
+    );
+    assert_eq!(desk.git("git branch --show-current"), "feature/ABC-140_custom");
+    assert_eq!(desk.status_of("ABC-140"), "리뷰 중", "status box was unticked");
+    assert!(desk.runner.lines().is_empty(), "no server and no agent");
+
+    let bad = desk.pick(
+        &Target::Ticket { ticket: desk.tickets.ticket(&TicketKey::parse("ABC-141").unwrap()).unwrap(), transitions: Vec::new() },
+        "work.start:app",
+        &[("branch", "feature/ABC-140_custom")],
+    );
+    assert!(bad.failed.is_some(), "an existing branch name fails instead of being reused");
+}
+
+#[test]
+fn a_preset_with_partial_role_delivery_is_not_a_successful_start() {
+    let mut desk = TestDesk::new();
+    desk.runner.preset_launch = Some(Output {
+        code: 0,
+        stdout: serde_json::json!({
+            "runId": "run-fixture",
+            "roles": [
+                { "id": "dev", "address": "t10", "sent": true, "started": true },
+                { "id": "qa", "address": "t11", "sent": true, "started": false, "reason": "submitted; did not enter working state" },
+                { "id": "reviewer", "address": null, "sent": false, "reason": "could not start terminal" }
+            ]
+        })
+        .to_string(),
+        stderr: String::new(),
+    });
+    let ticket = desk.tickets.ticket(&TicketKey::parse("ABC-140").unwrap()).unwrap();
+    let target = Target::Ticket { ticket, transitions: Vec::new() };
+    let branch = "feature/ABC-140-preset";
+    let report = desk.pick(
+        &target,
+        "work.start:app",
+        &[("worktree", "false"), ("server", "false"), ("status", "false"), ("agent", "preset:feature-team"), ("branch", branch)],
+    );
+    let (step, detail) = report.failed.expect("partial role delivery must not report success");
+    assert!(step.contains("feature-team"));
+    for expected in ["run-fixture", "1/3 roles", "qa: submitted; did not enter working state", "reviewer: could not start terminal"] {
+        assert!(detail.contains(expected), "missing {expected} in {detail}");
+    }
+    let calls = desk.runner.seen.lock().unwrap();
+    let labels: Vec<_> = calls.iter().filter(|cmd| cmd.program == "hc").map(Cmd::argv).collect();
+    let branch_label = format!("hj-desk.branch={branch}");
+    assert_eq!(
+        labels,
+        [
+            vec!["hc", "label", "--", "t10", branch_label.as_str(), "hj-desk.tickets=ABC-140"],
+            vec!["hc", "label", "--", "t11", branch_label.as_str(), "hj-desk.tickets=ABC-140"],
+        ],
+        "ownership follows the terminals that exist, even if task delivery failed"
+    );
+    assert_eq!(desk.git("git branch --show-current"), branch, "the work already created remains available");
+}
+
+#[test]
+fn a_preset_role_label_error_is_reported_without_failing_or_skipping_other_roles() {
+    let mut desk = TestDesk::new();
+    desk.runner.preset_label_failure = Some("t10".into());
+    desk.runner.preset_launch = Some(Output {
+        code: 0,
+        stdout: serde_json::json!({
+            "runId": "run-fixture",
+            "roles": [
+                { "id": "dev", "address": "t10", "sent": true, "started": true },
+                { "id": "reviewer", "address": "t11", "sent": true }
+            ]
+        })
+        .to_string(),
+        stderr: String::new(),
+    });
+    let ticket = desk.tickets.ticket(&TicketKey::parse("ABC-140").unwrap()).unwrap();
+    let target = Target::Ticket { ticket, transitions: Vec::new() };
+    let report = desk.ok(&target, "work.start:app", &[("server", "false"), ("status", "false"), ("agent", "preset:feature-team")]);
+    assert_eq!(report.warnings, ["Could not label hc-team role dev (t10): terminal no longer exists (exit 3)"]);
+    assert!(desk.runner.lines().iter().any(|line| line.starts_with("hc label -- t11 ")));
+}
+
+#[test]
+fn one_start_prepares_both_repositories_before_moving_any_ticket_or_starting_agents() {
+    let mut desk = TestDesk::new();
+    let api = desk.add_start_repo();
+    let tickets = ["ABC-134", "ABC-135"].map(|key| desk.tickets.ticket(&TicketKey::parse(key).unwrap()).unwrap());
+    let target = Target::Tickets { tickets: tickets.to_vec() };
+    let branch = "feature/ABC-134,ABC-135-across-repos";
+    let report = desk.ok(&target, "work.start", &[("branch", branch), ("base:app", "dev"), ("base:api", "release"), ("agent", "claude")]);
+    let tree = |repo: &Path| git::worktrees(&System, repo).unwrap().into_iter().find(|tree| tree.branch.as_deref() == Some(branch)).unwrap();
+    let app_tree = tree(&desk.repo);
+    let api_tree = tree(&api);
+    assert_eq!(app_tree.sha, desk.git("git rev-parse dev"));
+    assert_eq!(api_tree.sha, sh(&api, "git rev-parse release"));
+    assert_ne!(app_tree.sha, api_tree.sha, "each Repository needs a distinct fixture base");
+    assert_eq!(report.done.len(), 10);
+    assert!(report.done[..4].iter().all(|step| step.ends_with("fetch --quiet origin") || step.contains("worktree add -b")));
+    assert!(report.done[4].starts_with("move ABC-134 "));
+    assert!(report.done[5].starts_with("move ABC-135 "));
+    assert!(report.done[6..8].iter().all(|step| step.contains("hj.url=")));
+    assert!(report.done[8..].iter().all(|step| step.starts_with("start claude in Herdr")));
+    assert_eq!(*desk.runner.worktree_reads.lock().unwrap(), BTreeMap::from([(desk.repo.clone(), 1), (api.clone(), 1)]));
+    let seen = desk.runner.seen.lock().unwrap();
+    let agents: Vec<_> = seen.iter().filter(|cmd| cmd.args.iter().any(|arg| arg == "claude")).collect();
+    assert_eq!(agents.len(), 2);
+    for (agent, own, sibling, sibling_repo) in [(agents[0], app_tree.clone(), &api_tree, "api"), (agents[1], api_tree.clone(), &app_tree, "app")] {
+        assert!(agent.args.iter().any(|arg| arg == &own.path.to_string_lossy()));
+        let packet = agent.args.last().unwrap();
+        assert!(packet.contains(&format!("Also in: {sibling_repo} — branch {branch}, Worktree {}", sibling.path.display())));
+        assert!(packet.contains("Change files only in your own Worktree."));
+        assert!(packet.len() <= 4095);
+    }
+}
+
+#[test]
+fn an_overfull_multi_repository_packet_fails_without_launching_an_agent() {
+    let mut desk = TestDesk::new();
+    desk.add_start_repo();
+    let ticket = desk.tickets.ticket(&TicketKey::parse("ABC-134").unwrap()).unwrap();
+    let target = Target::Ticket { ticket, transitions: vec![] };
+    let branch = format!("feature/ABC-134-{}", "x".repeat(200));
+    let task = "x".repeat(3800);
+    let report = desk.pick(
+        &target,
+        "work.start",
+        &[
+            ("branch", &branch),
+            ("task", &task),
+            ("agent", "claude"),
+            ("status", "false"),
+            ("worktree:app", "false"),
+            ("worktree:api", "false"),
+            ("server:app", "false"),
+            ("server:api", "false"),
+        ],
+    );
+    assert!(report.failed.is_some_and(|(_, why)| why.contains("Worktree identifiers and Task") && why.contains("4095")));
+    assert!(desk.runner.lines().is_empty(), "must fail before calling Herdr");
+}
+
+#[test]
+fn a_taken_branch_in_the_second_repository_stops_before_status_servers_or_agents() {
+    let mut desk = TestDesk::new();
+    let api = desk.add_start_repo();
+    let branch = "feature/ABC-134-already-taken";
+    sh(&api, &format!("git branch {branch}"));
+    let ticket = desk.tickets.ticket(&TicketKey::parse("ABC-134").unwrap()).unwrap();
+    let before = ticket.status.clone();
+    let target = Target::Ticket { ticket, transitions: vec![] };
+    let report = desk.pick(&target, "work.start", &[("branch", branch), ("agent", "claude")]);
+    let failed = report.failed.unwrap();
+    assert!(failed.0.contains(&*api.to_string_lossy()) && failed.0.contains(branch));
+    assert_eq!(desk.status_of("ABC-134"), before.name);
+    assert!(desk.runner.lines().is_empty(), "no server or agent was started");
+    assert!(git::worktrees(&System, &desk.repo).unwrap().iter().any(|tree| tree.branch.as_deref() == Some(branch)));
+
+    // Refresh the Work Items and clear the obstacle in the test Repository.
+    sh(&api, &format!("git branch -D {branch}"));
+    let repos = desk.repos();
+    desk.items = workitem::build("app", &git::branches(&System, &desk.repo).unwrap(), &repos[0].worktrees, &[], &[]);
+    let env = Env { config: &desk.config, repos: &repos, terminals: &[], herdr_spaces: &[], items: &desk.items, statuses: &desk.statuses, use_wt: false };
+    let start = menu(&target, &env).into_iter().find(|item| item.id == "work.start").unwrap();
+    let app = start.form.iter().find(|field| field.key == "repo:app").unwrap();
+    assert_eq!(app.kind, FieldKind::ReadOnlyCheck);
+    assert_eq!(app.initial, "false");
+    let forced = desk.pick(&target, "work.start", &[("branch", branch), ("repo:app", "true")]);
+    assert!(forced.failed.unwrap().1.contains("already holds a Work Item"));
+    let retry = desk.ok(&target, "work.start", &[("branch", branch), ("agent", "none"), ("server:api", "false")]);
+    assert_eq!(retry.done.len(), 3, "only API fetch/create and the Ticket move");
+    assert!(git::worktrees(&System, &api).unwrap().iter().any(|tree| tree.branch.as_deref() == Some(branch)));
+}
+
+#[test]
+fn a_start_preset_is_refused_in_two_repositories_before_creating_any_branch() {
+    let mut desk = TestDesk::new();
+    desk.add_start_repo();
+    let ticket = desk.tickets.ticket(&TicketKey::parse("ABC-134").unwrap()).unwrap();
+    let target = Target::Ticket { ticket, transitions: vec![] };
+    let report = desk.pick(&target, "work.start", &[("agent", "preset:feature-team")]);
+    let (step, error) = report.failed.unwrap();
+    assert_eq!(step, "work.start");
+    assert!(error.contains("exactly one Repository"));
+    assert_eq!(git::worktrees(&System, &desk.repo).unwrap().len(), 1);
+    assert!(desk.runner.lines().is_empty());
+}
+
+#[test]
+fn a_second_server_takes_the_next_port() {
+    let mut desk = TestDesk::new();
+    desk.git("git worktree add -q -b feature/ABC-1-a ../wt-a dev");
+    let mut running = Terminal {
+        address: "t9".into(),
+        agent: None,
+        cwd: Some(desk.root.join("elsewhere")),
+        state: "live".into(),
+        status: None,
+        turn: None,
+        place: None,
+        name: None,
+        labels: Default::default(),
+    };
+    running.labels.insert("hj.url".into(), "https://app-local.test:3394/".into());
+    desk.terminals.push(running);
+    desk.ok(&desk.branch("feature/ABC-1-a"), "server.start", &[]);
+    assert!(desk.runner.lines()[0].contains("hj.url=https://app-local.test:3395/"), "{:?}", desk.runner.lines());
+}
+
+#[test]
+fn nested_worktree_server_actions_only_belong_to_the_deepest_worktree() {
+    let mut desk = TestDesk::new();
+    desk.git("git worktree add -q -b parent ../parent dev && git worktree add -q -b child ../parent/nested/child dev");
+    let parent = desk.root.join("parent");
+    let child = parent.join("nested/child");
+    let url = "https://child-local.test:3394/";
+    desk.terminals.push(Terminal {
+        address: "child-server".into(),
+        cwd: Some(child.join("src")),
+        state: "live".into(),
+        labels: [("hj-desk.server".into(), "child".into()), ("hj.url".into(), url.into())].into(),
+        agent: None,
+        status: None,
+        turn: None,
+        place: None,
+        name: None,
+    });
+    let mut repos = desk.repos();
+    let items = workitem::build("app", &git::branches(&System, &desk.repo).unwrap(), &repos[0].worktrees, &[], &desk.terminals);
+    let worktree_target = |path: &Path| {
+        let tree = repos[0].worktrees.iter().find(|tree| tree.path == path).unwrap().clone();
+        Target::Worktree { repo: "app".into(), tree }
+    };
+    let parents = [desk.branch("parent"), worktree_target(&parent)];
+    let children = [desk.branch("child"), worktree_target(&child)];
+    let answers = Answers::new();
+    let open = format!("open.url:{url}");
+    let kill = Cmd::new("hc").args(["kill", "child-server"]);
+
+    // Stopping a running server stays possible even after its command is removed from settings.
+    for configured in [true, false] {
+        repos[0].server = desk.config.repos[0].server.clone().filter(|_| configured);
+        let env =
+            Env { config: &desk.config, repos: &repos, terminals: &desk.terminals, herdr_spaces: &[], items: &items, statuses: &desk.statuses, use_wt: false };
+        for target in &parents {
+            let items = menu(target, &env);
+            assert!(!items.iter().any(|item| item.id == open || item.id == "server.stop-here"), "{target:?} offers the child server");
+            assert_eq!(items.iter().find(|item| item.id == "server.start").unwrap().disabled.is_none(), configured);
+            assert!(plan("server.stop-here", target, &answers, &env).unwrap().is_empty());
+            assert!(matches!(plan("worktree.remove", target, &answers, &env).unwrap().as_slice(), [Step::Run(cmd)] if cmd.program == "git"));
+        }
+        for target in &children {
+            let items = menu(target, &env);
+            assert!(items.iter().any(|item| item.id == open && item.disabled.is_none()));
+            assert!(items.iter().any(|item| item.id == "server.stop-here" && item.disabled.is_none()));
+            assert_eq!(plan("server.stop-here", target, &answers, &env).unwrap(), [Step::Run(kill.clone())]);
+            assert!(
+                matches!(plan("worktree.remove", target, &answers, &env).unwrap().as_slice(), [Step::Run(stop), Step::Run(remove)] if stop == &kill && remove.program == "git")
+            );
+        }
+    }
+}
+
+#[test]
+fn dragging_a_branch_merges_rebases_and_fast_forwards() {
+    let desk = TestDesk::new();
+    desk.git("git checkout -q -b feature/ABC-1-a && echo two > b.txt && git add . && git commit -qm 'feature work' && git checkout -q main");
+
+    // Onto a branch nobody has checked out: the ref moves, no folder changes.
+    desk.ok(&desk.drop_on(local("feature/ABC-1-a"), local("dev")), "drop.ff", &[]);
+    assert_eq!(desk.git("git rev-parse dev"), desk.git("git rev-parse feature/ABC-1-a"));
+    assert_eq!(desk.git("git branch --show-current"), "main");
+
+    // Onto the checked-out branch: a merge in place.
+    desk.git("echo three > c.txt && git add . && git commit -qm 'main work'");
+    desk.ok(&desk.drop_on(local("feature/ABC-1-a"), local("main")), "drop.merge", &[]);
+    assert_eq!(desk.git("git log -1 --format=%P | wc -w").trim(), "2", "a merge commit");
+    assert!(desk.repo.join("b.txt").exists());
+
+    // Onto a branch checked out in another worktree: the merge happens there.
+    desk.git("git worktree add -q -b release ../wt-release dev~0 && git -C ../wt-release reset -q --hard HEAD~1 2>/dev/null || true");
+    desk.git("git branch -f hotfix main");
+    desk.ok(&desk.drop_on(local("hotfix"), local("release")), "drop.merge", &[]);
+    assert!(desk.root.join("wt-release/c.txt").exists());
+    assert_eq!(desk.git("git branch --show-current"), "main");
+
+    // Rebase the dragged branch onto the target.
+    desk.git(
+        "git checkout -q -b topic HEAD~1 2>/dev/null || git checkout -q -b topic; echo t > t.txt && git add . && git commit -qm topic && git checkout -q main",
+    );
+    desk.ok(&desk.drop_on(local("topic"), local("main")), "drop.rebase", &[]);
+    assert_eq!(desk.git("git merge-base topic main"), desk.git("git rev-parse main"));
+}
+
+#[test]
+fn dragging_a_branch_onto_another_starts_a_pull_request() {
+    let desk = TestDesk::new();
+    desk.git("git checkout -q -b feature/ABC-134-login dev && echo x > x.txt && git add . && git commit -qm 'ABC-134 login' && git checkout -q main");
+    let target = desk.drop_on(local("feature/ABC-134-login"), remote("origin/dev"));
+    let report = desk.ok(&target, "drop.pr", &[("title", "ABC-134 Fix login")]);
+    assert_eq!(report.created.len(), 1);
+    let pr = &report.created[0];
+    assert_eq!((pr.source.as_str(), pr.target.as_str(), pr.state), ("feature/ABC-134-login", "dev", PrState::Open));
+    assert_eq!(
+        sh(&desk.root, "git -C origin.git rev-parse feature/ABC-134-login"),
+        desk.git("git rev-parse feature/ABC-134-login"),
+        "the branch was pushed first"
+    );
+    assert_eq!(desk.status_of("ABC-134"), "리뷰 중", "opening the pull request moved the ticket");
+
+    // Right-click on the pull request: merge it.
+    let target = Target::PullRequest { repo: "app".into(), pr: pr.clone() };
+    desk.ok(&target, "pr.approve", &[]);
+    desk.ok(&target, "pr.comment", &[("body", "looks good")]);
+    desk.ok(&target, "pr.merge:squash", &[]);
+    let after = desk.forges["app"].pull_requests().unwrap();
+    assert_eq!((after[0].state, after[0].approvals, after[0].comments), (PrState::Merged, 1, 1));
+
+    // The source branch can go once the pull request is closed, not before.
+    assert_eq!(desk.disabled(&target, "pr.delete-branch").as_deref(), Some("the pull request is still open"));
+    desk.ok(&Target::PullRequest { repo: "app".into(), pr: after[0].clone() }, "pr.delete-branch", &[]);
+    assert_eq!(sh(&desk.root, "git -C origin.git branch --list feature/ABC-134-login"), "");
+}
+
+#[test]
+fn branch_menu_covers_the_everyday_git_moves() {
+    let desk = TestDesk::new();
+    desk.git("git checkout -q -b work && echo w > w.txt && git add . && git commit -qm work && git checkout -q main");
+    let work = desk.branch("work");
+
+    assert_eq!(desk.disabled(&desk.branch("main"), "branch.checkout").as_deref(), Some("already checked out"));
+    assert!(desk.disabled(&desk.branch("main"), "branch.delete").is_some(), "the checked-out branch cannot be deleted");
+
+    desk.ok(&work, "branch.push", &[]);
+    assert_eq!(sh(&desk.root, "git -C origin.git rev-parse work"), desk.git("git rev-parse work"));
+    desk.ok(&work, "branch.merge-into-head", &[]);
+    assert!(desk.repo.join("w.txt").exists());
+    desk.ok(&work, "branch.rename", &[("name", "work2")]);
+    assert!(desk.pick(&desk.branch("work2"), "branch.rename", &[("name", "bad name")]).failed.is_some(), "a name git refuses is caught before git runs");
+    desk.ok(&desk.branch("work2"), "branch.create-here", &[("name", "from-work"), ("checkout", "false")]);
+    desk.ok(&desk.branch("work2"), "tag.create-here", &[("name", "v1"), ("message", "first")]);
+    assert_eq!(desk.git("git cat-file -t v1"), "tag", "a message makes the tag annotated");
+    desk.ok(&desk.branch("from-work"), "branch.delete", &[]);
+    desk.ok(&desk.branch("origin/work"), "branch.delete-remote", &[]);
+    assert_eq!(sh(&desk.root, "git -C origin.git branch --list work"), "");
+    desk.ok(&desk.branch("dev"), "branch.checkout", &[]);
+    assert_eq!(desk.git("git branch --show-current"), "dev");
+    desk.ok(&desk.branch("work2"), "worktree.create", &[]);
+    let tree = git::worktrees(&System, &desk.repo).unwrap().into_iter().find(|t| t.branch.as_deref() == Some("work2")).unwrap();
+    std::fs::write(tree.path.join("dirty.txt"), "x").unwrap();
+    let refused = desk.pick(&desk.branch("work2"), "worktree.remove", &[]);
+    assert!(refused.failed.is_some(), "a worktree with uncommitted work is not removed");
+    std::fs::remove_file(tree.path.join("dirty.txt")).unwrap();
+    desk.ok(&desk.branch("work2"), "worktree.remove", &[]);
+    assert!(!tree.path.exists(), "the folder is gone, not orphaned");
+}
+
+#[test]
+fn remote_checkout_tracks_the_selected_remote_and_preserves_an_existing_local_branch() {
+    let mut desk = TestDesk::new();
+    desk.git(
+        "git init -q --bare ../upstream.git
+         git remote add upstream ../upstream.git
+         git config checkout.defaultRemote origin
+         git update-ref refs/remotes/origin/feature/ABC-1 HEAD
+         tip=$(git commit-tree 'HEAD^{tree}' -p HEAD -m 'Upstream tip')
+         git update-ref refs/remotes/upstream/feature/ABC-1 \"$tip\"",
+    );
+    let upstream = desk.git("git rev-parse refs/remotes/upstream/feature/ABC-1");
+    assert_ne!(upstream, desk.git("git rev-parse refs/remotes/origin/feature/ABC-1"));
+    assert!(desk.git("git branch --list feature/ABC-1").is_empty());
+    desk.ok(&desk.branch("upstream/feature/ABC-1"), "branch.checkout", &[]);
+    assert_eq!(desk.git("git branch --show-current"), "feature/ABC-1");
+    assert_eq!(desk.git("git rev-parse HEAD"), upstream);
+    assert_eq!(desk.git("git rev-parse --abbrev-ref '@{upstream}'"), "upstream/feature/ABC-1");
+
+    desk.git("git switch -q main");
+    let branches = git::branches(&System, &desk.repo).unwrap();
+    let worktrees = git::worktrees(&System, &desk.repo).unwrap();
+    desk.items = workitem::build("app", &branches, &worktrees, &[], &[]);
+    // An existing local branch keeps its tip and upstream even when opened via another remote's row.
+    desk.ok(&desk.branch("origin/feature/ABC-1"), "branch.checkout", &[]);
+    assert_eq!(desk.git("git branch --show-current"), "feature/ABC-1");
+    assert_eq!(desk.git("git rev-parse HEAD"), upstream);
+    assert_eq!(desk.git("git rev-parse --abbrev-ref '@{upstream}'"), "upstream/feature/ABC-1");
+
+    desk.git("git switch -q main && git worktree add -q ../occupied feature/ABC-1");
+    assert_eq!(desk.disabled(&desk.branch("feature/ABC-1"), "branch.checkout").as_deref(), Some("checked out in its own worktree"));
+    assert!(desk.pick(&desk.branch("origin/feature/ABC-1"), "branch.checkout", &[]).failed.is_some());
+    assert_eq!(desk.git("git branch --show-current"), "main");
+}
+
+#[test]
+fn multi_cherry_pick_uses_one_command_in_oldest_first_graph_order() {
+    let desk = TestDesk::new();
+    desk.git(
+        "git switch -qc source
+              for value in one two three; do
+                  printf '%s\n' \"$value\" > new.txt
+                  git add new.txt && git commit -qm \"$value\"
+              done
+              git switch -q main",
+    );
+    let order = desk.git("git log --format=%H main..source");
+    let shas = order.lines().map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(shas.len(), 3);
+    let target = Target::Commits { repo: "app".into(), shas: shas.clone().into() };
+    let repos = desk.repos();
+    let env = Env { config: &desk.config, repos: &repos, terminals: &[], herdr_spaces: &[], items: &[], statuses: &desk.statuses, use_wt: false };
+    let command = git::git(&desk.repo).args(["cherry-pick", "--", &shas[2], &shas[1], &shas[0]]);
+    assert_eq!(plan("commits.cherry-pick", &target, &Answers::new(), &env).unwrap(), [Step::Run(command)]);
+    desk.ok(&target, "commits.cherry-pick", &[]);
+    assert_eq!(desk.git("git log -3 --format=%s"), "three\ntwo\none");
+}
+
+#[test]
+fn multi_cherry_pick_requires_an_attached_head_outside_the_selection() {
+    let desk = TestDesk::new();
+    let head = desk.git("git rev-parse HEAD");
+    let target = Target::Commits { repo: "app".into(), shas: ["abc1234".into(), head].into() };
+    assert_eq!(desk.disabled(&target, "commits.cherry-pick").as_deref(), Some("the selection includes HEAD"));
+    desk.git("git switch -q --detach HEAD");
+    assert_eq!(desk.disabled(&target, "commits.cherry-pick").as_deref(), Some("HEAD is detached"));
+    let repos = desk.repos();
+    let env = Env { config: &desk.config, repos: &repos, terminals: &[], herdr_spaces: &[], items: &[], statuses: &desk.statuses, use_wt: false };
+    assert!(plan("commits.cherry-pick", &target, &Answers::new(), &env).is_err());
+    assert!(menu(&desk.commit("HEAD"), &env).iter().any(|item| item.id == "commit.cherry-pick"));
+}
+
+#[test]
+fn commit_tag_and_stash_menus_do_what_they_say() {
+    let desk = TestDesk::new();
+    desk.git("echo 2 > a.txt && git commit -qam second && git checkout -q -b side HEAD~1 && echo s > s.txt && git add . && git commit -qm side && git checkout -q main");
+    desk.ok(&desk.commit("side"), "commit.cherry-pick", &[]);
+    assert!(desk.repo.join("s.txt").exists());
+    desk.ok(&desk.commit("HEAD"), "commit.reword", &[("message", "picked side")]);
+    assert_eq!(desk.git("git log -1 --format=%s"), "picked side");
+    desk.ok(&desk.commit("HEAD"), "commit.revert", &[]);
+    assert!(!desk.repo.join("s.txt").exists());
+    desk.ok(&desk.commit("HEAD~2"), "commit.reset:hard", &[]);
+    assert_eq!(desk.git("git log -1 --format=%s"), "second");
+    desk.ok(&desk.commit("HEAD~1"), "commit.reset:soft", &[]);
+    assert_eq!(desk.git("git diff --cached --name-only"), "a.txt");
+    desk.git("git commit -qm second-again");
+    desk.ok(&desk.commit("HEAD"), "commit.worktree", &[("name", "from-commit")]);
+    assert!(git::worktrees(&System, &desk.repo).unwrap().iter().any(|t| t.branch.as_deref() == Some("from-commit")));
+    let interactive = desk.ok(&desk.commit("HEAD~1"), "commit.rebase-head-interactive", &[]);
+    assert!(desk.runner.lines().iter().any(|l| l.starts_with("herdr-app do tab.new") && l.contains("rebase")), "{:?}", interactive.done);
+
+    desk.git("git tag v1");
+    let tag = Target::Tag { repo: "app".into(), name: "v1".into() };
+    desk.ok(&tag, "tag.push", &[]);
+    assert_eq!(sh(&desk.root, "git -C origin.git tag"), "v1");
+    desk.ok(&tag, "tag.annotate", &[("message", "release")]);
+    assert_eq!(desk.git("git cat-file -t v1"), "tag");
+    desk.ok(&tag, "tag.delete-remote", &[]);
+    desk.ok(&tag, "tag.delete", &[]);
+    assert_eq!(desk.git("git tag"), "");
+
+    desk.git("echo wip > a.txt && git stash push -q -m first");
+    let stash = Target::Stash { repo: "app".into(), name: "stash@{0}".into() };
+    desk.ok(&stash, "stash.rename", &[("message", "renamed")]);
+    assert!(desk.git("git stash list").contains("renamed"));
+    desk.ok(&stash, "stash.apply", &[]);
+    assert_eq!(std::fs::read_to_string(desk.repo.join("a.txt")).unwrap().trim(), "wip");
+    desk.git("git checkout -q -- a.txt");
+    desk.ok(&stash, "stash.pop", &[]);
+    assert_eq!(desk.git("git stash list"), "");
+}
+
+#[test]
+fn file_and_change_menus_stage_discard_ignore_and_commit() {
+    let desk = TestDesk::new();
+    let dir = desk.repo.clone();
+    std::fs::write(dir.join("a.txt"), "changed").unwrap();
+    std::fs::create_dir_all(dir.join("logs")).unwrap();
+    std::fs::write(dir.join("logs/x.log"), "l").unwrap();
+    std::fs::write(dir.join("new.txt"), "n").unwrap();
+    let file = |path: &str, staged, unstaged| Target::File { dir: dir.clone(), path: path.into(), staged, unstaged };
+
+    desk.ok(&file("a.txt", None, Some(Change::Modified)), "file.stage", &[]);
+    assert_eq!(desk.git("git diff --cached --name-only"), "a.txt");
+    desk.ok(&file("a.txt", Some(Change::Modified), None), "file.unstage", &[]);
+    assert_eq!(desk.git("git diff --cached --name-only"), "");
+    desk.ok(&file("a.txt", None, Some(Change::Modified)), "file.discard", &[]);
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap().trim(), "one");
+    desk.ok(&file("logs/x.log", None, Some(Change::Untracked)), "file.ignore:ext", &[]);
+    assert_eq!(desk.git("git status --porcelain --untracked-files=all"), "?? .gitignore\n?? new.txt");
+    desk.ok(&file("new.txt", None, Some(Change::Untracked)), "file.discard", &[]);
+    assert!(!dir.join("new.txt").exists());
+
+    let changes = Target::Changes { dir: dir.clone() };
+    desk.ok(&changes, "changes.stage-all", &[]);
+    assert!(desk.pick(&changes, "changes.commit", &[]).failed.is_some(), "an empty message is refused");
+    desk.ok(&changes, "changes.commit", &[("message", "ignore logs")]);
+    assert_eq!((desk.git("git log -1 --format=%s"), desk.git("git status --porcelain")), ("ignore logs".to_owned(), String::new()));
+}
+
+#[test]
+fn repository_toolbar_fetches_pulls_pushes_stashes_and_cleans_up() {
+    let desk = TestDesk::new();
+    let repo = Target::Repo { repo: "app".into() };
+    sh(
+        &desk.root,
+        "git clone -q -b main origin.git other && cd other && git config user.email o@example.test && git config user.name O && git config commit.gpgsign false && echo r > r.txt && git add . && git commit -qm remote && git push -q origin main",
+    );
+    let theirs = sh(&desk.root, "git -C other rev-parse HEAD");
+
+    desk.ok(&repo, "repo.fetch", &[]);
+    assert_eq!(desk.git("git rev-parse origin/main"), theirs);
+    assert!(!desk.repo.join("r.txt").exists(), "fetch does not touch the folder");
+    desk.ok(&repo, "repo.pull:ff-only", &[]);
+    assert!(desk.repo.join("r.txt").exists());
+
+    desk.git("echo mine > m.txt && git add . && git commit -qm mine");
+    desk.ok(&repo, "repo.push", &[]);
+    assert_eq!(sh(&desk.root, "git -C origin.git rev-parse main"), desk.git("git rev-parse HEAD"));
+
+    // The other clone moves on; a rebase pull replays the local commit on top.
+    sh(&desk.root, "cd other && git pull -q && echo r2 > r2.txt && git add . && git commit -qm remote2 && git push -q origin main");
+    desk.git("echo mine2 > m2.txt && git add . && git commit -qm mine2");
+    desk.ok(&repo, "repo.pull:rebase", &[]);
+    assert_eq!((desk.git("git log -1 --format=%s"), desk.git("git log -1 --format=%P | wc -w").trim().to_owned()), ("mine2".to_owned(), "1".to_owned()));
+
+    desk.ok(&repo, "repo.branch", &[("name", "topic"), ("checkout", "false")]);
+    assert_eq!((desk.git("git rev-parse topic"), desk.git("git branch --show-current")), (desk.git("git rev-parse HEAD"), "main".to_owned()));
+
+    desk.git("echo wip > a.txt && echo new > untracked.txt");
+    desk.ok(&repo, "repo.stash", &[("message", "wip")]);
+    assert_eq!(desk.git("git status --porcelain"), "", "untracked files are stashed too");
+    desk.ok(&repo, "repo.stash-apply", &[]);
+    assert!(desk.repo.join("untracked.txt").exists() && desk.git("git stash list").contains("wip"));
+    desk.git("git checkout -q -- a.txt && rm untracked.txt");
+    desk.ok(&repo, "repo.stash-pop", &[]);
+    assert_eq!(desk.git("git stash list"), "");
+    desk.git("git checkout -q -- a.txt && rm untracked.txt");
+
+    // Cleanup deletes what is merged into the base, and nothing in use or unmerged.
+    desk.git("git branch merged-one dev && git worktree add -q -b in-a-worktree ../wt-t dev");
+    desk.ok(&repo, "repo.cleanup", &[]);
+    assert_eq!(desk.git("git branch --format='%(refname:short)' | sort | tr '\n' ' '"), "dev in-a-worktree main topic");
+
+    std::fs::remove_dir_all(desk.root.join("wt-t")).unwrap();
+    desk.ok(&repo, "worktree.prune", &[]);
+    assert_eq!(git::worktrees(&System, &desk.repo).unwrap().len(), 1);
+}
+
+#[test]
+fn remotes_are_added_edited_fetched_and_removed() {
+    let desk = TestDesk::new();
+    sh(&desk.root, "git init -q --bare second.git && git init -q --bare third.git && git -C app push -q ../second.git main:seed");
+    let second = desk.root.join("second.git").to_string_lossy().into_owned();
+    let third = desk.root.join("third.git").to_string_lossy().into_owned();
+    let repo = Target::Repo { repo: "app".into() };
+    assert!(desk.pick(&repo, "remote.add", &[("name", "second")]).failed.is_some(), "a remote needs a URL");
+    desk.ok(&repo, "remote.add", &[("name", "second"), ("url", &second)]);
+    assert_eq!(desk.git("git rev-parse second/seed"), desk.git("git rev-parse main"), "adding a remote fetches it");
+
+    let remote = Target::Remote { repo: "app".into(), name: "second".into(), url: second.clone() };
+    sh(&desk.root, "git -C app push -q ../second.git main:later");
+    desk.ok(&remote, "remote.fetch", &[]);
+    assert_eq!(desk.git("git rev-parse second/later"), desk.git("git rev-parse main"));
+    desk.ok(&remote, "copy.url", &[]);
+    assert!(desk.runner.lines().iter().any(|l| l.starts_with("pbcopy")), "{:?}", desk.runner.lines());
+    desk.ok(&remote, "remote.edit", &[("url", &third)]);
+    assert_eq!(desk.git("git remote get-url second"), third);
+    desk.ok(&remote, "remote.remove", &[]);
+    assert_eq!(desk.git("git remote"), "origin");
+}
+
+#[test]
+fn a_file_is_restored_from_an_older_commit() {
+    let desk = TestDesk::new();
+    desk.git("echo two > a.txt && git commit -qam second");
+    let old = desk.git("git rev-parse HEAD~1");
+    let file = Target::CommitFile { repo: "app".into(), sha: old, path: "a.txt".into() };
+    desk.ok(&file, "file.restore", &[]);
+    assert_eq!(std::fs::read_to_string(desk.repo.join("a.txt")).unwrap().trim(), "one");
+    assert_eq!(desk.git("git log -1 --format=%s"), "second", "history is untouched");
+    desk.ok(&file, "file.blame", &[]);
+    assert!(desk.runner.lines().iter().any(|l| l.starts_with("herdr-app do tab.new") && l.contains("blame")));
+}
+
+#[test]
+fn the_commit_box_fills_its_template_generates_a_message_and_honours_hooks() {
+    let mut desk = TestDesk::new();
+    // The stand-in generator prints the added lines it was piped and the prompt it was given.
+    desk.config.commit.generator = vec!["sh".into(), "-c".into(), "grep '^+[a-z]'; echo \"$1\"".into(), "gen".into()];
+    desk.config.commit.instructions = "Write in Korean.".into();
+    desk.git("git worktree add -q -b feature/ABC-134,ABC-135-login ../wt-login dev");
+    let dir = desk.root.join("wt-login");
+    let changes = Target::Changes { dir: dir.clone() };
+
+    let repos = desk.repos();
+    let env = Env { config: &desk.config, repos: &repos, terminals: &desk.terminals, herdr_spaces: &[], items: &[], statuses: &desk.statuses, use_wt: false };
+    let form = menu(&changes, &env).into_iter().find(|item| item.id == "changes.commit").unwrap().form;
+    assert_eq!(form.iter().find(|f| f.key == "message").unwrap().initial, "ABC-134, ABC-135 ", "the box starts with the branch's ticket keys");
+
+    let nothing = desk.pick(&changes, "changes.generate-message", &[]);
+    assert!(nothing.failed.as_ref().is_some_and(|(_, err)| err.contains("nothing is staged")), "{:?}", nothing.failed);
+    std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
+    desk.ok(&changes, "changes.stage-all", &[]);
+    let generated = desk.ok(&changes, "changes.generate-message", &[]).output;
+    assert!(generated.starts_with("ABC-134, ABC-135 +changed") && generated.contains("Write in Korean."), "{generated}");
+    desk.config.commit.template = "[{keys}] ".into();
+    for (raw, summary, expected) in [
+        ("Implement login\n\nBody", "[ABC-134, ABC-135] ", "[ABC-134, ABC-135] Implement login\n\nBody"),
+        ("[ABC-134, ABC-135] Implement login", "[ABC-134, ABC-135] ", "[ABC-134, ABC-135] Implement login"),
+        ("Implement login", "", "Implement login"),
+        ("  \n", "[ABC-134, ABC-135] ", "  \n"),
+    ] {
+        desk.config.commit.generator = vec!["printf".into(), raw.into()];
+        // The inline commit form supplies the current summary without opening a menu form.
+        let env =
+            Env { config: &desk.config, repos: &repos, terminals: &desk.terminals, herdr_spaces: &[], items: &[], statuses: &desk.statuses, use_wt: false };
+        let answers = Answers::from([("summary".into(), summary.into())]);
+        let steps = plan("changes.generate-message", &changes, &answers, &env).unwrap();
+        let report = exec::run(&steps, &Services { runner: &desk.runner, tickets: &Trackers::default(), forges: &desk.forges });
+        assert_eq!(report.failed, None);
+        assert_eq!(report.output, expected);
+    }
+
+    std::fs::write(desk.repo.join(".git/hooks/pre-commit"), "#!/bin/sh\necho 'hook says no' >&2\nexit 1\n").unwrap();
+    sh(&desk.repo, "chmod +x .git/hooks/pre-commit");
+    let refused = desk.pick(&changes, "changes.commit", &[("message", "ABC-134, ABC-135 login")]);
+    assert!(refused.failed.as_ref().is_some_and(|(_, err)| err.contains("hook says no")), "the hook's own words reach the user: {:?}", refused.failed);
+    desk.ok(&changes, "changes.commit", &[("message", "ABC-134, ABC-135 login"), ("no_verify", "true"), ("push", "true")]);
+    assert_eq!(sh(&dir, "git log -1 --format=%s"), "ABC-134, ABC-135 login");
+    assert_eq!(sh(&desk.root, "git -C origin.git rev-parse 'feature/ABC-134,ABC-135-login'"), sh(&dir, "git rev-parse HEAD"), "the push box pushed it");
+
+    std::fs::write(dir.join("a.txt"), "amended\n").unwrap();
+    desk.ok(&changes, "changes.stage-all", &[]);
+    desk.ok(&changes, "changes.commit", &[("message", "ABC-134, ABC-135 login again"), ("amend", "true"), ("no_verify", "true")]);
+    assert_eq!(sh(&dir, "git rev-list --count dev..HEAD"), "1", "amend replaced the commit");
+
+    desk.config.commit.generator.clear();
+    assert_eq!(desk.disabled(&changes, "changes.generate-message").as_deref(), Some("no generator command in settings"));
+}
+
+#[test]
+fn a_ticket_leads_back_to_the_work_already_started_for_it() {
+    let mut desk = TestDesk::new();
+    desk.git("git branch feature/ABC-134-a dev && git worktree add -q -b feature/ABC-135-b ../wt-b dev");
+    let branches = git::branches(&System, &desk.repo).unwrap();
+    let trees = git::worktrees(&System, &desk.repo).unwrap();
+    desk.items = workitem::build("app", &branches, &trees, &[], &[]);
+    let ticket = |key: &str| Target::Ticket { ticket: desk.tickets.ticket(&TicketKey::parse(key).unwrap()).unwrap(), transitions: Vec::new() };
+
+    desk.ok(&ticket("ABC-134"), "work.checkout:app:feature/ABC-134-a", &[]);
+    assert_eq!(desk.git("git branch --show-current"), "feature/ABC-134-a");
+    let repos = desk.repos();
+    let mut terminals = hj_desk_core::herdr::parse_terminals(r#"[{"address":"t-legacy","state":"live"},{"address":"t-labelled","state":"live","labels":{"hj-desk.branch":"feature/ABC-135-b","hj-desk.tickets":"ABC-135"}}]"#).unwrap();
+    for terminal in &mut terminals {
+        terminal.cwd = Some(desk.root.join("wt-b/src"));
+    }
+    let spaces = hj_desk_core::herdr::parse_spaces(r#"{"spaces":[{"id":"legacy","tabs":[{"id":"tb-legacy","active":true,"terminals":[{"terminal":"t-legacy"}]}]},{"id":"repo","tabs":[{"id":"tb-labelled","terminals":[{"terminal":"t-labelled"}]}]}]}"#).unwrap();
+    let env =
+        Env { config: &desk.config, repos: &repos, terminals: &terminals, herdr_spaces: &spaces, items: &desk.items, statuses: &desk.statuses, use_wt: false };
+    let target = ticket("ABC-135");
+    let item = menu(&target, &env).into_iter().find(|item| item.id.starts_with("herdr.open:")).unwrap();
+    assert!(item.disabled.is_none());
+    let open = |env: &Env| plan(&item.id, &target, &Answers::new(), env).unwrap();
+    assert_eq!(open(&env)[0], Step::Run(Cmd::new("herdr-app").args(["do", "tab.select", "--id", "tb-labelled"])));
+    assert_eq!(open(&Env { terminals: &terminals[..1], ..env })[0], Step::Run(Cmd::new("herdr-app").args(["do", "pane.focus", "--terminal", "t-legacy"])));
+}
+
+#[test]
+fn drop_menu_starts_with_compare_and_keeps_every_old_item() {
+    use hj_desk_core::{
+        action::ViewOp,
+        diff::{Rev, Scope},
+    };
+
+    let desk = TestDesk::new();
+    let repos = desk.repos();
+    let env = Env { config: &desk.config, repos: &repos, terminals: &[], herdr_spaces: &[], items: &[], statuses: &desk.statuses, use_wt: false };
+    let commit = || RefTarget::Commit { sha: "abc1234".into() };
+    for (dragged, onto, from, to, old_items) in [
+        (local("dev"), local("main"), "dev", "main", &["drop.merge", "drop.ff", "drop.rebase", "drop.rebase-interactive", "drop.pr"][..]),
+        (local("dev"), remote("origin/main"), "dev", "origin/main", &["drop.rebase", "drop.rebase-interactive", "drop.pr", "drop.push"][..]),
+        (commit(), local("main"), "abc1234", "main", &["drop.cherry-pick", "drop.reset"][..]),
+        (local("dev"), commit(), "dev", "abc1234", &["drop.rebase", "drop.reset"][..]),
+    ] {
+        let target = desk.drop_on(dragged, onto);
+        let items = menu(&target, &env);
+        assert_eq!(items[0].id, "drop.compare");
+        assert_eq!(items[0].label, format!("Compare {from} with {to}"));
+        assert!(items[1].section > items[0].section);
+        assert!(items[1..].iter().map(|item| item.id.as_str()).eq(old_items.iter().copied()));
+        assert_eq!(
+            plan("drop.compare", &target, &Answers::new(), &env).unwrap(),
+            [Step::View(ViewOp::Diff { scope: Scope::Compare { old: Rev::Sha(to.into()), new: Rev::Sha(from.into()) }, file: None })]
+        );
+    }
+}
+
+fn navigation_pr(desk: &TestDesk, source: &str, title: &str) -> hj_desk_core::forge::PullRequest {
+    desk.forges["app"]
+        .create(&hj_desk_core::forge::NewPullRequest { title: title.into(), body: String::new(), source: source.into(), target: "dev".into(), draft: false })
+        .unwrap()
+}
+
+#[test]
+fn ticket_pr_navigation_offers_each_linked_repo_and_validates_the_plan() {
+    use hj_desk_core::action::ViewOp;
+
+    let mut desk = TestDesk::new();
+    desk.add_start_repo();
+    let mut open = navigation_pr(&desk, "feature/ABC-134-login", "Fix login");
+    open.id = 7;
+    let mut merged = navigation_pr(&desk, "feature/alternate-login", "ABC-134 Fix login in the API");
+    merged.id = 7; // PR numbers are scoped to their Repository.
+    merged.state = PrState::Merged;
+    let unrelated = navigation_pr(&desk, "feature/maintenance", "Maintenance");
+    let items = [workitem::build("api", &[], &[], &[merged], &[]), workitem::build("app", &[], &[], &[unrelated, open.clone(), open], &[])].concat();
+    let repos = desk.repos();
+    let env = Env { config: &desk.config, repos: &repos, terminals: &[], herdr_spaces: &[], items: &items, statuses: &desk.statuses, use_wt: false };
+    let target = |key| Target::Ticket { ticket: desk.tickets.ticket(&TicketKey::parse(key).unwrap()).unwrap(), transitions: vec![] };
+    let links = |target: &Target, env: &Env| {
+        menu(target, env).into_iter().filter(|item| item.id.starts_with("view.pr:")).map(|item| (item.id, item.label)).collect::<Vec<_>>()
+    };
+    assert!(links(&target("ABC-135"), &env).is_empty());
+    let ticket = target("ABC-134");
+    let one = Env { items: &items[1..], ..env };
+    assert_eq!(links(&ticket, &one), [("view.pr:app:7".into(), "View PR".into())]);
+    assert_eq!(links(&ticket, &env), [("view.pr:app:7".into(), "View PR #7 (app)".into()), ("view.pr:api:7".into(), "View PR #7 (api)".into())]);
+    for repo in ["app", "api"] {
+        assert_eq!(plan(&format!("view.pr:{repo}:7"), &ticket, &Answers::new(), &env).unwrap(), [Step::View(ViewOp::ShowPr { repo: repo.into(), id: 7 })]);
+    }
+    for id in ["view.pr:app:113", "view.pr:api:bad", "view.pr:7"] {
+        assert!(plan(id, &ticket, &Answers::new(), &env).is_err());
+    }
+    assert!(plan("view.pr:app:7", &target("ABC-135"), &Answers::new(), &env).is_err());
+}
+
+#[test]
+fn pr_ticket_navigation_uses_work_item_source_and_title_in_order() {
+    use hj_desk_core::action::ViewOp;
+
+    let desk = TestDesk::new();
+    let pr = navigation_pr(&desk, "feature/ABC-135-fix", "ABC-135 then ABC-136");
+    let mut items = workitem::build("app", &[], &[], std::slice::from_ref(&pr), &[]);
+    items[0].tickets = vec![TicketKey::parse("ABC-134").unwrap()];
+    let repos = desk.repos();
+    let env = Env { config: &desk.config, repos: &repos, terminals: &[], herdr_spaces: &[], items: &items, statuses: &desk.statuses, use_wt: false };
+    let target = Target::PullRequest { repo: "app".into(), pr };
+    let menu_ids = |target, env: &Env| menu(target, env).into_iter().map(|item| item.id).collect::<Vec<_>>();
+    assert_eq!(&menu_ids(&target, &env)[..3], ["view.ticket:ABC-134", "view.ticket:ABC-135", "view.ticket:ABC-136"]);
+    let unjoined = Env { items: &[], ..env };
+    let unjoined_ids = menu_ids(&target, &unjoined);
+    assert_eq!(&unjoined_ids[..2], ["view.ticket:ABC-135", "view.ticket:ABC-136"]);
+    assert!(unjoined_ids[2].starts_with("open.url:"));
+    for key in ["ABC-134", "ABC-135", "ABC-136"] {
+        assert_eq!(
+            plan(&format!("view.ticket:{key}"), &target, &Answers::new(), &env).unwrap(),
+            [Step::View(ViewOp::ShowTicket(TicketKey::parse(key).unwrap()))]
+        );
+    }
+    assert!(plan("view.ticket:ABC-999", &target, &Answers::new(), &env).is_err());
+    assert!(plan("view.ticket:ABC-134", &target, &Answers::new(), &unjoined).is_err());
+    let unrelated = Target::PullRequest { repo: "app".into(), pr: navigation_pr(&desk, "docs/guide", "Update guide") };
+    assert!(!menu_ids(&unrelated, &env).iter().any(|id| id.starts_with("view.ticket:")));
+}
+
+#[test]
+fn every_offered_item_has_a_plan() {
+    let mut desk = TestDesk::new();
+    desk.add_start_repo();
+    desk.git("git checkout -q -b feature/ABC-1-a && git checkout -q main && git worktree add -q -b feature/ABC-2-b ../wt-b dev && git tag v1 && echo w > a.txt && git stash push -q");
+    let repos = desk.repos();
+    let tree = repos[0].worktrees.iter().find(|t| !t.is_main).unwrap().clone();
+    let pr = navigation_pr(&desk, "feature/ABC-1-a", "ABC-134 Fix login");
+    let items = workitem::build("app", &[], &[], std::slice::from_ref(&pr), &[]);
+    let env =
+        Env { config: &desk.config, repos: &repos, terminals: &desk.terminals, herdr_spaces: &[], items: &items, statuses: &desk.statuses, use_wt: false };
+    let ticket = desk.tickets.ticket(&TicketKey::parse("ABC-134").unwrap()).unwrap();
+    let transitions = desk.tickets.transitions(&ticket.key).unwrap();
+    let terminal = Terminal {
+        address: "t1".into(),
+        agent: Some("claude-code".into()),
+        cwd: Some(tree.path.clone()),
+        state: "live".into(),
+        status: Some("idle".into()),
+        turn: None,
+        place: None,
+        name: None,
+        labels: [("hj.url".to_owned(), "https://x.test:1/".to_owned())].into(),
+    };
+    let targets = vec![
+        Target::Ticket { ticket: ticket.clone(), transitions },
+        Target::Tickets { tickets: vec![ticket.clone(), ticket] },
+        desk.branch("main"),
+        desk.branch("feature/ABC-1-a"),
+        desk.branch("feature/ABC-2-b"),
+        desk.branch("origin/dev"),
+        desk.commit("HEAD"),
+        desk.commit("dev"),
+        Target::Commits { repo: "app".into(), shas: ["def2345".into(), "abc1234".into()].into() },
+        Target::Tag { repo: "app".into(), name: "v1".into() },
+        Target::Stash { repo: "app".into(), name: "stash@{0}".into() },
+        Target::Worktree { repo: "app".into(), tree },
+        Target::File { dir: desk.repo.clone(), path: "src/a.txt".into(), staged: Some(Change::Modified), unstaged: Some(Change::Modified) },
+        Target::File { dir: desk.repo.clone(), path: "a.txt".into(), staged: None, unstaged: Some(Change::Conflicted) },
+        Target::Changes { dir: desk.repo.clone() },
+        Target::PullRequests { prs: vec![("app".into(), pr.clone())] },
+        Target::PullRequest { repo: "app".into(), pr },
+        Target::Agent { terminal: terminal.clone() },
+        Target::Server { terminal },
+        Target::Repo { repo: "app".into() },
+        Target::Remote { repo: "app".into(), name: "origin".into(), url: "git@bitbucket.org:ws/app.git".into() },
+        Target::CommitFile { repo: "app".into(), sha: "abc1234".into(), path: "a.txt".into() },
+        desk.drop_on(local("feature/ABC-1-a"), local("main")),
+        desk.drop_on(local("feature/ABC-1-a"), remote("origin/dev")),
+        desk.drop_on(RefTarget::Commit { sha: "abc1234".into() }, local("main")),
+        desk.drop_on(local("feature/ABC-1-a"), RefTarget::Commit { sha: "abc1234".into() }),
+    ];
+    let mut count = 0;
+    for target in &targets {
+        let items = menu(target, &env);
+        assert!(!items.is_empty(), "{target:?} has no menu");
+        for item in items {
+            assert!(success_class(&item.id, &[]).is_some(), "{} on {target:?} has no notification class", item.id);
+            if item.disabled.is_some() {
+                continue;
+            }
+            let answers: Answers =
+                item.form.iter().map(|f| (f.key.to_owned(), if f.initial.is_empty() { "x".to_owned() } else { f.initial.clone() })).collect();
+            let steps = plan(&item.id, target, &answers, &env).unwrap_or_else(|err| panic!("{} on {target:?}: {err}", item.id));
+            assert!(!steps.is_empty(), "{} plans nothing", item.id);
+            assert!(steps.iter().all(|s| !matches!(s, Step::Run(cmd) if cmd.program.is_empty())));
+            count += 1;
+        }
+    }
+    assert!(count > 180, "only {count} items");
+}
+
+#[test]
+fn review_actions_resolve_for_every_scope_and_a_clean_draft_cannot_commit_with_review() {
+    use hj_desk_core::{
+        action::{ReviewView, ViewOp},
+        review::{ScopeKey, Subject},
+    };
+
+    let mut desk = TestDesk::new();
+    desk.add_start_repo();
+    let repos = desk.repos();
+    let env = Env { config: &desk.config, repos: &repos, terminals: &[], herdr_spaces: &[], items: &[], statuses: &desk.statuses, use_wt: false };
+    let subject = Subject { repo: "app".into(), scope: ScopeKey::Draft(desk.repo.clone()) };
+    let clean = Target::ReviewScope { subject: subject.clone(), dirty: false };
+    let draft = Target::ReviewScope { subject, dirty: true };
+    let pr = desk.forges["app"]
+        .create(&hj_desk_core::forge::NewPullRequest {
+            title: "Review candidate".into(),
+            body: String::new(),
+            source: "main".into(),
+            target: "dev".into(),
+            draft: false,
+        })
+        .unwrap();
+    for target in [&draft, &desk.branch("main"), &desk.commit("HEAD"), &Target::PullRequest { repo: "app".into(), pr }] {
+        let start = menu(target, &env).into_iter().find(|item| item.id.starts_with("review.start:")).unwrap();
+        assert!(start.disabled.is_none());
+        assert!(matches!(
+            plan(&start.id, target, &Answers::new(), &env).unwrap().as_slice(),
+            [Step::View(ViewOp::Review(ReviewView::Start { commit: false, .. }))]
+        ));
+    }
+    let commit = menu(&clean, &env).into_iter().find(|item| item.id.starts_with("review.commit:")).unwrap();
+    assert_eq!(commit.disabled.as_deref(), Some("no uncommitted changes"));
+    assert!(plan(&commit.id, &clean, &Answers::new(), &env).is_err());
+    assert!(matches!(
+        plan(&commit.id, &draft, &Answers::new(), &env).unwrap().as_slice(),
+        [Step::View(ViewOp::Review(ReviewView::Start { commit: true, .. }))]
+    ));
+    let mut no_agent = desk.config.clone();
+    no_agent.agents.clear();
+    let empty = Env { config: &no_agent, ..env };
+    let start = menu(&draft, &empty).into_iter().find(|item| item.id == "review.start").unwrap();
+    assert_eq!(start.disabled.as_deref(), Some("no agent command in settings"));
+}
+
+#[test]
+fn executing_a_ticket_comment_plan_refuses_a_read_only_tracker() {
+    let ticket = fixture::ticket("ABC-12", "Guard fixture", "To Do", None);
+    let key = ticket.key.clone();
+    let fake = Arc::new(fixture::Tickets::new(vec![ticket.clone()]));
+    let mut trackers = Trackers::default();
+    trackers.connect("lab", ["ABC"], Ok(Arc::new(ReadOnlyTicketProvider::new(fake.clone(), "lab/bugs"))));
+    let env = Env { config: &Config::default(), repos: &[], terminals: &[], herdr_spaces: &[], items: &[], statuses: &BTreeMap::new(), use_wt: false };
+    let target = Target::Ticket { ticket, transitions: vec![] };
+    let steps = plan("ticket.comment", &target, &Answers::from([("body".into(), "Must not be sent".into())]), &env).unwrap();
+    let runner = Recording::default();
+    let results = exec::run(&steps, &Services { runner: &runner, tickets: &trackers, forges: &BTreeMap::new() });
+    assert!(results.done.is_empty());
+    assert_eq!(results.failed.unwrap().1, "Tracker lab/bugs is read-only: cannot add a comment");
+    assert!(fake.comments(&key).unwrap().is_empty());
+    assert!(runner.lines().is_empty());
+}
+
+#[test]
+fn action_success_notification_classes() {
+    use SuccessClass::{LastingChange, ReadOrOpen, RemoteWrite, SmallLocalStep};
+    for (id, class, toast) in [
+        ("ticket.transition:in-review", RemoteWrite, true),
+        ("tag.delete-remote", RemoteWrite, true),
+        ("changes.commit", LastingChange, true),
+        ("work.start:app", LastingChange, true),
+        ("repo.pull:ff", LastingChange, true),
+        ("stash.pop", LastingChange, true),
+        ("file.stage", SmallLocalStep, false),
+        ("file.unstage", SmallLocalStep, false),
+        ("branch.checkout", SmallLocalStep, false),
+        ("stash.apply", SmallLocalStep, false),
+        ("agent.reply:t42", SmallLocalStep, false),
+        ("repo.fetch", ReadOrOpen, false),
+        ("herdr.open", ReadOrOpen, false),
+        ("copy.path", ReadOrOpen, false),
+    ] {
+        assert_eq!(success_class(id, &[]), Some(class), "{id}");
+        assert_eq!(class.shows_toast(), toast, "{id}");
+    }
+    assert_eq!(success_class("copy.new", &[]), None);
+}
+
+#[test]
+fn action_plans_raise_the_notification_class_for_remote_writes() {
+    let fixture = WorkspaceMenu::new();
+    let env = fixture.env();
+    let changes = Target::Changes { dir: fixture.desk.repo.clone() };
+    let mut answers = Answers::from([("message".into(), "ABC-1 Wrap lines".into())]);
+    let commit = |answers: &Answers| plan("changes.commit", &changes, answers, &env).unwrap();
+    assert_eq!(success_class("changes.commit", &commit(&answers)), Some(SuccessClass::LastingChange));
+    answers.insert("push".into(), "true".into());
+    assert_eq!(success_class("changes.commit", &commit(&answers)), Some(SuccessClass::RemoteWrite));
+
+    let ticket = fixture.ticket();
+    let transition = plan("ticket.transition:1", &ticket, &Answers::new(), &env).unwrap();
+    assert_eq!(success_class("work.start:app", &transition), Some(SuccessClass::RemoteWrite));
+    let forge = Step::Forge { repo: "app".into(), op: hj_desk_core::action::ForgeOp::Approve { id: 1 } };
+    assert_eq!(success_class("work.start:app", &[forge]), Some(SuccessClass::RemoteWrite));
+}
+
+const WORKSPACE_BRANCH: &str = "feature/ABC-1-mail";
+
+struct WorkspaceMenu {
+    desk: TestDesk,
+    repos: Vec<RepoEnv>,
+}
+
+impl WorkspaceMenu {
+    fn new() -> Self {
+        let mut desk = TestDesk::new();
+        desk.config.repos[0].projects = vec!["ABC".into()];
+        desk.config.desks[0].projects[0].key = "ABC".into();
+        desk.config.editors = ["Zed", "Cursor"].map(|name| hj_desk_core::config::Editor { name: name.into(), app: name.into() }).to_vec();
+        desk.git(&format!("git branch feature/ABC-2-unchecked && git worktree add -q -b {WORKSPACE_BRANCH} ../mail dev"));
+        let repos = desk.repos();
+        let mail = repos[0].dir_of(WORKSPACE_BRANCH).unwrap();
+        desk.terminals = hj_desk_core::herdr::parse_terminals(r#"[{"address":"t42","agent":"pi","state":"live","status":"blocked"}]"#).unwrap();
+        desk.terminals[0].cwd = Some(mail.to_owned());
+        let branches = git::branches(&System, &desk.repo).unwrap();
+        desk.items = workitem::build("app", &branches, &repos[0].worktrees, &[], &desk.terminals);
+        Self { desk, repos }
+    }
+
+    fn env(&self) -> Env<'_> {
+        let desk = &self.desk;
+        Env {
+            config: &desk.config,
+            repos: &self.repos,
+            terminals: &desk.terminals,
+            herdr_spaces: &[],
+            items: &desk.items,
+            statuses: &desk.statuses,
+            use_wt: false,
+        }
+    }
+
+    fn ticket(&self) -> Target {
+        let status = Status { name: "Todo".into(), category: StatusCategory::Todo };
+        let ticket =
+            serde_json::from_value(serde_json::json!({"key":"ABC-1", "title":"Mail", "status":status, "url":"https://tracker.example/ABC-1"})).unwrap();
+        let transitions = vec![hj_desk_core::ticket::Transition { id: "1".into(), name: "Todo".into(), to: status }];
+        Target::Ticket { ticket, transitions }
+    }
+}
+
+#[test]
+fn existing_branch_fields_carry_their_repository_and_scope() {
+    let mut fixture = WorkspaceMenu::new();
+    let branch = fixture.desk.branch(WORKSPACE_BRANCH);
+    let branch_menu = menu(&branch, &fixture.env());
+    let kind = |repo: &str, scope| FieldKind::Branch { repo: repo.into(), scope };
+    let field = |id: &str, key: &str| branch_menu.iter().find(|item| item.id == id).unwrap().form.iter().find(|field| field.key == key).unwrap().kind.clone();
+    assert_eq!(field("branch.set-upstream", "upstream"), kind("app", BranchScope::Remote));
+    assert_eq!(field("pr.start", "target"), kind("app", BranchScope::All));
+    assert_eq!(field("branch.create-here", "name"), FieldKind::Text);
+
+    // Give this Ticket no existing Work Item, so every mapped Repository can choose a base.
+    fixture.desk.items.clear();
+    let ticket = fixture.ticket();
+    let start_menu = menu(&ticket, &fixture.env());
+    let start = start_menu.iter().find(|item| item.id == "work.start:app").unwrap();
+    assert_eq!(start.form.iter().find(|field| field.key == "base").unwrap().kind, kind("app", BranchScope::All));
+    assert_eq!(start.form.iter().find(|field| field.key == "branch").unwrap().kind, FieldKind::Text);
+
+    fixture.desk.add_start_repo();
+    fixture.repos = fixture.desk.repos();
+    let multi_menu = menu(&ticket, &fixture.env());
+    let multi = multi_menu.iter().find(|item| item.id == "work.start").unwrap();
+    for repo in ["app", "api"] {
+        let field = multi.form.iter().find(|field| field.key == format!("base:{repo}")).unwrap();
+        assert_eq!(field.kind, kind(repo, BranchScope::All));
+    }
+}
+
+#[test]
+fn a_branch_menu_opens_with_agent_and_workspace() {
+    let fixture = WorkspaceMenu::new();
+    let target = fixture.desk.branch(WORKSPACE_BRANCH);
+    let items = menu(&target, &fixture.env());
+    assert_eq!(items.first().unwrap().title, Some("Agent & Workspace"));
+    let workspace: Vec<_> = items.iter().take_while(|item| item.title == Some("Agent & Workspace")).collect();
+    assert_eq!(
+        workspace.iter().map(|item| item.id.split(':').next().unwrap()).collect::<Vec<_>>(),
+        [
+            "agent.focus",
+            "agent.ask",
+            "open.editor",
+            "open.editor",
+            "server.start",
+            "pr.start",
+            "herdr.start",
+            "herdr.open",
+            "open.herdr",
+            "open.finder",
+            "copy.name"
+        ]
+    );
+    assert_eq!(workspace[0].label, "Go to agent (pi, blocked)");
+    assert_eq!(workspace[1].disabled.as_deref(), Some("blocked: reply in Herdr"));
+    assert_eq!((&workspace[2].label[..], workspace[2].submenu), ("Open in Zed", None));
+    assert_eq!((&workspace[3].label[..], workspace[3].submenu), ("Open in Cursor", None));
+    let mut titles: Vec<_> = items.iter().filter_map(|item| item.title).collect();
+    titles.dedup();
+    assert_eq!(titles, ["Agent & Workspace", "Links", "Git", "View and copy", "Destructive"]);
+}
+
+#[test]
+fn only_the_nested_work_item_offers_its_agent() {
+    let mut fixture = WorkspaceMenu::new();
+    const CHILD: &str = "feature/ABC-3-nested";
+    fixture.desk.git(&format!("git worktree add -q -b {CHILD} nested dev"));
+    fixture.repos = fixture.desk.repos();
+    let trees = &fixture.repos[0].worktrees;
+    let parent = trees.iter().find(|tree| tree.is_main).unwrap().clone();
+    let child = trees.iter().find(|tree| tree.branch.as_deref() == Some(CHILD)).unwrap().clone();
+    assert!(child.path.starts_with(&parent.path));
+    fixture.desk.terminals[0].cwd = Some(child.path.join("src"));
+    let branches = git::branches(&System, &fixture.desk.repo).unwrap();
+    fixture.desk.items = workitem::build("app", &branches, trees, &[], &fixture.desk.terminals);
+    let env = fixture.env();
+    for (branch, tree, owned) in [("main", parent, false), (CHILD, child, true)] {
+        for target in [fixture.desk.branch(branch), Target::Worktree { repo: "app".into(), tree }] {
+            let items = menu(&target, &env);
+            for id in ["agent.focus:t42", "agent.ask:t42"] {
+                assert_eq!(items.iter().any(|item| item.id == id), owned, "{target:?}: {id}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_ticket_menu_opens_with_agent_and_workspace() {
+    let fixture = WorkspaceMenu::new();
+    let items = menu(&fixture.ticket(), &fixture.env());
+    assert_eq!((items[0].title, items[0].id.as_str()), (Some("Agent & Workspace"), "agent.focus:t42"));
+    let mut titles: Vec<_> = items.iter().filter_map(|item| item.title).collect();
+    titles.dedup();
+    assert_eq!(titles, ["Agent & Workspace", "Ticket", "Open and copy"]);
+    assert!(items.iter().all(|item| item.confirm.is_none()));
+}
+
+#[test]
+fn a_ticket_with_one_work_item_offers_and_plans_its_workspace_items() {
+    let mut fixture = WorkspaceMenu::new();
+    let target = fixture.ticket();
+    let branch = fixture.desk.branch(WORKSPACE_BRANCH);
+    let env = fixture.env();
+    let items = menu(&target, &env);
+    for id in ["open.editor:Zed", "open.editor:Cursor", "server.start", "pr.start"] {
+        let item = items.iter().find(|item| item.id.split_once(":[").is_some_and(|(unbound, _)| unbound == id)).expect(id);
+        let answers = item.form.iter().map(|field| (field.key.clone(), field.initial.clone())).collect();
+        assert_eq!(plan(&item.id, &target, &answers, &env).unwrap(), plan(id, &branch, &answers, &env).unwrap(), "{}", item.id);
+    }
+    let extra = fixture.desk.items.iter().find(|item| item.branch == "feature/ABC-2-unchecked").unwrap();
+    let Target::Ticket { ticket, .. } = &target else { unreachable!() };
+    fixture.desk.items.push(WorkItem { tickets: vec![ticket.key.clone()], ..extra.clone() });
+    let items = menu(&target, &fixture.env());
+    assert!(items.iter().any(|item| item.id.starts_with("work.checkout:")));
+    assert!(!items.iter().any(|item| item.id.starts_with("open.editor:") || item.id.starts_with("pr.start") || item.id.starts_with("server.start")));
+}
+
+#[test]
+fn pr_title_prefers_the_ticket_that_opened_the_bound_action() {
+    let mut fixture = WorkspaceMenu::new();
+    let first = TicketKey::parse("ABC-1").unwrap();
+    let clicked = fixture::ticket("ABC-2", "Use signed reset links", "Todo", None);
+    let item = fixture.desk.items.iter_mut().find(|item| item.branch == WORKSPACE_BRANCH).unwrap();
+    item.tickets = vec![first.clone(), clicked.key.clone()];
+    let action = format!("pr.start:{}", serde_json::json!(["app", WORKSPACE_BRANCH]));
+    let target = Target::Ticket { ticket: clicked.clone(), transitions: vec![] };
+    let env = fixture.env();
+    let title = hj_desk_core::action::PrTitle::for_action(&action, &target, &env).unwrap();
+    assert_eq!(
+        title.ticket_title(|key| if *key == first {
+            Some("Add mail templates")
+        } else if *key == clicked.key {
+            Some(&clicked.title)
+        } else {
+            None
+        }),
+        Some("ABC-2 Use signed reset links".into()),
+    );
+}
+
+#[test]
+fn only_items_that_confirm_sit_in_the_last_section() {
+    let fixture = WorkspaceMenu::new();
+    for name in ["main", "feature/ABC-2-unchecked", "origin/dev", WORKSPACE_BRANCH] {
+        let items = menu(&fixture.desk.branch(name), &fixture.env());
+        let last = items.last().unwrap().section;
+        assert_eq!(items.last().unwrap().title, Some("Destructive"));
+        assert!(items.iter().all(|item| (item.section == last) == item.confirm.is_some()), "{name}");
+    }
+    let tree = fixture.repos[0].worktrees.iter().find(|tree| !tree.is_main).unwrap().clone();
+    let items = menu(&Target::Worktree { repo: "app".into(), tree }, &fixture.env());
+    assert!(items.iter().all(|item| (item.title == Some("Destructive")) == item.confirm.is_some()));
+}
+
+#[test]
+fn the_new_order_keeps_every_item() {
+    let fixture = WorkspaceMenu::new();
+    let desk = &fixture.desk;
+    let env = fixture.env();
+    let tree = fixture.repos[0].worktrees.iter().find(|tree| !tree.is_main).unwrap().clone();
+    let terminal = desk.terminals[0].clone();
+    // Baseline action names, collected before the menu reorder, for every affected target shape.
+    let branch = "branch.apply-patch branch.checkout branch.create-here branch.diff-wip branch.open-forge copy.link copy.name copy.sha herdr.start pr.start tag.create-here view.hide view.solo";
+    let local = "branch.delete branch.delete-force branch.pull branch.push branch.push-force branch.rename branch.set-upstream";
+    let against_head = "branch.ff-head branch.merge-into-head branch.rebase-head-interactive branch.rebase-head-onto";
+    let folder = "copy.path herdr.open open.editor open.finder open.herdr server.start";
+    let frozen = [
+        (desk.branch("main"), format!("{branch} {local} {folder} branch.delete-both branch.delete-remote")),
+        (desk.branch("feature/ABC-2-unchecked"), format!("{branch} {local} {against_head} worktree.create ticket.unavailable")),
+        (desk.branch(WORKSPACE_BRANCH), format!("{branch} {local} {folder} {against_head} worktree.remove agent.focus ticket.unavailable")),
+        (desk.branch("origin/dev"), format!("{branch} {against_head} branch.delete-remote")),
+        (
+            fixture.ticket(),
+            "agent.focus herdr.start herdr.open ticket.assign-me ticket.comment ticket.copy-key ticket.copy-link ticket.open ticket.transition work.start"
+                .into(),
+        ),
+        (
+            Target::Worktree { repo: "app".into(), tree },
+            format!(
+                "{folder} copy.name herdr.start agent.focus worktree.lock worktree.prune worktree.remove worktree.remove-branch worktree.remove-branch-remote"
+            ),
+        ),
+        (Target::Agent { terminal }, "agent.focus agent.interrupt agent.kill agent.send copy.address herdr.open agent.reply".into()),
+    ];
+    for (target, ids) in frozen {
+        let items = menu(&target, &env);
+        let missing: Vec<_> = ids.split_whitespace().filter(|id| !items.iter().any(|item| item.id.split(':').next() == Some(*id))).collect();
+        assert!(missing.is_empty(), "{target:?} lost {missing:?}");
+    }
+}
+
+#[test]
+fn ask_and_reply_type_only_into_the_named_terminal() {
+    let fixture = WorkspaceMenu::new();
+    let env = fixture.env();
+    let branch = fixture.desk.branch(WORKSPACE_BRANCH);
+    let terminal = fixture.desk.terminals[0].clone();
+    let agent = Target::Agent { terminal: terminal.clone() };
+    let message = "-continue after reading";
+    let answers = [("text".into(), message.into())].into();
+    assert!(plan("agent.ask:t42", &branch, &answers, &env).is_err());
+    assert!(plan("agent.reply:other", &agent, &answers, &env).is_err());
+    let [reply] = plan("agent.reply:t42", &agent, &answers, &env).unwrap().try_into().expect("one step");
+    let Step::Run(ref cmd) = reply else { panic!("expected hc send") };
+    assert_eq!(cmd.argv(), ["hc", "send", "--force", "--", "t42", message]);
+    let tickets = Trackers::default();
+    let report = exec::run(&[reply], &Services { runner: &fixture.desk.runner, tickets: &tickets, forges: &fixture.desk.forges });
+    assert_eq!(report.done, ["reply to t42"]);
+    assert_eq!(fixture.desk.runner.seen.lock().unwrap()[0].argv(), ["hc", "send", "--force", "--", "t42", message]);
+    assert_eq!(fixture.desk.runner.seen.lock().unwrap().len(), 1);
+
+    let done = Terminal { status: Some("done".into()), ..terminal };
+    let unblocked = Env { terminals: std::slice::from_ref(&done), ..env };
+    let target = Target::Agent { terminal: done.clone() };
+    for (id, target) in [("agent.reply:t42", &target), ("agent.send", &target), ("agent.ask:t42", &branch)] {
+        let steps = plan(id, target, &answers, &unblocked).unwrap();
+        let [Step::Run(cmd)] = steps.as_slice() else { panic!("{id} should plan one command") };
+        assert_eq!(cmd.argv(), ["hc", "send", "--", "t42", message]);
+        assert_eq!(exec::describe(&steps[0]).contains(message), !id.starts_with("agent.reply:"));
+    }
+}
+
+#[test]
+fn reply_uses_the_current_terminal_status() {
+    let fixture = WorkspaceMenu::new();
+    let env = fixture.env();
+    let captured = &fixture.desk.terminals[0];
+    let target = Target::Agent { terminal: captured.clone() };
+    let id = "agent.reply:t42";
+    let answers = [("text".into(), "fixture".into())].into();
+    assert!(menu(&target, &env).iter().any(|item| item.id == id));
+
+    let working = Terminal { status: Some("working".into()), ..captured.clone() };
+    let current = Env { terminals: std::slice::from_ref(&working), ..env };
+    assert!(plan(id, &target, &answers, &current).is_err());
+    let missing = Env { terminals: &[], ..env };
+    assert!(plan(id, &target, &answers, &missing).is_err());
+
+    let done = Terminal { status: Some("done".into()), ..captured.clone() };
+    let current = Env { terminals: std::slice::from_ref(&done), ..env };
+    let steps = plan(id, &target, &answers, &current).unwrap();
+    let [Step::Run(cmd)] = steps.as_slice() else { panic!("expected one reply command") };
+    assert_eq!(cmd.argv(), ["hc", "send", "--", "t42", "fixture"]);
+}
+
+#[test]
+fn undo_and_redo_reverse_the_last_commit_from_the_repository_menu() {
+    let desk = TestDesk::new();
+    let repo = Target::Repo { repo: "app".into() };
+    desk.git("git commit -q --allow-empty -m 'Fix login'");
+    let label = |id: &str| {
+        let repos = desk.repos();
+        let env = Env {
+            config: &desk.config,
+            repos: &repos,
+            terminals: &desk.terminals,
+            herdr_spaces: &[],
+            items: &desk.items,
+            statuses: &desk.statuses,
+            use_wt: false,
+        };
+        menu(&repo, &env).into_iter().find(|item| item.id == id).map(|item| item.label).unwrap()
+    };
+    assert_eq!(label("repo.undo"), "Undo commit \"Fix login\"");
+    assert_eq!(desk.disabled(&repo, "repo.redo").as_deref(), Some("No recent undo to redo"));
+    desk.ok(&repo, "repo.undo", &[]);
+    assert_ne!(desk.git("git log -1 --format=%s"), "Fix login");
+    assert!(desk.disabled(&repo, "repo.undo").unwrap().contains("Redo puts it back"));
+    assert_eq!(label("repo.redo"), "Redo commit \"Fix login\"");
+    desk.ok(&repo, "repo.redo", &[]);
+    assert_eq!(desk.git("git log -1 --format=%s"), "Fix login");
+}

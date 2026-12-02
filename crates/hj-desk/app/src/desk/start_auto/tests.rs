@@ -1,0 +1,331 @@
+use super::*;
+use crate::demo::{DemoRunner, SHOP};
+use gpui_kit::{AnyWindowHandle, TestAppContext, test::TestWindowExt as _};
+use hj_desk_core::{fixture::ticket, git, run::Runner};
+
+fn frame(cx: &mut TestAppContext, handle: AnyWindowHandle, f: impl FnOnce(&mut Window, &mut App)) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        f(window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+fn open(cx: &mut TestAppContext, count: usize, read_only: bool) -> (AnyWindowHandle, Arc<DemoRunner>, RepoEnv) {
+    let mut tickets = vec![ticket("ABC-241", "Tweak copy", "To Do", None), ticket("ABC-448", "Fix startup crash", "Open", None)];
+    tickets[1].kind = "Bug".into();
+    tickets.truncate(count);
+    open_with_tickets(cx, tickets, read_only)
+}
+
+fn open_with_tickets(cx: &mut TestAppContext, tickets: Vec<Ticket>, read_only: bool) -> (AnyWindowHandle, Arc<DemoRunner>, RepoEnv) {
+    open_fixture(cx, tickets, read_only, false)
+}
+
+fn open_fixture(cx: &mut TestAppContext, tickets: Vec<Ticket>, read_only: bool, linked_repo: bool) -> (AnyWindowHandle, Arc<DemoRunner>, RepoEnv) {
+    let (mut config, backend) = crate::demo::build().unwrap();
+    config.desk_mut(SHOP).unwrap().read_only = read_only;
+    let runner = backend.demo_runner.as_ref().unwrap().clone();
+    if linked_repo {
+        let repo = config.repos.iter_mut().find(|repo| repo.id == "shop").unwrap();
+        let linked = repo.path.with_file_name("shop-linked");
+        runner
+            .run(&git::git(&repo.path).args(["worktree", "add", "-b", "review/current-checkout"]).arg(linked.to_string_lossy()).arg("main"))
+            .unwrap()
+            .ok()
+            .unwrap();
+        repo.path = linked.canonicalize().unwrap();
+    }
+    let (handle, desk) = super::super::cache_tests::open_with(cx, config, backend, Duration::ZERO);
+    crate::tests::wait_for_first_snapshot(cx, &desk);
+    let repo = cx.read(|cx| desk.read(cx).snapshot.repo_env("shop").unwrap().clone());
+    cx.update_window(handle, |_, window, cx| {
+        desk.update(cx, |desk, cx| desk.open_auto_start_work(tickets, window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    (handle, runner, repo)
+}
+
+fn new_branches(runner: &DemoRunner, repo: &RepoEnv) -> Vec<String> {
+    git::worktrees(runner, &repo.path)
+        .unwrap()
+        .into_iter()
+        .filter_map(|tree| tree.branch)
+        .filter(|branch| branch.contains("ABC-241") || branch.contains("ABC-448"))
+        .collect()
+}
+
+fn launches(runner: &DemoRunner) -> Vec<hj_desk_core::run::Cmd> {
+    runner
+        .commands()
+        .into_iter()
+        .filter(|cmd| {
+            (cmd.program == "hc-team" && cmd.args[0] == "launch") || (cmd.program == "herdr-app" && cmd.args.starts_with(&["do".into(), "tab.new".into()]))
+        })
+        .collect()
+}
+
+fn tab(cmd: &hj_desk_core::run::Cmd) -> serde_json::Value {
+    assert_eq!(cmd.program, "herdr-app");
+    serde_json::from_str(&cmd.args[2]).unwrap()
+}
+
+fn sends_to_existing_agent(cx: &mut TestAppContext, configured: bool) {
+    let (mut config, backend) = crate::demo::build().unwrap();
+    if !configured {
+        config.desk_mut(SHOP).unwrap().repos.clear();
+        config.save(&backend.config_path).unwrap();
+    }
+    let runner = backend.demo_runner.as_ref().unwrap().clone();
+    let (handle, desk) = super::super::cache_tests::open_with(cx, config, backend, Duration::ZERO);
+    crate::tests::wait_for_first_snapshot(cx, &desk);
+    let mut label = String::new();
+    frame(cx, handle, |window, cx| {
+        label = if configured {
+            desk.update(cx, |desk, _| {
+                let label = running_agents::fixture_main_agent(desk);
+                let terminals = &mut Arc::make_mut(&mut desk.snapshot).terminals;
+                let template = terminals.last().unwrap().clone();
+                terminals.extend((0..8).map(|idx| herdr::Terminal {
+                    address: format!("demo-extra-{idx}"),
+                    name: Some(format!("Additional running agent {idx}")),
+                    ..template.clone()
+                }));
+                label
+            })
+        } else {
+            let snapshot = &desk.read(cx).snapshot;
+            let other = snapshot.terminals.iter().find(|t| t.address == "demo-try").unwrap();
+            format!("Refund experiment · Idle · codex · Other Herdr · {}", other.cwd.as_ref().unwrap().display())
+        };
+        // Go through the real bulk bar, including the empty Repository Desk.
+        window.click("tickets-row-ABC-134", cx);
+        assert_ne!(window.find("tickets-bulk-start-agent").disabled(), Some(true));
+        window.click("tickets-bulk-start-agent", cx);
+    });
+    let offset = runner.commands().len();
+    frame(cx, handle, |window, cx| {
+        let existing = window.find("start-auto-existing-agent");
+        assert_eq!(existing.label(), Some("Existing agent"));
+        assert_eq!(existing.role(), Some(Role::Button));
+        if !configured {
+            assert!(window.try_find("start-auto-repo").is_none());
+            assert_eq!(window.find("start-auto-submit").disabled(), Some(true));
+        }
+        window.click("start-auto-existing-agent", cx);
+    });
+    frame(cx, handle, |window, cx| {
+        if configured {
+            assert!(window.find("popup-menu").bounds().size.height <= px(250.));
+        }
+        let mut menu = window.within("popup-menu");
+        let item = menu.find_by_label(&label);
+        if configured {
+            assert!(item.bounds().size.height > px(24.), "a scrolling menu must leave space for both text lines");
+        }
+        let item = item.path().last().unwrap().clone();
+        menu.click(item, cx);
+    });
+    assert_eq!(runner.commands().len(), offset, "classifying or picking does not query Herdr");
+    frame(cx, handle, |window, cx| {
+        assert!(window.try_find("start-auto-branches").is_none());
+        assert_eq!(window.find("start-auto-submit").label(), Some("Send to Herdr"));
+        window.click("start-auto-submit", cx);
+    });
+    let commands = runner.commands();
+    let sends: Vec<_> = commands[offset..].iter().filter(|cmd| cmd.program == "hc" && cmd.args.first().is_some_and(|arg| arg == "send")).collect();
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0].args[..3], ["send", "--", if configured { "demo-main-agent" } else { "demo-try" }]);
+    let prompt = &sends[0].args[3];
+    for expected in ["[ABC-134]", "Do not create a branch or Worktree", "## Tickets", "read-only"] {
+        assert!(prompt.contains(expected), "missing {expected}: {prompt}");
+    }
+    assert!(launches(&runner).is_empty());
+    assert!(!commands[offset..].iter().any(|cmd| cmd.program == "git" && cmd.args.iter().any(|arg| matches!(arg.as_str(), "add" | "push" | "checkout"))));
+}
+
+#[gpui_kit::test]
+fn auto_start_sends_to_a_project_agent_without_starting_a_branch(cx: &mut TestAppContext) {
+    sends_to_existing_agent(cx, true);
+}
+
+#[gpui_kit::test]
+fn auto_start_sends_to_other_herdr_when_the_desk_has_no_repository(cx: &mut TestAppContext) {
+    sends_to_existing_agent(cx, false);
+}
+
+#[gpui_kit::test]
+fn auto_start_links_only_tickets_from_the_work_items_tracker(cx: &mut TestAppContext) {
+    let (mut config, backend) = crate::demo::build_inbox_fixture().unwrap();
+    let shop = config.desk_mut(SHOP).unwrap();
+    let mut second = shop.trackers[0].clone();
+    second.id = "other-jira".into();
+    shop.trackers.push(second);
+    config.save(&backend.config_path).unwrap();
+    let (handle, desk) = super::super::cache_tests::open_with(cx, config, backend, Duration::ZERO);
+    crate::tests::wait_for_first_snapshot(cx, &desk);
+    let mut foreign = ticket("ABC-140", "Same key from another Tracker", "Open", None);
+    foreign.source = Some(TrackerSource::new(SHOP, "other-jira"));
+    let mut local = ticket("ABC-136", "Ticket from the Work Item's Tracker", "Open", None);
+    local.source = Some(TrackerSource::new(SHOP, "jira"));
+    frame(cx, handle, |window, cx| {
+        desk.update(cx, |desk, cx| desk.open_auto_start_work(vec![foreign, local], window, cx));
+    });
+    frame(cx, handle, |window, cx| window.click("start-auto-existing-agent", cx));
+    frame(cx, handle, |window, _| {
+        let rows = window.within("popup-menu").find_all_by_role(Role::MenuItem);
+        let row = |name: &str| rows.iter().find(|row| row.label().is_some_and(|label| label.starts_with(name))).unwrap();
+        let foreign_agent = row("Fixture review · ");
+        assert!(foreign_agent.label().unwrap().contains(" · This project · "), "{:?}", foreign_agent.label());
+        assert_ne!(foreign_agent.disabled(), Some(true));
+        assert!(row("Password reset mail · ").label().unwrap().contains(" · Linked · "));
+    });
+}
+
+#[gpui_kit::test]
+fn auto_start_combined_creates_one_multi_ticket_branch_and_starts_a_team(cx: &mut TestAppContext) {
+    let (handle, runner, repo) = open(cx, 2, false);
+    frame(cx, handle, |window, cx| {
+        let recommendation = window.find("start-auto-recommendation");
+        assert!(recommendation.label().unwrap().contains("Team: jira-ticket-delivery"));
+        assert_ne!(window.find("start-auto-submit").disabled(), Some(true));
+        window.click("start-auto-submit", cx);
+    });
+    assert_eq!(new_branches(&runner, &repo), ["feature/ABC-241,ABC-448-tweak-copy"]);
+    let jobs = launches(&runner);
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].program, "hc-team");
+    assert_eq!(jobs[0].args[1], "jira-ticket-delivery");
+    assert!(jobs[0].args.last().unwrap().contains("shared branch `feature/ABC-241,ABC-448-tweak-copy`"));
+    assert_ne!(jobs[0].cwd.as_ref(), Some(&repo.path));
+}
+
+#[gpui_kit::test]
+fn auto_start_long_combined_ref_is_blocked_but_current_branch_can_start(cx: &mut TestAppContext) {
+    // 31 seven-byte keys and 30 commas plus this four-byte suffix exceed the 250-byte lockable leaf limit.
+    let tickets = (100..131).map(|n| ticket(&format!("ABC-{n}"), "abc", "To Do", None)).collect();
+    let (over_limit, runner, _) = open_with_tickets(cx, tickets, false);
+    frame(cx, over_limit, |window, cx| {
+        assert_eq!(window.find("start-auto-submit").disabled(), Some(true));
+        assert!(window.find("start-auto-error").label().unwrap().contains("Branch name is too long"));
+        window.click("start-auto-mode-current", cx);
+    });
+    frame(cx, over_limit, |window, cx| {
+        assert!(window.try_find("start-auto-error").is_none());
+        assert_ne!(window.find("start-auto-submit").disabled(), Some(true));
+        window.click("start-auto-cancel", cx);
+    });
+    assert!(launches(&runner).is_empty());
+}
+
+#[gpui_kit::test]
+fn auto_start_current_runs_in_place_with_manual_override_and_scoped_commit_protocol(cx: &mut TestAppContext) {
+    let (handle, runner, repo) = open(cx, 2, true);
+    let before_branches = git::branches(runner.as_ref(), &repo.path).unwrap();
+    let before_trees = git::worktrees(runner.as_ref(), &repo.path).unwrap();
+    frame(cx, handle, |window, cx| window.click("start-auto-mode-current", cx));
+    frame(cx, handle, |window, cx| {
+        assert!(window.try_find("start-auto-base").is_none());
+        assert!(window.find("start-auto-commit-note").label().unwrap().contains("scoped [KEY] commits"));
+        window.click("start-auto-agent-pi", cx);
+    });
+    frame(cx, handle, |window, cx| {
+        assert!(window.find("start-auto-recommendation").label().unwrap().contains("Manual → Single agent (pi)"));
+        window.click("start-auto-submit", cx);
+    });
+    assert_eq!(git::branches(runner.as_ref(), &repo.path).unwrap().len(), before_branches.len());
+    assert_eq!(git::worktrees(runner.as_ref(), &repo.path).unwrap(), before_trees);
+    let jobs = launches(&runner);
+    assert_eq!(jobs.len(), 1);
+    let job = tab(&jobs[0]);
+    assert_eq!(job["folder"], repo.path.to_str().unwrap());
+    assert_eq!(job["argv"][0], "pi");
+    let prompt = job["task"].as_str().unwrap();
+    for expected in ["[ABC-241]", "[ABC-448]", "read-only", "parallel", "never use `git add -A`"] {
+        assert!(prompt.contains(expected), "{expected}: {prompt}");
+    }
+    assert!(!runner.commands().iter().any(|cmd| cmd.program == "git" && cmd.args.iter().any(|arg| arg == "checkout" || arg == "push")));
+}
+
+#[gpui_kit::test]
+fn auto_start_current_uses_the_configured_linked_checkout_not_the_main_worktree(cx: &mut TestAppContext) {
+    let tickets = vec![ticket("ABC-241", "Tweak copy", "To Do", None)];
+    let (handle, runner, linked) = open_fixture(cx, tickets, false, true);
+    let before_trees = git::worktrees(runner.as_ref(), &linked.path).unwrap();
+    frame(cx, handle, |window, cx| window.click("start-auto-mode-current", cx));
+    frame(cx, handle, |window, cx| window.click("start-auto-submit", cx));
+    let jobs = launches(&runner);
+    assert_eq!(jobs.len(), 1);
+    let job = tab(&jobs[0]);
+    assert_eq!(job["folder"], linked.path.to_str().unwrap());
+    assert!(job["task"].as_str().unwrap().contains("current branch `review/current-checkout`"));
+    assert_eq!(git::worktrees(runner.as_ref(), &linked.path).unwrap(), before_trees);
+}
+
+#[gpui_kit::test]
+fn auto_start_parallel_uses_per_ticket_branch_and_staffing(cx: &mut TestAppContext) {
+    let (handle, runner, repo) = open(cx, 2, true);
+    frame(cx, handle, |window, cx| window.click("start-auto-mode-parallel", cx));
+    frame(cx, handle, |window, cx| {
+        assert!(window.find("start-auto-recommendation").label().unwrap().contains("1 single agent · 1 team"));
+        window.click("start-auto-submit", cx);
+    });
+    let mut branches = new_branches(&runner, &repo);
+    branches.sort();
+    assert_eq!(branches, ["feature/ABC-241-tweak-copy", "feature/ABC-448-fix-startup-crash"]);
+    let jobs = launches(&runner);
+    assert_eq!(jobs.len(), 2);
+    let job = tab(&jobs[0]);
+    let prompt = job["task"].as_str().unwrap();
+    assert!(prompt.contains("[ABC-241]") && !prompt.contains("ABC-448"));
+    assert_eq!(jobs[1].program, "hc-team");
+    assert_eq!(jobs[1].args[1], "bugfix-triage");
+    let prompt = jobs[1].args.last().unwrap();
+    assert!(prompt.contains("[ABC-448]") && !prompt.contains("ABC-241"));
+}
+
+#[gpui_kit::test]
+fn auto_start_parallel_leaves_an_existing_branch_intact_and_still_launches_others(cx: &mut TestAppContext) {
+    let (handle, runner, repo) = open(cx, 2, false);
+    let branch = "feature/ABC-241-tweak-copy";
+    runner.run(&git::git(&repo.path).args(["branch", branch])).unwrap().ok().unwrap();
+    frame(cx, handle, |window, cx| window.click("start-auto-mode-parallel", cx));
+    frame(cx, handle, |window, cx| window.click("start-auto-submit", cx));
+    assert_eq!(new_branches(&runner, &repo), ["feature/ABC-448-fix-startup-crash"]);
+    assert!(git::branches(runner.as_ref(), &repo.path).unwrap().iter().any(|entry| entry.name == branch));
+    assert_eq!(launches(&runner).len(), 1);
+}
+
+#[gpui_kit::test]
+fn auto_start_small_ticket_allows_a_manual_team_and_keeps_edited_prompt_across_modes(cx: &mut TestAppContext) {
+    let (handle, runner, _) = open(cx, 1, false);
+    frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("start-auto-mode-parallel").disabled(), Some(true));
+        assert!(window.find("start-auto-recommendation").label().unwrap().contains("Small single-ticket scope"));
+        window.click("start-auto-team", cx);
+    });
+    frame(cx, handle, |window, cx| {
+        let mut menu = window.within("popup-menu");
+        let team = menu.find_by_label("test-and-review");
+        menu.click(team.path().last().unwrap().clone(), cx);
+    });
+    frame(cx, handle, |window, cx| {
+        let mut prompt = window.within("start-auto-prompt");
+        let input = prompt.find_by_label("Prompt");
+        prompt.click(input.path().last().unwrap().clone(), cx);
+        window.press("cmd-down", cx);
+        window.input("Verify the edited copy in the mobile view.", cx);
+        window.click("start-auto-mode-current", cx);
+    });
+    frame(cx, handle, |window, cx| window.click("start-auto-submit", cx));
+    let jobs = launches(&runner);
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].args[1], "test-and-review");
+    let prompt = jobs[0].args.last().unwrap();
+    assert!(prompt.contains("Verify the edited copy in the mobile view."));
+    assert!(prompt.contains("ABC-241") && prompt.contains("Tweak copy"));
+    assert!(prompt.contains("current branch `main`") && prompt.contains("[ABC-241]"));
+    assert!(!prompt.contains("feature/ABC-241") && !prompt.contains("Work mode: One branch"), "{prompt}");
+}

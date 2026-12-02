@@ -1,0 +1,20 @@
+[package]
+name = "hj-desk"
+version.workspace = true
+edition.workspace = true
+description = "Ticket to worktree desk for agent work, a personal GitKraken replacement"
+
+[dependencies]
+hj-desk-core = { path = "../core" }
+hj-desk-providers = { path = "../providers" }
+gpui-kit = "0.12"
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smol = "2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+tempfile = "3"
+
+[dev-dependencies]
+gpui-kit = { version = "0.12", features = ["test-support"] }
+hj-desk-core = { path = "../core", features = ["test-support"] }

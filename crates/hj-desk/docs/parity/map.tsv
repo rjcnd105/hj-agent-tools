@@ -1,0 +1,286 @@
+# target | label (exact, or prefix when it ends with *) | hj-desk action id, setting:<path>, cli:<command>, ui:<feature> or skip:<reason> | note
+# First match wins. Checked by core/tests/parity.rs against gitkraken-actions.tsv and the action registry.
+commit-panel	Stage All Changes	changes.stage-all	
+commit-panel	Unstage All Changes	changes.unstage-all	
+commit-panel	Discard all changes	changes.discard-all	
+commit-panel	Stage filemode change	file.stage	
+commit-panel	Update Message	commit.reword	
+commit-panel	Generate a commit message with AI	changes.generate-message	runs settings commit.generator on the staged diff
+commit-panel	Commit summaries no longer than*	ui:commit-summary-counter	72, as in GitKraken
+commit-panel	Stash*	changes.stash	
+commit-panel	Filter files	skip:the Desk Filter narrows Tickets, Work and Pull requests so it never hides files to commit	
+commit-panel	View all files	skip:browsing the tree belongs to the editor (Open with)	
+commit-panel	*	changes.commit	amend, push after and skip hooks are boxes on the commit form
+issue-filter	Move this filter*	cli:view move	
+issue-filter	Edit this filter	cli:view add	adding a view with an existing id replaces it
+issue-filter	Remove this filter	cli:view remove	
+branch-folder	*	skip:delete branches one at a time or with "Delete local branches merged into base"	
+folder	Stage folder	file.stage	a folder row is a file target whose path is the folder
+folder	Unstage folder	file.unstage	
+folder	Discard all changes in folder	file.discard	
+folder	Mark all resolved	file.mark-resolved	
+folder	Ignore all files in*	file.ignore	
+folder	Stash folder	file.stash	
+folder	Create Patch from changes in directory	file.patch	
+folder	Open folder	open.finder	
+folder	Create a file in this folder	skip:creating files belongs to the editor	
+folder	Apply stashed folder	stash.apply	
+file-staged	Unstage	file.unstage	
+file-staged	Unstage and delete file	skip:two clicks instead: Unstage, then Delete file	
+stash	Hide	skip:stashes are a list here, not graph nodes	
+stash	Apply Stash	stash.apply	
+stash	Pop Stash	stash.pop	
+stash	Delete Stash	stash.drop	
+stash	Edit stash message	stash.rename	
+stash-multi	Delete*	stash.drop	applied to each selected stash
+stash-multi	*	skip:stashes are a list here, not graph nodes	
+repo-tab	*	skip:one window shows every repository, so there are no repository tabs	
+tab-group	*	skip:one window shows every repository, so there are no repository tabs	
+repo-breadcrumb	*	skip:repositories are listed in settings; no favorites	
+file-unstaged	Stage	file.stage	
+file-unstaged	Ignore*	file.ignore	
+file-unstaged	All files*	file.ignore	
+file-unstaged	Edit file	open.editor	
+file-unstaged	Delete file	file.delete	
+file-conflicted	Take*	file.take	
+file-conflicted	Mark resolved	file.mark-resolved	
+file-conflicted	Mark conflicted	skip:rare; `git checkout -m -- <file>` in a Herdr tab	
+file-conflicted	Open in*	open.editor	conflicts are edited in Zed or Cursor
+file-commit-diff	Restore file from this commit	file.restore	
+file-commit-diff	Apply stashed file	stash.apply	
+file-commit-diff	Open Jira*	open.url	
+file-multi	Stage*	file.stage	applied to each selected file
+file-multi	Unstage*	file.unstage	
+file-multi	Discard*	file.discard	
+file-multi	Ignore*	file.ignore	
+file-multi	Stash*	file.stash	
+file-multi	Create patch*	file.patch	
+file-multi	Take*	file.take	
+file-multi	Mark * resolved	file.mark-resolved	
+file-multi	Mark {0} conflicted	skip:rare; `git checkout -m -- <file>` in a Herdr tab	
+file-multi	Restore selected files from this commit	file.restore	
+file-multi	Apply {0} files from stash	stash.apply	
+file-list	*	skip:creating files belongs to the editor	
+hunk	Stage Hunk	file.stage-hunks	`git add -p` in a Herdr tab
+hunk	Unstage Hunk	file.unstage-hunks	
+hunk	*	file.discard-hunks	
+line	Stage*	file.stage-hunks	`git add -p`, split or edit the hunk
+line	Unstage*	file.unstage-hunks	
+line	Discard*	file.discard-hunks	
+line	Take this line	open.editor	conflicts are edited in Zed or Cursor
+diff-view	History	file.history	
+diff-view	Blame	file.blame	
+diff-view	Edit This File	open.editor	
+diff-view	Hunk View	diff.open	
+diff-view	Inline View	diff.open	
+diff-view	File View	diff.file	
+diff-view	Next Change	skip:keys n and p in the Diff view	
+diff-view	Previous Change	skip:keys n and p in the Diff view	
+diff-view	Split View	skip:unified diff only	
+diff-view	Ignore Leading/Trailing Whitespace	skip:unified diff only	
+diff-view	Word Wrap	skip:unified diff only	
+toolbar	Undo*	repo.undo	read from the HEAD reflog like GitKraken: a checkout, a commit with a parent or a reset
+toolbar	Redo*	repo.redo	puts back what the last undo reversed
+toolbar	Fetch All	repo.fetch	
+toolbar	Pull*	repo.pull	
+toolbar	Select a default pull/fetch*	skip:the menu lists all three pulls; no default to pick	
+toolbar	Push*	repo.push	
+toolbar	Branch	repo.branch	
+toolbar	Stash	repo.stash	
+toolbar	Pop	repo.stash-pop	
+toolbar	Apply Stash	repo.stash-apply	
+toolbar	Terminal	open.herdr	
+toolbar	Command Palette*	skip:the right-click menus and the repository menu reach every action	
+toolbar	Activity Logs	ui:activity-log	
+toolbar	Close*	skip:one window shows every repository, so nothing to close	
+toolbar	Column settings	skip:the branch list has fixed columns	
+toolbar	Hidden Branches / Tags	ui:hidden-refs	
+toolbar	Filter*	ui:filter	filters Tickets, Work and Pull requests; the Graph keeps its own filters
+pr-create	Create Pull Request	pr.start	
+pr-create	Submit as draft	pr.start	a box on the form
+pr-create	Add reviewers...	pr.start	the host's default reviewers are added
+pr-create	Generate title and description	skip:the title starts from the ticket keys; ask an agent for more	
+pr-create	*	skip:assignees, labels, templates and stacks are set on the host's page	
+left-panel-section	Clean up local branches	repo.cleanup	
+left-panel-section	Hide all*	skip:hide and solo work per branch	
+left-panel-section	Show all*	ui:hidden-refs	
+left-panel-section	Maximize this section	skip:sections scroll in one list	
+left-panel-section	Submodules	skip:submodules are not part of this desk	
+left-panel-section	GitHub Issues	skip:tickets come from Jira; another tracker is another TicketProvider	
+left-panel-section	Jira Issues	ui:ticket-column	
+left-panel-section	*	ui:refs-list	local, remote, worktrees, stashes, pull requests and tags
+pr-view	Merge Pull Request	pr.merge	
+pr-view	Create a merge commit	pr.merge	
+pr-view	Squash and merge	pr.merge	
+pr-view	Rebase and merge	pr.merge	the fast-forward strategy
+pr-view	Approve	pr.approve	
+pr-view	Finish Review	pr.approve	
+pr-view	Comment	pr.comment	
+pr-view	Reply	pr.comment	
+pr-view	Delete branch	pr.delete-branch	
+pr-view	Delete local branch	branch.delete	
+pr-view	Open pull request in browser	open.url	
+pr-view	Copy pull request link*	pr.copy-link	
+pr-view	*	skip:request changes, reviewers, stacks and resolved threads are handled on the host's page	
+pr-filter	*	skip:a pull request shows on its branch's work item; there is no separate filtered list	
+pull-request	View {0}'s latest build	skip:the build shows as a badge; open the pull request for its log	
+pull-request	Add*	skip:pull requests from forks are out of scope; same-repository ones check out directly	
+pull-request	Create Worktree from Pull Request	pr.worktree	
+pull-request	Go to {0} in graph	view.reveal	
+pull-request	Checkout {0}	pr.checkout	
+pull-request	View*	open.url	
+pull-request	Copy link*	pr.copy-link	
+pull-request	Review on GitKraken.dev	skip:GitKraken's own service	
+setting	Commit Template*	setting:commit.template	
+setting	Apply this template to commit messages	setting:commit.template	
+setting	Push after each commit	setting:commit.push_after	
+setting	Skip git hooks by default when committing	setting:commit.skip_hooks	
+setting	Commit Message Generation	setting:commit.generator	any agent CLI: claude -p, pi -p --model openrouter/<model>, codex exec
+setting	The model GitKraken will use*	setting:commit.generator	
+setting	AI Provider	setting:commit.generator	
+setting	Commit Message Generation Custom Instructions	setting:commit.instructions	
+setting	Global AI Custom Instructions	setting:commit.instructions	
+setting	Use this issue tracker for all repositories	cli:desk add	each desk connects its own tracker; its repositories are the ones that list one of its projects
+setting	Remove comments from commit messages	skip:messages are passed with -m, so git never sees comment lines	
+setting	Squash When Merging Locally	skip:squash is a choice on the pull request's merge menu	
+setting	Show worktree WIP nodes in the graph	skip:each work item shows its own worktree's changes	
+setting	*Custom Instructions	skip:agents take instructions from the task you type and their own AGENTS.md	
+setting	*	skip:commits run through git itself, so git's own signing configuration applies	
+remote	Copy link*	copy.url	
+remote	View*	open.url	
+remote	Fork*	skip:forks are made on the host	
+remote	Fetch {0}	remote.fetch	
+remote	Edit {0}	remote.edit	
+remote	Remove {0}	remote.remove	
+remote	Add a remote	remote.add	
+remote	Hide	skip:hide and solo work per branch	
+remote	Solo	skip:hide and solo work per branch	
+wip	*	herdr.start	start an agent in a new tab in the Repository's Herdr space, with the Worktree as its folder
+jira-issue	Create a Branch for This Issue	work.start	one branch name for the ticked tickets in each selected repository
+jira-issue	Checkout branch from {0}	work.checkout	
+jira-issue	View issue in Jira	ticket.open	
+jira-issue	Copy issue link	ticket.copy-link	
+jira-panel	Create Jira Filter	cli:view add	
+jira-panel	Query (JQL)	cli:view add	
+jira-panel	Refresh Issues	ui:refresh	
+jira-panel	Search filtered issues	ui:filter	
+jira-panel	Create*issue*	skip:create tickets in Jira or ask an agent that has acli	
+jira-panel	Create branch	work.start	
+jira-panel	Base new branch on	work.start	the "Start from" field for each selected repository
+jira-panel	Status	ticket.transition	
+jira-panel	Open*	ticket.open	
+jira-panel	Add Comment	ticket.comment	
+jira-panel	Reply to comment	ticket.comment	
+jira-panel	Quote reply	ticket.comment	
+jira-panel	Assignee	ticket.assign-me	
+jira-panel	Clear assignee	skip:assigning to others or to nobody is done in Jira	
+jira-panel	View Git Integration for Jira	skip:a Jira marketplace page	
+jira-panel	*	cli:view add	each preset filter is one view; a default "My open issues" view is made on first run
+submodule	*	skip:submodules are not part of this desk	
+terminal	*	skip:terminals live in Herdr	
+text-input	*	skip:the system's own text menu	
+graph-header	*	skip:the branch list has fixed columns	
+ir-step	*	commit.rebase-head-interactive	git's own todo list in a Herdr tab
+worktree	Open*	open.herdr	
+worktree	Remove this worktree	worktree.remove	
+worktree	Remove worktree and delete branch	worktree.remove-branch	
+worktree	Remove worktree and delete*	worktree.remove-branch-remote	
+worktree	Start a pull request*	pr.start	
+worktree	*avorite repository	skip:repositories are listed in settings; no favorites	
+worktree	Prune worktrees	worktree.prune	
+worktree	Lock this worktree	worktree.lock	
+worktree	Unlock this worktree	worktree.unlock	
+worktree	Create Worktree	worktree.create	
+worktree	Add a new worktree	worktree.create	
+worktree	Refresh WIPs	ui:refresh	
+drag-drop	Fast-forward*	drop.ff	
+drag-drop	Merge*	drop.merge	
+drag-drop	Rebase*	drop.rebase	
+drag-drop	Interactive Rebase*	drop.rebase-interactive	
+drag-drop	Push {0} to*	drop.push	
+drag-drop	Reset*	drop.reset	
+drag-drop	Start a pull request*	drop.pr	
+drag-drop	Push {0} and start*	drop.pr	pushes first
+drag-drop	reorder*	skip:no tabs, sections or rebase panel to reorder	
+tag	Delete {0} locally	tag.delete	
+tag	Delete*	tag.delete-remote	origin
+tag	Copy link to this tag*	skip:hosts have no stable page for a bare tag; copy the tag name	
+tag	Push*	tag.push	origin
+tag	Checkout*	tag.checkout	
+tag	Copy tag name	copy.name	
+tag	Annotate {0}	tag.annotate	
+local-branch-multi	Delete*	branch.delete	applied to each selected branch
+local-branch-multi	Hide*	view.hide	
+local-branch-multi	Show*	ui:hidden-refs	
+local-branch-multi	*	view.solo	
+remote-branch	Delete {0}	branch.delete-remote	
+commit-parent	Jump to commit in graph	view.reveal	
+local-branch	Delete {0} and {1}	branch.delete-both	
+local-branch	Delete all*	branch.delete-both	
+local-branch	Delete {0}	branch.delete	
+local-branch	Apply patch	branch.apply-patch	
+local-branch	Rebase all branches in PR stack*	skip:pull request stacks are GitKraken's own feature	
+local-branch	Open worktree from {0}	open.herdr	
+local-branch	{0} selected commits	branch.rebase-head-onto	
+local-branch	All of {0}	branch.rebase-head-onto	
+local-branch	Pin to Left	skip:the branch list is already beside the work items	
+local-branch	Unpin from Left	skip:the branch list is already beside the work items	
+commit	{0} more refs not displayed	skip:every ref has its own row in the branch list	
+commit	<branch name>*	skip:every ref has its own row in the branch list	
+# Shared by branch, commit, tag and detached-head rows.
+*	Pull	branch.pull	
+*	Push {0} to {1}	branch.push	
+*	Set Upstream	branch.set-upstream	
+*	Rename {0}	branch.rename	
+*	Fast-forward*	branch.ff-head	
+*	Merge*	branch.merge-into-head	
+*	Interactive Rebase*	branch.rebase-head-interactive	
+*	Rebase {0} onto this commit	commit.rebase-head-onto	
+*	Rebase*	branch.rebase-head-onto	
+*	Checkout this commit	commit.checkout	
+*	Checkout*	branch.checkout	
+*	Create worktree from this commit	commit.worktree	
+*	Create worktree from*	worktree.create	
+*	Create branch here	branch.create-here	
+*	Create tag here	tag.create-here	
+*	Create annotated tag here	tag.create-here	fill the message
+commit	Cherry pick {0} commits	commits.cherry-pick	
+*	Cherry pick*	commit.cherry-pick	
+*	Reset*	commit.reset	
+*	Soft*	commit.reset	
+*	Mixed*	commit.reset	
+*	Hard*	commit.reset	
+*	Edit commit message	commit.reword	
+*	Revert commit	commit.revert	
+*	Squash*	commit.rebase-head-interactive	
+*	Drop*	commit.rebase-head-interactive	
+*	Move*	commit.rebase-head-interactive	
+*	Recompose*	herdr.start	
+*	Explain*	herdr.start	start an agent in a new tab in the Repository's Herdr space, with the Worktree as its folder
+*	Compare commit against working directory	commit.diff-wip	
+*	Create patch from commit*	commit.patch	
+*	Copy branch name	copy.name	
+*	Copy commit sha	copy.sha	
+*	Copy link for pull request*	pr.copy-link	
+*	Copy link*	copy.link	
+*	Open Jira*	open.url	
+*	View issue*	open.url	
+*	View pull request*	open.url	
+*	View changes in*	open.url	
+*	Review on GitKraken.dev	skip:GitKraken's own service	
+*	Push {0} and start*	pr.start	
+*	Start a pull request*	pr.start	
+*	Hide	view.hide	
+*	Solo	view.solo	
+# Shared by file rows.
+*	Discard changes	file.discard	
+*	Stash file	file.stash	
+*	Create patch from file changes	file.patch	
+*	File History	file.history	
+*	File Blame	file.blame	
+*	Open in external editor	open.editor	
+*	Open in {0}	open.editor	
+*	Open in diff tool	file.diff	
+*	Open file in default program	open.default	
+*	Show in Finder	open.finder	
+*	Copy file path	copy.path	

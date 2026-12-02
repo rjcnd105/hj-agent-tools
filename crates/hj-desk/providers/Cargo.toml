@@ -1,0 +1,18 @@
+[package]
+name = "hj-desk-providers"
+version.workspace = true
+edition.workspace = true
+description = "Network providers for hj-desk: Jira Cloud, Bitbucket Cloud, GitHub (gh), Slack, secrets"
+
+[dependencies]
+hj-desk-core = { path = "../core" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq = "3.5"
+jiff = "1"
+html5ever = "0.27"
+markup5ever_rcdom = "0.3"
+markdown = "1"
+percent-encoding = "2"
+url = "2"

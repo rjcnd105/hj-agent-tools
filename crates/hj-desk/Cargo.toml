@@ -1,0 +1,28 @@
+[workspace]
+members = ["core", "app", "providers"]
+resolver = "3"
+exclude = ["vendor"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# GPUI is slow unoptimized; keep our own crates fast to rebuild.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = 3
+
+# gpui-component 0.12.0 with local changes, each listed in
+# vendor/gpui-component/HJ-DESK-PATCHES.md.
+[patch.crates-io]
+gpui-component = { path = "vendor/gpui-component" }

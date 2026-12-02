@@ -1,0 +1,522 @@
+//! External commands as data. Every side effect the desk has outside its own
+//! process is a `Cmd`, so a plan can be read, tested and shown before it runs.
+
+use anyhow::{Result, bail};
+use smol::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use smol::stream::{self, Stream, StreamExt as _};
+use std::io::{self, Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cmd {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub stdin: Option<String>,
+    /// Variables set for this command on top of what the runner gives it.
+    pub env: Vec<(String, String)>,
+    /// Start from an empty environment instead of the app's own.
+    pub clean_env: bool,
+    display_as: Option<String>,
+    private_output: bool,
+}
+
+impl Cmd {
+    pub fn new(program: impl Into<String>) -> Self {
+        Self { program: program.into(), args: Vec::new(), cwd: None, stdin: None, env: Vec::new(), clean_env: false, display_as: None, private_output: false }
+    }
+
+    pub fn arg(mut self, arg: impl Into<String>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn cwd(mut self, cwd: impl AsRef<Path>) -> Self {
+        self.cwd = Some(cwd.as_ref().to_owned());
+        self
+    }
+
+    pub fn stdin(mut self, text: impl Into<String>) -> Self {
+        self.stdin = Some(text.into());
+        self
+    }
+
+    pub fn env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.push((name.into(), value.into()));
+        self
+    }
+
+    /// Keep the runner's defaults and this command's `env`, but do not inherit the app's environment.
+    pub fn clean_env(mut self) -> Self {
+        self.clean_env = true;
+        self
+    }
+
+    /// Program and arguments as one list, for display and for tests.
+    pub fn argv(&self) -> Vec<&str> {
+        std::iter::once(self.program.as_str()).chain(self.args.iter().map(String::as_str)).collect()
+    }
+
+    pub(crate) fn display_as(mut self, label: impl Into<String>) -> Self {
+        self.display_as = Some(label.into());
+        self
+    }
+
+    /// Both the argument list and the output may contain the same private text.
+    pub(crate) fn private_output(mut self) -> Self {
+        self.private_output = true;
+        self
+    }
+
+    pub(crate) fn run_for_report(&self, runner: &dyn Runner) -> Result<String> {
+        let result = runner.run(self).and_then(Output::ok);
+        if self.private_output { result.map(|_| String::new()).map_err(|_| anyhow::anyhow!("Could not {}", self.display())) } else { result }
+    }
+
+    /// One line a person can read, with private arguments omitted when a label is set.
+    pub fn display(&self) -> String {
+        if let Some(label) = &self.display_as {
+            return label.clone();
+        }
+        let quote = |part: &str| {
+            if !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./=:@,+%".contains(&b)) {
+                part.to_owned()
+            } else {
+                format!("'{}'", part.replace('\'', "'\\''"))
+            }
+        };
+        let env = self.env.iter().map(|(name, value)| format!("{name}={}", quote(value)));
+        env.chain(self.argv().into_iter().map(quote)).collect::<Vec<_>>().join(" ")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Output {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl Output {
+    /// The standard output of a command that succeeded, else its error text.
+    pub fn ok(self) -> Result<String> {
+        if self.code == 0 {
+            return Ok(self.stdout);
+        }
+        let text = if self.stderr.trim().is_empty() { self.stdout.trim() } else { self.stderr.trim() };
+        bail!("{text} (exit {})", self.code)
+    }
+}
+
+/// A command whose output stays open, yielding one record per line. Dropping it stops the command.
+pub type Lines = Pin<Box<dyn Stream<Item = std::io::Result<String>> + Send>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StdoutLimit {
+    Bytes(usize),
+    Rows(usize),
+}
+
+#[derive(Debug)]
+pub struct BoundedOutput {
+    pub output: Output,
+    pub cut: bool,
+    /// Total stdout rows before cutting; only filled for a row limit.
+    pub rows: usize,
+}
+
+pub trait Runner: Send + Sync {
+    fn run(&self, cmd: &Cmd) -> Result<Output>;
+
+    /// Keep a prefix of stdout and preserve the exit status.
+    fn run_bounded(&self, cmd: &Cmd, limit: StdoutLimit) -> Result<BoundedOutput> {
+        let mut output = self.run(cmd)?;
+        let mut capture = Capture::new(limit);
+        capture.push(std::mem::take(&mut output.stdout).as_bytes());
+        Ok(capture.finish(output))
+    }
+
+    fn lines(&self, cmd: &Cmd) -> Result<Lines> {
+        bail!("{} cannot stream in this runner", cmd.program)
+    }
+
+    /// Stream a finite command and surface an unsuccessful exit as the last item.
+    /// Runners backed by canned results can keep implementing only `run`.
+    fn checked_lines(&self, cmd: &Cmd) -> Result<Lines> {
+        let output = self.run(cmd)?.ok();
+        Ok(match output {
+            Ok(stdout) => Box::pin(stream::iter(stdout.lines().map(|line| Ok(line.to_owned())).collect::<Vec<_>>())),
+            Err(err) => Box::pin(stream::once(Err(io::Error::other(err)))),
+        })
+    }
+}
+
+/// Runs commands on this machine.
+pub struct System;
+
+/// How long one command may take. A fetch on a dead network would otherwise
+/// hold its repository, and every refresh behind it, forever.
+pub(crate) const DEADLINE: Duration = Duration::from_secs(300);
+
+impl Runner for System {
+    fn run(&self, cmd: &Cmd) -> Result<Output> {
+        run_within(&with_login_path(cmd), DEADLINE)
+    }
+
+    fn run_bounded(&self, cmd: &Cmd, limit: StdoutLimit) -> Result<BoundedOutput> {
+        let mut capture = Capture::new(limit);
+        let output = run_process(&with_login_path(cmd), DEADLINE, Some(&mut capture))?;
+        Ok(capture.finish(output))
+    }
+
+    fn lines(&self, cmd: &Cmd) -> Result<Lines> {
+        let mut child = line_command(cmd).stderr(Stdio::null()).spawn().map_err(|err| anyhow::anyhow!("could not start {}: {err}", cmd.program))?;
+        let lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+        Ok(Box::pin(stream::unfold((lines, child), |(mut lines, child)| async move { lines.next().await.map(|line| (line, (lines, child))) })))
+    }
+
+    fn checked_lines(&self, cmd: &Cmd) -> Result<Lines> {
+        let mut command = line_command(cmd);
+        if cmd.stdin.is_some() {
+            command.stdin(Stdio::piped());
+        }
+        let mut child = command.stderr(Stdio::piped()).spawn().map_err(|err| anyhow::anyhow!("could not start {}: {err}", cmd.program))?;
+        let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let input = cmd.stdin.clone().zip(child.stdin.take()).map(|(text, mut stdin)| smol::spawn(async move { stdin.write_all(text.as_bytes()).await }));
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        // Drain concurrently so the child can still write to stdout if stderr fills up.
+        let stderr = smol::spawn(async move {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes).await?;
+            Ok::<_, io::Error>(bytes)
+        });
+        Ok(Box::pin(stream::unfold(Some((stdout, child, stderr, input, Vec::new())), |state| async move {
+            let (mut stdout, mut child, stderr, input, mut line) = state?;
+            line.clear();
+            match stdout.read_until(b'\n', &mut line).await {
+                Ok(0) => {
+                    let exit = async {
+                        let status = child.status().await?;
+                        let stderr = stderr.await?;
+                        Output { code: status.code().unwrap_or(-1), stdout: String::new(), stderr: String::from_utf8_lossy(&stderr).into_owned() }
+                            .ok()
+                            .map_err(io::Error::other)?;
+                        if let Some(input) = input {
+                            input.await?;
+                        }
+                        Ok::<_, io::Error>(())
+                    }
+                    .await;
+                    exit.err().map(|err| (Err(err), None))
+                }
+                Ok(_) => {
+                    if line.last() == Some(&b'\n') {
+                        line.pop();
+                        if line.last() == Some(&b'\r') {
+                            line.pop();
+                        }
+                    }
+                    let row = String::from_utf8_lossy(&line).into_owned();
+                    Some((Ok(row), Some((stdout, child, stderr, input, line))))
+                }
+                Err(err) => Some((Err(err), None)),
+            }
+        })))
+    }
+}
+
+fn line_command(cmd: &Cmd) -> smol::process::Command {
+    let mut command = smol::process::Command::new(&cmd.program);
+    command.args(&cmd.args).stdin(Stdio::null()).stdout(Stdio::piped()).kill_on_drop(true).reap_on_drop(true);
+    if cmd.clean_env {
+        command.env_clear();
+    }
+    if let Some(path) = login_path() {
+        command.env("PATH", path);
+    }
+    command.envs(cmd.env.iter().map(|(name, value)| (name, value)));
+    if let Some(cwd) = &cmd.cwd {
+        command.current_dir(cwd);
+    }
+    command
+}
+
+static WANT_LOGIN_PATH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LOGIN_PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Makes every command find programs on the PATH the user's login shell sets.
+/// An app that launchd starts (from Finder, the Dock, Spotlight or Raycast) gets
+/// only `/usr/bin:/bin:/usr/sbin:/sbin`, where `gh`, `hc`, `wt` and `acli` are not.
+/// The shell is read on a thread of its own, since an interactive one can take a
+/// second; a command that starts before it answers waits for it.
+pub fn adopt_login_path() {
+    WANT_LOGIN_PATH.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::thread::spawn(login_path);
+}
+
+fn login_path() -> Option<&'static str> {
+    if !WANT_LOGIN_PATH.load(std::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
+    LOGIN_PATH
+        .get_or_init(|| {
+            let shell = std::env::var("SHELL").ok().filter(|shell| !shell.is_empty()).unwrap_or_else(|| "/bin/zsh".into());
+            // Interactive too, because tools such as mise add their folders only in an interactive shell's rc file.
+            let probe = Cmd::new(shell).args(["-l", "-i", "-c", &format!("echo {PATH_MARK}; /usr/bin/printenv PATH")]);
+            path_after_mark(&run_within(&probe, Duration::from_secs(10)).ok()?.stdout)
+        })
+        .as_deref()
+}
+
+fn with_login_path(cmd: &Cmd) -> std::borrow::Cow<'_, Cmd> {
+    let Some(path) = login_path() else { return std::borrow::Cow::Borrowed(cmd) };
+    // First, so a command that sets its own PATH keeps it.
+    let mut cmd = cmd.clone();
+    cmd.env.insert(0, ("PATH".into(), path.to_owned()));
+    std::borrow::Cow::Owned(cmd)
+}
+
+const PATH_MARK: &str = "__HJ_DESK_PATH__";
+
+/// The line after the mark: whatever an rc file prints comes before it.
+fn path_after_mark(stdout: &str) -> Option<String> {
+    let (_, after) = stdout.rsplit_once(&format!("{PATH_MARK}\n"))?;
+    let path = after.lines().next()?.trim();
+    path.contains('/').then(|| path.to_owned())
+}
+
+fn run_within(cmd: &Cmd, deadline: Duration) -> Result<Output> {
+    run_process(cmd, deadline, None)
+}
+
+fn run_process(cmd: &Cmd, deadline: Duration, capture: Option<&mut Capture>) -> Result<Output> {
+    use std::os::unix::process::CommandExt;
+    let mut command = Command::new(&cmd.program);
+    command.args(&cmd.args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if cmd.clean_env {
+        command.env_clear();
+    }
+    // Git must never stop to ask on a terminal the desk does not have.
+    command.env("GIT_TERMINAL_PROMPT", "0").env("GIT_EDITOR", "true");
+    command.envs(cmd.env.iter().map(|(name, value)| (name, value)));
+    // Its own group, so stopping it also stops what it started (git's ssh).
+    command.process_group(0);
+    if let Some(cwd) = &cmd.cwd {
+        command.current_dir(cwd);
+    }
+    command.stdin(if cmd.stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+    let mut child = command.spawn().map_err(|err| anyhow::anyhow!("could not start {}: {err}", cmd.program))?;
+    let group = child.id();
+    // Dropping `finished` wakes the watchdog early; only a real timeout kills.
+    let (finished, wait) = std::sync::mpsc::channel::<()>();
+    let watchdog = std::thread::spawn(move || {
+        let late = wait.recv_timeout(deadline) == Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+        if late {
+            let _ = Command::new("kill").args(["-KILL", "--", &format!("-{group}")]).status();
+        }
+        late
+    });
+    let out = if let Some(capture) = capture {
+        collect_bounded(child, cmd.stdin.as_deref(), capture)
+    } else {
+        if let Some(text) = &cmd.stdin
+            && let Some(mut pipe) = child.stdin.take()
+        {
+            pipe.write_all(text.as_bytes())?;
+        }
+        child.wait_with_output()
+    };
+    drop(finished);
+    if watchdog.join().unwrap_or(false) {
+        bail!("{} did not finish within {} seconds and was stopped", cmd.display(), deadline.as_secs_f32());
+    }
+    let out = out?;
+    Ok(Output {
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
+}
+
+/// Drain both pipes so the child exits normally, while retaining only a stdout prefix.
+fn collect_bounded(mut child: Child, input: Option<&str>, capture: &mut Capture) -> io::Result<std::process::Output> {
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let stdin = child.stdin.take();
+    std::thread::scope(|threads| {
+        let stderr = threads.spawn(move || {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes)?;
+            Ok::<_, io::Error>(bytes)
+        });
+        let stdin = input.zip(stdin).map(|(input, mut stdin)| threads.spawn(move || stdin.write_all(input.as_bytes())));
+        let read = (|| {
+            let mut buf = [0_u8; 8192];
+            loop {
+                let read = stdout.read(&mut buf)?;
+                if read == 0 {
+                    return Ok::<_, io::Error>(());
+                }
+                capture.push(&buf[..read]);
+            }
+        })();
+        drop(stdout);
+        let status = child.wait()?;
+        let stderr = stderr.join().expect("stderr reader")?;
+        if let Some(stdin) = stdin {
+            stdin.join().expect("stdin writer")?;
+        }
+        read?;
+        Ok(std::process::Output { status, stdout: Vec::new(), stderr })
+    })
+}
+
+struct Capture {
+    limit: StdoutLimit,
+    bytes: Vec<u8>,
+    newlines: usize,
+    partial: bool,
+    cut: bool,
+}
+
+impl Capture {
+    fn new(limit: StdoutLimit) -> Self {
+        Self { limit, bytes: Vec::new(), newlines: 0, partial: false, cut: false }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        let keep = match self.limit {
+            StdoutLimit::Bytes(max) => max.saturating_sub(self.bytes.len()).min(chunk.len()),
+            StdoutLimit::Rows(max) => {
+                let mut keep = if self.newlines >= max { 0 } else { chunk.len() };
+                for (index, byte) in chunk.iter().enumerate() {
+                    if *byte == b'\n' {
+                        self.newlines += 1;
+                        if self.newlines == max {
+                            keep = index + 1;
+                        }
+                    }
+                }
+                if let Some(last) = chunk.last() {
+                    self.partial = *last != b'\n';
+                }
+                keep
+            }
+        };
+        self.cut |= keep < chunk.len();
+        self.bytes.extend_from_slice(&chunk[..keep]);
+    }
+
+    fn finish(self, mut output: Output) -> BoundedOutput {
+        output.stdout = String::from_utf8(self.bytes).unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+        let mut cut = self.cut;
+        if let StdoutLimit::Bytes(max) = self.limit
+            && output.stdout.len() > max
+        {
+            output.stdout.truncate(output.stdout.floor_char_boundary(max));
+            cut = true;
+        }
+        output.stdout.shrink_to_fit();
+        BoundedOutput { output, cut, rows: self.newlines + usize::from(self.partial) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_quotes_only_what_needs_it() {
+        let cmd = Cmd::new("git").args(["commit", "-m", "fix: it's done"]);
+        assert_eq!(cmd.display(), r#"git commit -m 'fix: it'\''s done'"#);
+    }
+
+    #[test]
+    fn system_reports_exit_code_and_output() {
+        let out = System.run(&Cmd::new("sh").args(["-c", "printf hi; exit 3"])).unwrap();
+        assert_eq!((out.code, out.stdout.as_str()), (3, "hi"));
+        assert!(out.ok().is_err());
+    }
+
+    #[test]
+    fn clean_env_keeps_only_runner_defaults_and_explicit_variables() {
+        let cmd = Cmd::new("/usr/bin/env").env("PATH", "/usr/bin:/bin").env("DEMO_SANDBOX", "only").clean_env();
+        let output = System.run(&cmd).unwrap().ok().unwrap();
+        let mut vars: Vec<_> = output.lines().collect();
+        vars.sort_unstable();
+        assert_eq!(vars, ["DEMO_SANDBOX=only", "GIT_EDITOR=true", "GIT_TERMINAL_PROMPT=0", "PATH=/usr/bin:/bin"]);
+    }
+
+    #[test]
+    fn bounded_capture_drains_stdout_and_preserves_the_exit_status() {
+        let cmd = Cmd::new("sh").args(["-c", "awk 'BEGIN { for (i=0;i<20000;i++) print \"abc\" }'; printf end; printf detail >&2; exit 3"]);
+        let rows = System.run_bounded(&cmd, StdoutLimit::Rows(5)).unwrap();
+        assert_eq!((rows.output.code, rows.output.stderr.as_str(), rows.rows, rows.cut), (3, "detail", 20_001, true));
+        assert_eq!(rows.output.stdout, "abc\n".repeat(5));
+        assert!(rows.output.stdout.capacity() <= 6 * "abc\n".len());
+        let bytes = System.run_bounded(&cmd, StdoutLimit::Bytes(9)).unwrap();
+        assert_eq!((bytes.output.code, bytes.output.stdout.as_str(), bytes.cut), (3, "abc\nabc\na", true));
+        assert!(bytes.output.stdout.capacity() <= 9);
+    }
+
+    #[test]
+    fn the_login_path_is_the_line_after_the_mark() {
+        assert_eq!(path_after_mark("welcome!\n__HJ_DESK_PATH__\n/a/bin:/usr/bin\n").as_deref(), Some("/a/bin:/usr/bin"));
+        assert_eq!(
+            path_after_mark("echo __HJ_DESK_PATH__\n__HJ_DESK_PATH__\n/b:/usr/bin\n").as_deref(),
+            Some("/b:/usr/bin"),
+            "an rc file that echoes the command"
+        );
+        assert_eq!(path_after_mark("no mark\n/a:/b\n"), None);
+        assert_eq!(path_after_mark("__HJ_DESK_PATH__\n\n"), None, "a shell that printed no PATH");
+    }
+
+    #[test]
+    fn a_command_finds_its_program_on_the_path_it_is_given() {
+        let out = run_within(&Cmd::new("hj-desk-no-such-program").env("PATH", "/nowhere"), Duration::from_secs(5));
+        assert!(out.is_err());
+        let out = run_within(&Cmd::new("printenv").arg("PATH").env("PATH", "/nowhere:/usr/bin"), Duration::from_secs(5)).unwrap();
+        assert_eq!(out.stdout.trim(), "/nowhere:/usr/bin");
+    }
+
+    #[test]
+    fn private_command_output_cannot_reach_an_action_report() {
+        struct Echo(i32);
+        impl Runner for Echo {
+            fn run(&self, _: &Cmd) -> Result<Output> {
+                Ok(Output { code: self.0, stdout: "private reply text".into(), stderr: "private reply text".into() })
+            }
+        }
+        let cmd = Cmd::new("hc").args(["send", "--", "t1", "private reply text"]).display_as("reply to t1").private_output();
+        assert_eq!(cmd.run_for_report(&Echo(0)).unwrap(), "");
+        assert_eq!(cmd.run_for_report(&Echo(1)).unwrap_err().to_string(), "Could not reply to t1");
+    }
+
+    #[test]
+    fn timeout_uses_the_display_label_without_exposing_private_arguments() {
+        let cmd = Cmd::new("sh").args(["-c", "sleep 4", "private reply text"]).display_as("reply to t1");
+        let err = run_within(&cmd, Duration::from_millis(100)).unwrap_err().to_string();
+        assert!(err.starts_with("reply to t1 did not finish"), "{err}");
+        assert!(!err.contains("private reply text"), "{err}");
+    }
+
+    #[test]
+    fn a_command_past_its_deadline_is_stopped_with_what_it_started() {
+        let started = std::time::Instant::now();
+        let err = run_within(&Cmd::new("sh").args(["-c", "sleep 30 & sleep 30"]), Duration::from_millis(200)).unwrap_err().to_string();
+        assert!(err.contains("did not finish within 0.2 seconds"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5), "the grandchild kept the pipes open");
+    }
+}

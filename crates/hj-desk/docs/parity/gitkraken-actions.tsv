@@ -1,0 +1,538 @@
+target	trigger	label	scope	evidence	confidence
+commit	context-menu	Checkout this commit	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-CheckoutCommit"	seen
+commit	context-menu	Create worktree from this commit	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-CreateWorktreeFromCommit"	seen
+commit	context-menu	Compare commit against working directory	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-CompareAgainstWorkingCopy"	seen
+commit	context-menu	Create branch here	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-CreateBranchHere"	seen
+commit	context-menu	Cherry pick commit	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-CherrypickCommit"	seen
+commit	context-menu	Cherry pick {0} commits	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-CherrypickCommits"	seen
+commit	context-menu	Rebase {0} onto this commit	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-RebaseBranchOntoThisCommit"	seen
+commit	context-menu	Reset {0} to this commit	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-ResetBranchToThisCommit"	seen
+commit	context-menu	Soft - keep all changes	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-ResetSoftWithHint"	seen
+commit	context-menu	Mixed - keep working copy but reset index	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-ResetMixedWithHint"	seen
+commit	context-menu	Hard - discard all changes	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-ResetHardWithHint"	seen
+commit	context-menu	Revert commit	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-RevertCommit"	seen
+commit	context-menu	Edit commit message	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-AmendOrRewordCommitMessage"	seen
+commit	context-menu	Recompose commit with AI (Preview)	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-GenerateCommitRebaseSingle"	seen
+commit	context-menu	Recompose {0} commits with AI (Preview)	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-GenerateCommitRebaseMultiple"	seen
+commit	context-menu	Recompose {0} children of {1} with AI (Preview)	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-GenerateCommitRebaseXChildrenOfSha"	seen
+commit	context-menu	Interactive Rebase {0} children of {1}	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-RebaseXChildrenOfShaInteractively"	seen
+commit	context-menu	Squash {0} commits	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-SquashXCommits"	seen
+commit	context-menu	Drop commit	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-DropCommit"	seen
+commit	context-menu	Drop {0} commits	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-DropCommits"	seen
+commit	context-menu	Move commit up	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-MoveCommitUp"	seen
+commit	context-menu	Move {0} commits up	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-MoveXCommitsUp"	seen
+commit	context-menu	Move commit down	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-MoveCommitDown"	seen
+commit	context-menu	Move {0} commits down	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-MoveXCommitsDown"	seen
+commit	context-menu	{0} more refs not displayed	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-RefNotDisplayed"	seen
+commit	context-menu	Copy commit sha	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-CopyCommitSha"	seen
+commit	context-menu	Copy link to this commit	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-CopyDeepLinkForCommit"	seen
+commit	context-menu	Copy link to this commit on remote: {0}	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-CopyDeepLinkForCommitOnRemote"	seen
+commit	context-menu	Open Jira to this commit on instance: {0}	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-OpenGijLinkForCommitOnInstance"	seen
+commit	context-menu	Create patch from commit	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "Patch-CreateFromCommit"	seen
+commit	context-menu	Create patch from commits	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "Patch-CreateFromMultipleCommits"	seen
+commit	context-menu	Share commit as Cloud Patch	excluded	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "Patch-ShareCommitAsCloudPatch"	seen
+commit	context-menu	Create tag here	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-CreateTagHere"	seen
+commit	context-menu	Create annotated tag here	in	src/render/static/entryPoints/main/render.bundle.js#m80071 via helper m3581 "ContextMenu-CreateAnnotatedTag"	seen
+commit	context-menu	<branch name> (submenu per ref on this commit, holds the branch menu)	in	src/render/static/entryPoints/main/render.bundle.js#m45051	seen
+commit	panel	Explain commit	in	src/strings/en-us.json "Ai-ExplainCommit"	inferred
+commit	panel	Explain commits	in	src/strings/en-us.json "Ai-ExplainCommits"	inferred
+detached-head	context-menu	Solo	in	src/render/static/entryPoints/main/render.bundle.js#m98274 via helper m3581 "ToggleSoloLabel"	seen
+detached-head	context-menu	Hide	in	src/render/static/entryPoints/main/render.bundle.js#m98274 via helper m3581 "ToggleHideLabel"	seen
+detached-head	context-menu	Copy commit sha	in	src/render/static/entryPoints/main/render.bundle.js#m98274 via helper m3581 "ContextMenu-CopyCommitSha"	seen
+detached-head	context-menu	Create patch from commit	in	src/render/static/entryPoints/main/render.bundle.js#m98274 via helper m3581 "Patch-CreateFromCommit"	seen
+detached-head	context-menu	Share commit as Cloud Patch	excluded	src/render/static/entryPoints/main/render.bundle.js#m98274 via helper m3581 "Patch-ShareCommitAsCloudPatch"	seen
+detached-head	context-menu	Create branch here	in	src/render/static/entryPoints/main/render.bundle.js#m98274 via helper m3581 "ContextMenu-CreateBranchHere"	seen
+detached-head	context-menu	Cherry pick commit	in	src/render/static/entryPoints/main/render.bundle.js#m98274 via helper m3581 "ContextMenu-CherrypickCommit"	seen
+detached-head	context-menu	Reset {0} to this commit	in	src/render/static/entryPoints/main/render.bundle.js#m98274 via helper m3581 "ContextMenu-ResetBranchToThisCommit"	seen
+detached-head	context-menu	Edit commit message	in	src/render/static/entryPoints/main/render.bundle.js#m98274 via helper m3581 "ContextMenu-AmendOrRewordCommitMessage"	seen
+detached-head	context-menu	Revert commit	in	src/render/static/entryPoints/main/render.bundle.js#m98274 via helper m3581 "ContextMenu-RevertCommit"	seen
+detached-head	context-menu	Squash {0} commits	in	src/render/static/entryPoints/main/render.bundle.js#m98274 via helper m3581 "ContextMenu-SquashXCommits"	seen
+detached-head	context-menu	Drop commit	in	src/render/static/entryPoints/main/render.bundle.js#m98274 via helper m3581 "ContextMenu-DropCommit"	seen
+detached-head	context-menu	Explain Branch Changes (Preview)	in	src/render/static/entryPoints/main/render.bundle.js#m98274 via helper m3581 "ContextMenu-ExplainBranchChangesPreview"	seen
+detached-head	context-menu	Create tag here	in	src/render/static/entryPoints/main/render.bundle.js#m98274 via helper m3581 "ContextMenu-CreateTagHere"	seen
+wip	context-menu	Explain working changes (Preview)	in	src/render/static/entryPoints/main/render.bundle.js#m68486 "Ai-ExplainWorkingChanges"	seen
+wip	panel	Compose commits with AI	in	src/strings/en-us.json "Ai-GenerateRebaseFromWIP"	inferred
+wip	panel	Explain unconflicted changes (Preview)	in	src/strings/en-us.json "Ai-ExplainUnconflictedChanges"	inferred
+local-branch	context-menu	Pull	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "Pull"	seen
+local-branch	context-menu	Push {0} to {1}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-PushXToY"	seen
+local-branch	context-menu	Set Upstream	in	src/render/static/entryPoints/main/render.bundle.js#m45051 "ContextMenu-SetUpstream"	seen
+local-branch	context-menu	Fast-forward {0} to {1}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-FastForward"	seen
+local-branch	context-menu	Merge {0} into {1}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-MergeBranchIntoBranch"	seen
+local-branch	context-menu	Rebase {0} onto {1}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-RebaseBranchOntoBranch"	seen
+local-branch	context-menu	Interactive Rebase {0} onto {1}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-RebaseBranchOntoBranchInteractively"	seen
+local-branch	context-menu	Rebase onto {0}	in	src/render/static/entryPoints/main/render.bundle.js#m3581 "ContextMenu-RebaseOnto"	seen
+local-branch	context-menu	Interactive Rebase onto {0}	in	src/render/static/entryPoints/main/render.bundle.js#m3581 "ContextMenu-InteractiveRebaseOnto"	seen
+local-branch	context-menu	{0} selected commits	in	src/render/static/entryPoints/main/render.bundle.js#m3581 "ContextMenu-NSelectedCommits"	seen
+local-branch	context-menu	All of {0}	in	src/render/static/entryPoints/main/render.bundle.js#m3581 "ContextMenu-AllOfBranch"	seen
+local-branch	context-menu	Rebase all branches in PR stack {0} onto {1}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-RebaseAllBranchesInStack"	seen
+local-branch	context-menu	Checkout {0}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-CheckoutBranch"	seen
+local-branch	context-menu	Checkout	in	src/render/static/entryPoints/main/render.bundle.js#m45051 "ContextMenu-Checkout"	seen
+local-branch	context-menu	Open worktree from {0}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-OpenWorktreeFromBranch"	seen
+local-branch	context-menu	Create worktree from	in	src/render/static/entryPoints/main/render.bundle.js#m45051 "ContextMenu-CreateWorktreeFrom"	seen
+local-branch	context-menu	Create worktree from {0}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-CreateWorktreeFromBranch"	seen
+local-branch	context-menu	Create branch here	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-CreateBranchHere"	seen
+local-branch	context-menu	Cherry pick commit	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-CherrypickCommit"	seen
+local-branch	context-menu	Reset {0} to this commit	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-ResetBranchToThisCommit"	seen
+local-branch	context-menu	Edit commit message	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-AmendOrRewordCommitMessage"	seen
+local-branch	context-menu	Revert commit	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-RevertCommit"	seen
+local-branch	context-menu	Recompose commit with AI (Preview)	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-GenerateCommitRebaseSingle"	seen
+local-branch	context-menu	Interactive Rebase {0} children of {1}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-RebaseXChildrenOfShaInteractively"	seen
+local-branch	context-menu	Explain Branch Changes (Preview)	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-ExplainBranchChangesPreview"	seen
+local-branch	context-menu	Apply patch	in	src/render/static/entryPoints/main/render.bundle.js#m45051 "Patch-Apply"	seen
+local-branch	context-menu	Rename {0}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-RenameBranch"	seen
+local-branch	context-menu	Delete {0}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-DeleteBranch"	seen
+local-branch	context-menu	Delete {0} and {1}	in	src/render/static/entryPoints/main/render.bundle.js#m3581 "ContextMenu-DeleteLocalAndRemoteBranches"	seen
+local-branch	context-menu	Delete all "{0}" branches (local && remote)	in	src/render/static/entryPoints/main/render.bundle.js#m3581 "ContextMenu-DeleteAll"	seen
+local-branch	context-menu	Copy branch name	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-CopyBranchName"	seen
+local-branch	context-menu	Copy commit sha	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-CopyCommitSha"	seen
+local-branch	context-menu	Copy link to branch: {0}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-CopyDeepLinkForBranch"	seen
+local-branch	context-menu	Copy link to this commit	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-CopyDeepLinkForCommit"	seen
+local-branch	context-menu	Open Jira to this commit on instance: {0}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-OpenGijLinkForCommitOnInstance"	seen
+local-branch	context-menu	Create patch from commit	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "Patch-CreateFromCommit"	seen
+local-branch	context-menu	Share commit as Cloud Patch	excluded	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "Patch-ShareCommitAsCloudPatch"	seen
+local-branch	context-menu	Hide	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ToggleHideLabel"	seen
+local-branch	context-menu	Pin to Left	in	src/render/static/entryPoints/main/render.bundle.js#m45051 "ContextMenu-PinBranchToLeft"	seen
+local-branch	context-menu	Unpin from Left	in	src/render/static/entryPoints/main/render.bundle.js#m3581 "ContextMenu-UnpinBranchFromLeft"	seen
+local-branch	context-menu	Solo	in	src/render/static/entryPoints/main/render.bundle.js#m45051 "ToggleSoloLabel"	seen
+local-branch	context-menu	Compare commit against working directory	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-CompareAgainstWorkingCopy"	seen
+local-branch	context-menu	Push {0} and start a pull request	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-PushAndStartPullRequest"	seen
+local-branch	context-menu	Push {0} and start a pull request to {1}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-PushAndStartPullRequestToRef"	seen
+local-branch	context-menu	Start a pull request to {0} from {1}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-StartPullRequestToXFromY"	seen
+local-branch	context-menu	View pull request {0}{1} on {2}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 "PullRequestBar-ViewPullRequestInBrowser"	seen
+local-branch	context-menu	Copy link for pull request {0}{1}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 "PullRequestBar-CopyPullRequestLink"	seen
+local-branch	context-menu	View changes in {0}{1}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 "PullRequestBar-ViewChangesOnPR"	seen
+local-branch	context-menu	Review on GitKraken.dev	in	src/render/static/entryPoints/main/render.bundle.js#m45051 "PullRequestView-ReviewOnGitKrakenDev"	seen
+local-branch	context-menu	View issue {0}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m56633 "ContextMenu-IssueViewIssueX"	seen
+local-branch	context-menu	View issue {0} in browser	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m56633 "ContextMenu-IssueViewIssueXInBrowser"	seen
+local-branch	context-menu	Finish {0}	excluded	src/render/static/entryPoints/main/render.bundle.js#m3581 "GitFlow-Finish-Branch"	seen
+local-branch-multi	context-menu	Delete {0} local branches	in	src/render/static/entryPoints/main/render.bundle.js#m53484 "DeleteNLocalBranches"	seen
+local-branch-multi	context-menu	Hide {0} branches	in	src/render/static/entryPoints/main/render.bundle.js#m53484 "ContextMenu-HideNLocalBranches"	seen
+local-branch-multi	context-menu	Show {0} branches	in	src/render/static/entryPoints/main/render.bundle.js#m53484 "ContextMenu-ShowNLocalBranches"	seen
+local-branch-multi	context-menu	Solo {0} branches	in	src/render/static/entryPoints/main/render.bundle.js#m53484 "ContextMenu-SoloNLocalBranches"	seen
+local-branch-multi	context-menu	Stop soloing {0} branches	in	src/render/static/entryPoints/main/render.bundle.js#m53484 "ContextMenu-StopSoloingNLocalBranches"	seen
+branch-folder	context-menu	Delete 1 branch in folder "{0}"	in	src/render/static/entryPoints/main/render.bundle.js#m55914 "ContextMenu-Delete1BranchInFolder"	seen
+branch-folder	context-menu	Delete {0} branches in folder "{1}"	in	src/render/static/entryPoints/main/render.bundle.js#m55914 "ContextMenu-DeleteNBranchesInFolder"	seen
+head-branch	context-menu	Pull	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "Pull"	inferred
+head-branch	context-menu	Push {0} to {1}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-PushXToY"	inferred
+head-branch	context-menu	Set Upstream	in	src/render/static/entryPoints/main/render.bundle.js#m45051 "ContextMenu-SetUpstream"	inferred
+head-branch	context-menu	Edit commit message	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-AmendOrRewordCommitMessage"	inferred
+head-branch	context-menu	Squash {0} commits	in	src/render/static/entryPoints/main/render.bundle.js#m3581 "ContextMenu-SquashXCommits"	inferred
+head-branch	context-menu	Drop commit	in	src/render/static/entryPoints/main/render.bundle.js#m3581 "ContextMenu-DropCommit"	inferred
+head-branch	context-menu	Soft - keep all changes	in	src/render/static/entryPoints/main/render.bundle.js#m3581 "ContextMenu-ResetSoftWithHint"	inferred
+head-branch	context-menu	Rename {0}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-RenameBranch"	inferred
+head-branch	context-menu	Explain Branch Changes (Preview)	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-ExplainBranchChangesPreview"	inferred
+head-branch	context-menu	Push {0} and start a pull request	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-PushAndStartPullRequest"	inferred
+remote-branch	context-menu	Pull	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "Pull"	inferred
+remote-branch	context-menu	Fast-forward {0} to {1}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-FastForward"	inferred
+remote-branch	context-menu	Merge {0} into {1}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-MergeBranchIntoBranch"	inferred
+remote-branch	context-menu	Rebase {0} onto {1}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-RebaseBranchOntoBranch"	inferred
+remote-branch	context-menu	Interactive Rebase {0} onto {1}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-RebaseBranchOntoBranchInteractively"	inferred
+remote-branch	context-menu	Checkout {0}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-CheckoutBranch"	seen
+remote-branch	context-menu	Create worktree from {0}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-CreateWorktreeFromBranch"	inferred
+remote-branch	context-menu	Create branch here	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-CreateBranchHere"	seen
+remote-branch	context-menu	Cherry pick commit	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-CherrypickCommit"	seen
+remote-branch	context-menu	Reset {0} to this commit	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-ResetBranchToThisCommit"	seen
+remote-branch	context-menu	Revert commit	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-RevertCommit"	seen
+remote-branch	context-menu	Delete {0}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-DeleteBranch"	inferred
+remote-branch	context-menu	Copy branch name	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-CopyBranchName"	seen
+remote-branch	context-menu	Copy commit sha	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-CopyCommitSha"	seen
+remote-branch	context-menu	Copy link to branch: {0}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-CopyDeepLinkForBranch"	inferred
+remote-branch	context-menu	Hide	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ToggleHideLabel"	seen
+remote-branch	context-menu	Solo	in	src/render/static/entryPoints/main/render.bundle.js#m45051 "ToggleSoloLabel"	seen
+remote-branch	context-menu	Start a pull request to {0} from {1}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-StartPullRequestToXFromY"	seen
+remote-branch	context-menu	View pull request {0}{1} on {2}	in	src/render/static/entryPoints/main/render.bundle.js#m45051 "PullRequestBar-ViewPullRequestInBrowser"	inferred
+remote-branch	context-menu	Explain Branch Changes (Preview)	in	src/render/static/entryPoints/main/render.bundle.js#m45051 via helper m3581 "ContextMenu-ExplainBranchChangesPreview"	inferred
+remote-branch	context-menu	Checkout	in	src/render/static/entryPoints/main/render.bundle.js#m71971 via helper m45051 "ContextMenu-Checkout"	seen
+tag	context-menu	Create branch here	in	src/render/static/entryPoints/main/render.bundle.js#m8482 "ContextMenu-CreateBranchHere"	seen
+tag	context-menu	Cherry pick commit	in	src/render/static/entryPoints/main/render.bundle.js#m8482 "ContextMenu-CherrypickCommit"	seen
+tag	context-menu	Reset {0} to this commit	in	src/render/static/entryPoints/main/render.bundle.js#m8482 via helper m3581 "ContextMenu-ResetBranchToThisCommit"	seen
+tag	context-menu	Revert commit	in	src/render/static/entryPoints/main/render.bundle.js#m8482 via helper m3581 "ContextMenu-RevertCommit"	seen
+tag	context-menu	Fast-forward {0} to {1}	in	src/render/static/entryPoints/main/render.bundle.js#m8482 via helper m3581 "ContextMenu-FastForward"	seen
+tag	context-menu	Merge {0} into {1}	in	src/render/static/entryPoints/main/render.bundle.js#m8482 via helper m3581 "ContextMenu-MergeBranchIntoBranch"	seen
+tag	context-menu	Rebase {0} onto {1}	in	src/render/static/entryPoints/main/render.bundle.js#m8482 via helper m3581 "ContextMenu-RebaseBranchOntoBranch"	seen
+tag	context-menu	Checkout this commit	in	src/render/static/entryPoints/main/render.bundle.js#m8482 via helper m3581 "ContextMenu-CheckoutCommit"	seen
+tag	context-menu	Create worktree from this commit	in	src/render/static/entryPoints/main/render.bundle.js#m8482 via helper m3581 "ContextMenu-CreateWorktreeFromCommit"	seen
+tag	context-menu	Explain Branch Changes (Preview)	in	src/render/static/entryPoints/main/render.bundle.js#m8482 via helper m3581 "ContextMenu-ExplainBranchChangesPreview"	seen
+tag	context-menu	Delete {0} locally	in	src/render/static/entryPoints/main/render.bundle.js#m8482 "ContextMenu-DeleteTagXLocally"	seen
+tag	context-menu	Delete tag from remote	in	src/render/static/entryPoints/main/render.bundle.js#m8482 "ContextMenu-DeleteTagFromRemote"	seen
+tag	context-menu	Delete {0} from {1}	in	src/render/static/entryPoints/main/render.bundle.js#m8482 "ContextMenu-DeleteTagXFromRemoteY"	seen
+tag	context-menu	Delete {0} from all remotes	in	src/render/static/entryPoints/main/render.bundle.js#m8482 "ContextMenu-DeleteTagXFromAllRemotes"	seen
+tag	context-menu	Copy link to this tag	in	src/render/static/entryPoints/main/render.bundle.js#m8482 "ContextMenu-CopyDeepLinkForTag"	seen
+tag	context-menu	Copy link to this tag on remote: {0}	in	src/render/static/entryPoints/main/render.bundle.js#m8482 "ContextMenu-CopyDeepLinkForTagOnRemote"	seen
+tag	context-menu	Push tag to remote	in	src/render/static/entryPoints/main/render.bundle.js#m8482 "ContextMenu-PushTagToRemote"	seen
+tag	context-menu	Push {0} to {1}	in	src/render/static/entryPoints/main/render.bundle.js#m8482 "ContextMenu-PushXToY"	seen
+tag	context-menu	Push {0} to all remotes	in	src/render/static/entryPoints/main/render.bundle.js#m8482 "ContextMenu-PushXToAllRemotes"	seen
+tag	context-menu	Checkout the commit at {0}	in	src/render/static/entryPoints/main/render.bundle.js#m8482 "ContextMenu-CheckoutTag"	seen
+tag	context-menu	Copy tag name	in	src/render/static/entryPoints/main/render.bundle.js#m8482 "ContextMenu-CopyTagName"	seen
+tag	context-menu	Annotate {0}	in	src/render/static/entryPoints/main/render.bundle.js#m8482 "ContextMenu-AnnotateTag"	seen
+tag	context-menu	Hide	in	src/render/static/entryPoints/main/render.bundle.js#m8482 via helper m3581 "ToggleHideLabel"	seen
+tag	context-menu	Solo	in	src/render/static/entryPoints/main/render.bundle.js#m8482 via helper m3581 "ToggleSoloLabel"	seen
+stash	context-menu	Apply Stash	in	src/render/static/entryPoints/main/render.bundle.js#m81419 "ContextMenu-StashApply"	seen
+stash	context-menu	Pop Stash	in	src/render/static/entryPoints/main/render.bundle.js#m81419 "ContextMenu-StashPop"	seen
+stash	context-menu	Delete Stash	in	src/render/static/entryPoints/main/render.bundle.js#m81419 "ContextMenu-StashDelete"	seen
+stash	context-menu	Edit stash message	in	src/render/static/entryPoints/main/render.bundle.js#m81419 "ContextMenu-AmendStashMessage"	seen
+stash	context-menu	Hide	in	src/render/static/entryPoints/main/render.bundle.js#m81419 via helper m3581 "ToggleHideLabel"	seen
+stash	context-menu	Share stash as Cloud Patch	excluded	src/render/static/entryPoints/main/render.bundle.js#m81419 "ContextMenu-ExportStashToCloudPatch"	seen
+stash	panel	Explain stash	in	src/strings/en-us.json "Ai-ExplainStash"	inferred
+stash-multi	context-menu	Delete {0} stashes	in	src/render/static/entryPoints/main/render.bundle.js#m44515 "ContextMenu-DeleteNStashes"	seen
+stash-multi	context-menu	Hide {0} stashes	in	src/render/static/entryPoints/main/render.bundle.js#m44515 "ContextMenu-HideNStashes"	seen
+stash-multi	context-menu	Show {0} stashes	in	src/render/static/entryPoints/main/render.bundle.js#m44515 "ContextMenu-ShowNStashes"	seen
+worktree	context-menu	Open this worktree	in	src/render/static/entryPoints/main/render.bundle.js#m79855 "Worktree-FormOpen"	seen
+worktree	context-menu	Open worktree in new tab	in	src/render/static/entryPoints/main/render.bundle.js#m79855 "Worktree-FormOpenInNewTab"	seen
+worktree	context-menu	Remove this worktree	in	src/render/static/entryPoints/main/render.bundle.js#m3581 "Worktree-FormRemove"	seen
+worktree	context-menu	Remove worktree and delete branch	in	src/render/static/entryPoints/main/render.bundle.js#m3581 "Worktree-FormRemoveAndDeleteBranch"	seen
+worktree	context-menu	Remove worktree and delete branch (local && remote)	in	src/render/static/entryPoints/main/render.bundle.js#m79855 "Worktree-FormRemoveAndDeleteBranchAndRemote"	seen
+worktree	context-menu	Remove worktree and delete {0} and {1}	in	src/render/static/entryPoints/main/render.bundle.js#m3581 "ContextMenu-RemoveWorktreeAndDeleteLocalAndRemote"	seen
+worktree	context-menu	Remove worktree and delete all "{0}" branches (local && remote)	in	src/render/static/entryPoints/main/render.bundle.js#m3581 "ContextMenu-RemoveWorktreeAndDeleteAll"	seen
+worktree	context-menu	Start a pull request to {0} from {1}	in	src/render/static/entryPoints/main/render.bundle.js#m3581 "ContextMenu-StartPullRequestToXFromY"	seen
+worktree	context-menu	Favorite repository	in	src/render/static/entryPoints/main/render.bundle.js#m3581 "ContextMenu-FavoriteRepository"	seen
+worktree	context-menu	Unfavorite repository	in	src/render/static/entryPoints/main/render.bundle.js#m3581 "ContextMenu-UnfavoriteRepository"	seen
+worktree	context-menu	Prune worktrees	in	src/render/static/entryPoints/main/render.bundle.js#m79855 "Worktree-FormPrune"	seen
+worktree	context-menu	Lock this worktree	in	src/render/static/entryPoints/main/render.bundle.js#m79855 "Worktree-FormLock"	seen
+worktree	context-menu	Unlock this worktree	in	src/render/static/entryPoints/main/render.bundle.js#m79855 "Worktree-FormUnlock"	seen
+worktree	context-menu	Start Agent Session	excluded	src/render/static/entryPoints/main/render.bundle.js#m79855 "AgentWorkflow-StartAgentSession"	seen
+worktree	panel	Create Worktree	in	src/strings/en-us.json "Worktree-Create"	inferred
+worktree	panel	Add a new worktree	in	src/strings/en-us.json "RefBar-AddWorktree"	inferred
+worktree	panel	Refresh WIPs	in	src/strings/en-us.json "Worktree-Refresh-WIPs"	inferred
+remote	context-menu	Copy link to remote: {0}	in	src/render/static/entryPoints/main/render.bundle.js#m97156 "ContextMenu-CopyDeepLinkForRemote"	seen
+remote	context-menu	View {0} on {1}	in	src/render/static/entryPoints/main/render.bundle.js#m97156 "ContextMenu-ViewServiceRemoteInBrowser"	seen
+remote	context-menu	Fork {0} ({1}) on {2}	in	src/render/static/entryPoints/main/render.bundle.js#m97156 "ContextMenu-ForkRemoteOnService"	seen
+remote	context-menu	Fetch {0}	in	src/render/static/entryPoints/main/render.bundle.js#m97156 "ContextMenu-FetchRemote"	seen
+remote	context-menu	Edit {0}	in	src/render/static/entryPoints/main/render.bundle.js#m97156 "ContextMenu-EditRemote"	seen
+remote	context-menu	Remove {0}	in	src/render/static/entryPoints/main/render.bundle.js#m97156 "ContextMenu-RemoveRemote"	seen
+remote	context-menu	Hide	in	src/render/static/entryPoints/main/render.bundle.js#m97156 via helper m3581 "ToggleHideLabel"	seen
+remote	context-menu	Solo	in	src/render/static/entryPoints/main/render.bundle.js#m97156 via helper m3581 "ToggleSoloLabel"	seen
+remote	context-menu	Start a pull request to {0} from {1}	in	src/render/static/entryPoints/main/render.bundle.js#m97156 via helper m3581 "ContextMenu-StartPullRequestToXFromY"	seen
+remote	panel	Add a remote	in	src/strings/en-us.json "RefBar-AddRemote"	inferred
+pull-request	context-menu	View {0}'s latest build	in	src/render/static/entryPoints/main/render.bundle.js#m30983 "PullRequestBar-ViewContinuousIntegrationResultInBrowser"	seen
+pull-request	context-menu	Add {0} as a remote	in	src/render/static/entryPoints/main/render.bundle.js#m30983 "PullRequestBar-AddPullRequestRemote"	seen
+pull-request	context-menu	Add remote and checkout {0}	in	src/render/static/entryPoints/main/render.bundle.js#m30983 "PullRequestBar-AddPullRequestRemoteAndCheckoutPRHead"	seen
+pull-request	context-menu	Create Worktree from Pull Request	in	src/render/static/entryPoints/main/render.bundle.js#m30983 "PullRequestBar-CreateWorktree"	seen
+pull-request	context-menu	View pull request {0}{1} on {2}	in	src/render/static/entryPoints/main/render.bundle.js#m30983 "PullRequestBar-ViewPullRequestInBrowser"	seen
+pull-request	context-menu	Copy link for pull request {0}{1}	in	src/render/static/entryPoints/main/render.bundle.js#m30983 "PullRequestBar-CopyPullRequestLink"	seen
+pull-request	context-menu	View changes in {0}{1}	in	src/render/static/entryPoints/main/render.bundle.js#m30983 "PullRequestBar-ViewChangesOnPR"	seen
+pull-request	context-menu	Review on GitKraken.dev	in	src/render/static/entryPoints/main/render.bundle.js#m30983 "PullRequestView-ReviewOnGitKrakenDev"	seen
+pull-request	context-menu	Go to {0} in graph	in	src/render/static/entryPoints/main/render.bundle.js#m30983 "PullRequestBar-GoToInGraph"	seen
+pull-request	context-menu	Checkout {0}	in	src/render/static/entryPoints/main/render.bundle.js#m30983 "ContextMenu-CheckoutBranch"	seen
+pr-filter	context-menu	Move this filter up	in	src/render/static/entryPoints/main/render.bundle.js#m45816 "PullRequestFilter-MoveUp"	seen
+pr-filter	context-menu	Move this filter down	in	src/render/static/entryPoints/main/render.bundle.js#m45816 "PullRequestFilter-MoveDown"	seen
+pr-filter	context-menu	Edit this filter	in	src/render/static/entryPoints/main/render.bundle.js#m45816 "PullRequestFilter-EditFilter"	seen
+pr-filter	context-menu	Remove this filter	in	src/render/static/entryPoints/main/render.bundle.js#m45816 "PullRequestFilter-RemoveFilter"	seen
+pr-filter	panel	Create a filter	in	src/strings/en-us.json "PullRequestFilter-CreateFilter"	inferred
+pr-view	panel	Merge Pull Request	in	src/strings/en-us.json "PullRequestView-Merge"	inferred
+pr-view	panel	Create a merge commit	in	src/strings/en-us.json "PullRequestViewMergeForm-MergeHeader"	inferred
+pr-view	panel	Squash and merge	in	src/strings/en-us.json "PullRequestViewMergeForm-SquashHeader"	inferred
+pr-view	panel	Rebase and merge	in	src/strings/en-us.json "PullRequestViewMergeForm-RebaseHeader"	inferred
+pr-view	panel	Approve	in	src/strings/en-us.json "PullRequestView-Approve"	inferred
+pr-view	panel	Request Changes	in	src/strings/en-us.json "PullRequestView-RequestChanges"	inferred
+pr-view	panel	Comment	in	src/strings/en-us.json "PullRequestView-Comment"	inferred
+pr-view	panel	Finish Review	in	src/strings/en-us.json "PullRequestView-FinishReview"	inferred
+pr-view	panel	Reply	in	src/strings/en-us.json "PullRequestView-Reply"	inferred
+pr-view	panel	Re-request review	in	src/strings/en-us.json "PullRequestView-ReRequestReviewTip"	inferred
+pr-view	panel	Clear reviewer	in	src/strings/en-us.json "PullRequestView-ClearReviewer"	inferred
+pr-view	panel	Delete branch	in	src/strings/en-us.json "PullRequestView-DeleteBranch"	inferred
+pr-view	panel	Delete local branch	in	src/strings/en-us.json "PullRequestView-DeleteLocalRefs"	inferred
+pr-view	panel	Open pull request in browser	in	src/strings/en-us.json "PullRequestView-OpenPullRequestInBrowser"	inferred
+pr-view	panel	Copy pull request link to clipboard.	in	src/strings/en-us.json "PullRequestView-CopyPullRequestLink"	inferred
+pr-view	panel	Rebase stack	in	src/strings/en-us.json "PullRequestView-RebaseStack"	inferred
+pr-view	panel	Show Resolved	in	src/strings/en-us.json "PullRequestView-CodeCommentShowResolved"	inferred
+pr-create	panel	Create Pull Request	in	src/strings/en-us.json "PullRequestBar-CreatePullRequest"	inferred
+pr-create	panel	Add reviewers...	in	src/strings/en-us.json "PullRequestPanel-AddReviewers"	inferred
+pr-create	panel	Add assignees...	in	src/strings/en-us.json "PullRequestPanel-AddAssignees"	inferred
+pr-create	panel	Add labels...	in	src/strings/en-us.json "PullRequestPanel-AddLabels"	inferred
+pr-create	panel	Add template...	in	src/strings/en-us.json "PullRequestPanel-AddTemplate"	inferred
+pr-create	panel	Submit as draft	in	src/strings/en-us.json "PullRequestPanel-SubmitAsDraft"	inferred
+pr-create	panel	Start a pull request stack	in	src/strings/en-us.json "PullRequestPanel-StartPullRequestStack"	inferred
+pr-create	panel	Add this pull request to an existing stack	in	src/strings/en-us.json "PullRequestPanel-AddToPullRequestStack"	inferred
+pr-create	panel	Generate title and description	in	src/strings/en-us.json "Ai-GeneratePullRequest"	inferred
+jira-issue	context-menu	Create a Branch for This Issue	in	src/render/static/entryPoints/main/render.bundle.js#m257 via helper m56633 "IssueTracker-CreateBranchForIssue"	seen
+jira-issue	context-menu	Checkout branch from {0}	in	src/render/static/entryPoints/main/render.bundle.js#m257 "ContextMenu-IssueCheckoutBranchFrom"	seen
+jira-issue	context-menu	View issue in Jira	in	src/render/static/entryPoints/main/render.bundle.js#m257 via helper m56633 "ContextMenu-IssueViewIssueInJira"	seen
+jira-issue	context-menu	Copy issue link	in	src/render/static/entryPoints/main/render.bundle.js#m257 via helper m56633 "ContextMenu-IssueCopyIssueLink"	seen
+jira-issue	context-menu	Gitflow: create feature branch	excluded	src/render/static/entryPoints/main/render.bundle.js#m257 "ContextMenu-IssueCreateBranchGitFlowFeature"	seen
+jira-issue	context-menu	Gitflow: create hotfix branch	excluded	src/render/static/entryPoints/main/render.bundle.js#m257 "ContextMenu-IssueCreateBranchGitFlowHotfix"	seen
+jira-issue	context-menu	Gitflow: create release branch	excluded	src/render/static/entryPoints/main/render.bundle.js#m257 "ContextMenu-IssueCreateBranchGitFlowRelease"	seen
+jira-issue	context-menu	Start an Agent Session	excluded	src/render/static/entryPoints/main/render.bundle.js#m257 "FocusView-StartAgentSession"	seen
+issue-filter	context-menu	Move this filter up	in	src/render/static/entryPoints/main/render.bundle.js#m3751 "ContextMenu-IssueTrackerFilterMoveUp"	seen
+issue-filter	context-menu	Move this filter down	in	src/render/static/entryPoints/main/render.bundle.js#m3751 "ContextMenu-IssueTrackerFilterMoveDown"	seen
+issue-filter	context-menu	Edit this filter	in	src/render/static/entryPoints/main/render.bundle.js#m3751 "ContextMenu-IssueTrackerFilterEditFilter"	seen
+issue-filter	context-menu	Remove this filter	in	src/render/static/entryPoints/main/render.bundle.js#m3751 "ContextMenu-IssueTrackerFilterRemoveFilter"	seen
+jira-panel	panel	All Issues	in	src/strings/en-us.json "IssueTrackerDefaultFilter-AllIssues"	inferred
+jira-panel	panel	All Open Issues	in	src/strings/en-us.json "IssueTrackerDefaultFilter-AllOpenIssues"	inferred
+jira-panel	panel	My Issues	in	src/strings/en-us.json "IssueTrackerDefaultFilter-MyIssues"	inferred
+jira-panel	panel	My Open Issues	in	src/strings/en-us.json "IssueTrackerDefaultFilter-MyOpenIssues"	inferred
+jira-panel	panel	Unassigned Issues	in	src/strings/en-us.json "IssueTrackerDefaultFilter-UnassignedIssues"	inferred
+jira-panel	panel	Create Jira Filter	in	src/strings/en-us.json "IssueTrackerFilterForm-CreateJiraFilter"	inferred
+jira-panel	panel	Query (JQL)	in	src/strings/en-us.json "JiraFilterForm-JqlLabel"	inferred
+jira-panel	panel	Refresh Issues	in	src/strings/en-us.json "IssueTracker-RefreshIssues"	inferred
+jira-panel	panel	Search filtered issues	in	src/strings/en-us.json "IssueTrackerSearch-FilteredIssues"	inferred
+jira-panel	panel	Create Issue	in	src/strings/en-us.json "IssueTrackerForm-AddIssueButtonLabel"	inferred
+jira-panel	panel	Create New Issue	in	src/strings/en-us.json "IssueTrackerCreateForm-CreateNewIssue"	inferred
+jira-panel	panel	Create this issue in Jira	in	src/strings/en-us.json "IssueTrackerCreateForm-OpenJiraIssueCreateLink"	inferred
+jira-panel	panel	Create branch	in	src/strings/en-us.json "IssueViewPanel-CreateBranch"	inferred
+jira-panel	panel	Base new branch on	in	src/strings/en-us.json "IssueViewPanel-BaseNewBranchOn"	inferred
+jira-panel	panel	Status	in	src/strings/en-us.json "IssueViewPanel-Status"	inferred
+jira-panel	panel	Open issue in browser	in	src/strings/en-us.json "IssueViewPanel-OpenIssueInBrowser"	inferred
+jira-panel	panel	Add Comment	in	src/strings/en-us.json "IntegrationView-AddCommentSubmitLabel"	inferred
+jira-panel	panel	Reply to comment	in	src/strings/en-us.json "IssueViewPanel-ReplyToComment"	inferred
+jira-panel	context-menu	Quote reply	in	src/strings/en-us.json "IntegrationViewCommentMenu-QuoteReply"	inferred
+jira-panel	panel	Assignee	in	src/strings/en-us.json "IntegrationView-Assignee"	inferred
+jira-panel	panel	Clear assignee	in	src/strings/en-us.json "IntegrationView-ClearAssignee"	inferred
+jira-panel	panel	Open in Jira	in	src/strings/en-us.json "FileViewPanel-OpenInJira"	inferred
+jira-panel	panel	View Git Integration for Jira	in	src/strings/en-us.json "Jira-OpenGitIntegrationForJira"	inferred
+jira-panel	panel	Jira Data Center	excluded	src/strings/en-us.json "IssueTracker-JiraServer"	inferred
+jira-panel	panel	Create Trello Filter	excluded	src/strings/en-us.json "IssueTrackerFilterForm-CreateTrelloFilter"	inferred
+jira-panel	panel	Create GitLab Filter	excluded	src/strings/en-us.json "IssueTrackerFilterForm-CreateGitLabFilter"	inferred
+file-unstaged	context-menu	Stage	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "Stage"	seen
+file-unstaged	context-menu	Discard changes	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "File-Reset"	seen
+file-unstaged	context-menu	Ignore	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "Ignore"	seen
+file-unstaged	context-menu	Ignore '{0}'	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "IgnoreFile"	seen
+file-unstaged	context-menu	All files with the extension '{0}'	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "AllFilesWithSameExtension"	seen
+file-unstaged	context-menu	All files in '{0}/'	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "AllFilesInFolder"	seen
+file-unstaged	context-menu	Stash file	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "StashThisFile"	seen
+file-unstaged	context-menu	Create patch from file changes	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "Patch-ExportFileToPatch"	seen
+file-unstaged	context-menu	Edit file	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "File-Edit"	seen
+file-unstaged	context-menu	Delete file	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "File-Delete"	seen
+file-unstaged	context-menu	File History	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "FileHistory"	seen
+file-unstaged	context-menu	File Blame	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "File-Blame"	seen
+file-unstaged	context-menu	Open in external editor	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "File-OpenInExternalEditor"	seen
+file-unstaged	context-menu	Open in {0}	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "File-OpenInNamedEditor"	seen
+file-unstaged	context-menu	Open file in default program	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "File-OpenInDefaultProgram"	seen
+file-unstaged	context-menu	Show in Finder	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "File-ShowInFolderMac"	seen
+file-unstaged	context-menu	Copy file path	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "ContextMenu-CopyFilePath"	seen
+file-unstaged	context-menu	Open in diff tool	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "OpenInDiffTool"	seen
+file-unstaged	context-menu	Track '{0}'	excluded	src/render/static/entryPoints/main/render.bundle.js#m37876 "Lfs-TrackFile"	seen
+file-unstaged	context-menu	Track all files with the extension '{0}'	excluded	src/render/static/entryPoints/main/render.bundle.js#m37876 "Lfs-AllFilesWithSameExtension"	seen
+file-unstaged	context-menu	Track all files in '{0}/'	excluded	src/render/static/entryPoints/main/render.bundle.js#m37876 "Lfs-AllFilesInFolder"	seen
+file-staged	context-menu	Unstage	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "Unstage"	seen
+file-staged	context-menu	Unstage and delete file	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "File-UnstageAndRemove"	seen
+file-staged	context-menu	Discard changes	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "File-Reset"	seen
+file-staged	context-menu	Stash file	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "StashThisFile"	inferred
+file-staged	context-menu	Create patch from file changes	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "Patch-ExportFileToPatch"	inferred
+file-staged	context-menu	File History	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "FileHistory"	inferred
+file-staged	context-menu	Copy file path	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "ContextMenu-CopyFilePath"	inferred
+file-conflicted	context-menu	Take current ({0})	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "TakeCurrent"	seen
+file-conflicted	context-menu	Take incoming ({0})	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "TakeIncoming"	seen
+file-conflicted	context-menu	Mark resolved	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "MarkAsResolved"	seen
+file-conflicted	context-menu	Mark conflicted	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "MarkAsConflicted"	seen
+file-conflicted	context-menu	Open in merge tool	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "OpenInMergeTool"	seen
+file-conflicted	context-menu	Open in {0}	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "OpenIn"	seen
+file-multi	context-menu	Stage {0} files	in	src/render/static/entryPoints/main/render.bundle.js#m98081 "StageNChangesMenu"	seen
+file-multi	context-menu	Unstage {0} files	in	src/render/static/entryPoints/main/render.bundle.js#m98081 "UnstageNChangesMenu"	seen
+file-multi	context-menu	Discard {0} files	in	src/render/static/entryPoints/main/render.bundle.js#m98081 "DiscardNChanges"	seen
+file-multi	context-menu	Ignore {0} files	in	src/render/static/entryPoints/main/render.bundle.js#m98081 "IgnoreNFiles"	seen
+file-multi	context-menu	Stash {0} files	in	src/render/static/entryPoints/main/render.bundle.js#m98081 "StashNFiles"	seen
+file-multi	context-menu	Create patch from changes in {0} files	in	src/render/static/entryPoints/main/render.bundle.js#m98081 "Patch-ExportNFilesToPatch"	seen
+file-multi	context-menu	Take current ({0}) {1} files	in	src/render/static/entryPoints/main/render.bundle.js#m98081 "TakeCurrentNFiles"	seen
+file-multi	context-menu	Take incoming ({0}) {1} files	in	src/render/static/entryPoints/main/render.bundle.js#m98081 "TakeIncomingNFiles"	seen
+file-multi	context-menu	Mark {0} resolved	in	src/render/static/entryPoints/main/render.bundle.js#m98081 "MarkNResolved"	seen
+file-multi	context-menu	Mark {0} conflicted	in	src/render/static/entryPoints/main/render.bundle.js#m98081 "MarkNConflicted"	seen
+file-multi	context-menu	Restore selected files from this commit	in	src/render/static/entryPoints/main/render.bundle.js#m98081 "ContextMenu-RestoreFilesFromCommit"	seen
+file-multi	context-menu	Apply {0} files from stash	in	src/render/static/entryPoints/main/render.bundle.js#m98081 "CherryPickNFilesFromStash"	seen
+folder	context-menu	Stage folder	in	src/render/static/entryPoints/main/render.bundle.js#m88022 "Folder-StageAll"	seen
+folder	context-menu	Unstage folder	in	src/render/static/entryPoints/main/render.bundle.js#m88022 "Folder-UnstageAll"	seen
+folder	context-menu	Discard all changes in folder	in	src/render/static/entryPoints/main/render.bundle.js#m88022 "Folder-DiscardAllChanges"	seen
+folder	context-menu	Mark all resolved	in	src/render/static/entryPoints/main/render.bundle.js#m88022 "Folder-MarkConflictedFilesAsResolved"	seen
+folder	context-menu	Ignore all files in '{0}/'	in	src/render/static/entryPoints/main/render.bundle.js#m88022 "IgnoreAllFilesInFolder"	seen
+folder	context-menu	Stash folder	in	src/render/static/entryPoints/main/render.bundle.js#m88022 "Folder-StashAll"	seen
+folder	context-menu	Create Patch from changes in directory	in	src/render/static/entryPoints/main/render.bundle.js#m88022 "Folder-ExportChangesToPatch"	seen
+folder	context-menu	Open folder	in	src/render/static/entryPoints/main/render.bundle.js#m88022 "Folder-Open"	seen
+folder	context-menu	Create a file in this folder	in	src/render/static/entryPoints/main/render.bundle.js#m88022 "Folder-NewFile"	seen
+folder	context-menu	Apply stashed folder	in	src/render/static/entryPoints/main/render.bundle.js#m88022 "Folder-CherryPickFromStash"	seen
+file-list	context-menu	Create File	in	src/render/static/entryPoints/main/render.bundle.js#m24528 "File-Create"	seen
+file-commit-diff	context-menu	Restore file from this commit	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "ContextMenu-RestoreFileFromCommit"	seen
+file-commit-diff	context-menu	Apply stashed file	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "CherryPickFileFromStash"	seen
+file-commit-diff	context-menu	Open Jira to this file diff	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "ContextMenu-OpenGijLinkForCommitFileDiff"	seen
+file-commit-diff	context-menu	Open Jira to this file diff on instance: {0}	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "ContextMenu-OpenGijLinkForCommitFileDiffOnInstance"	seen
+file-commit-diff	context-menu	File History	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "FileHistory"	seen
+file-commit-diff	context-menu	File Blame	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "File-Blame"	seen
+file-commit-diff	context-menu	Open in diff tool	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "OpenInDiffTool"	seen
+file-commit-diff	context-menu	Open in external editor	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "File-OpenInExternalEditor"	seen
+file-commit-diff	context-menu	Open file in default program	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "File-OpenInDefaultProgram"	seen
+file-commit-diff	context-menu	Show in Finder	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "File-ShowInFolderMac"	seen
+file-commit-diff	context-menu	Copy file path	in	src/render/static/entryPoints/main/render.bundle.js#m37876 "ContextMenu-CopyFilePath"	seen
+hunk	panel	Stage Hunk	in	src/render/static/entryPoints/main/render.bundle.js "StageThisHunk"	seen
+hunk	panel	Unstage Hunk	in	src/render/static/entryPoints/main/render.bundle.js "UnstageThisHunk"	seen
+hunk	panel	Discard Hunk	in	src/render/static/entryPoints/main/render.bundle.js "DiscardThisHunk"	seen
+hunk	panel	Revert Hunk	in	src/render/static/entryPoints/main/render.bundle.js "RevertThisHunk"	seen
+line	context-menu	Stage this line	in	src/render/static/entryPoints/main/render.bundle.js "StageThisLine"	seen
+line	context-menu	Unstage this line	in	src/render/static/entryPoints/main/render.bundle.js "UnstageThisLine"	seen
+line	context-menu	Discard this line	in	src/render/static/entryPoints/main/render.bundle.js "DiscardThisLine"	seen
+line	context-menu	Stage selected lines	in	src/render/static/entryPoints/main/render.bundle.js "StageSelectedLines"	seen
+line	panel	Take this line	in	src/render/static/entryPoints/main/render.bundle.js "Merge-TakeLine"	seen
+diff-view	panel	Hunk View	in	src/strings/en-us.json "FileViewPanel-HunkView"	inferred
+diff-view	panel	Inline View	in	src/strings/en-us.json "FileViewPanel-InlineView"	inferred
+diff-view	panel	Split View	in	src/strings/en-us.json "FileViewPanel-SplitView"	inferred
+diff-view	panel	File View	in	src/strings/en-us.json "FileViewPanel-FileView"	inferred
+diff-view	panel	Edit This File	in	src/strings/en-us.json "FileViewPanel-EditThisFile"	inferred
+diff-view	panel	Next Change	in	src/strings/en-us.json "FileViewPanel-NextDiff"	inferred
+diff-view	panel	Previous Change	in	src/strings/en-us.json "FileViewPanel-PreviousDiff"	inferred
+diff-view	panel	Ignore Leading/Trailing Whitespace	in	src/strings/en-us.json "FileViewPanel-IgnoreWhiteSpace"	inferred
+diff-view	panel	Word Wrap	in	src/strings/en-us.json "FileViewPanel-WordWrap"	inferred
+diff-view	panel	History	in	src/strings/en-us.json "FileViewPanel-History"	inferred
+diff-view	panel	Blame	in	src/strings/en-us.json "FileViewPanel-Blame"	inferred
+submodule	context-menu	Discard Submodule Changes	in	src/render/static/entryPoints/main/render.bundle.js#m11764 "Submodule-FormReset"	seen
+submodule	context-menu	Commit Changes	in	src/render/static/entryPoints/main/render.bundle.js#m11764 "Submodule-FormCommit"	seen
+submodule	context-menu	Initialize {0}	in	src/render/static/entryPoints/main/render.bundle.js#m11764 "Submodule-InitializeSpecific"	seen
+submodule	context-menu	Update {0}	in	src/render/static/entryPoints/main/render.bundle.js#m11764 "Submodule-Update"	seen
+submodule	context-menu	Edit {0}	in	src/render/static/entryPoints/main/render.bundle.js#m11764 "ContextMenu-EditRemote"	seen
+submodule	context-menu	Open this submodule	in	src/render/static/entryPoints/main/render.bundle.js#m11764 "Submodule-FormOpen"	seen
+submodule	context-menu	Delete this submodule	in	src/render/static/entryPoints/main/render.bundle.js#m11764 "Submodule-FormRemove"	seen
+submodule	panel	Add a new submodule	in	src/strings/en-us.json "RefBar-AddSubmodule"	inferred
+left-panel-section	context-menu	Hide all local branches	in	src/render/static/entryPoints/main/render.bundle.js#m70706 "ContextMenu-LeftPanelHideAllLocalBranches"	seen
+left-panel-section	context-menu	Show all local branches	in	src/render/static/entryPoints/main/render.bundle.js#m70706 "ContextMenu-LeftPanelShowAllLocalBranches"	seen
+left-panel-section	context-menu	Hide all remotes	in	src/render/static/entryPoints/main/render.bundle.js#m70706 "ContextMenu-LeftPanelHideAllRemotes"	seen
+left-panel-section	context-menu	Show all remotes	in	src/render/static/entryPoints/main/render.bundle.js#m70706 "ContextMenu-LeftPanelShowAllRemotes"	seen
+left-panel-section	context-menu	Hide all stashes	in	src/render/static/entryPoints/main/render.bundle.js#m70706 "ContextMenu-HideAllStashes"	seen
+left-panel-section	context-menu	Show all stashes	in	src/render/static/entryPoints/main/render.bundle.js#m70706 "ContextMenu-ShowAllStashes"	seen
+left-panel-section	context-menu	Hide all tags	in	src/render/static/entryPoints/main/render.bundle.js#m70706 "ContextMenu-HideAllTags"	seen
+left-panel-section	context-menu	Show all tags	in	src/render/static/entryPoints/main/render.bundle.js#m70706 "ContextMenu-ShowAllTags"	seen
+left-panel-section	context-menu	Maximize this section	in	src/render/static/entryPoints/main/render.bundle.js#m70706 "ContextMenu-LeftPanelMaximizeThisSection"	seen
+left-panel-section	context-menu	Local	in	src/render/static/entryPoints/main/render.bundle.js#m70706 "ContextMenu-LeftPanelLocal"	seen
+left-panel-section	context-menu	Remote	in	src/render/static/entryPoints/main/render.bundle.js#m70706 "ContextMenu-LeftPanelRemote"	seen
+left-panel-section	context-menu	Worktrees	in	src/render/static/entryPoints/main/render.bundle.js#m70706 "ContextMenu-LeftPanelWorktrees"	seen
+left-panel-section	context-menu	Stashes	in	src/render/static/entryPoints/main/render.bundle.js#m70706 "ContextMenu-LeftPanelStashes"	seen
+left-panel-section	context-menu	Pull Requests	in	src/render/static/entryPoints/main/render.bundle.js#m70706 "ContextMenu-LeftPanelPullRequests"	seen
+left-panel-section	context-menu	Jira Issues	in	src/render/static/entryPoints/main/render.bundle.js#m70706 via helper m56633 "ContextMenu-LeftPanelJiraIssues"	seen
+left-panel-section	context-menu	Tags	in	src/render/static/entryPoints/main/render.bundle.js#m70706 "ContextMenu-LeftPanelTags"	seen
+left-panel-section	context-menu	Submodules	in	src/render/static/entryPoints/main/render.bundle.js#m70706 "ContextMenu-LeftPanelSubmodules"	seen
+left-panel-section	context-menu	GitHub Issues	in	src/render/static/entryPoints/main/render.bundle.js#m70706 via helper m56633 "ContextMenu-LeftPanelGitHubIssues"	seen
+left-panel-section	context-menu	Cloud Patches	excluded	src/render/static/entryPoints/main/render.bundle.js#m70706 "ContextMenu-LeftPanelCloudPatches"	seen
+left-panel-section	context-menu	Gitflow	excluded	src/render/static/entryPoints/main/render.bundle.js#m70706 "ContextMenu-LeftPanelGitFlow"	seen
+left-panel-section	context-menu	Teams	excluded	src/render/static/entryPoints/main/render.bundle.js#m70706 "ContextMenu-LeftPanelTeams"	seen
+left-panel-section	context-menu	GitLab Issues	excluded	src/render/static/entryPoints/main/render.bundle.js#m70706 via helper m56633 "ContextMenu-LeftPanelGitLabIssues"	seen
+left-panel-section	context-menu	Trello	excluded	src/render/static/entryPoints/main/render.bundle.js#m70706 via helper m56633 "ContextMenu-LeftPanelTrello"	seen
+left-panel-section	panel	Clean up local branches	in	src/strings/en-us.json "RefBar-BranchCleanup"	inferred
+repo-tab	context-menu	Close tab	in	src/render/static/entryPoints/main/render.bundle.js#m56573 "ContextMenu-CloseTab"	seen
+repo-tab	context-menu	Close other tabs	in	src/render/static/entryPoints/main/render.bundle.js#m56573 "ContextMenu-CloseOtherTabs"	seen
+repo-tab	context-menu	Close tabs to the right	in	src/render/static/entryPoints/main/render.bundle.js#m56573 "ContextMenu-CloseTabsRight"	seen
+repo-tab	context-menu	Close group	in	src/render/static/entryPoints/main/render.bundle.js#m56573 "ContextMenu-CloseGroup"	seen
+repo-tab	context-menu	Close others in group	in	src/render/static/entryPoints/main/render.bundle.js#m56573 "ContextMenu-CloseOthersInGroup"	seen
+repo-tab	context-menu	Rename tab	in	src/render/static/entryPoints/main/render.bundle.js#m56573 via helper m91174 "ContextMenu-RenameTab"	seen
+repo-tab	context-menu	Alias repository	in	src/render/static/entryPoints/main/render.bundle.js#m56573 via helper m91174 "ContextMenu-AliasRepo"	inferred
+repo-tab	context-menu	Reopen Closed Tab	in	src/render/static/entryPoints/main/render.bundle.js#m56573 "ContextMenu-ReopenClosedTab"	seen
+tab-group	context-menu	Close group	in	src/render/static/entryPoints/main/render.bundle.js#m12490 "ContextMenu-CloseGroup"	seen
+repo-breadcrumb	context-menu	Favorite repository	in	src/render/static/entryPoints/main/render.bundle.js#m57015 via helper m3581 "ContextMenu-FavoriteRepository"	seen
+repo-breadcrumb	context-menu	Unfavorite repository	in	src/render/static/entryPoints/main/render.bundle.js#m57015 via helper m3581 "ContextMenu-UnfavoriteRepository"	seen
+ir-step	context-menu	Pick commit	in	src/render/static/entryPoints/main/render.bundle.js#m46495 "ContextMenu-PickCommit"	seen
+ir-step	context-menu	Reword commit	in	src/render/static/entryPoints/main/render.bundle.js#m46495 "ContextMenu-RewordCommit"	seen
+ir-step	context-menu	Squash commit	in	src/render/static/entryPoints/main/render.bundle.js#m46495 "ContextMenu-SquashCommit"	seen
+ir-step	context-menu	Drop commit	in	src/render/static/entryPoints/main/render.bundle.js#m46495 "ContextMenu-DropCommit"	seen
+ir-step	context-menu	Move commit up	in	src/render/static/entryPoints/main/render.bundle.js#m46495 "ContextMenu-MoveCommitUp"	seen
+ir-step	context-menu	Move commit down	in	src/render/static/entryPoints/main/render.bundle.js#m46495 "ContextMenu-MoveCommitDown"	seen
+commit-parent	context-menu	Copy commit sha	in	src/render/static/entryPoints/main/render.bundle.js#m9207 "ContextMenu-CopyCommitSha"	seen
+commit-parent	context-menu	Jump to commit in graph	in	src/render/static/entryPoints/main/render.bundle.js#m9207 "ContextMenu-GoToParentCommit"	seen
+graph-header	context-menu	Compact Graph Column	in	src/render/static/entryPoints/main/render.bundle.js#m99155 "UIPreferences-CompactGraphColumnLayout"	seen
+graph-header	context-menu	Smart Branch Visibility	in	src/render/static/entryPoints/main/render.bundle.js#m99155 "UIPreferences-BranchVisibilityInCommitGraphSmart"	seen
+graph-header	context-menu	Reset columns to default layout	in	src/render/static/entryPoints/main/render.bundle.js#m99155 "UIPreferences-ResetGraphColumnsToDefaultLayout"	seen
+graph-header	context-menu	Reset columns to compact layout	in	src/render/static/entryPoints/main/render.bundle.js#m99155 "UIPreferences-ResetGraphColumnsToCompactLayout"	seen
+terminal	context-menu	Copy	in	src/render/static/entryPoints/main/render.bundle.js#m90330 "TerminalContextMenu-Copy"	seen
+terminal	context-menu	Paste	in	src/render/static/entryPoints/main/render.bundle.js#m90330 "TerminalContextMenu-Paste"	seen
+terminal	context-menu	Select All	in	src/render/static/entryPoints/main/render.bundle.js#m90330 "TerminalContextMenu-SelectAll"	seen
+terminal	context-menu	Delete Line	in	src/render/static/entryPoints/main/render.bundle.js#m90330 "TerminalContextMenu-DeleteLine"	seen
+terminal	context-menu	Clear	in	src/render/static/entryPoints/main/render.bundle.js#m90330 "TerminalContextMenu-Clear"	seen
+terminal	context-menu	Minimize Terminal	in	src/render/static/entryPoints/main/render.bundle.js#m90330 "TerminalToolbar-Minimize"	seen
+terminal	context-menu	Kill Terminal	in	src/render/static/entryPoints/main/render.bundle.js#m90330 "TerminalToolbar-KillTerminal"	seen
+terminal	context-menu	Hide Terminal	in	src/render/static/entryPoints/main/render.bundle.js#m90330 "TerminalToolbar-HideTerminal"	seen
+text-input	context-menu	Cut	in	src/render/static/entryPoints/main/render.bundle.js#m54535 "TextOperation-Cut"	seen
+text-input	context-menu	Copy	in	src/render/static/entryPoints/main/render.bundle.js#m54535 "TextOperation-Copy"	seen
+text-input	context-menu	Paste	in	src/render/static/entryPoints/main/render.bundle.js#m54535 "TextOperation-Paste"	seen
+text-input	context-menu	Delete	in	src/render/static/entryPoints/main/render.bundle.js#m54535 "TextOperation-Delete"	seen
+text-input	context-menu	Select All	in	src/render/static/entryPoints/main/render.bundle.js#m54535 "TextOperation-SelectAll"	seen
+text-input	context-menu	Add to Dictionary	in	src/render/static/entryPoints/main/render.bundle.js#m71696 "ContextMenu-AddToDictionary"	seen
+team	context-menu	Set my status	excluded	src/render/static/entryPoints/main/render.bundle.js#m1355 "TeamVisibility-SetActivityStatus"	seen
+cloud-patch	context-menu	Open repository and view Cloud Patch	excluded	src/render/static/entryPoints/main/render.bundle.js#m11831 "Patch-OpenRepoAndPreviewCloudPatch"	seen
+cloud-patch	context-menu	Copy Cloud Patch link	excluded	src/render/static/entryPoints/main/render.bundle.js#m11831 "Patch-CopyCloudPatchLinkMenu"	seen
+drag-drop	drag-drop	Fast-forward {0} to {1}	in	src/render/static/entryPoints/main/render.bundle.js#m77619 via helper m3581 "ContextMenu-FastForward"	seen
+drag-drop	drag-drop	Merge {0} into {1}	in	src/render/static/entryPoints/main/render.bundle.js#m77619 via helper m3581 "ContextMenu-MergeBranchIntoBranch"	seen
+drag-drop	drag-drop	Rebase {0} onto {1}	in	src/render/static/entryPoints/main/render.bundle.js#m77619 via helper m3581 "ContextMenu-RebaseBranchOntoBranch"	seen
+drag-drop	drag-drop	Interactive Rebase {0} onto {1}	in	src/render/static/entryPoints/main/render.bundle.js#m77619 via helper m3581 "ContextMenu-RebaseBranchOntoBranchInteractively"	seen
+drag-drop	drag-drop	Push {0} to {1}	in	src/render/static/entryPoints/main/render.bundle.js#m77619 via helper m3581 "ContextMenu-PushXToY"	seen
+drag-drop	drag-drop	Push {0} to...	in	src/render/static/entryPoints/main/render.bundle.js#m77619 "ContextMenu-PushXToEllipses"	seen
+drag-drop	drag-drop	Reset {0} to this commit	in	src/render/static/entryPoints/main/render.bundle.js#m77619 via helper m3581 "ContextMenu-ResetBranchToThisCommit"	seen
+drag-drop	drag-drop	Start a pull request to {0}	in	src/render/static/entryPoints/main/render.bundle.js#m77619 "ContextMenu-StartPullRequestToX"	seen
+drag-drop	drag-drop	Start a pull request from {0}	in	src/render/static/entryPoints/main/render.bundle.js#m77619 "ContextMenu-StartPullRequestFromY"	seen
+drag-drop	drag-drop	Start a pull request to {0} from {1}	in	src/render/static/entryPoints/main/render.bundle.js#m77619 via helper m3581 "ContextMenu-StartPullRequestToXFromY"	seen
+drag-drop	drag-drop	Push {0} and start a pull request	in	src/render/static/entryPoints/main/render.bundle.js#m77619 "ContextMenu-PushAndStartPullRequest"	seen
+drag-drop	drag-drop	Push {0} and start a pull request to {1}	in	src/render/static/entryPoints/main/render.bundle.js#m77619 via helper m3581 "ContextMenu-PushAndStartPullRequestToRef"	seen
+drag-drop	drag-drop	reorder repo tabs (drag a tab)	in	src/render/static/entryPoints/main/render.bundle.js isTabBeingDragged	inferred
+drag-drop	drag-drop	reorder or resize left-panel sections by dragging	in	src/render/static/entryPoints/main/render.bundle.js collapsible-panel-draggable-layout canDrag/onDrop	seen
+drag-drop	drag-drop	reorder steps in the interactive rebase panel	in	src/strings/en-us.json (no single key)	inferred
+toolbar	toolbar	Undo	in	src/render/static/entryPoints/main/render.bundle.js#m54455 "Undo"	seen
+toolbar	toolbar	Undo {0}	in	src/render/static/entryPoints/main/render.bundle.js#m54455 "UndoValidButtonTooltip"	seen
+toolbar	toolbar	Redo	in	src/render/static/entryPoints/main/render.bundle.js#m54455 "Redo"	seen
+toolbar	toolbar	Redo {0}	in	src/render/static/entryPoints/main/render.bundle.js#m54455 "RedoValidButtonTooltip"	seen
+toolbar	toolbar	Pull	in	src/strings/en-us.json "Pull"	seen
+toolbar	toolbar	Fetch All	in	src/strings/en-us.json "PullOptions-FetchAll"	seen
+toolbar	toolbar	Pull (fast-forward if possible)	in	src/strings/en-us.json "PullOptions-Merge"	seen
+toolbar	toolbar	Pull (fast-forward only)	in	src/strings/en-us.json "PullOptions-FastForwardOnly"	seen
+toolbar	toolbar	Pull (rebase)	in	src/strings/en-us.json "PullOptions-Rebase"	seen
+toolbar	toolbar	Select a default pull/fetch operation to execute when clicking this button	in	src/strings/en-us.json "PullOptionsMessage"	seen
+toolbar	toolbar	Push	in	src/render/static/entryPoints/main/render.bundle.js#m54455 "Push"	seen
+toolbar	toolbar	Push to {0}	in	src/render/static/entryPoints/main/render.bundle.js#m54455 "PushToButtonTooltip"	seen
+toolbar	toolbar	Branch	in	src/render/static/entryPoints/main/render.bundle.js#m54455 "Branch"	seen
+toolbar	toolbar	Stash	in	src/render/static/entryPoints/main/render.bundle.js#m54455 "Stash"	seen
+toolbar	toolbar	Pop	in	src/render/static/entryPoints/main/render.bundle.js#m54455 "Pop"	seen
+toolbar	toolbar	Apply Stash	in	src/render/static/entryPoints/main/render.bundle.js#m67622 "ApplyStashButtonTooltip"	seen
+toolbar	toolbar	Terminal	in	src/render/static/entryPoints/main/render.bundle.js#m54455 "Cli"	seen
+toolbar	toolbar	Command Palette ({0} + P)	in	src/strings/en-us.json "FuzzyFinderButtonTooltip"	inferred
+toolbar	toolbar	Activity Logs	in	src/strings/en-us.json "ActivityLogButtonTooltip"	inferred
+toolbar	toolbar	Close Repository	in	src/strings/en-us.json "Toolbar-CloseRepository"	inferred
+toolbar	toolbar	Close Worktree	in	src/strings/en-us.json "Toolbar-CloseWorktree"	inferred
+toolbar	toolbar	Close Submodule	in	src/strings/en-us.json "Toolbar-CloseSubmodule"	inferred
+toolbar	toolbar	Column settings	in	src/strings/en-us.json "GraphHeader-EditColumns"	inferred
+toolbar	toolbar	Hidden Branches / Tags	in	src/strings/en-us.json "GraphHeader-HiddenRefs-btn"	inferred
+toolbar	toolbar	Filter ({0} + {1} + f)	in	src/strings/en-us.json "LeftPanel-FilterCommits"	inferred
+commit-panel	panel	Stage All Changes	in	src/strings/en-us.json "StageAllChanges"	seen
+commit-panel	panel	Unstage All Changes	in	src/strings/en-us.json "UnstageAllChanges"	seen
+commit-panel	panel	Discard all changes	in	src/strings/en-us.json "DiscardAllChanges"	seen
+commit-panel	panel	Stage filemode change	in	src/strings/en-us.json "StageFilemodeChange"	inferred
+commit-panel	panel	Commit Changes to {0} Files{1}{2}	in	src/strings/en-us.json "CommitButtonLabelPlural"	seen
+commit-panel	panel	Amend previous commit	in	src/strings/en-us.json "CommitButtonLabelCheckboxAmend"	seen
+commit-panel	panel	Amend Previous Commit{0}{1}	in	src/strings/en-us.json "AmendPreviousCommitButtonLabel"	seen
+commit-panel	panel	Update Message	in	src/strings/en-us.json "AmendOrRewordPreviousCommitMessageButtonLabel"	seen
+commit-panel	panel	Push after committing	in	src/strings/en-us.json "CommitButtonLabelCheckboxPushAfterCommitting"	seen
+commit-panel	panel	Skip Git hooks	in	src/strings/en-us.json "CommitButtonLabelCheckboxSkipHooks"	seen
+commit-panel	panel	Commit and Merge	in	src/strings/en-us.json "CommitAndMergeButtonLabel"	seen
+commit-panel	panel	Generate a commit message with AI	in	src/strings/en-us.json "CommitMessage-GenerateCommitMessage"	seen
+commit-panel	panel	Commit summaries no longer than {0} characters will be fully displayed in most websites and CLI tools.	in	src/strings/en-us.json "CommitMessage-SummaryChars"; src/render/static/entryPoints/main/render.bundle.js commitMessageSoftLimit=72	seen
+commit-panel	panel	Commit	in	src/strings/en-us.json "CommitDetailPanel-Tab-Commit-Label"	inferred
+commit-panel	panel	Stash	in	src/strings/en-us.json "CommitDetailPanel-Tab-Stash-Label"	inferred
+commit-panel	panel	Stash Changes to {0} Files	in	src/strings/en-us.json "CommitDetailPanel-Tab-Stash-ActionLabelPlural"	inferred
+commit-panel	panel	Cloud Patch	excluded	src/strings/en-us.json "CommitDetailPanel-Tab-CloudPatch-Label"	inferred
+commit-panel	panel	Code Suggest	excluded	src/strings/en-us.json "CommitDetailPanel-Tab-CodeSuggest-Label"	inferred
+commit-panel	panel	Filter files	in	src/strings/en-us.json "RightPanel-FilterFiles"	inferred
+commit-panel	panel	View all files	in	src/strings/en-us.json "RightPanel-ViewAllFiles"	inferred
+setting	setting	Commit Template	in	src/strings/en-us.json "CommitPreferences-CommitTemplate"	seen
+setting	setting	Commit Template Summary	in	src/strings/en-us.json "SettingsSearchLabel-commit-template-summary"	seen
+setting	setting	Commit Template Description	in	src/strings/en-us.json "SettingsSearchLabel-commit-template-description"	seen
+setting	setting	Apply this template to commit messages	in	src/strings/en-us.json "CommitPreferences-UseTemplateForCommitMessages"	seen
+setting	setting	Remove comments from commit messages	in	src/strings/en-us.json "CommitPreferences-RemoveCommentsFromCommitMessages"	seen
+setting	setting	Push after each commit	in	src/strings/en-us.json "CommitPreferences-DefaultPushAfterCommit"	seen
+setting	setting	Skip git hooks by default when committing	in	src/strings/en-us.json "CommitPreferences-DefaultSkipGitHooks"	seen
+setting	setting	Squash When Merging Locally	in	src/strings/en-us.json "SettingsSearchLabel-squash-merge"	seen
+setting	setting	Commit Message Generation	in	src/strings/en-us.json "GKAIPreferences-CommitMessageGeneration-Label"	seen
+setting	setting	The model GitKraken will use to generate commit messages.	in	src/strings/en-us.json "GKAIPreferences-CommitMessageGenerationModel-Label"	seen
+setting	setting	Commit Message Generation Custom Instructions	in	src/strings/en-us.json "SettingsSearchLabel-ai-commit-message-instructions"	seen
+setting	setting	Global AI Custom Instructions	in	src/strings/en-us.json "SettingsSearchLabel-ai-global-instructions"	seen
+setting	setting	Stash Message Generation Custom Instructions	in	src/strings/en-us.json "SettingsSearchLabel-ai-stash-message-instructions"	seen
+setting	setting	Explain Changes Custom Instructions	in	src/strings/en-us.json "SettingsSearchLabel-ai-explain-commits-instructions"	seen
+setting	setting	Pull Request Custom Instructions	in	src/strings/en-us.json "SettingsSearchLabel-ai-pull-request-instructions"	seen
+setting	setting	Commit Composer Custom Instructions	in	src/strings/en-us.json "SettingsSearchLabel-ai-rebase-instructions"	seen
+setting	setting	AI Provider	in	src/strings/en-us.json "SettingsSearchLabel-ai-custom-provider-select"	seen
+setting	setting	Sign Commits by Default	in	src/strings/en-us.json "GPGPreferences-GpgSignCommits"	seen
+setting	setting	Sign Tags by Default	in	src/strings/en-us.json "GPGPreferences-GpgSignTags"	seen
+setting	setting	Commit Signing Format	in	src/strings/en-us.json "SettingsSearchLabel-signing-format"	seen
+setting	setting	GPG Signing Key	in	src/strings/en-us.json "SettingsSearchLabel-gpg-signing-key"	seen
+setting	setting	SSH Signing Key	in	src/strings/en-us.json "SettingsSearchLabel-ssh-signing-key"	seen
+setting	setting	GPG Program	in	src/strings/en-us.json "GPGPreferences-GpgBin"	seen
+setting	setting	SSH Signing Program	in	src/strings/en-us.json "SettingsSearchLabel-ssh-signing-program"	seen
+setting	setting	Allowed Signers File	in	src/strings/en-us.json "GPGPreferences-SshAllowedSignersFile"	seen
+setting	setting	Generate new GPG Key	in	src/strings/en-us.json "GPGPreferences-GpgGenerateKey"	seen
+setting	setting	Show worktree WIP nodes in the graph	in	src/strings/en-us.json "AgentsPreferences-ShowWorktreeWipNodes-Label"	seen
+setting	setting	Agent Worktree Setup Commands	excluded	src/strings/en-us.json "SettingsSearchLabel-agents-setup-commands"	seen
+setting	setting	Coding Agent CLI Arguments	excluded	src/strings/en-us.json "SettingsSearchLabel-coding-agent-cli-arguments"	seen
+setting	setting	Use this issue tracker for all repositories	in	src/strings/en-us.json "SettingsSearchLabel-issue-tracker-default"	seen
+setting	setting	Gitflow Main/Master Branch	excluded	src/strings/en-us.json "SettingsSearchLabel-gitflow-branch-master"	seen
+setting	setting	LFS Tracking Patterns	excluded	src/strings/en-us.json "SettingsSearchLabel-lfs-tracked-patterns-list"	seen
+setting	setting	Sparse Checkout Paths to Include	excluded	src/strings/en-us.json "SettingsSearchLabel-sparse-checkout-include-paths"	seen

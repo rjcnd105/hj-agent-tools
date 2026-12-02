@@ -1,0 +1,421 @@
+use super::*;
+use crate::{
+    demo::{DemoRunner, MAIL},
+    tests::{open_demo, wait_for_first_snapshot},
+};
+use gpui_kit::{
+    AnyWindowHandle, ScrollDelta, TestAppContext, point, px, size,
+    test::{ElementSnapshot, TestWindowExt as _},
+};
+use hj_desk_core::run::Runner as _;
+use std::{
+    cell::RefCell,
+    future::poll_fn,
+    path::PathBuf,
+    rc::Rc,
+    task::{Poll, Waker},
+    time::Duration,
+};
+
+const REPO: &str = "shop";
+
+// Hold a completed read until the test releases it, without a real or simulated timer.
+#[derive(Clone, Default)]
+pub(super) struct ReadGate(Rc<RefCell<ReadGateState>>);
+
+#[derive(Default)]
+struct ReadGateState {
+    released: bool,
+    waiter: Option<Waker>,
+}
+
+impl ReadGate {
+    pub(super) async fn wait(self) {
+        poll_fn(|cx| {
+            let mut state = self.0.borrow_mut();
+            if state.released {
+                Poll::Ready(())
+            } else {
+                state.waiter = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+
+    fn release(self) {
+        let waiter = {
+            let mut state = self.0.borrow_mut();
+            state.released = true;
+            state.waiter.take()
+        };
+        waiter.expect("the completed read is parked at the gate").wake();
+    }
+}
+
+fn source(window: &mut Window, text: &str) -> Option<ElementSnapshot> {
+    window.within("diff-view").elements().into_iter().find(|element| element.value() == Some(text))
+}
+
+fn assert_source(window: &mut Window, text: &str) {
+    assert!(source(window, text).is_some(), "missing rendered source line {text:?}");
+}
+
+fn frame<R>(cx: &mut TestAppContext, handle: AnyWindowHandle, f: impl FnOnce(&mut Window, &mut App) -> R) -> R {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        f(window, cx)
+    })
+    .unwrap()
+}
+
+fn settle(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    for _ in 0..3 {
+        cx.run_until_parked();
+        frame(cx, handle, |_, _| ());
+    }
+    cx.run_until_parked();
+}
+
+fn demo(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<HjDesk>, Arc<DemoRunner>, PathBuf) {
+    let (handle, desk) = open_demo(cx);
+    wait_for_first_snapshot(cx, &desk);
+    let (runner, dir) = cx.read(|cx| {
+        let desk = desk.read(cx);
+        (desk.session.as_ref().unwrap().backend.demo_runner.as_ref().unwrap().clone(), desk.snapshot.item(REPO, MAIL).unwrap().worktree_path().unwrap().clone())
+    });
+    cx.simulate_window_resize(handle, size(px(1800.), px(900.)));
+    (handle, desk, runner, dir)
+}
+
+fn show_mail(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    frame(cx, handle, |window, cx| window.click(format!("work-item-shop-{MAIL}"), cx));
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| window.click("graph-show-changes", cx));
+    settle(cx, handle);
+}
+
+fn type_key(cx: &mut TestAppContext, handle: AnyWindowHandle, key: &str) {
+    frame(cx, handle, |window, cx| window.press(key, cx));
+    settle(cx, handle);
+}
+
+fn no_editor(runner: &DemoRunner) {
+    assert!(runner.commands().iter().all(|cmd| cmd.program != "open" && cmd.program != "zed" && cmd.program != "cursor"));
+}
+
+fn long_file(runner: &DemoRunner, dir: &Path) {
+    let text = (1..=120).map(|line| format!("ordinary line {line:03}\n")).collect::<String>();
+    std::fs::write(dir.join("README.md"), &text).unwrap();
+    runner.run(&git::git(dir).args(["add", "--", "README.md"])).unwrap().ok().unwrap();
+    runner.run(&git::git(dir).args(["commit", "--quiet", "-m", "S118 long test file"])).unwrap().ok().unwrap();
+    std::fs::write(dir.join("README.md"), text.replace("ordinary line 005", "first changed line").replace("ordinary line 085", "second changed line")).unwrap();
+}
+
+#[gpui_kit::test]
+fn changes_tab_shows_the_draft_of_the_mail_worktree(cx: &mut TestAppContext) {
+    let (handle, _, _, _) = demo(cx);
+    show_mail(cx, handle);
+    frame(cx, handle, |window, _| {
+        assert_eq!(window.find("diff-scope-label").label(), Some(format!("Draft · {MAIL}").as_str()));
+        window.find("diff-file-README.md");
+        assert_eq!(window.find("diff-stat").label(), Some("2 files +3 −0"));
+        assert_source(window, "This is the shop worktree.");
+    });
+}
+
+#[gpui_kit::test]
+fn clicking_a_detail_file_row_opens_its_diff(cx: &mut TestAppContext) {
+    let (handle, _, runner, _) = demo(cx);
+    frame(cx, handle, |window, cx| window.click(format!("work-item-shop-{MAIL}"), cx));
+    settle(cx, handle);
+    for (row, file) in [("detail-unstaged-README.md", "README.md"), ("detail-staged-src/mail.ts", "src/mail.ts"), ("detail-draft-diff", "src/mail.ts")] {
+        frame(cx, handle, |window, cx| window.click(row, cx));
+        settle(cx, handle);
+        frame(cx, handle, |window, _| assert_eq!(window.find(format!("diff-file-{file}")).selected(), Some(true)));
+    }
+    no_editor(&runner);
+}
+
+#[gpui_kit::test]
+fn clicking_a_commit_file_row_opens_the_commit_scope(cx: &mut TestAppContext) {
+    let (handle, desk, runner, _) = demo(cx);
+    frame(cx, handle, |window, cx| window.click(format!("work-item-shop-{MAIL}"), cx));
+    settle(cx, handle);
+    let sha = cx.read(|cx| desk.read(cx).snapshot.item(REPO, MAIL).unwrap().worktree.as_ref().unwrap().sha.clone());
+    frame(cx, handle, |window, cx| window.click(format!("detail-commit-{sha}"), cx));
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| window.click(format!("detail-commit-file-{sha}-src/reset.ts"), cx));
+    settle(cx, handle);
+    frame(cx, handle, |window, _| {
+        assert!(window.find("diff-scope-label").label().unwrap().contains(&sha[..7]));
+        assert_eq!(window.find("diff-file-src/reset.ts").selected(), Some(true));
+        assert_source(window, "export const absoluteLinks = true;");
+    });
+    no_editor(&runner);
+}
+
+#[gpui_kit::test]
+fn next_and_previous_file_keys_move_the_selected_file(cx: &mut TestAppContext) {
+    let (handle, _, _, _) = demo(cx);
+    show_mail(cx, handle);
+    type_key(cx, handle, "]");
+    frame(cx, handle, |window, _| assert_eq!(window.find("diff-file-src/mail.ts").selected(), Some(true)));
+    type_key(cx, handle, "[");
+    frame(cx, handle, |window, _| assert_eq!(window.find("diff-file-README.md").selected(), Some(true)));
+}
+
+#[gpui_kit::test]
+fn n_and_p_move_between_hunks(cx: &mut TestAppContext) {
+    let (handle, _, runner, dir) = demo(cx);
+    long_file(&runner, &dir);
+    show_mail(cx, handle);
+    cx.simulate_window_resize(handle, size(px(1800.), px(320.)));
+    settle(cx, handle);
+    let visible = |cx: &mut TestAppContext, text: &str| {
+        frame(cx, handle, |window, _| {
+            let viewport = window.find("diff-view").bounds();
+            source(window, text).is_some_and(|line| viewport.contains(&line.bounds().center()))
+        })
+    };
+    type_key(cx, handle, "n");
+    assert!(visible(cx, "first changed line"));
+    type_key(cx, handle, "n");
+    assert!(visible(cx, "second changed line"));
+    assert!(!visible(cx, "first changed line"));
+    type_key(cx, handle, "p");
+    assert!(visible(cx, "first changed line"));
+}
+
+#[gpui_kit::test]
+fn v_toggles_the_file_viewer_and_back(cx: &mut TestAppContext) {
+    let (handle, _, runner, dir) = demo(cx);
+    long_file(&runner, &dir);
+    show_mail(cx, handle);
+    type_key(cx, handle, "v");
+    frame(cx, handle, |window, _| {
+        assert_eq!(window.find("diff-mode-file-README.md").checked(), Some(true));
+        assert_source(window, "ordinary line 018");
+    });
+    type_key(cx, handle, "v");
+    frame(cx, handle, |window, _| {
+        assert_eq!(window.find("diff-mode-diff-README.md").checked(), Some(true));
+        assert!(source(window, "ordinary line 018").is_none());
+    });
+}
+
+fn select_line(cx: &mut TestAppContext, handle: AnyWindowHandle, text: &str) {
+    frame(cx, handle, |window, cx| {
+        let target = source(window, text).expect("painted line").bounds().center();
+        let origin = window.find("diff-view").bounds().origin;
+        window.click_at("diff-view", target - origin, cx);
+    });
+}
+
+fn selected_line(desk: &Entity<HjDesk>, cx: &App) -> Option<DiffLineRange> {
+    desk.read(cx).changes.diff.as_ref().unwrap().read(cx).selected_lines()
+}
+
+fn assert_viewer_line(cx: &mut TestAppContext, handle: AnyWindowHandle, desk: &Entity<HjDesk>, text: &str, line: usize) {
+    frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("diff-mode-file-README.md").checked(), Some(true));
+        assert_source(window, text);
+        assert_eq!(selected_line(desk, cx), Some(DiffLineRange::new("README.md", DiffSide::Modified, line, line)));
+    });
+}
+
+#[gpui_kit::test]
+fn enter_on_a_diff_line_opens_the_viewer_at_that_line(cx: &mut TestAppContext) {
+    let (handle, desk, runner, dir) = demo(cx);
+    long_file(&runner, &dir);
+    show_mail(cx, handle);
+    select_line(cx, handle, "first changed line");
+    type_key(cx, handle, "enter");
+    assert_viewer_line(cx, handle, &desk, "first changed line", 5);
+}
+
+#[gpui_kit::test]
+fn a_late_patch_for_another_file_preserves_the_selected_line(cx: &mut TestAppContext) {
+    let (handle, desk, runner, dir) = demo(cx);
+    long_file(&runner, &dir);
+    std::fs::write(dir.join("src/mail.ts"), "export const late = true;\n").unwrap();
+    let patch = ReadGate::default();
+    cx.update(|cx| desk.update(cx, |desk, _| desk.changes.delay_patch = Some((1, patch.clone()))));
+    show_mail(cx, handle);
+    let second_file_pending = |cx: &App| desk.read(cx).changes.patches.contains_key(&1);
+    assert!(cx.read(second_file_pending), "the second visible patch must still be pending");
+    select_line(cx, handle, "first changed line");
+    let original = cx.read(|cx| selected_line(&desk, cx)).expect("selected README line");
+    assert_eq!(original.start(), 5);
+    let line_bounds = |cx: &mut TestAppContext| frame(cx, handle, |window, _| source(window, "first changed line").expect("painted README line").bounds());
+    let before = line_bounds(cx);
+    patch.release();
+    settle(cx, handle);
+    assert!(!cx.read(second_file_pending), "the second patch must have arrived before Enter");
+    assert_eq!(cx.read(|cx| selected_line(&desk, cx)), Some(original));
+    assert_eq!(line_bounds(cx), before);
+    type_key(cx, handle, "enter");
+    assert_viewer_line(cx, handle, &desk, "first changed line", 5);
+}
+
+#[gpui_kit::test]
+fn enter_on_a_deleted_line_uses_the_next_surviving_line_after_an_earlier_insertion(cx: &mut TestAppContext) {
+    let (handle, desk, runner, dir) = demo(cx);
+    long_file(&runner, &dir);
+    let text = (1..=120)
+        .filter(|&line| line != 40)
+        .map(|line| format!("ordinary line {line:03}\n"))
+        .collect::<String>()
+        .replace("ordinary line 005\n", &format!("{}ordinary line 005\n", "inserted line\n".repeat(10)));
+    std::fs::write(dir.join("README.md"), text).unwrap();
+    show_mail(cx, handle);
+    select_line(cx, handle, "ordinary line 040");
+    assert_eq!(cx.read(|cx| selected_line(&desk, cx)), Some(DiffLineRange::new("README.md", DiffSide::Original, 40, 40)));
+    type_key(cx, handle, "enter");
+    assert_viewer_line(cx, handle, &desk, "ordinary line 041", 50);
+}
+
+#[gpui_kit::test]
+fn a_late_file_viewer_read_does_not_pull_the_viewport_back(cx: &mut TestAppContext) {
+    let (handle, desk, runner, dir) = demo(cx);
+    long_file(&runner, &dir);
+    std::fs::write(dir.join("src/mail.ts"), (0..100).map(|line| format!("// mail {line:03}\n")).collect::<String>()).unwrap();
+    runner.run(&git::git(&dir).args(["add", "--", "src/mail.ts"])).unwrap().ok().unwrap();
+    let viewer = ReadGate::default();
+    cx.update(|cx| desk.update(cx, |desk, _| desk.changes.delay_viewer = Some(viewer.clone())));
+    show_mail(cx, handle);
+    type_key(cx, handle, "v");
+    assert!(cx.read(|cx| desk.read(cx).changes.viewers.contains_key(&0)));
+    type_key(cx, handle, "]");
+    let verify_mail = |cx: &App| {
+        let changes = &desk.read(cx).changes;
+        assert_eq!(changes.current.as_ref().unwrap().selected_path(), Some("src/mail.ts"));
+        assert_eq!(changes.diff.as_ref().unwrap().read(cx).top_file().map(SharedString::as_str), Some("src/mail.ts"));
+    };
+    cx.read(verify_mail);
+    viewer.release();
+    settle(cx, handle);
+    assert!(cx.read(|cx| desk.read(cx).changes.current.as_ref().unwrap().slots[0].whole.is_some()));
+    cx.read(verify_mail);
+}
+
+#[gpui_kit::test]
+fn escape_returns_to_history_with_its_selection(cx: &mut TestAppContext) {
+    let (handle, desk, _, _) = demo(cx);
+    show_mail(cx, handle);
+    let selected = cx.read(|cx| desk.read(cx).ui.selected.clone());
+    type_key(cx, handle, "escape");
+    frame(cx, handle, |window, cx| {
+        assert!(window.try_find("changes-pane").is_none());
+        assert_eq!(window.find("graph-show-history").checked(), Some(true));
+        assert_eq!(desk.read(cx).ui.selected, selected);
+    });
+}
+
+#[gpui_kit::test]
+fn file_list_hides_under_600_px_and_the_toggle_shows_it(cx: &mut TestAppContext) {
+    let (handle, _, _, _) = demo(cx);
+    show_mail(cx, handle);
+    frame(cx, handle, |window, _| {
+        let width = window.find("changes-pane").bounds().size.width;
+        assert!(width >= px(600.), "Changes viewport is {width:?}, window is {:?}", window.bounds().size);
+        assert!(window.find("diff-files").bounds().size.width > px(200.));
+    });
+    cx.simulate_window_resize(handle, size(px(1100.), px(720.)));
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| {
+        assert!(window.find("changes-pane").bounds().size.width < px(600.));
+        assert!(window.try_find("diff-files").is_none());
+        window.click("diff-files-toggle", cx);
+    });
+    settle(cx, handle);
+    frame(cx, handle, |window, _| {
+        let panel = window.find("diff-files").bounds();
+        let row = window.find("diff-file-README.md").bounds();
+        assert_eq!(panel.size.width, px(240.));
+        assert_eq!(row.left(), panel.left());
+        assert!(row.right() >= panel.right() - px(1.), "the selected row must span the file list, apart from its border");
+    });
+}
+
+#[gpui_kit::test]
+fn empty_error_and_unfetched_states_have_their_text_and_one_button(cx: &mut TestAppContext) {
+    let (handle, desk, _, _) = demo(cx);
+    frame(cx, handle, |window, cx| window.click("graph-show-changes", cx));
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("diff-empty").label(), Some("Select a worktree, branch, commit or pull request to see its changes"));
+        desk.update(cx, |desk, cx| desk.open_commit_changes(REPO, "no-such-test-commit", None, "missing".into(), window, cx));
+    });
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("diff-error").label(), Some("Could not read the changes."));
+        window.find("diff-retry");
+        assert!(window.try_find("diff-fetch").is_none());
+        desk.update(cx, |desk, cx| {
+            let env = desk.snapshot.repo_env(REPO).unwrap();
+            let mut pr = desk.snapshot.repos.iter().find(|repo| repo.id == REPO).unwrap().prs[0].clone();
+            pr.source = "unfetched-test-branch".into();
+            let scope = desk.changes_pr_scope(env, &pr);
+            desk.open_changes(scope, None, window, cx);
+        });
+    });
+    settle(cx, handle);
+    frame(cx, handle, |window, _| {
+        assert_eq!(window.find("diff-unfetched").label(), Some("This pull request's commits are not fetched yet."));
+        window.find("diff-fetch");
+        assert!(window.try_find("diff-retry").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn a_file_far_below_the_viewport_is_not_read(cx: &mut TestAppContext) {
+    const FILE_COUNT: usize = 40;
+    let (handle, _, runner, dir) = demo(cx);
+    for n in 0..FILE_COUNT {
+        std::fs::write(dir.join(format!("lazy-{n:02}.txt")), format!("content for file {n:02}\n")).unwrap();
+    }
+    runner.run(&git::git(&dir).args(["add", "--", "."])).unwrap().ok().unwrap();
+    cx.simulate_window_resize(handle, size(px(1560.), px(640.)));
+    show_mail(cx, handle);
+    let read = |path: &str| runner.commands().iter().any(|cmd| cmd.args.iter().any(|arg| arg == "--patch") && cmd.args.last().is_some_and(|arg| arg == path));
+    assert!(read("lazy-00.txt"));
+    assert!(!read("lazy-39.txt"));
+    // Expanding the first batch of visible patches increases the scroll extent.
+    // Keep scrolling until the final file actually enters the viewport.
+    for _ in 0..FILE_COUNT {
+        frame(cx, handle, |window, cx| window.scroll("diff-view", ScrollDelta::Pixels(point(px(0.), px(-8000.))), cx));
+        settle(cx, handle);
+        if read("lazy-39.txt") {
+            break;
+        }
+    }
+    assert!(read("lazy-39.txt"));
+}
+
+#[gpui_kit::test]
+fn a_changed_draft_reloads_without_a_blank_frame(cx: &mut TestAppContext) {
+    let (handle, desk, _, dir) = demo(cx);
+    show_mail(cx, handle);
+    std::fs::write(dir.join("README.md"), "# shop\n\nUpdated while Changes was open.\n").unwrap();
+    frame(cx, handle, |window, cx| {
+        desk.update(cx, |desk, cx| desk.reload_visible_changes(window, cx));
+        window.render_frame(cx);
+        assert_source(window, "This is the shop worktree.");
+    });
+    settle(cx, handle);
+    frame(cx, handle, |window, _| {
+        assert_source(window, "Updated while Changes was open.");
+        assert_eq!(window.find("diff-file-README.md").selected(), Some(true));
+    });
+}
+
+#[gpui_kit::test]
+fn changes_idle_does_not_read_again(cx: &mut TestAppContext) {
+    let (handle, _, runner, _) = demo(cx);
+    show_mail(cx, handle);
+    let commands = runner.commands().len();
+    cx.executor().advance_clock(Duration::from_secs(2));
+    settle(cx, handle);
+    assert_eq!(runner.commands().len(), commands);
+}

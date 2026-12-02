@@ -1,0 +1,19 @@
+[package]
+name = "hj-desk-core"
+version.workspace = true
+edition.workspace = true
+description = "Tickets, branches, worktrees and agents joined into work items, without any UI"
+
+[features]
+test-support = []
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smol = "2"
+notify = "9.0.0"
+async-channel = "2"
+
+[dev-dependencies]
+tempfile = "3"

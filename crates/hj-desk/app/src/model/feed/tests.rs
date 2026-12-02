@@ -1,0 +1,517 @@
+use super::*;
+use crate::demo;
+use crate::model::RepoData;
+use anyhow::bail;
+use hj_desk_core::config::{Desk, DeskTracker};
+use hj_desk_core::feed::FeedKind;
+use hj_desk_core::{fixture, ticket::TrackerSource};
+use hj_desk_providers::{
+    bitbucket::Bitbucket,
+    http::{Http, Method, Request},
+    jira::Jira,
+    linear::Linear,
+};
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+
+const NOW: i64 = 1_800_000_000;
+
+#[derive(Default)]
+struct Probe {
+    calls: Mutex<Vec<String>>,
+    busy: AtomicUsize,
+    peak: AtomicUsize,
+    fail_repo: AtomicBool,
+}
+
+impl Http for Probe {
+    fn send(&self, request: &Request) -> Result<Value> {
+        self.calls.lock().unwrap().push(request.url.clone());
+        let busy = self.busy.fetch_add(1, Relaxed) + 1;
+        self.peak.fetch_max(busy, Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(4));
+        self.busy.fetch_sub(1, Relaxed);
+        if request.url.ends_with("/comment?orderBy=-created&maxResults=3") {
+            assert_eq!(request.method, Method::Get);
+            let comments = if request.url.contains("/issue/IN-1/") {
+                vec![json!({"id":"one","author":{"displayName":"QA"},"created":time::iso_utc(NOW - 1),"body":"Old site comment"})]
+            } else {
+                Vec::new()
+            };
+            return Ok(json!({"comments": comments}));
+        }
+        if request.url.ends_with("/pullrequests/activity?pagelen=30") {
+            assert_eq!(request.method, Method::Get);
+            if self.fail_repo.load(Relaxed) {
+                bail!("unavailable");
+            }
+            return Ok(json!({"values":[{"comment": {
+                "id":9, "created_on": time::iso_utc(NOW), "pull_request":{"id":1}, "content":{"raw":"A review note"}
+            }}]}));
+        }
+        assert_eq!(request.method, Method::Post);
+        let body = request.body.as_ref().unwrap();
+        assert!(body["query"].as_str().unwrap().starts_with("query RecentComments"));
+        Ok(json!({"data":{"comments":{"nodes":[]}}}))
+    }
+}
+
+fn jira(probe: &Arc<Probe>, desk: &str, config: &mut Config, backend: &mut Backend) -> TrackerSource {
+    let host = format!("https://{desk}.example.test");
+    config.desk_mut(desk).unwrap().trackers.push(DeskTracker::new("jira", Tracker::jira(&host, "demo@example.test")));
+    backend.trackers.add_desk(desk);
+    backend.trackers.connect_tracker(desk, "jira", Ok(Arc::new(Jira::new(probe.clone(), &host, "demo@example.test", "fake", None))));
+    TrackerSource::new(desk, "jira")
+}
+
+fn view_ticket(id: u32) -> Ticket {
+    Ticket { updated: time::iso_utc(NOW - i64::from(id)), comment_count: 1, ..fixture::ticket(&format!("IN-{id}"), "Title", "할 일", None) }
+}
+
+#[test]
+fn manual_summary_reads_watched_status_changes_even_with_same_time_comments() {
+    #[derive(Default)]
+    struct WatchProbe {
+        stage: AtomicUsize,
+        searches: AtomicUsize,
+        comments: AtomicUsize,
+    }
+    impl Http for WatchProbe {
+        fn send(&self, request: &Request) -> Result<Value> {
+            let stage = self.stage.load(Relaxed);
+            let at = time::iso_utc(NOW + stage as i64);
+            if request.url.ends_with("/rest/api/3/search/jql") {
+                assert_eq!(request.method, Method::Post);
+                assert_eq!(request.body.as_ref().unwrap()["jql"], "watcher = currentUser() AND updated >= -14d ORDER BY updated DESC");
+                self.searches.fetch_add(1, Relaxed);
+                let status = if stage == 0 { "Open" } else { "In progress" };
+                return Ok(json!({"issues":[{"key":"WATCH-17", "fields": {"summary":"Watched issue", "updated":at,
+                    "status":{"name":status,"statusCategory":{"key":"indeterminate"}}, "comment":{"total":1}}}]}));
+            }
+            assert_eq!(request.method, Method::Get);
+            assert!(request.url.ends_with("/WATCH-17/comment?orderBy=-created&maxResults=3"));
+            self.comments.fetch_add(1, Relaxed);
+            Ok(json!({"comments":[{"id":stage.to_string(), "created":at, "body":"Same-time comment"}]}))
+        }
+    }
+
+    let (mut config, mut backend) = demo::build().unwrap();
+    config.desks = vec![Desk {
+        name: "work".into(),
+        trackers: vec![DeskTracker::new("jira", Tracker::jira("https://watch.example.test", "me@example.test"))],
+        ..Desk::default()
+    }];
+    config.repos.clear();
+    config.summary.include_assigned_tickets = false;
+    config.summary.include_watched_tickets = true;
+    let probe = Arc::new(WatchProbe::default());
+    backend.trackers.connect_tracker("work", "jira", Ok(Arc::new(Jira::new(probe.clone(), "https://watch.example.test", "me@example.test", "fake", None))));
+    let source = TrackerSource::new("work", "jira");
+    assert!(backend.trackers.for_summary(&source).unwrap().is_read_only());
+    let scope = ManualFeedScope::Desk("work".into());
+    let snapshot = Snapshot::default();
+    let tickets = BTreeMap::<TrackerSource, Vec<Ticket>>::new();
+    let run = |previous: &FeedRefresh, manual: Option<&ManualFeedScope>, stage| {
+        probe.stage.store(stage, Relaxed);
+        load_feed_coalesced(
+            &config,
+            &backend,
+            FeedRequest { active_desk: "work", tickets: &tickets, snapshot: &snapshot, previous, only: None, now: NOW + stage as i64 },
+            manual.is_none(),
+            &BTreeSet::new(),
+            manual,
+        )
+    };
+    let initial = run(&FeedRefresh::default(), None, 0);
+    assert_eq!(initial.items.len(), 1, "first sight with a comment is not a known status transition");
+    let idle = run(&initial, None, 1);
+    assert_eq!(idle.items, initial.items);
+    assert_eq!(probe.searches.load(Relaxed), 1, "automatic refresh honors the discovery cooldown");
+    let changed = run(&idle, Some(&scope), 1);
+    assert_eq!(probe.searches.load(Relaxed), 2, "the explicit refresh bypasses the cooldown");
+    assert!(changed.items.iter().any(|item| item.at == NOW + 1 && item.kind == FeedKind::TicketComment));
+    assert!(changed.items.iter().any(|item| item.at == NOW + 1 && matches!(&item.kind, FeedKind::TicketStatus { status, .. } if status == "In progress")));
+    let unchanged = run(&changed, Some(&scope), 2);
+    assert_eq!(unchanged.items.iter().filter(|item| matches!(item.kind, FeedKind::TicketStatus { .. })).count(), 1);
+    assert_eq!(probe.comments.load(Relaxed), 3);
+
+    // The same issue is also eligible from the Desk View. Removing Watches
+    // must drop the watch-only rows, but preserve this confirmed transition.
+    let ticket = unchanged.discovered[&source].tickets[0].clone();
+    let watch_only = Ticket { key: TicketKey::parse("WATCH-18").unwrap(), ..ticket.clone() };
+    let watch_only = feed::ticket_transition(&source, &watch_only, NOW + 2, NOW).unwrap();
+    let mut before_removing_watches = unchanged.clone();
+    before_removing_watches.items.push(watch_only);
+    let tickets = BTreeMap::from([(source.clone(), vec![ticket])]);
+    config.summary.include_assigned_tickets = true;
+    config.summary.include_watched_tickets = false;
+    let remaining = load_feed_coalesced(
+        &config,
+        &backend,
+        FeedRequest { active_desk: "work", tickets: &tickets, snapshot: &snapshot, previous: &before_removing_watches, only: None, now: NOW + 2 },
+        false,
+        &BTreeSet::new(),
+        Some(&scope),
+    );
+    let statuses = |feed: &FeedRefresh| feed.items.iter().filter(|item| matches!(item.kind, FeedKind::TicketStatus { .. })).cloned().collect::<Vec<_>>();
+    assert_eq!(statuses(&remaining), statuses(&unchanged));
+}
+
+#[test]
+fn repeated_manual_all_with_watches_leaves_room_and_rotates_through_each_read_kind() {
+    #[derive(Default)]
+    struct BudgetProbe(Mutex<Vec<String>>);
+    impl Http for BudgetProbe {
+        fn send(&self, request: &Request) -> Result<Value> {
+            self.0.lock().unwrap().push(request.url.clone());
+            let at = time::iso_utc(NOW);
+            if request.url.ends_with("/search/jql") {
+                return Ok(json!({"issues":[{"key":"WATCH-17", "fields":{"summary":"Watched issue", "updated":at,
+                    "status":{"name":"Open","statusCategory":{"key":"new"}}, "comment":{"total":1}}}]}));
+            }
+            if request.url.ends_with("/comment?orderBy=-created&maxResults=3") {
+                return Ok(json!({"comments":[{"id":"watch-note","created":at,"body":"Jira watch note"}]}));
+            }
+            if request.url.ends_with("/pullrequests/activity?pagelen=30") {
+                return Ok(json!({"values":[{"comment":{"id":9,"created_on":at,"pull_request":{"id":1},"content":{"raw":"Forge note"}}}]}));
+            }
+            let query = request.body.as_ref().unwrap()["query"].as_str().unwrap();
+            if query.starts_with("query WatchedIssues") {
+                return Ok(json!({"data":{"issues":{"nodes":[{"identifier":"LIN-5","title":"Watched Linear issue","url":"https://linear.app/acme/issue/LIN-5",
+                    "updatedAt":at,"priority":0,"priorityLabel":"None","state":{"name":"Open","type":"unstarted"}}]}}}));
+            }
+            assert!(query.starts_with("query RecentComments"));
+            Ok(json!({"data":{"comments":{"nodes":[{"id":"linear-note","body":"Linear watch note","createdAt":at,"updatedAt":at,
+                "issue":{"identifier":"LIN-5","title":"Watched Linear issue","url":"https://linear.app/acme/issue/LIN-5"}}]}}}))
+        }
+    }
+    let (mut config, mut backend) = demo::build().unwrap();
+    let probe = Arc::new(BudgetProbe::default());
+    let active = demo::SHOP;
+    config.desks = (1..MAX_FEED_REQUESTS_TOTAL - 1).map(|i| Desk { name: format!("desk-{i}"), ..Desk::default() }).collect();
+    config.desks.push(Desk { name: active.into(), repos: vec!["shop".into()], ..Desk::default() });
+    let jira_desks: Vec<_> = config.desks.iter().map(|desk| desk.name.clone()).collect();
+    for desk in &jira_desks {
+        let host = format!("https://{desk}.example.test");
+        config.desk_mut(desk).unwrap().trackers.push(DeskTracker::new("jira", Tracker::jira(&host, "me@example.test")));
+        backend.trackers.connect_tracker(desk, "jira", Ok(Arc::new(Jira::new(probe.clone(), &host, "me@example.test", "fake", None))));
+    }
+    config.desk_mut(active).unwrap().trackers.push(DeskTracker::new("linear", Tracker::Linear { workspace: "fake".into() }));
+    backend.trackers.connect_tracker(active, "linear", Ok(Arc::new(Linear::new(probe.clone(), "fake"))));
+    backend.forges.insert("shop".into(), Box::new(Bitbucket::new(probe.clone(), "demo", "shop", "me@example.test", "fake")));
+    config.summary.include_watched_tickets = true;
+    config.summary.include_assigned_tickets = false;
+    let pr = serde_json::from_value(
+        json!({"id":1,"title":"Fix","source":"feature","target":"main","state":"open","url":"https://example.test/pr/1","updated_at":NOW}),
+    )
+    .unwrap();
+    let snapshot = Snapshot { repos: vec![RepoData { id: "shop".into(), prs: vec![pr], ..RepoData::default() }], ..Snapshot::default() };
+    let tickets = BTreeMap::<TrackerSource, Vec<Ticket>>::new();
+    let mut feed = FeedRefresh::default();
+    for round in 0..6 {
+        feed = load_feed_coalesced(
+            &config,
+            &backend,
+            FeedRequest { active_desk: active, tickets: &tickets, snapshot: &snapshot, previous: &feed, only: None, now: NOW },
+            false,
+            &BTreeSet::new(),
+            Some(&ManualFeedScope::All),
+        );
+        let calls = std::mem::take(&mut *probe.0.lock().unwrap());
+        assert!(calls.len() <= MAX_FEED_REQUESTS_TOTAL);
+        assert!(calls.iter().any(|url| url.ends_with("/pullrequests/activity?pagelen=30")), "Forge cannot be starved on round {round}");
+        if round == 0 {
+            for note in ["Jira watch note", "Linear watch note", "Forge note"] {
+                assert!(feed.items.iter().any(|item| item.desk == active && item.excerpt == note), "active Desk must surface {note} on the first click");
+            }
+        }
+    }
+    let read_jira_desks: BTreeSet<_> = feed.items.iter().filter(|item| item.excerpt == "Jira watch note").map(|item| item.desk.as_str()).collect();
+    assert_eq!(read_jira_desks, jira_desks.iter().map(String::as_str).collect(), "repeated clicks inside cooldown eventually read later Desk comments");
+}
+
+#[test]
+fn summary_lookback_retains_extended_history_on_restore_and_filters_when_shortened() {
+    let (mut config, backend) = demo::build().unwrap();
+    config.summary.days = 30;
+    let desk = config.desk(demo::SHOP).unwrap();
+    let source = TrackerSource::new(&desk.name, &desk.trackers[0].id);
+    let ticket = fixture::ticket("ABC-149", "Older update", "진행 중", None);
+    let time = NOW - 20 * 86_400;
+    let item = feed::ticket_update(&source, &ticket, time, config.summary.since(NOW), &[]).unwrap();
+    let cached = FeedRefresh { items: vec![item.clone()], rules: config.summary.clone(), bindings: live_bindings(&config, &backend), ..Default::default() };
+    let restored = FeedRefresh::restore_after_connect(&config, &backend, [cached.clone()], NOW);
+    assert_eq!(restored.items, [item]);
+    config.summary.days = 3;
+    let restored = FeedRefresh::restore_after_connect(&config, &backend, [cached], NOW);
+    assert!(restored.items.is_empty());
+}
+
+#[test]
+fn feed_reads_active_desk_first_and_skips_settled_fingerprints_within_the_global_budget() {
+    let (mut config, mut backend) = demo::build().unwrap();
+    config.desks = ["first", "active", "next", "last"].map(|name| Desk { name: name.into(), ..Desk::default() }).into();
+    config.repos.clear();
+    let probe = Arc::new(Probe::default());
+    let mut tickets = BTreeMap::new();
+    for desk in ["first", "active", "next", "last"] {
+        let source = jira(&probe, desk, &mut config, &mut backend);
+        // Two Views may contain the same Ticket. Only one attempt per ID.
+        tickets.insert(source, (1..=10).chain(1..=10).map(view_ticket).collect());
+    }
+    config.desk_mut("active").unwrap().trackers.push(DeskTracker::new("linear", Tracker::Linear { workspace: "demo".into() }));
+    backend.trackers.connect_tracker("active", "linear", Ok(Arc::new(Linear::new(probe.clone(), "fake"))));
+    let snapshot = Snapshot::default();
+    let run = |previous: &FeedRefresh, only: Option<&FeedOrigin>| {
+        load_feed(&config, &backend, FeedRequest { active_desk: "active", tickets: &tickets, snapshot: &snapshot, previous, only, now: NOW })
+    };
+    let first = run(&FeedRefresh::default(), None);
+    let calls = std::mem::take(&mut *probe.calls.lock().unwrap());
+    assert_eq!(calls.len(), 24);
+    assert_eq!(calls.iter().filter(|url| url.contains("//active.example.test")).count(), 8);
+    assert_eq!(calls.iter().filter(|url| url.contains("//first.example.test")).count(), 8);
+    assert_eq!(calls.iter().filter(|url| url.contains("//next.example.test")).count(), 7);
+    assert!(calls.iter().all(|url| !url.contains("//last.example.test")));
+    assert_eq!(calls.iter().collect::<BTreeSet<_>>().len(), 24);
+    assert!((2..=4).contains(&probe.peak.load(Relaxed)));
+    let second = run(&first, None);
+    assert_eq!(probe.calls.lock().unwrap().len(), 15, "still-unread candidates, at most 8 for last");
+    probe.calls.lock().unwrap().clear();
+    let third = run(&second, None);
+    assert_eq!(probe.calls.lock().unwrap().len(), 2, "last Desk's remaining candidates");
+    probe.calls.lock().unwrap().clear();
+    let settled = run(&third, None);
+    assert_eq!(probe.calls.lock().unwrap().len(), 0);
+    assert_eq!(settled.items.len(), 40);
+    let linear = FeedOrigin::Tracker(TrackerSource::new("active", "linear"));
+    run(&settled, Some(&linear));
+    let calls = std::mem::take(&mut *probe.calls.lock().unwrap());
+    assert_eq!(calls.len(), 1, "post-write refresh is scoped to one origin");
+    assert!(calls[0].contains("linear"));
+    load_feed_coalesced(
+        &config,
+        &backend,
+        FeedRequest { active_desk: "active", tickets: &tickets, snapshot: &snapshot, previous: &settled, only: None, now: NOW },
+        false,
+        &BTreeSet::new(),
+        Some(&ManualFeedScope::Desk("active".into())),
+    );
+    let calls = probe.calls.lock().unwrap();
+    assert_eq!(calls.len(), 9, "eight active Jira candidates plus one read on the active Linear tracker");
+    assert!(calls.iter().all(|url| url.contains("//active.example.test") || url.contains("//api.linear.app/")));
+}
+
+#[test]
+fn feed_keeps_cached_rows_on_error_retries_and_persists_shared_repos_in_both_desks() {
+    let (mut config, mut backend) = demo::build().unwrap();
+    let probe = Arc::new(Probe::default());
+    for desk in &mut config.desks {
+        desk.projects.clear();
+        desk.trackers.clear();
+        desk.views.clear();
+        desk.repos = vec!["shop".into()];
+    }
+    config.desks.push(Desk { name: "Lab".into(), repos: vec!["pay".into()], ..Desk::default() });
+    let tracker = jira(&probe, demo::PAY, &mut config, &mut backend);
+    backend.forges.insert("shop".into(), Box::new(Bitbucket::new(probe.clone(), "demo", "shop", "demo@example.test", "fake")));
+    let pr: PullRequest = serde_json::from_value(
+        json!({"id":1,"title":"Fix","source":"feature","target":"main","state":"open","url":"https://example.test/pr/1","updated_at":NOW}),
+    )
+    .unwrap();
+    let mut snapshot = Snapshot { repos: vec![RepoData { id: "shop".into(), prs: vec![pr], ..RepoData::default() }], ..Snapshot::default() };
+    let tickets = BTreeMap::from([(tracker.clone(), vec![view_ticket(1)])]);
+    let run = |snapshot: &Snapshot, previous: &FeedRefresh, only: Option<&FeedOrigin>, now| {
+        load_feed(&config, &backend, FeedRequest { active_desk: demo::SHOP, tickets: &tickets, snapshot, previous, only, now })
+    };
+    let good = run(&snapshot, &FeedRefresh::default(), None, NOW);
+    assert_eq!(good.items.len(), 2);
+    assert!(good.items.iter().any(|item| matches!(item.kind, FeedKind::PrComment { .. })));
+    assert!(good.items.iter().any(|item| item.kind == FeedKind::TicketComment && item.excerpt == "Old site comment"));
+    good.apply(&mut snapshot);
+    assert!(good.dirty_desks(&snapshot, &config).is_empty());
+    let mut ticket_only = good.clone();
+    ticket_only.items.iter_mut().find(|item| item.kind == FeedKind::TicketComment).unwrap().excerpt = "Edited ticket comment".into();
+    assert_eq!(ticket_only.dirty_desks(&snapshot, &config), [demo::PAY]);
+    let repo = FeedOrigin::Repo("shop".into());
+    probe.fail_repo.store(true, Relaxed);
+    let bad = run(&snapshot, &good, Some(&repo), NOW + 1);
+    assert_eq!(bad.items, good.items);
+    assert_eq!(bad.fetched_at, Some(NOW));
+    assert_eq!(bad.problems.get("repo/shop").map(String::as_str), Some("unavailable"));
+    let dirty = bad.dirty_desks(&snapshot, &config);
+    assert_eq!(dirty, [demo::SHOP, demo::PAY]);
+    bad.apply(&mut snapshot);
+    for desk in dirty.iter().map(|name| config.desk(name).unwrap()) {
+        let data = backend.state_dir.join("feed-test");
+        crate::model::publish_cache(&data, &config, desk, &snapshot, None).unwrap();
+        let cached = crate::model::load_cache(&data, &config, desk).unwrap().data;
+        assert_eq!(cached.feed_problems, bad.problems);
+        assert!(cached.feed.iter().any(|item| matches!(&item.target, FeedTarget::PullRequest { repo, .. } if repo == "shop")));
+        assert_eq!(cached.feed.len(), if desk.name == demo::PAY { 2 } else { 1 });
+    }
+    probe.fail_repo.store(false, Relaxed);
+    let recovered = run(&snapshot, &bad, None, NOW + 2);
+    assert_eq!(recovered.items, good.items);
+    assert!(recovered.problems.is_empty());
+    assert_eq!(recovered.dirty_desks(&snapshot, &config), [demo::SHOP, demo::PAY]);
+    let unchanged = run(&snapshot, &recovered, None, NOW + 3);
+    assert_eq!(unchanged.items, good.items);
+    assert_eq!(unchanged.fetched_at, recovered.fetched_at);
+    let calls = probe.calls.lock().unwrap();
+    assert_eq!(calls.iter().filter(|url| url.ends_with("/activity?pagelen=30")).count(), 3);
+    assert_eq!(calls.iter().filter(|url| url.contains("/issue/")).count(), 1);
+    drop(calls);
+
+    // Same local IDs, different sites. Neither stale links nor problems
+    // belong to the new connections, on warm refresh or when loading disk.
+    let pay = config.desk_mut(demo::PAY).unwrap();
+    pay.trackers[0].tracker = Tracker::jira("https://replacement.example.test", "demo@example.test");
+    let replacement = ForgeRef::Bitbucket { workspace: "replacement".into(), slug: "shop".into() };
+    config.repos.iter_mut().find(|repo| repo.id == "shop").unwrap().forge = Some(replacement.clone());
+    backend.forge_refs.insert("shop".into(), replacement);
+    for desk in dirty.iter().map(|name| config.desk(name).unwrap()) {
+        let file = crate::model::load_cache(&backend.state_dir.join("feed-test"), &config, desk).unwrap().data;
+        assert!(file.feed.is_empty());
+        assert!(file.feed_problems.is_empty());
+    }
+    let warm = load_feed(
+        &config,
+        &backend,
+        FeedRequest { active_desk: demo::SHOP, tickets: &BTreeMap::new(), snapshot: &Snapshot::default(), previous: &bad, only: None, now: NOW + 4 },
+    );
+    assert!(warm.items.is_empty());
+    assert!(warm.problems.is_empty());
+}
+
+#[test]
+fn inferred_forge_history_is_withheld_cold_and_recovered_only_for_the_verified_origin() {
+    let (mut config, mut backend) = demo::build().unwrap();
+    let repo = config.repos.iter_mut().find(|repo| repo.id == "shop").unwrap();
+    let resolved = repo.forge.take().unwrap();
+    assert_eq!(backend.forge_refs.get("shop"), Some(&resolved));
+    let shop = config.desk(demo::SHOP).unwrap();
+    let probe = Arc::new(Probe::default());
+    backend.forges.insert("shop".into(), Box::new(Bitbucket::new(probe.clone(), "demo", "shop", "demo@example.test", "fake")));
+    let pr = serde_json::from_value(
+        json!({"id":1,"title":"Fix","source":"feature","target":"main","state":"open","url":"https://example.test/pr/1","updated_at":NOW}),
+    )
+    .unwrap();
+    let mut snapshot = Snapshot { repos: vec![RepoData { id: "shop".into(), prs: vec![pr], ..RepoData::default() }], ..Snapshot::default() };
+    let origin = FeedOrigin::Repo("shop".into());
+    let run = |backend: &Backend, snapshot: &Snapshot, previous: &FeedRefresh, now| {
+        load_feed(&config, backend, FeedRequest { active_desk: demo::SHOP, tickets: &BTreeMap::new(), snapshot, previous, only: Some(&origin), now })
+    };
+    let first = run(&backend, &snapshot, &FeedRefresh::default(), NOW);
+    assert!(matches!(first.items.as_slice(), [item] if item.excerpt == "A review note"));
+    first.apply(&mut snapshot);
+    crate::model::publish_cache(&backend.state_dir, &config, shop, &snapshot, None).unwrap();
+    // A concurrent View-batch write also keeps the hidden feed in the file.
+    crate::model::publish_cache(&backend.state_dir, &config, shop, &Snapshot::default(), Some(BTreeMap::new())).unwrap();
+    let disk = backend.state_dir.clone();
+    let (cold, staged) = crate::model::load_startup_cache(&disk, &config, shop).unwrap();
+    assert!(cold.data.feed.is_empty());
+    assert!(!cold.data.feed_connections.contains_key("repo/shop"));
+    // The startup read is over. Connect and warm Reload must not read a
+    // Snapshot again, even if its original state directory is unavailable.
+    backend.state_dir = disk.join("unavailable-after-startup");
+    assert!(!backend.state_dir.exists());
+    probe.fail_repo.store(true, Relaxed);
+    let verified = FeedRefresh::restore_after_connect(&config, &backend, [staged], NOW + 1);
+    let failed = run(&backend, &snapshot, &verified, NOW + 1);
+    assert_eq!(failed.items, first.items);
+    assert_eq!(failed.problems.get("repo/shop").map(String::as_str), Some("unavailable"));
+    failed.apply(&mut snapshot);
+    crate::model::publish_cache(&disk, &config, shop, &snapshot, None).unwrap();
+    let (cold, staged) = crate::model::load_startup_cache(&disk, &config, shop).unwrap();
+    assert!(cold.data.feed_problems.is_empty());
+    let warm = FeedRefresh::restore_after_connect(&config, &backend, [FeedRefresh::cached_snapshot(&snapshot)], NOW + 2);
+    assert_eq!(warm.items, failed.items);
+    assert_eq!(warm.problems, failed.problems);
+    assert_eq!(FeedRefresh::restore_after_connect(&config, &backend, [staged.clone()], NOW + 2).problems, failed.problems);
+    backend.forge_refs.insert("shop".into(), ForgeRef::Bitbucket { workspace: "new-remote".into(), slug: "shop".into() });
+    for cached in [staged, warm] {
+        let changed = FeedRefresh::restore_after_connect(&config, &backend, [cached], NOW + 2);
+        assert!(changed.items.is_empty());
+        assert!(changed.problems.is_empty());
+    }
+}
+
+#[test]
+fn shared_forge_recovers_the_latest_observation_independent_of_desk_order_and_view_writes() {
+    let (mut config, mut backend) = demo::build().unwrap();
+    config.desks.iter_mut().find(|desk| desk.name == demo::PAY).unwrap().repos.push("shop".into());
+    let shop = config.desk(demo::SHOP).unwrap();
+    let pay = config.desk(demo::PAY).unwrap();
+    let probe = Arc::new(Probe::default());
+    backend.forges.insert("shop".into(), Box::new(Bitbucket::new(probe.clone(), "demo", "shop", "demo@example.test", "fake")));
+    let pr = serde_json::from_value(
+        json!({"id":1,"title":"Fix","source":"feature","target":"main","state":"open","url":"https://example.test/pr/1","updated_at":NOW}),
+    )
+    .unwrap();
+    let work = Snapshot { repos: vec![RepoData { id: "shop".into(), prs: vec![pr], ..RepoData::default() }], ..Snapshot::default() };
+    let origin = FeedOrigin::Repo("shop".into());
+    let run = |previous: &FeedRefresh| {
+        load_feed(
+            &config,
+            &backend,
+            FeedRequest { active_desk: demo::SHOP, tickets: &BTreeMap::new(), snapshot: &work, previous, only: Some(&origin), now: NOW },
+        )
+    };
+    let save = |desk, feed: &FeedRefresh| {
+        let mut snapshot = Snapshot::default();
+        feed.apply(&mut snapshot);
+        crate::model::publish_cache(&backend.state_dir, &config, desk, &snapshot, None).unwrap();
+    };
+    let assert_both_orders = |expected: Option<&str>| {
+        for desks in [[shop, pay], [pay, shop]] {
+            let loaded = desks.map(|desk| crate::model::load_startup_cache(&backend.state_dir, &config, desk).unwrap());
+            let cold = FeedRefresh::from_snapshots(loaded.iter().map(|(stored, _)| &stored.data), &config.summary, NOW);
+            assert_eq!(cold.problems.get("repo/shop").map(String::as_str), expected);
+            let restored = FeedRefresh::restore_after_connect(&config, &backend, loaded.map(|(_, staged)| staged), NOW);
+            assert_eq!(restored.problems.get("repo/shop").map(String::as_str), expected);
+            assert!(matches!(restored.items.as_slice(), [item] if item.excerpt == "A review note"));
+        }
+    };
+    let first_ok = run(&FeedRefresh::default());
+    save(pay, &first_ok);
+    probe.fail_repo.store(true, Relaxed);
+    let failed = run(&first_ok);
+    save(shop, &failed);
+    let touch_views = |desk| crate::model::publish_cache(&backend.state_dir, &config, desk, &Snapshot::default(), Some(BTreeMap::new())).unwrap();
+    touch_views(pay);
+    assert_both_orders(Some("unavailable"));
+    probe.fail_repo.store(false, Relaxed);
+    // Even at the same wall-clock second, a read after restart must supersede the failure.
+    let (_, staged) = crate::model::load_startup_cache(&backend.state_dir, &config, shop).unwrap();
+    let restored = FeedRefresh::restore_after_connect(&config, &backend, [staged], NOW);
+    let recovered = run(&restored);
+    save(pay, &recovered);
+    touch_views(shop);
+    assert_both_orders(None);
+}
+
+#[test]
+fn large_settled_jira_scope_borrows_views_and_makes_no_reads() {
+    let (mut config, mut backend) = demo::build().unwrap();
+    config.repos.clear();
+    config.desks.truncate(1);
+    config.desks[0].trackers.clear();
+    config.desks[0].projects.clear();
+    let probe = Arc::new(Probe::default());
+    let source = jira(&probe, demo::SHOP, &mut config, &mut backend);
+    let viewed: Vec<_> = (1..=10_000).map(|id| Ticket { comment_count: 0, ..view_ticket(id) }).collect();
+    let tickets = BTreeMap::from([(source.clone(), viewed)]);
+    let snapshot = Snapshot::default();
+    let run = |previous: &FeedRefresh| {
+        load_feed(&config, &backend, FeedRequest { active_desk: demo::SHOP, tickets: &tickets, snapshot: &snapshot, previous, only: None, now: NOW })
+    };
+    let (_, index) = ticket_scope(&config, &tickets, &source, &[]);
+    assert_eq!(index.len(), 10_000);
+    assert!(tickets[&source].iter().all(|ticket| std::ptr::eq(index[&ticket.key].ticket, ticket)));
+    let first = run(&FeedRefresh::default());
+    let settled = run(&first);
+    assert_eq!(settled.items, first.items);
+    assert_eq!(settled.items.len(), FEED_PER_DESK_CAP);
+    assert!(probe.calls.lock().unwrap().is_empty());
+}

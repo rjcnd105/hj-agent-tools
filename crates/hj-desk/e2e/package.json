@@ -1,0 +1,15 @@
+{
+  "name": "hj-desk-e2e",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "bundle": "sh ./bundle.sh",
+    "test": "sh ./bundle.sh && E2E_TELEMETRY_DISABLED=1 e2e run",
+    "doctor": "E2E_TELEMETRY_DISABLED=1 e2e doctor"
+  },
+  "devDependencies": {
+    "@e2e-dev/core": "0.26.1",
+    "@e2e-dev/desktop": "0.1.1",
+    "e2e": "0.26.1"
+  }
+}
