@@ -310,10 +310,11 @@ export function createFlowCanvas({ id = "flow", minZoom = 0.25, maxZoom = 1.75 }
   const s = {
     selectedId: null, zoom: 1, panX: 0, panY: 0, vw: 0, vh: 0, userMoved: false, fitted: false,
     dockExpanded: false, lastDockCount: 0,
-    geomKey: null, layout: null, layers: new Map(), grid: null, drag: null, wheel: 0, pinch: null, fallback: [860, 460],
+    geomKey: null, layout: null, layers: new Map(), grid: null, drag: null, zoomDrag: null, zoomDragged: false, wheel: 0, pinch: null, fallback: [860, 460],
   };
   const uiZoom = () => Number(settings()?.zoom) || 1;
-  const clampZoom = z => Math.min(maxZoom, Math.max(minZoom, quantizeZoom(z)));
+  // Steps, wheel, pinch and fit land on .05; `fine` is the readout drag, which lands on .01.
+  const clampZoom = (z, fine = false) => Math.min(maxZoom, Math.max(minZoom, fine ? Math.round(z * 100) / 100 : quantizeZoom(z)));
   const size = () => ({ vw: s.vw || s.fallback[0], vh: s.vh || s.fallback[1] });
   const apply = view => {
     const { vw, vh } = size();
@@ -322,9 +323,9 @@ export function createFlowCanvas({ id = "flow", minZoom = 0.25, maxZoom = 1.75 }
     s.panX = Math.round(v.panX);
     s.panY = Math.round(v.panY);
   };
-  const zoomTo = (next, px, py) => {
+  const zoomTo = (next, px, py, fine = false) => {
     const { vw, vh } = size();
-    const z = clampZoom(next);
+    const z = clampZoom(next, fine);
     if (z === s.zoom) return false;
     apply(zoomAt(s, z, px ?? vw / 2, py ?? vh / 2));
     s.userMoved = true;
@@ -589,11 +590,11 @@ export function createFlowCanvas({ id = "flow", minZoom = 0.25, maxZoom = 1.75 }
         s.grid = { key: gridKey, path: pb.build() };
       }
       const mod = v => ((v % GRID) + GRID) % GRID;
-      const chromeBtn = (bid, label, onClick, { w = 22, mono = false, disabled = false, tip = null } = {}) => {
+      const chromeBtn = (bid, label, onClick, { w = 22, mono = false, disabled = false, tip = null, onDown = stop, scrub = false } = {}) => {
         const btn = Button.new(`${id}-${bid}`).flex().h(22).w(w).flex_none().items_center().justify_center().rounded(6)
           .text_size(mono ? 10.5 : 12).text_color(disabled ? ft.dim : ft.ink).when(mono, el => el.font_family(ft.mono))
-          .on_mouse_down("left", stop)
-          .when(!disabled, el => el.cursor_pointer().hover(st => st.bg(ft.hover)).on_click(onClick))
+          .on_mouse_down("left", onDown)
+          .when(!disabled, el => (scrub ? el.cursor_ns_resize() : el.cursor_pointer()).hover(st => st.bg(ft.hover)).on_click(onClick))
           .child(label);
         return tip ? btn.tooltip(tip) : btn;
       };
@@ -602,24 +603,54 @@ export function createFlowCanvas({ id = "flow", minZoom = 0.25, maxZoom = 1.75 }
         .on_mouse_down("left", stop)
         .child(chromeBtn("zoom-out", "−", (_e, cx) => { if (step(-1)) cx.notify(); }, { disabled: z <= minZoom }))
         .child(chromeBtn("zoom-reset", `${Math.round(z * 100)}%`, (_e, cx) => {
+          if (s.zoomDragged) return;
           if (sel) {
             s.zoom = clampZoom(1);
             api.centerOn(sel);
             cx.notify();
           } else if (zoomTo(1)) cx.notify();
-        }, { w: 40, mono: true, tip: sel ? "선택 노드를 100%로 중앙 배치" : "100%" }))
+        }, {
+          w: 40, mono: true, scrub: true,
+          tip: sel ? "클릭: 선택 노드를 100%로 중앙 배치 · 위아래 드래그: 1%씩" : "클릭: 100% · 위아래 드래그: 1%씩",
+          // Press and drag the readout: up zooms in, down zooms out, 1% per 3px about the viewport center.
+          onDown: (e, cx) => {
+            cx.stop_propagation();
+            s.zoomDrag = { y: e.position.y, zoom: s.zoom };
+            s.zoomDragged = false;
+            cx.notify();
+          },
+        }))
         .child(chromeBtn("zoom-in", "+", (_e, cx) => { if (step(1)) cx.notify(); }, { disabled: z >= maxZoom }))
         .child(div().w(1).h(14).mx(2).bg(ft.hair))
         .child(chromeBtn("fit", "⤢", (_e, cx) => { api.fit(); cx.notify(); }, { tip: "전체 맞춤" }))
         .when(dock.length > 0, el => el.child(chromeBtn("live", "◎", (_e, cx) => {
           const cur = dock.findIndex(r => r.id === s.selectedId);
           goLive(cx, dock[(cur + 1) % dock.length].id);
-        }, { tip: "다음 활성/주의 노드로 순환 이동" })));
+        }, { tip: "다음 활성/주의 노드로 순환 이동" })))
+        .when(Boolean(s.zoomDrag), el => el
+          .on_window_mouse_move((e, cx) => {
+            const d = s.zoomDrag;
+            if (!d) return;
+            if (e.pressed_button !== "left") {
+              s.zoomDrag = null;
+              cx.notify();
+              return;
+            }
+            const steps = Math.trunc((d.y - e.position.y) / uiZoom() / 3);
+            if (!steps && !s.zoomDragged) return;
+            s.zoomDragged = true;
+            if (zoomTo(d.zoom + steps / 100, undefined, undefined, true)) cx.notify();
+          })
+          .on_window_mouse_up("left", (_e, cx) => {
+            s.zoomDrag = null;
+            cx.notify();
+          }));
 
       const viewport = div().id(`${id}-viewport`).relative().flex_1().min_h(0).w_full().overflow_hidden()
         .rounded(10).bg(ft.well).border_1().border_color(ft.hair)
         .when(Boolean(s.drag?.moved), el => el.cursor_grabbing())
         .when(!s.drag?.moved, el => el.cursor_grab())
+        .when(Boolean(s.zoomDrag), el => el.cursor_ns_resize())
         .on_size_change((sz, cx) => {
           const k = uiZoom();
           const w = Math.round(sz.width / k), h = Math.round(sz.height / k);
