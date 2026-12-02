@@ -1,14 +1,15 @@
 // A pane's header (cloned from "pane" in herdr-app 0.1.16) that always shows
 // the terminal's hc address, and marks a sub-agent's pane: its parent's address
-// before its own, and a blue frame, pale at rest and deeper with the keyboard.
+// before its own, and a blue line under the header, pale at rest and deeper
+// with the keyboard. Any other pane's line turns a quiet gray with the keyboard.
 //   { "tab": "active", "pane": { "header": { "content": { "mod": "hj-pane" } },
-//       "gap": 0, "radius": 0,
+//       "gap": 0, "radius": 0, "veil": 0.32,
 //       "border": { "width": 0, "color": "border" }, "focus": { "width": 0, "color": "border" } } }
-// The layout's own focus frame sits inside the blue one and would show there.
-// With "focus" no different from "border", as above, this mod draws the focus
-// frame of every pane instead: blue for a sub-agent, a quiet gray otherwise.
-// With a "border" of no width it draws one-pixel seams between panes. Sub-agents
-// that sit together share one blue frame that changes color on focus.
+// No pane gets a frame of its own: the app draws a new pane before this mod
+// could write one, and the frame's pixel would then nudge the terminal in.
+// The layout's `veil` dims the panes without the keyboard instead.
+// With a "border" of no width it draws one-pixel seams between panes, blue
+// between sub-agents that sit together.
 // A sub-agent is any terminal with a parent, however it was started.
 // Props from the app: { pane, terminal }. Click: focus the pane.
 
@@ -18,8 +19,9 @@ import { panes, terminals, props, run, exec, checking, theme, home, layout, sett
 // Copied from herdr/lib/mod-config.js by `just herdr-mods`.
 import { createModConfig } from "./mod-config.js";
 
-// A sub-agent's frame: the pale one at rest, the deep one with the keyboard.
-// `main` frames any other pane that has the keyboard: quieter than the accent.
+// A sub-agent's header line: the pale one at rest, the deep one with the keyboard;
+// the pale one also seams sub-agents that sit together.
+// `main` lines the header of any other pane that has the keyboard: quieter than the accent.
 const DEFAULT_COLORS = { dark: { rest: "#33435a", focus: "#5878a6", main: "#6e6e6e" }, light: { rest: "#b9c7db", focus: "#5b7cae", main: "#a3a3a3" } };
 const hex = (v, fallback) => typeof v === "string" && /^#[0-9a-fA-F]{6,8}$/.test(v.trim()) ? v.trim() : fallback;
 const modConfig = createModConfig({
@@ -48,19 +50,13 @@ const mountConfig = (view, cx) => modConfig.mount(view, cx, {
   onChange(_result, cx) { cx.notify(); },
 });
 
-// What the layout leaves to this mod: `focus` when its own focus frame doesn't
-// differ from its border, `rest` when it draws no border.
-function duty(look) {
-  const rest = !(look?.border?.width > 0);
-  const focus = !(look?.focus?.width > 0) || look.focus.color === look.border?.color;
-  // One pixel outside the layout's frame, with its corner.
-  return { rest, focus, radius: look?.radius ? look.radius + 1 : 0 };
-}
+// Whether the layout leaves the seams between panes to this mod: it draws no border.
+const seamless = (look) => !(look?.border?.width > 0);
 
-// One write of frames at a time; `again` when one was asked for meanwhile.
-// `framedAt` is when the last one began, `queuedAt` when a header last set a
+// One write of seams at a time; `again` when one was asked for meanwhile.
+// `sweptAt` is when the last one began, `queuedAt` when a header last set a
 // timer for one. Module state, so the headers share it.
-let framedAt = 0, queuedAt = 0, sweeping = false, again = false;
+let sweptAt = 0, queuedAt = 0, sweeping = false, again = false;
 
 // One request to the core, which keeps the app's tabs in its "herdr-app" document.
 async function core(method, params) {
@@ -73,19 +69,18 @@ async function core(method, params) {
   return reply.result;
 }
 
-// The layout frames every pane alike, so a pane's own frame is written on its
-// block in the tab tree, where the app draws it one pixel outside the layout's.
-// Where the layout draws no border, two frames side by side would make a seam
-// two pixels wide: the seams are the dividers of the tree's rows and columns
-// instead, and sub-agents that sit together share one frame around them all.
-// One write frames every pane that lacks its frame; headers ask once between them.
-async function frame() {
+// Where the layout draws no border, the seams are the dividers of the tab tree's
+// rows and columns, which the app draws as the tree's nodes carry them: blue
+// between sub-agents only, the theme's border elsewhere. Frames that earlier
+// versions wrote on panes and around groups of sub-agents are cleared.
+// One write covers every tab; headers ask once between them.
+async function writeSeams() {
   const line = (b) => (b ? `${b.width} ${b.color}` : "");
   const look_of = (n) => [line(n.border), line(n.focus?.border), line(n.divider), n.radius ?? ""].join("|");
   for (let attempt = 0; attempt < 3; attempt++) {
     // Read on every attempt: the appearance can change while a write waits.
     const blue = paneColors[settings().dark ? "dark" : "light"];
-    const { rest, focus, radius } = duty(paneFrame(layout()));
+    const rest = seamless(paneFrame(layout()));
     const kids = new Set(terminals().filter((k) => k.parent).map((k) => k.address));
     const doc = await core("doc.get", { name: "herdr-app" });
     let changed = false;
@@ -96,34 +91,24 @@ async function frame() {
     };
     // Whether every pane under a node is a sub-agent's.
     const sub = (node) => (node.type === "block" ? kids.has(node.content?.terminal) : Boolean(node.children?.length) && node.children.every(sub));
-    const visit = (node, framed) => {
-      // The outermost node that holds only sub-agents carries their one frame.
-      const onlyKids = sub(node);
-      const group = rest && !framed && onlyKids;
+    const visit = (node) => {
       if (node.type === "block") {
-        if (!node.content?.terminal || (!onlyKids && !focus)) return;
-        put(node, {
-          // Reserve space for a pane's own focus frame, but not inside a group frame.
-          border: framed ? undefined : { width: 1, color: onlyKids && (group || !rest) ? blue.rest : "#00000000" },
-          focus: framed ? undefined : { border: { width: 1, color: onlyKids ? blue.focus : blue.main } },
-          divider: undefined,
-          radius,
-        });
+        if (node.content?.terminal) put(node, { border: undefined, focus: undefined, divider: undefined, radius: undefined });
         return;
       }
-      // Clear a previous group frame if its panes change, without removing unrelated focus styles.
+      // Clear a group frame, without removing unrelated focus styles.
       const wasGroup = [...Object.values(DEFAULT_COLORS), ...Object.values(paneColors)].some((colors) =>
         node.border?.width === 1 && node.border.color === colors.rest &&
         node.focus?.border?.width === 1 && node.focus.border.color === colors.focus);
       put(node, {
-        border: group ? { width: 1, color: blue.rest } : undefined,
-        focus: group ? { border: { width: 1, color: blue.focus } } : wasGroup ? undefined : node.focus,
-        divider: rest ? { width: 1, color: onlyKids ? blue.rest : "border" } : undefined,
+        border: undefined,
+        focus: wasGroup ? undefined : node.focus,
+        divider: rest ? { width: 1, color: sub(node) ? blue.rest : "border" } : undefined,
         radius: node.radius,
       });
-      for (const child of node.children ?? []) visit(child, framed || group);
+      for (const child of node.children ?? []) visit(child);
     };
-    for (const space of doc.value?.spaces ?? []) for (const tab of space.tabs ?? []) visit(tab.root, false);
+    for (const space of doc.value?.spaces ?? []) for (const tab of space.tabs ?? []) visit(tab.root);
     if (!changed) return;
     try {
       await core("doc.set", { name: "herdr-app", value: doc.value, version: doc.version });
@@ -133,7 +118,7 @@ async function frame() {
       if (e.message !== "conflict") throw e;
     }
   }
-  throw new Error("the app kept changing its tabs: frames not written");
+  throw new Error("the app kept changing its tabs: seams not written");
 }
 
 // Runs one write at a time, and again for whatever was asked for meanwhile,
@@ -143,8 +128,8 @@ async function sweep() {
   sweeping = true;
   for (let round = 0; round < 4; round++) {
     again = false;
-    framedAt = Date.now();
-    try { await frame(); } catch (e) { console.error(`hj-pane: ${e.message}`); }
+    sweptAt = Date.now();
+    try { await writeSeams(); } catch (e) { console.error(`hj-pane: ${e.message}`); }
     if (!again) break;
   }
   sweeping = false;
@@ -188,7 +173,7 @@ export default class Pane extends View {
     modConfig.unmount(this);
   }
 
-  // Asks for the frames once. Off the render path: it runs a program.
+  // Asks for the seams once. Off the render path: it runs a program.
   paint(cx, key, tries = 0) {
     // A check runs init for real: it leaves the document alone.
     if (checking()) return;
@@ -204,17 +189,16 @@ export default class Pane extends View {
       // The terminal list can arrive after the pane.
       const mine = panes().find((q) => q.pane === pane)?.terminal;
       if (mine && !terminals().some((k) => k.address === mine)) { if (tries < 2) this.paint(cx, key, tries + 1); return; }
-      // A write that began after this one asked has framed this pane too.
-      if (framedAt > asked) return;
+      // A write that began after this one asked has covered this pane too.
+      if (sweptAt > asked) return;
       sweep();
     });
   }
 
-  // What the frames depend on: the appearance, what the layout leaves to this
+  // What the seams depend on: the appearance, what the layout leaves to this
   // mod, and how many panes there are (one that closes can leave sub-agents alone together).
   frameKey(all, look, dark) {
-    const mine = duty(look);
-    return `${dark} ${mine.rest} ${mine.focus} ${mine.radius} ${all.length} ${configRevision}`;
+    return `${dark} ${seamless(look)} ${all.length} ${configRevision}`;
   }
 
   button(t, id, icon, command, args) {
@@ -247,8 +231,8 @@ export default class Pane extends View {
     const bottom = look?.header?.position === "bottom";
     const dark = settings().dark;
     const blue = paneColors[dark ? "dark" : "light"];
-    const line = parent ? (p.focused ? blue.focus : blue.rest) : t.border;
-    // A switch between light and dark, or a layout edit, changes the frames.
+    const line = parent ? (p.focused ? blue.focus : blue.rest) : p.focused ? blue.main : t.border;
+    // A switch between light and dark, or a layout edit, changes the seams.
     const key = this.frameKey(all, look, dark);
     if (this.framed && this.framed !== key) this.paint(cx, key);
     return h_flex()
