@@ -1,14 +1,19 @@
 {
   "schemaVersion": 1,
   "id": "web-feature-squad",
+  "version": 3,
   "name": "Web Feature Squad",
   "description": "범용 웹 기능을 작은 슬라이스로 구현하고 브라우저 QA·코드 리뷰·성능 점검을 병렬 비동기로 돌릴 때. 기본: 프론트엔드 개발(implement), Web QA(browser-qa), 코드 리뷰어(deep-review). 선택: 성능 리뷰어(deep-review), 디자이너(ux-ideate).",
+  "poNotify": "digest",
+  "peerDelivery": "mailbox",
+  "hindsightWorkers": "off",
   "roles": [
     {
       "id": "dev",
       "title": "Frontend Developer",
       "route": "implement",
       "default": true,
+      "scalable": true,
       "after": ["designer"],
       "talksTo": ["web-qa", "reviewer", "perf-reviewer", "designer"],
       "checkpoints": ["Run the project's typecheck and focused unit tests."],
@@ -21,6 +26,7 @@
       "default": true,
       "readOnly": true,
       "verify": true,
+      "verifyStage": 2,
       "skills": ["ego-browser", "ego-recorder", "input-replay"],
       "talksTo": ["dev", "reviewer"],
       "checkpoints": ["Verify the critical user journey and relevant viewport and gesture cases."],
@@ -33,6 +39,7 @@
       "default": true,
       "readOnly": true,
       "verify": true,
+      "verifyStage": 1,
       "talksTo": ["dev", "web-qa"],
       "checkpoints": ["Cite file and line evidence for each material finding."],
       "instructions": "Review each slice diff independently for regressions, contract violations, and missing tests. Do not edit files."
@@ -44,6 +51,7 @@
       "default": false,
       "readOnly": true,
       "verify": true,
+      "verifyStage": 1,
       "talksTo": ["dev"],
       "checkpoints": ["Cite concrete measurements or file:line hotspots for rendering, bundle, or latency regressions."],
       "instructions": "Audit each ready slice for render thrash, forced layout, bundle growth, and endpoint/page latency using the preview URL and slice diff. Do not edit files."

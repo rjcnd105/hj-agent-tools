@@ -52,7 +52,11 @@ Each stored role must set exactly one of `route` and `command` (`oneOf`). For an
 
 ## Model routing file
 
-`<presetsDir>/_routes.json` is a companion file, not a preset. Its Schema v1 object has `schemaVersion: 1`, a `reviewed` date string (`YYYY-MM-DD`), and a `routes` object keyed by route name (same pattern as `role.route`). Each route has a `command` (non-empty array of non-empty strings) and an optional `why` string.
+`<presetsDir>/_routes.json` is a companion file, not a preset. Its Schema v1 object has `schemaVersion: 1`, a `reviewed` date string (`YYYY-MM-DD`), an optional `models` catalog object, and a `routes` object keyed by route name (same pattern as `role.route`).
+
+Each entry in `models` defines a curated model selectable in the Launch modal and fallback resolver: `harness` (`claude`, `pi`, `agy`, `codex`, ...), `command` (base argv; may contain `{effort}`), optional `effortFlag` (`--effort`, `--thinking`), `efforts` (supported effort levels), `readOnlyArgs` (e.g. `["--exclude-tools", "edit,write"]`, `["--disallowedTools", "Edit,Write,NotebookEdit"]`, `["--sandbox", "read-only"]`), `tier` (integer ≥ 1), and `note`. When a role's primary argv or `route.readOnly` enforces CLI tool restrictions, fallback requires the replacement to preserve `readOnlyArgs` (candidates without enforceable read-only flags are skipped).
+
+Each route has a `command` (non-empty array of non-empty strings), optional `why` string, optional `readOnly` boolean, and optional `fallbacks` array (`{ model, effort?, command?, note? }`) used in order when the primary model/harness is excluded via `launch --allow-harnesses`/`--allow-models` or rotated mid-run via `hc-team fallback`.
 
 ```json
 {
@@ -77,7 +81,7 @@ The overlay folder is `docs/agent-presets/<id>/` relative to the Git root, or th
 - `servers` merge by ID. A matching entry replaces the whole server; a new entry appends it. `{"id":"x","remove":true}` removes server `x`.
 - `roles` merge by ID. A matching entry shallow-merges its fields; a new entry appends a role. Within a role, `command`, `skills`, `tools`, `owns`, `after`, `talksTo`, and `checkpoints` replace their arrays rather than concatenating them. Use `[]` to clear an optional array. `{"id":"x","remove":true}` removes role `x`; `"default": false` keeps it available for explicit selection.
 - An overlay role may set `route` or `command`, never both. Setting `route` removes the inherited `command`; setting `command` removes the inherited `route`. Setting neither leaves the base selection intact.
-- `version` and `baseVersion` are overlay bookkeeping, not preset fields: `baseVersion` records the global preset version the override was last synced with, and `version` counts the override's revisions since then; together they read `v<baseVersion>.<version>`. Neither changes the merged preset; `init-project`, `overlay save`, and `update-project` maintain them.
+- `version` and `baseVersion` are overlay bookkeeping, not preset fields: `baseVersion` records the global preset version the override was last synced with, and `version` counts the override's revisions since then; together they read `v<baseVersion>.<version>`. Neither changes the merged preset; `overlay save` and `update-project` maintain them.
 - `id`, `schemaVersion`, and inherited role/server order are fixed. New rows follow surviving inherited rows. `overlay save --merged` rejects a target that cannot be represented in that order.
 - The merged preset is revalidated before launch. Remove references to deleted roles from other roles' `talksTo` and `after` arrays in the same overlay. A newly appended role or a replaced server still needs all required fields.
 

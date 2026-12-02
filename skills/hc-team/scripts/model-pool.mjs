@@ -1,0 +1,424 @@
+// Single pure-ESM source of truth for hc-team model catalog, harness identity,
+// read-only tool restriction preservation, and fallback model resolution.
+// Used directly by skills/hc-team/scripts/hc-team.mjs and copied into herdr/hj-team/model-pool.js by `just herdr-mods`.
+
+export const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"];
+const EFFORT_SUFFIX_RE = /-(minimal|low|medium|high|xhigh|max)$/i;
+
+export const HARNESS_META = {
+  claude: { label: "Claude", icon: "claude", order: 0 },
+  pi: { label: "Pi", icon: "pi", order: 1 },
+  agy: { label: "Antigravity", icon: "antigravity", order: 2 },
+  codex: { label: "Codex", icon: "codex", order: 3 },
+};
+
+export function normalizeHarness(name) {
+  const base = String(name ?? "").trim().split(/[\\/]/).pop().toLowerCase();
+  if (!base) return "";
+  if (base === "pi-bolt" || base === "pi") return "pi";
+  if (base === "antigravity" || base === "agy") return "agy";
+  return base;
+}
+
+export function modelKeyOf(harness, modelId) {
+  const h = normalizeHarness(harness);
+  const m = String(modelId ?? "").trim();
+  return h && m ? `${h}:${m}` : m;
+}
+
+export function extractCommandIdentity(argv) {
+  if (!Array.isArray(argv) || !argv.length) {
+    return { harness: "", rawExecutable: "", provider: null, model: null, effort: null, hasReadOnlyFlag: false };
+  }
+  const rawExecutable = String(argv[0] ?? "");
+  const harness = normalizeHarness(rawExecutable);
+  let provider = null;
+  let rawModel = null;
+  let effort = null;
+  let hasReadOnlyFlag = false;
+  for (let i = 1; i < argv.length; i++) {
+    const arg = String(argv[i] ?? "");
+    if (arg === "--provider" && argv[i + 1]) { provider = String(argv[++i]); }
+    else if (arg.startsWith("--provider=")) { provider = arg.slice("--provider=".length); }
+    else if ((arg === "--model" || arg === "-m") && argv[i + 1]) { rawModel = String(argv[++i]); }
+    else if (arg.startsWith("--model=")) { rawModel = arg.slice("--model=".length); }
+    else if ((arg === "--effort" || arg === "--thinking") && argv[i + 1]) { effort = String(argv[++i]).toLowerCase(); }
+    else if (arg.startsWith("--effort=")) { effort = arg.slice("--effort=".length).toLowerCase(); }
+    else if (arg.startsWith("--thinking=")) { effort = arg.slice("--thinking=".length).toLowerCase(); }
+    else if (arg === "-c" && argv[i + 1]?.startsWith("model_reasoning_effort=")) {
+      effort = String(argv[++i]).slice("model_reasoning_effort=".length).replace(/["']/g, "").toLowerCase();
+    } else if (arg.startsWith("model_reasoning_effort=")) {
+      effort = arg.slice("model_reasoning_effort=".length).replace(/["']/g, "").toLowerCase();
+    } else if (arg === "--exclude-tools" || arg.startsWith("--exclude-tools=")) {
+      hasReadOnlyFlag = true;
+    } else if (arg === "--disallowedTools" || arg === "--disallowed-tools" || arg.startsWith("--disallowedTools=") || arg.startsWith("--disallowed-tools=")) {
+      hasReadOnlyFlag = true;
+    } else if ((arg === "-s" || arg === "--sandbox") && argv[i + 1] === "read-only") {
+      hasReadOnlyFlag = true;
+      i++;
+    } else if (arg === "--sandbox=read-only") {
+      hasReadOnlyFlag = true;
+    } else if (arg === "--mode" && argv[i + 1] === "plan") {
+      hasReadOnlyFlag = true;
+      i++;
+    } else if (arg === "--mode=plan") {
+      hasReadOnlyFlag = true;
+    }
+  }
+  let model = rawModel;
+  if (harness === "agy" && rawModel) {
+    const m = rawModel.match(EFFORT_SUFFIX_RE);
+    if (m) {
+      model = rawModel.slice(0, -m[0].length);
+      if (!effort) effort = m[1].toLowerCase();
+    }
+  }
+  return { harness, rawExecutable, provider, model, effort, hasReadOnlyFlag };
+}
+
+export function isReportRole(role) {
+  return Boolean(role && !role.verify && (role.route === "report" || role.id === "reporter"));
+}
+
+function inferModelTier(modelId) {
+  const s = String(modelId ?? "").toLowerCase();
+  if (!s) return 2;
+  if (/fable|astra|neon|o3-pro|pro\b/.test(s)) return 3;
+  if (/haiku|nano|mini|flash|lite/.test(s)) return 1;
+  return 2;
+}
+
+function defaultReadOnlyArgs(harness) {
+  if (harness === "pi") return ["--exclude-tools", "edit,write"];
+  if (harness === "claude") return ["--disallowedTools", "Edit,Write,NotebookEdit"];
+  if (harness === "codex") return ["--sandbox", "read-only"];
+  return [];
+}
+
+function stripModelBaseCommand(argv, identity) {
+  const out = [argv[0]];
+  for (let i = 1; i < argv.length; i++) {
+    const arg = String(argv[i] ?? "");
+    if ((arg === "--effort" || arg === "--thinking" || arg === "--exclude-tools" || arg === "--disallowedTools" || arg === "--disallowed-tools") && argv[i + 1]) {
+      i++;
+      continue;
+    }
+    if (/^--(?:effort|thinking|exclude-tools|disallowedTools|disallowed-tools)=/.test(arg)) continue;
+    if ((arg === "-s" || arg === "--sandbox") && argv[i + 1] === "read-only") { i++; continue; }
+    if (arg === "--sandbox=read-only") continue;
+    if (arg === "--mode" && argv[i + 1] === "plan") { i++; continue; }
+    if (arg === "--mode=plan") continue;
+    if ((arg === "--model" || arg === "-m") && argv[i + 1] && identity.harness === "agy" && EFFORT_SUFFIX_RE.test(String(argv[i + 1]))) {
+      out.push(arg, `${identity.model}-{effort}`);
+      i++;
+      continue;
+    }
+    if (arg.startsWith("--model=") && identity.harness === "agy" && EFFORT_SUFFIX_RE.test(arg.slice("--model=".length))) {
+      out.push(`--model=${identity.model}-{effort}`);
+      continue;
+    }
+    out.push(arg);
+  }
+  return out;
+}
+
+/**
+ * Build a catalog keyed by `harness:model` so the same model name on different harnesses
+ * (e.g. `pi:gpt-6.2-sol` vs `codex:gpt-6.2-sol`) never collides or overwrites each other.
+ */
+export function buildModelCatalog(routes = {}, declaredModels = {}, extraCommands = []) {
+  const catalog = {};
+  for (const [rawId, raw] of Object.entries(declaredModels ?? {})) {
+    if (!raw || typeof raw !== "object" || !Array.isArray(raw.command) || !raw.command.length) continue;
+    const harness = normalizeHarness(raw.harness || raw.command[0]);
+    const id = rawId.includes(":") ? rawId.slice(rawId.indexOf(":") + 1) : rawId;
+    const key = modelKeyOf(harness, id);
+    if (!key) continue;
+    const roArgs = Array.isArray(raw.readOnlyArgs) ? [...raw.readOnlyArgs] : defaultReadOnlyArgs(harness);
+    catalog[key] = {
+      key,
+      id,
+      harness,
+      command: [...raw.command],
+      ...(raw.effortFlag ? { effortFlag: raw.effortFlag } : {}),
+      efforts: Array.isArray(raw.efforts) && raw.efforts.length ? [...raw.efforts] : ["low", "medium", "high", "xhigh"],
+      readOnlyArgs: roArgs,
+      tier: Number.isInteger(raw.tier) ? raw.tier : inferModelTier(id),
+      ...(raw.note ? { note: raw.note } : {}),
+    };
+  }
+  const cmds = [
+    ...Object.values(routes ?? {}).flatMap(r => [r?.command, ...(r?.fallbacks ?? []).map(f => f?.command)]),
+    ...(extraCommands ?? []),
+  ].filter(cmd => Array.isArray(cmd) && cmd.length);
+  for (const cmd of cmds) {
+    const idn = extractCommandIdentity(cmd);
+    if (!idn.model || !idn.harness) continue;
+    const key = modelKeyOf(idn.harness, idn.model);
+    if (Object.hasOwn(catalog, key)) continue;
+    const isPi = idn.harness === "pi";
+    const isClaude = idn.harness === "claude";
+    catalog[key] = {
+      key,
+      id: idn.model,
+      harness: idn.harness,
+      command: stripModelBaseCommand(cmd, idn),
+      ...(isClaude ? { effortFlag: "--effort" } : isPi ? { effortFlag: "--thinking" } : {}),
+      efforts: isClaude && /haiku/i.test(idn.model) ? ["low", "medium", "high"] : ["low", "medium", "high", "xhigh"],
+      readOnlyArgs: defaultReadOnlyArgs(idn.harness),
+      tier: inferModelTier(idn.model),
+    };
+  }
+  return catalog;
+}
+
+export function findCatalogEntries(catalog, modelRef, harnessHint = null) {
+  const ref = String(modelRef ?? "").trim();
+  if (!ref) return [];
+  if (Object.hasOwn(catalog, ref)) return [catalog[ref]];
+  if (harnessHint) {
+    const keyed = modelKeyOf(harnessHint, ref);
+    if (Object.hasOwn(catalog, keyed)) return [catalog[keyed]];
+  }
+  return Object.values(catalog).filter(def => def.id === ref);
+}
+
+export function clampEffort(effort, allowedEfforts) {
+  if (!Array.isArray(allowedEfforts) || !allowedEfforts.length) return effort ?? null;
+  const target = effort && EFFORT_ORDER.includes(effort) ? effort : "high";
+  if (allowedEfforts.includes(target)) return target;
+  const targetIdx = EFFORT_ORDER.indexOf(target);
+  let best = allowedEfforts[0], bestDist = Infinity, bestUp = false;
+  for (const candidate of allowedEfforts) {
+    const idx = EFFORT_ORDER.indexOf(candidate);
+    if (idx === -1) continue;
+    const dist = Math.abs(idx - targetIdx);
+    const up = idx >= targetIdx;
+    if (dist < bestDist || (dist === bestDist && up && !bestUp)) {
+      best = candidate;
+      bestDist = dist;
+      bestUp = up;
+    }
+  }
+  return best;
+}
+
+export function shiftEffort(effort, delta, allowedEfforts) {
+  const base = effort && EFFORT_ORDER.includes(effort) ? effort : "high";
+  const idx = Math.max(0, Math.min(EFFORT_ORDER.length - 1, EFFORT_ORDER.indexOf(base) + delta));
+  return clampEffort(EFFORT_ORDER[idx], allowedEfforts);
+}
+
+export function buildCommandFromModel(modelDef, { effort = null, enforceReadOnly = false, preferReadOnly = false } = {}) {
+  const eff = clampEffort(effort ?? "high", modelDef.efforts);
+  let hasTemplate = false;
+  const out = modelDef.command.map(tok => {
+    if (typeof tok === "string" && tok.includes("{effort}")) {
+      hasTemplate = true;
+      return tok.replaceAll("{effort}", eff || "high");
+    }
+    return tok;
+  });
+  if (!hasTemplate && modelDef.effortFlag && eff) out.push(modelDef.effortFlag, eff);
+  if (enforceReadOnly || preferReadOnly) {
+    const ro = Array.isArray(modelDef.readOnlyArgs) ? modelDef.readOnlyArgs : [];
+    if (enforceReadOnly && !ro.length) return null;
+    if (ro.length && !out.includes(ro[0])) out.push(...ro);
+  }
+  return { command: out, effort: eff };
+}
+
+export function isCandidateAllowed(harness, modelId, { allowHarnesses = null, allowModels = null, excludeHarnesses = null, excludeModels = null } = {}) {
+  const h = normalizeHarness(harness);
+  if (!h) return false;
+  const key = modelId ? modelKeyOf(h, modelId) : "";
+  if (excludeHarnesses?.size && excludeHarnesses.has(h)) return false;
+  if (excludeModels?.size && modelId && (excludeModels.has(key) || excludeModels.has(modelId))) return false;
+  if (allowHarnesses?.size && !allowHarnesses.has(h)) return false;
+  if (allowModels?.size) {
+    if (!modelId) return false;
+    if (!allowModels.has(key) && !allowModels.has(modelId)) return false;
+  }
+  return true;
+}
+
+export function resolveRoleModel(role, {
+  routes = {},
+  models = {},
+  extraCommands = [],
+  allowHarnesses = null,
+  allowModels = null,
+  excludeHarnesses = null,
+  excludeModels = null,
+} = {}) {
+  const allowH = allowHarnesses ? new Set([...allowHarnesses].map(normalizeHarness).filter(Boolean)) : null;
+  const allowM = allowModels ? new Set([...allowModels].filter(Boolean)) : null;
+  const exclH = excludeHarnesses ? new Set([...excludeHarnesses].map(normalizeHarness).filter(Boolean)) : null;
+  const exclM = excludeModels ? new Set([...excludeModels].filter(Boolean)) : null;
+  const poolOpts = { allowHarnesses: allowH, allowModels: allowM, excludeHarnesses: exclH, excludeModels: exclM };
+
+  const orig = extractCommandIdentity(role?.command);
+  if (role?.routeError || !Array.isArray(role?.command) || !role.command.length) {
+    return { command: role?.command ?? null, replaced: false, from: orig, to: null, reason: null, note: null, error: role?.routeError ?? "Role command unavailable" };
+  }
+  if (isCandidateAllowed(orig.harness, orig.model, poolOpts)) {
+    return { command: [...role.command], replaced: false, from: orig, to: orig, reason: null, note: null };
+  }
+
+  const catalog = buildModelCatalog(routes, models, [role.command, ...(extraCommands ?? [])]);
+  const routeSpec = role.route && Object.hasOwn(routes ?? {}, role.route) ? routes[role.route] : null;
+  // Hard constraint: if the original argv or route enforced CLI tool restrictions, only accept candidates that preserve it.
+  // Soft enhancement: for verify roles originally on harnesses without a CLI flag (e.g. agy browser-qa), still attach readOnlyArgs when available.
+  const enforceReadOnly = Boolean(orig.hasReadOnlyFlag || routeSpec?.readOnly);
+  const preferReadOnly = Boolean(enforceReadOnly || role.verify);
+  const reportNote = (harness, existing) => existing ?? (isReportRole(role) && normalizeHarness(harness) !== "claude" ? "Claude Artifact 미지원 · 마크다운 보고" : null);
+  let skippedForReadOnly = false;
+
+  for (const fb of routeSpec?.fallbacks ?? []) {
+    if (Array.isArray(fb?.command) && fb.command.length) {
+      const idn = extractCommandIdentity(fb.command);
+      if (!isCandidateAllowed(idn.harness, idn.model, poolOpts)) continue;
+      const cmd = [...fb.command];
+      if ((enforceReadOnly || preferReadOnly) && !idn.hasReadOnlyFlag) {
+        const def = catalog[modelKeyOf(idn.harness, idn.model)];
+        const ro = def?.readOnlyArgs?.length ? def.readOnlyArgs : defaultReadOnlyArgs(idn.harness);
+        if (enforceReadOnly && !ro.length) {
+          skippedForReadOnly = true;
+          continue;
+        }
+        if (ro.length) cmd.push(...ro);
+      }
+      return {
+        command: cmd,
+        replaced: true,
+        from: orig,
+        to: extractCommandIdentity(cmd),
+        reason: "route-fallback",
+        note: reportNote(idn.harness, fb.note ?? null),
+      };
+    }
+    if (fb?.model) {
+      const defs = findCatalogEntries(catalog, fb.model, fb.harness ?? null);
+      for (const def of defs) {
+        if (!isCandidateAllowed(def.harness, def.id, poolOpts)) continue;
+        const built = buildCommandFromModel(def, { effort: fb.effort ?? orig.effort, enforceReadOnly, preferReadOnly });
+        if (!built) {
+          skippedForReadOnly = true;
+          continue;
+        }
+        return {
+          command: built.command,
+          replaced: true,
+          from: orig,
+          to: extractCommandIdentity(built.command),
+          reason: "route-fallback",
+          note: reportNote(def.harness, fb.note ?? def.note ?? null),
+        };
+      }
+    }
+  }
+
+  const origDef = orig.model ? catalog[modelKeyOf(orig.harness, orig.model)] : null;
+  const origTier = origDef?.tier ?? inferModelTier(orig.model);
+  const candidates = Object.values(catalog).filter(def => isCandidateAllowed(def.harness, def.id, poolOpts));
+  const usable = enforceReadOnly ? candidates.filter(def => Array.isArray(def.readOnlyArgs) && def.readOnlyArgs.length > 0) : candidates;
+  if (!usable.length) {
+    return {
+      command: null,
+      replaced: false,
+      from: orig,
+      to: null,
+      reason: null,
+      note: null,
+      error: (enforceReadOnly && (candidates.length > 0 || skippedForReadOnly))
+        ? "읽기 전용 도구 제한을 유지할 수 있는 대체 모델이 없습니다"
+        : "허용된 모델 풀에서 대체 모델을 찾을 수 없습니다",
+    };
+  }
+  usable.sort((a, b) => {
+    const aTierDiff = Math.abs(a.tier - origTier), bTierDiff = Math.abs(b.tier - origTier);
+    const aHigher = a.tier >= origTier ? 0 : 1, bHigher = b.tier >= origTier ? 0 : 1;
+    const aSameH = a.harness === orig.harness ? 0 : 1, bSameH = b.harness === orig.harness ? 0 : 1;
+    return (origTier >= 3 ? b.tier - a.tier : aTierDiff - bTierDiff)
+      || aHigher - bHigher
+      || aSameH - bSameH
+      || b.tier - a.tier
+      || a.key.localeCompare(b.key);
+  });
+  const picked = usable[0];
+  let targetEffort = orig.effort ?? "high";
+  if (picked.tier < origTier) targetEffort = shiftEffort(targetEffort, 1, picked.efforts);
+  else if (picked.tier > origTier && origTier <= 2) targetEffort = shiftEffort(targetEffort, -1, picked.efforts);
+  const built = buildCommandFromModel(picked, { effort: targetEffort, enforceReadOnly, preferReadOnly });
+  return {
+    command: built.command,
+    replaced: true,
+    from: orig,
+    to: extractCommandIdentity(built.command),
+    reason: "tier-fallback",
+    note: reportNote(picked.harness, picked.note ?? null),
+  };
+}
+
+export function buildLaunchModalCatalog({ routesDoc = null, preset = null } = {}) {
+  const extraCommands = (preset?.roles ?? []).map(r => r?.command).filter(c => Array.isArray(c) && c.length);
+  const catalog = buildModelCatalog(routesDoc?.routes ?? {}, routesDoc?.models ?? {}, extraCommands);
+  const byHarness = new Map();
+  for (const def of Object.values(catalog)) {
+    if (!def.harness) continue;
+    if (!byHarness.has(def.harness)) byHarness.set(def.harness, []);
+    byHarness.get(def.harness).push(def);
+  }
+  const harnesses = [...byHarness.entries()]
+    .map(([id, models]) => {
+      const meta = HARNESS_META[id] ?? { label: id, icon: null, order: 99 };
+      models.sort((a, b) => b.tier - a.tier || a.id.localeCompare(b.id));
+      return { id, label: meta.label, icon: meta.icon, order: meta.order, models };
+    })
+    .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+  return { catalog, harnesses, extraCommands };
+}
+
+export function previewLaunchModels({ roles = [], allRoles = null, routesDoc = null, catalog = {}, enabledHarnesses = new Set(), enabledModels = new Set(), describeCommand = null } = {}) {
+  const allCatalogKeys = Object.keys(catalog);
+  const allHarnessIds = [...new Set(Object.values(catalog).map(m => m.harness).filter(Boolean))];
+  const effectiveModels = allCatalogKeys.filter(key => {
+    const def = catalog[key];
+    return def && enabledHarnesses.has(def.harness) && (enabledModels.has(key) || enabledModels.has(def.id));
+  });
+  const effectiveHarnesses = [...new Set(effectiveModels.map(key => catalog[key].harness))];
+  const isRestricted = allHarnessIds.some(h => !enabledHarnesses.has(h))
+    || allCatalogKeys.some(key => {
+      const def = catalog[key];
+      return !enabledModels.has(key) && !enabledModels.has(def.id);
+    });
+  const extraCommands = (allRoles ?? roles).map(r => r?.command).filter(c => Array.isArray(c) && c.length);
+  const entries = roles.map(role => {
+    const result = !isRestricted
+      ? { command: role.command, replaced: false, from: extractCommandIdentity(role.command), to: extractCommandIdentity(role.command), reason: null, note: null, ...(role.routeError ? { error: role.routeError } : {}) }
+      : resolveRoleModel(role, {
+        routes: routesDoc?.routes ?? {},
+        models: routesDoc?.models ?? {},
+        extraCommands,
+        allowHarnesses: effectiveHarnesses.length ? effectiveHarnesses : ["__none__"],
+        allowModels: effectiveModels.length ? effectiveModels : ["__none__"],
+      });
+    return {
+      role,
+      result,
+      ...(describeCommand ? {
+        originalHarness: describeCommand(role.command, role.routeError),
+        resolvedHarness: result.command ? describeCommand(result.command, null) : describeCommand(role.command, result.error),
+      } : {}),
+    };
+  });
+  return {
+    isRestricted,
+    allowHarnesses: effectiveHarnesses,
+    allowModels: effectiveModels,
+    entries,
+    changedCount: entries.filter(e => e.result.replaced).length,
+    errorCount: entries.filter(e => Boolean(e.result.error)).length,
+    hasValidPool: effectiveHarnesses.length > 0 && effectiveModels.length > 0,
+  };
+}

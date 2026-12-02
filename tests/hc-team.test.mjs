@@ -9,7 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:net';
 import { createServer as createTlsServer } from 'node:tls';
 import test from 'node:test';
-import { PRESET_JSON_SCHEMA, deriveSlices, diffPresetOverlay, formatSliceLine, mergePresetOverlay, parseDiffNumstat, parseRoleSelection, validatePreset } from '../skills/hc-team/scripts/hc-team.mjs';
+import { PRESET_JSON_SCHEMA, decisionRoutingFor, deriveDecisions, deriveHumanItems, deriveSlices, diffPresetOverlay, formatPoBrief, formatSliceLine, mergePresetOverlay, parseContextUsage, parseDiffNumstat, parseHumanOptions, parseRoleSelection, renderDecisionsMarkdown, validatePreset } from '../skills/hc-team/scripts/hc-team.mjs';
+import { deriveSliceBoard as uiDeriveSliceBoard } from '../herdr/hj-team/model.js';
 import { attributeListeners, dnsHost, parseLsofCwd, parseLsofListen, parsePs, probeTls } from '../skills/hc-team/scripts/servers.mjs';
 
 const cli = fileURLToPath(new URL('../skills/hc-team/scripts/hc-team.mjs', import.meta.url));
@@ -56,7 +57,16 @@ function sandbox(t) {
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, name), `#!${process.execPath}\n${body}\n`, { mode: 0o755 });
   };
-  return { cwd, home, env, presets, command, commandAsync, run, json, save, executable, log, config };
+  // A project override holds only the files a project edit wrote.
+  const overlay = (id, files, root = cwd) => {
+    const dir = join(root, 'docs/agent-presets', id);
+    for (const [name, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(dir, name)), { recursive: true });
+      writeFileSync(join(dir, name), text);
+    }
+    return dir;
+  };
+  return { cwd, home, env, presets, command, commandAsync, run, json, save, executable, overlay, log, config };
 }
 
 function mockHc(box, config = {}) {
@@ -91,12 +101,13 @@ if (verb === 'connect') {
   send({ jsonrpc: '2.0', id: request.id, result: { terminals: terminals.filter(t => (request.params.all || t.state === 'live') && Object.entries(filters).every(([key, value]) => t.labels?.[key] === value)) } });
 } else if (verb === 'run') {
   const label = args.find(x => /^hc\.team\.(role|server)=/.test(x));
-  const id = label.split('=')[1];
-  if (cfg.failSpawn === id || (label.startsWith('hc.team.server=') && cfg.failServer === id)) {
+  const staging = args.find(x => /^hc\.team\.fallback=staging:/.test(x));
+  const id = label ? label.split('=')[1] : staging ? staging.split(':')[1] : 'unknown';
+  if (cfg.failSpawn === id || (label?.startsWith('hc.team.server=') && cfg.failServer === id)) {
     console.error('spawn_failed: test failure');
     process.exitCode = 1;
   } else {
-    send({ address: 't' + id, name: flag('--name'), state: 'live' });
+    send({ address: staging ? 't' + id + '-fb' : 't' + id, name: flag('--name'), state: 'live' });
   }
 } else if (verb === 'wait') {
   const target = rest.at(-1);
@@ -128,6 +139,9 @@ if (verb === 'connect') {
   if (verb === 'rm' && cfg.failRm === rest[0]) {
     process.exitCode = 1;
     console.error('rm failed');
+  } else if (verb === 'kill' && cfg.failKill === rest[0]) {
+    process.exitCode = 1;
+    console.error('kill failed');
   } else send({});
 } else {
   throw Error('Unexpected mock call: ' + args.join(' '));
@@ -193,8 +207,7 @@ test('overlay shallow-merges roles, replaces servers and arrays, and validates f
   assert.deepEqual(global.roles[0].skills, ['existing']);
   assert.throws(() => mergePresetOverlay(global, { id: 'x' }), /Invalid overlay/);
   box.save(global);
-  const { overlayDir } = box.json(['init-project', global.id]);
-  writeFileSync(join(overlayDir, 'preset.json'), JSON.stringify({ roles: [{ id: 'qa', remove: true }] }));
+  box.overlay(global.id, { 'preset.json': JSON.stringify({ roles: [{ id: 'qa', remove: true }] }) });
   const result = box.command(['launch', global.id, '--dry-run', '--json']);
   assert.equal(result.status, 1);
   assert.deepEqual(JSON.parse(result.stdout).error.issues, [{ path: '/roles/0/talksTo/0', message: 'Unknown role qa' }]);
@@ -333,28 +346,21 @@ test('seed and preset CRUD honor HERDR_MOD_HJ_TEAM_DIR and HC_TEAM_PRESETS_DIR, 
   assert.deepEqual(readdirSync(dir).sort(), ['_models.md', '_routes.json', ...expected.map(id => `${id}.json`)]);
 });
 
-test('init-project finds the Git root and is idempotent, with QA sections by ID or skill', t => {
+test('a project override finds the Git root and holds only what the project changed', t => {
   const box = sandbox(t);
   execFileSync('git', ['init', '-q', box.cwd]);
   const subdir = join(box.cwd, 'nested', 'feature');
   mkdirSync(subdir, { recursive: true });
   box.save(preset({ roles: [role('web-qa'), role('browser-verifier', { skills: ['ego-recorder'] }), role('dev')] }));
-  const init = box.json(['init-project', 'example', '--cwd', subdir]);
-  assert.equal(init.overlayDir, join(box.cwd, 'docs/agent-presets/example'));
-  assert.deepEqual(init.created, ['preset.json', 'shared.md', 'roles/web-qa.md', 'roles/browser-verifier.md', 'roles/dev.md', 'tools/README.md']);
-  assert.deepEqual(init.skipped, []);
-  for (const id of ['web-qa', 'browser-verifier']) {
-    const text = readFileSync(join(init.overlayDir, `roles/${id}.md`), 'utf8');
-    for (const section of ['Base URLs & Dev Server', 'Login & Test Accounts', 'Key User Journeys', '`ego-rec` Recordings Inventory',
-      '`input-replay` Gesture Targets & Viewports', 'Known Flaky Areas', 'hc-team servers --run', 'never write credentials', 'selector']) {
-      assert.ok(text.includes(section), `missing ${section}`);
-    }
-  }
-  assert.doesNotMatch(readFileSync(join(init.overlayDir, 'roles/dev.md'), 'utf8'), /Key User Journeys/);
-  writeFileSync(join(init.overlayDir, 'shared.md'), 'Keep my edit.');
-  writeFileSync(join(init.overlayDir, 'preset.json'), '{"name":"Overlay name","roles":[{"id":"dev","default":false}]}');
-  assert.deepEqual(box.json(['init-project', 'example', '--cwd', subdir]), { ...init, created: [], skipped: init.created });
-  assert.equal(readFileSync(join(init.overlayDir, 'shared.md'), 'utf8'), 'Keep my edit.');
+  const overlayDir = join(box.cwd, 'docs/agent-presets/example');
+  assert.equal(box.command(['init-project', 'example', '--cwd', subdir, '--json']).status, 1, 'no command scaffolds an override');
+  // Saving the global settings as the project's merged preset is not an override: nothing is written.
+  const same = box.json(['overlay', 'save', 'example', '--merged', '--cwd', subdir, '--json', JSON.stringify(box.json(['preset', 'get', 'example']))]);
+  assert.deepEqual([same.written, same.state], [false, 'none']);
+  assert.equal(existsSync(overlayDir), false);
+  const saved = box.json(['overlay', 'save', 'example', '--cwd', subdir, '--json', '{"name":"Overlay name","roles":[{"id":"dev","default":false}]}']);
+  assert.equal(saved.dir, overlayDir);
+  assert.deepEqual(readdirSync(overlayDir), ['preset.json']);
   const { presets: [item] } = box.json(['preset', 'list', '--cwd', subdir]);
   assert.equal(item.globalPreset.name, 'Example');
   assert.equal(item.preset.name, 'Overlay name');
@@ -380,14 +386,22 @@ test('preset save bumps the global version only on content changes; update-proje
 
   const missing = box.command(['update-project', 'example', '--json']);
   assert.equal(missing.status, 1);
-  assert.match(JSON.parse(missing.stdout).error.message, /No project override for example; run hc-team init-project example first/);
-  const init = box.json(['init-project', 'example']);
-  const configPath = join(init.overlayDir, 'preset.json');
-  assert.deepEqual(readJson(configPath), { version: 1, baseVersion: 2 });
+  assert.match(JSON.parse(missing.stdout).error.message, /No project override for example/);
+  // Docs alone carry no version: nothing to sync, never outdated, and update-project writes nothing.
+  const overlayDir = box.overlay('example', { 'roles/dev.md': 'Dev notes', 'roles/reviewer.md': 'Review notes' });
+  const configPath = join(overlayDir, 'preset.json');
+  const docsOnly = box.json(['update-project', 'example']);
+  assert.deepEqual([docsOnly.changed, docsOnly.baseVersion, docsOnly.version], [false, null, null]);
+  assert.equal(Object.hasOwn(docsOnly, 'created'), false);
+  assert.match(box.run(['update-project', 'example']).stdout, /no preset\.json, nothing to sync/);
+  assert.equal(box.json(['overlay', 'show', 'example']).outdated, false);
+  assert.deepEqual(readdirSync(overlayDir).sort(), ['roles']);
+
+  box.json(['overlay', 'save', 'example', '--json', JSON.stringify({ description: 'Project' })]);
+  assert.deepEqual(readJson(configPath), { version: 1, baseVersion: 2, description: 'Project' });
   const current = box.json(['update-project', 'example']);
   assert.equal(current.changed, false);
   assert.equal(current.version, 1);
-  assert.deepEqual(current.created, []);
   assert.equal(box.json(['overlay', 'show', 'example']).outdated, false);
 
   // The project edits its override (override v2), then the global preset moves to v3 with a new role.
@@ -405,14 +419,11 @@ test('preset save bumps the global version only on content changes; update-proje
   const dry = box.json(['update-project', 'example', '--dry-run']);
   // Catching up to a new global version restarts the override revision: v2.2 → v3.1.
   assert.deepEqual([dry.dryRun, dry.changed, dry.previousVersion, dry.version, dry.previousBaseVersion, dry.baseVersion], [true, true, 2, 1, 2, 3]);
-  assert.deepEqual(dry.created, ['roles/qa.md']);
   assert.equal(readFileSync(configPath, 'utf8'), before);
-  assert.equal(existsSync(join(init.overlayDir, 'roles/qa.md')), false);
 
   const synced = box.json(['update-project', 'example']);
   assert.deepEqual([synced.changed, synced.version, synced.baseVersion], [true, 1, 3]);
-  assert.deepEqual(synced.created, ['roles/qa.md']);
-  assert.match(readFileSync(join(init.overlayDir, 'roles/qa.md'), 'utf8'), /Key User Journeys/);
+  assert.equal(existsSync(join(overlayDir, 'roles/qa.md')), false, 'a new global role gets no starter doc');
   assert.deepEqual(readJson(configPath), { version: 1, baseVersion: 3, description: 'Project', roles: [{ id: 'dev', default: false }] });
   assert.equal(box.json(['overlay', 'show', 'example']).outdated, false);
   assert.equal(box.json(['update-project', 'example']).changed, false);
@@ -435,7 +446,7 @@ test('preset save bumps the global version only on content changes; update-proje
   assert.deepEqual([pruned.pruned, pruned.version, pruned.baseVersion], [true, 2, 4]);
   assert.match(box.run(['update-project', 'example']).stdout, /up to date \(v4\.2\)/);
   assert.deepEqual(readJson(configPath), { version: 2, baseVersion: 4, description: 'Project', roles: [{ id: 'dev', default: false }] });
-  assert.ok(existsSync(join(init.overlayDir, 'roles/reviewer.md')));
+  assert.ok(existsSync(join(overlayDir, 'roles/reviewer.md')));
 });
 
 test('launch dry-run resolves argv and Codex flags before --; only queries hc to validate an implicit parent', t => {
@@ -485,6 +496,7 @@ test('launch starts servers first, continues readiness after a message, never re
   box.executable('custom-agent', 'process.exit(99);');
   mockHc(box, { runningServer: true, cwd: box.cwd, failSpawn: 'broken', notStarted: ['tdev'], messageDuringWait: ['tqa'] });
   mockProcesses(box, { ps: '99 1 node server.mjs\n', listeners: 'p99\ncnode\nn*:4010\n' });
+  box.overlay('example', { 'shared.md': 'Shared' });
   const result = box.json(['launch', 'example', '--with-servers', '--task', 'Line one.\nLine two.', '--parent', 'tparent']);
   assert.deepEqual(result.servers, [{ id: 'web', address: 'tweb', name: `${result.runId}--web`, ready: true, urls: ['http://localhost:4010'], reason: null }]);
   const [dev, qa, broken] = result.roles;
@@ -497,6 +509,7 @@ test('launch starts servers first, continues readiness after a message, never re
   assert.match(brief, /Line one\.\nLine two\./);
   assert.match(brief, /src\/\*\*/);
   assert.match(brief, /docs\/agent-presets\/example\/shared\.md/);
+  assert.doesNotMatch(brief, /roles\/dev\.md|tools\/README\.md/, 'the brief lists only the override docs that exist');
   const snapshot = join(result.runDir, 'preset.json');
   const original = readFileSync(snapshot, 'utf8');
   assert.deepEqual(JSON.parse(original).roles[0].command, ['custom-agent']);
@@ -594,9 +607,8 @@ test('route table validates, reports usage and raw SHAs, guards writes, and reso
   assert.equal(box.command(['models', 'save', '--text', '# stale', '--expected-sha', '0'.repeat(64)]).status, 1);
   const updatedModels = box.json(['models', 'save', '--text', '# Models v2', '--expected-sha', savedModels.modelsSha]);
   assert.equal(updatedModels.modelsSha, sha(savedModels.modelsPath));
-  const { overlayDir } = box.json(['init-project', 'example']);
   const overlay = { roles: [{ id: 'dev', command: ['node', 'local'] }, { id: 'reviewer', route: 'review' }] };
-  writeFileSync(join(overlayDir, 'preset.json'), JSON.stringify(overlay));
+  box.overlay('example', { 'preset.json': JSON.stringify(overlay) });
   const { presets: [row] } = box.json(['preset', 'list']);
   assert.deepEqual(row.globalPreset, authored);
   assert.equal(row.globalSha, sha(globalFile));
@@ -675,7 +687,7 @@ test('overlay show and preset list report none, docs, config, and broken without
   assert.equal(sharedOnly.summary.count, 0);
   assert.equal(list().presets[0].hasOverlay, false);
 
-  box.json(['init-project', 'example']);
+  box.overlay('example', { 'preset.json': '{"version":1,"baseVersion":1}', 'roles/dev.md': 'Dev', 'roles/reviewer.md': 'Review', 'tools/README.md': 'Tools' });
   let docs = show();
   assert.equal(docs.state, 'docs');
   assert.equal(docs.summary.count, 0);
@@ -747,7 +759,6 @@ test('overlay show and preset list report none, docs, config, and broken without
   assert.equal(launch.status, 1);
   assert.match(JSON.parse(launch.stdout).error.message, /Invalid|overlay/i);
   assert.equal(box.command(['preset', 'get', 'example', '--merged', '--json']).status, 1);
-  assert.equal(box.command(['init-project', 'example', '--json']).status, 1);
   box.save(preset({ id: 'healthy', roles: [role('qa')] }));
   assert.deepEqual(box.json(['roles', '--cwd', box.cwd]).roles.map(row => row.ref), ['healthy.qa']);
 
@@ -784,8 +795,7 @@ test('preset listing isolates malformed and dangling global files and a broken o
   const box = sandbox(t);
   box.save(preset());
   box.save(preset({ id: 'bad-overlay' }));
-  const { overlayDir } = box.json(['init-project', 'bad-overlay']);
-  writeFileSync(join(overlayDir, 'preset.json'), '{"roles":[{"id":"dev","command":[]}]}');
+  const overlayDir = box.overlay('bad-overlay', { 'preset.json': '{"roles":[{"id":"dev","command":[]}]}' });
   writeFileSync(join(box.presets, 'bad-json.json'), '{');
   symlinkSync(join(box.cwd, 'missing.json'), join(box.presets, 'bad-link.json'));
   const { presets, errors } = box.json(['preset', 'list']);
@@ -1011,9 +1021,8 @@ test('overlay remove dry-runs, then removes the reviewed tree and prunes only em
 test('overlay remove --config-only preserves documents and works after the global preset is deleted', t => {
   const box = sandbox(t);
   box.save(preset());
-  const { overlayDir } = box.json(['init-project', 'example']);
+  const overlayDir = box.overlay('example', { 'preset.json': JSON.stringify({ description: 'Project' }), 'shared.md': 'Shared', 'roles/dev.md': 'Dev' });
   const configPath = join(overlayDir, 'preset.json');
-  writeFileSync(configPath, JSON.stringify({ description: 'Project' }));
   rmSync(join(box.presets, 'example.json'));
   const args = ['overlay', 'remove', 'example', '--config-only'];
   const plan = box.json(args);
@@ -1127,9 +1136,8 @@ test('overlay remove rejects stale plans after additions, same-size edits, delet
 test('overlay remove --config-only rejects a same-size edit until the new config plan is reviewed', t => {
   const box = sandbox(t);
   box.save(preset());
-  const { overlayDir } = box.json(['init-project', 'example']);
+  const overlayDir = box.overlay('example', { 'preset.json': '{"name":"A"}', 'shared.md': 'Shared' });
   const configPath = join(overlayDir, 'preset.json');
-  writeFileSync(configPath, '{"name":"A"}');
   const args = ['overlay', 'remove', 'example'];
   const all = box.json(args);
   const config = box.json([...args, '--config-only']);
@@ -1263,7 +1271,7 @@ test('preset update rejects target changes and stale edits; new saves and seed p
   assert.equal(readJson(example).name, 'updated');
 });
 
-test('init-project refuses each escaped ancestor before touching any project or outside files', t => {
+test('overlay save and update-project refuse each escaped ancestor before touching any project or outside files', t => {
   const box = sandbox(t);
   box.save(preset());
   const outside = join(box.cwd, 'outside');
@@ -1273,10 +1281,14 @@ test('init-project refuses each escaped ancestor before touching any project or 
     const linkPath = join(root, ancestor);
     mkdirSync(dirname(linkPath), { recursive: true });
     symlinkSync(outside, linkPath, 'dir');
-    const result = box.command(['init-project', 'example', '--cwd', root, '--json']);
-    assert.equal(result.status, 1);
-    assert.match(JSON.parse(result.stdout).error.message, /escapes project root/);
-    assert.deepEqual(readdirSync(outside), []);
+    const commands = [['update-project', 'example', '--cwd', root, '--json']];
+    if (i < 3) commands.push(['overlay', 'save', 'example', '--cwd', root, '--json', '{"name":"Project"}']);
+    for (const args of commands) {
+      const result = box.command(args);
+      assert.equal(result.status, 1);
+      assert.match(JSON.parse(result.stdout).error.message, /escapes project root/);
+      assert.deepEqual(readdirSync(outside), []);
+    }
     assert.ok(!existsSync(join(root, 'docs/agent-presets/example/shared.md')));
     assert.ok(!existsSync(join(root, 'docs/agent-presets/example/preset.json')));
   }
@@ -1406,7 +1418,7 @@ test('machine config resolves per-machine executables and injects env; launch --
   assert.equal(launched.parentNotified, true);
   const brief = readFileSync(launched.roles[0].briefPath, 'utf8');
   assert.match(brief, /Stand by for instructions from parent \(tparent\)/);
-  assert.match(brief, /## Lifecycle\nResident teammate for run .* until the team is disbanded .* or parent \(tparent\) closes/);
+  assert.match(brief, /Lifecycle: Resident until `hc-team stop .*` or parent \(tparent\) closes/);
   const log = readLog(box.log);
   const runArgs = log.find(row => row.args[0] === 'run').args;
   assert.ok(runArgs.includes('--parent') && runArgs.includes('tparent') && !runArgs.includes('--outlive-parent'));
@@ -1414,8 +1426,7 @@ test('machine config resolves per-machine executables and injects env; launch --
   const parentSend = log.find(row => row.args[0] === 'send' && row.args.at(-2) === 'tparent');
   assert.ok(parentSend);
   assert.match(parentSend.args.at(-1), /Active resident roles:\n- dev \(tdev\)/);
-  assert.match(parentSend.args.at(-1), /Do NOT `hc kill` \/ `hc rm` them after finishing a task/);
-  assert.match(parentSend.args.at(-1), /parent session closes/);
+  assert.match(parentSend.args.at(-1), /Keep roles resident until `hc-team stop/);
 });
 
 test('login shell probe parses sentinel PATH past stdout noise and spawnTerminal wraps command in user shell exec', t => {
@@ -1468,12 +1479,12 @@ test('brief injects role tools, resolved SKILL.md paths, global _tools.md, and o
   const launched = box.json(['launch', 'example', '--task', 'Check UI']);
   assert.equal(launched.roles[0].sent, true);
   const brief = readFileSync(launched.roles[0].briefPath, 'utf8');
-  assert.match(brief, /## Preferred tools & scripts \(use first\)/);
+  assert.match(brief, /## Tools\n/);
   assert.match(brief, /ego-browser nodejs \(never Playwright\)/);
   assert.ok(brief.includes(`my-tool -> ${skillFile}`));
   assert.ok(brief.includes('- missing-skill'));
-  assert.ok(brief.includes(`${globalTools} (global verified CLI/script playbook)`));
-  assert.ok(brief.includes(`${helperScript} (project helper script)`));
+  assert.ok(brief.includes(`${globalTools} (global CLI playbook)`));
+  assert.ok(brief.includes(`${helperScript} (helper script)`));
 });
 
 test('scalable roles fan out into isolated git worktrees with per-role distinct-port servers and send routing', t => {
@@ -1875,7 +1886,7 @@ test('hc-team spawn adds ad-hoc resident roles into a run, blocks preset bypass,
   assert.equal(spawned.role.sent, true);
   assert.equal(spawned.role.adhoc, true);
   const brief = readFileSync(spawned.role.briefPath, 'utf8');
-  assert.match(brief, /## Lifecycle\nResident teammate for run/);
+  assert.match(brief, /Lifecycle: Resident until `hc-team stop/);
   assert.match(brief, /Read-only/);
   assert.match(brief, /db\/\*\*/);
 
@@ -1913,7 +1924,7 @@ test('1~N scalable role starts 1 resident by default, exposes scalableRoles, aut
   const runId = launched.runId;
   assert.deepEqual(launched.roles.map(r => r.id), ['dev']);
   const notify = readLog(box.log).findLast(x => x.args[0] === 'send' && x.args.at(-2) === 'tpo');
-  assert.match(notify.args.at(-1), /Scale-out available \(1~N \/ 0~N\): dev \(1\/8, next dev-2\)/);
+  assert.match(notify.args.at(-1), /Scale-out: dev \(1\/8 -> dev-2\)/);
 
   const poEnv = { HC_TERMINAL_ID: 'tpo' };
   mockHc(box, { terminals: [
@@ -2067,13 +2078,15 @@ test('async slice pipeline: queues S2, captures clean git diff + preview URL, fa
   const phases = Object.fromEntries(deriveSlices(readLog(join(launched.runDir, 'events.jsonl'))).map(s => [s.id, s.phase]));
   assert.equal(phases.S3, 'done');
 
-  // A writer whose reviewers are all gone still waits: the parent is told which role to bring back.
+  // When configured reviewers are gone but parent agent is live, slice waits in awaiting-po (neither false done nor false human alert).
   mockHc(box, { terminals: terminals.filter(t => !['tqa', 'tperf', 'trev'].includes(t.address)) });
   writeFileSync(join(repo, 'index.html'), '<div id="banner" aria-label="Notice">Hello S1</div>\n<h1>Home page</h1>\n');
   const lone = box.json(['ready', 'S1', 'Reworded heading'], { env: devEnv });
   assert.deepEqual(lone.verifiers, []);
   assert.match(readLog(box.log).findLast(x => x.args[0] === 'send' && x.args.at(-2) === 'tpo').args.at(-1), /reviewer not live \(qa, perf, reviewer\) → review it yourself or hc-team launch example /);
-  assert.equal(deriveSlices(readLog(join(launched.runDir, 'events.jsonl'))).find(s => s.id === 'S1').phase, 'needs-human');
+  const loneSlice = deriveSlices(readLog(join(launched.runDir, 'events.jsonl'))).find(s => s.id === 'S1');
+  assert.equal(loneSlice.phase, 'awaiting-po');
+  assert.deepEqual(loneSlice.missingReviewers, ['qa', 'perf', 'reviewer']);
 });
 
 test('deliver retries Enter via hc keys when TUI prompt sits unsubmitted, and skips retry when empty or working', t => {
@@ -2215,6 +2228,7 @@ test('cross-preset role catalog and spawn --from import roles into the same asyn
   assert.match(JSON.parse(collideErr.stdout).error.message, /--id <uniqueId>/);
 
   // Import perf-lab.perf-auditor on standby (no --task needed), preserving verify/skills/tools/overlay links.
+  box.overlay('perf-lab', { 'roles/perf-auditor.md': 'Audit notes' }, repo);
   const imported = box.json(['spawn', '--from', 'perf-lab.perf-auditor'], { env: poEnv });
   assert.equal(imported.role.id, 'perf-auditor');
   assert.equal(imported.role.verify, true);
@@ -2762,7 +2776,7 @@ test('every launched role has a default-workflow stage: analysis roles take new 
 
   const statusText = box.run(['status', runId], { env: poEnv }).stdout;
   assert.match(statusText, /workflow \(.*\): New work → triage → advisor → you/);
-  assert.match(statusText, /PO dispatch \(.*\): 1\) New work -> hc-team send triage/);
+  assert.match(statusText, /PO dispatch \(.*\): New work -> hc-team send triage/);
 
   // New work sent straight to a writer is flagged; the analysis head is not.
   const direct = box.run(['send', 'fixer', 'Fix the crash', '--accept', 'No crash', '--json'], { env: poEnv });
@@ -2770,7 +2784,7 @@ test('every launched role has a default-workflow stage: analysis roles take new 
   assert.match(JSON.parse(direct.stdout).workflowHint, /send the request there first/);
   const s2 = box.json(['send', 'triage', 'Sort the error spike', '--accept', 'Groups ranked'], { env: poEnv });
   assert.equal(s2.workflowHint, undefined);
-  assert.match(s2.next, /routes automatically to advisor/);
+  assert.match(s2.next, /Auto-routes on ready: advisor/);
 
   // triage → advisor is automatic; the last analysis result comes back with the split step.
   const triageReady = box.json(['ready', s2.slice, 'Two groups', '--artifact', notes, '--next-accept', 'Each group has a fix plan'], { env: { HC_TERMINAL_ID: 't-triage' } });
@@ -2839,4 +2853,1039 @@ test('roles added mid-run join the default workflow: launch --run, scale-out, an
   const [st] = box.json(['status', runId], { env: poEnv });
   assert.deepEqual(st.workflow.intake, ['triage', 'advisor']);
   assert.ok(st.workflow.lines.includes('Every finished slice ⇒ reporter (auto report)'));
+});
+
+test('launch --allow-harnesses/--allow-models resolves fallbacks per route & tier, and dynamic models + fallback resumes active slices', t => {
+  const box = sandbox(t);
+  const repo = join(box.cwd, 'repo');
+  mkdirSync(repo, { recursive: true });
+  execFileSync('git', ['init', '-q', repo]);
+  writeFileSync(join(repo, 'app.js'), 'export const v = 1;\n');
+  execFileSync('git', ['add', '.'], { cwd: repo });
+  execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'init'], { cwd: repo });
+
+  for (const binName of ['claude', 'pi-bolt', 'agy']) {
+    box.executable(binName, 'process.exit(0);');
+  }
+  const fullRoutes = {
+    schemaVersion: 1,
+    reviewed: '2026-12-03',
+    models: {
+      'claude-fable-5-2': { harness: 'claude', command: ['claude', '--model', 'claude-fable-5-2'], effortFlag: '--effort', efforts: ['low', 'medium', 'high', 'xhigh'], tier: 3 },
+      'claude-opus-5-5': { harness: 'claude', command: ['claude', '--model', 'claude-opus-5-5'], effortFlag: '--effort', efforts: ['low', 'medium', 'high', 'xhigh'], tier: 2 },
+      'gpt-6.2-astra': { harness: 'pi', command: ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-astra'], effortFlag: '--thinking', efforts: ['low', 'medium', 'high', 'xhigh'], readOnlyArgs: ['--exclude-tools', 'edit,write'], tier: 3 },
+      'gpt-6.2-sol': { harness: 'pi', command: ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-sol'], effortFlag: '--thinking', efforts: ['low', 'medium', 'high', 'xhigh'], readOnlyArgs: ['--exclude-tools', 'edit,write'], tier: 2 },
+      'gemini-4-neon': { harness: 'agy', command: ['agy', '--model', 'gemini-4-neon-{effort}'], efforts: ['low', 'medium', 'high', 'xhigh'], tier: 3 },
+    },
+    routes: {
+      plan: {
+        command: ['claude', '--model', 'claude-fable-5-2', '--effort', 'xhigh'],
+        fallbacks: [
+          { model: 'claude-opus-5-5', effort: 'xhigh' },
+          { model: 'gemini-4-neon', effort: 'xhigh' },
+          { model: 'gpt-6.2-astra', effort: 'xhigh' },
+          { model: 'gpt-6.2-sol', effort: 'xhigh' },
+        ],
+      },
+      implement: {
+        command: ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-sol', '--thinking', 'high'],
+        fallbacks: [{ model: 'gpt-6.2-astra', effort: 'medium' }],
+      },
+      'deep-review': {
+        command: ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-astra', '--thinking', 'high', '--exclude-tools', 'edit,write'],
+        readOnly: true,
+        fallbacks: [{ model: 'claude-fable-5-2', effort: 'high' }, { model: 'gpt-6.2-sol', effort: 'xhigh' }],
+      },
+    },
+  };
+  const savedRoutes = box.json(['routes', 'save', '--stdin'], { input: JSON.stringify(fullRoutes) });
+  assert.deepEqual(Object.keys(savedRoutes.models), Object.keys(fullRoutes.models));
+  assert.equal(box.command(['routes', 'save', '--json', JSON.stringify({
+    ...fullRoutes,
+    routes: { ...fullRoutes.routes, plan: { command: ['claude'], fallbacks: [{ model: 'missing-model' }] } },
+  })]).status, 1);
+
+  box.save(preset({
+    id: 'squad', name: 'Squad',
+    roles: [
+      role('advisor', { route: 'plan', readOnly: true }),
+      role('dev', { route: 'implement' }),
+      role('reviewer', { route: 'deep-review', readOnly: true, verify: true, after: ['dev'] }),
+      role('designer', { command: ['claude', '--model', 'claude-fable-5-2', '--effort', 'high'], readOnly: true }),
+    ],
+  }));
+
+  // Dry-run with only Pi + Astra/Sol maps advisor -> astra xhigh, literal designer -> astra high, keeps dev & reviewer intact.
+  const dry = box.json(['launch', 'squad', '--cwd', repo, '--no-parent', '--allow-harnesses', 'pi', '--allow-models', 'gpt-6.2-astra,gpt-6.2-sol', '--dynamic-models', '--dry-run']);
+  assert.equal(dry.dynamicModels, true);
+  const cmdOf = id => dry.roles.find(r => r.id === id).command.map(x => basename(x));
+  assert.deepEqual(cmdOf('advisor'), ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-astra', '--thinking', 'xhigh']);
+  assert.deepEqual(cmdOf('dev'), ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-sol', '--thinking', 'high']);
+  assert.deepEqual(cmdOf('reviewer'), ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-astra', '--thinking', 'high', '--exclude-tools', 'edit,write']);
+  assert.deepEqual(cmdOf('designer'), ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-astra', '--thinking', 'high']);
+  assert.equal(dry.modelSubstitutions.length, 2);
+
+  // Narrowing to ONLY gpt-6.2-sol bumps deep-review to sol xhigh with --exclude-tools, while advisor gets sol xhigh without blocking write.
+  const solOnly = box.json(['launch', 'squad', '--cwd', repo, '--no-parent', '--allow-harnesses', 'pi', '--allow-models', 'gpt-6.2-sol', '--dry-run']);
+  assert.deepEqual(solOnly.roles.find(r => r.id === 'advisor').command.map(x => basename(x)), ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-sol', '--thinking', 'xhigh']);
+  assert.deepEqual(solOnly.roles.find(r => r.id === 'reviewer').command.map(x => basename(x)), ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-sol', '--thinking', 'xhigh', '--exclude-tools', 'edit,write']);
+
+  // Live run with --dynamic-models: PO.md + notification describe auto-fallback; status detects quota; fallback rotates & continues S1.
+  mockHc(box, { trackRuns: true, terminals: [{ address: 'tpo', state: 'live', reported: true, status: { state: 'idle' } }] });
+  const launched = box.json(['launch', 'squad', '--cwd', repo, '--parent', 'tpo', '--roles', 'advisor,dev', '--dynamic-models', '--notify-parent']);
+  const runId = launched.runId;
+  const poMd = readFileSync(launched.poGuide, 'utf8');
+  assert.match(poMd, /## Dynamic Models \(Auto-Fallback\)/);
+  assert.match(poMd, new RegExp(`hc-team fallback <role> --run ${runId} --json`));
+  const meta = readJson(join(launched.runDir, 'meta.json'));
+  assert.equal(meta.dynamicModels, true);
+
+  // Dispatch S1 to advisor and create a partial uncommitted edit on disk.
+  const poEnv = { HC_TERMINAL_ID: 'tpo' };
+  const s1 = box.json(['send', 'advisor', 'Design fallback architecture', '--accept', 'Plan written', '--run', runId], { env: poEnv });
+  writeFileSync(join(repo, 'app.js'), 'export const v = 2;\n');
+
+  // Simulate advisor hitting Claude 5-hour quota limit.
+  const advAddr = launched.roles.find(r => r.id === 'advisor').address;
+  const devAddr = launched.roles.find(r => r.id === 'dev').address;
+  const baseLabels = (rid, cwd) => ({ 'hc.team.run': runId, 'hc.team.preset': 'squad', 'hc.team.role': rid, 'hc.team.cwd': cwd, 'hc.team.parent': 'tpo' });
+  mockHc(box, {
+    terminals: [
+      { address: 'tpo', state: 'live', reported: true, status: { state: 'idle' } },
+      { address: advAddr, name: `${runId}-advisor`, state: 'live', cwd: repo, status: { state: 'blocked' }, labels: baseLabels('advisor', repo) },
+      { address: devAddr, name: `${runId}-dev`, state: 'live', cwd: repo, status: { state: 'idle' }, labels: baseLabels('dev', repo) },
+    ],
+    readText: { [advAddr]: "Worked on section 1\nYou've hit your 5-hour limit · resets 7:50pm · out of usage credits\n" },
+  });
+  const [st] = box.json(['status', runId], { env: poEnv });
+  assert.equal(st.dynamicModels, true);
+  const advStatus = st.roles.find(r => r.id === 'advisor');
+  assert.equal(advStatus.quotaExhausted, true);
+  assert.equal(advStatus.fallbackCommand, `hc-team fallback advisor --run ${runId} --json`);
+
+  // PO triggers fallback exhausting entire Claude harness -> advisor moves straight to gemini-4-neon xhigh and resumes S1!
+  const fb = box.json(['fallback', 'advisor', '--run', runId, '--exhausted-harness', 'claude', '--reason', 'Claude 5h limit'], { env: poEnv });
+  assert.equal(fb.sent, true);
+  assert.equal(fb.to.harness, 'agy');
+  assert.equal(fb.to.model, 'gemini-4-neon');
+  assert.equal(fb.to.effort, 'xhigh');
+  assert.deepEqual(fb.resumedSlices, [s1.slice]);
+  assert.ok(fb.handoffPath && existsSync(fb.handoffPath));
+  assert.match(readFileSync(fb.handoffPath, 'utf8'), /5-hour limit/);
+  const brief = readFileSync(fb.briefPath, 'utf8');
+  assert.match(brief, /## Continuation \(Model Fallback\)/);
+  assert.match(brief, new RegExp(s1.slice));
+  assert.match(brief, /app\.js/);
+  const updatedSnap = readJson(join(launched.runDir, 'preset.json'));
+  assert.deepEqual(updatedSnap.roles.find(r => r.id === 'advisor').command, ['agy', '--model', 'gemini-4-neon-xhigh']);
+  const updatedMeta = readJson(join(launched.runDir, 'meta.json'));
+  assert.deepEqual(updatedMeta.modelPool.exhaustedHarnesses, ['claude']);
+  assert.deepEqual(updatedMeta.instanceCommands.advisor, ['agy', '--model', 'gemini-4-neon-xhigh']);
+  const fbLog = readLog(box.log);
+  const runIdx = fbLog.findIndex(x => x.args[0] === 'run' && x.args.includes('hc.team.fallback=staging:advisor'));
+  const waitIdx = fbLog.findIndex((x, i) => i > runIdx && x.args[0] === 'wait' && x.args.at(-1) === 'tadvisor-fb');
+  const killIdx = fbLog.findIndex(x => x.args[0] === 'kill' && x.args[1] === advAddr);
+  const promoteIdx = fbLog.findIndex((x, i) => i > killIdx && x.args[0] === 'label' && x.args[1] === 'tadvisor-fb' && x.args.includes('hc.team.role=advisor'));
+  assert.ok(runIdx >= 0 && waitIdx > runIdx && killIdx > waitIdx && promoteIdx > killIdx, 'replacement stages and becomes ready BEFORE old terminal is killed');
+  assert.ok(!fbLog.some(x => x.args[0] === 'kill' && x.args[1] === devAddr), 'other roles stay untouched');
+});
+
+test('fallback preserves old terminal on failure, isolates scaled instances, enforces read-only & pool rules, and restores pending reviews', t => {
+  const box = sandbox(t);
+  const repo = join(box.cwd, 'repo');
+  mkdirSync(repo, { recursive: true });
+  execFileSync('git', ['init', '-q', repo]);
+  writeFileSync(join(repo, 'app.js'), 'export const x = 1;\n');
+  execFileSync('git', ['-C', repo, 'add', '.']);
+  execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init']);
+
+  for (const binName of ['claude', 'pi-bolt', 'agy']) box.executable(binName, 'process.exit(0);');
+  box.run(['routes', 'save', '--stdin'], {
+    input: JSON.stringify({
+      schemaVersion: 1, reviewed: '2026-12-03',
+      models: {
+        'claude-fable-5-2': { harness: 'claude', command: ['claude', '--model', 'claude-fable-5-2'], effortFlag: '--effort', efforts: ['high', 'xhigh'], readOnlyArgs: ['--disallowedTools', 'Edit,Write,NotebookEdit'], tier: 3 },
+        'gpt-6.2-astra': { harness: 'pi', command: ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-astra'], effortFlag: '--thinking', efforts: ['high', 'xhigh'], readOnlyArgs: ['--exclude-tools', 'edit,write'], tier: 3 },
+        'gpt-6.2-sol': { harness: 'pi', command: ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-sol'], effortFlag: '--thinking', efforts: ['medium', 'high', 'xhigh'], readOnlyArgs: ['--exclude-tools', 'edit,write'], tier: 2 },
+        'gemini-4-neon': { harness: 'agy', command: ['agy', '--model', 'gemini-4-neon-{effort}'], efforts: ['high', 'xhigh'], tier: 3 },
+      },
+      routes: {
+        implement: { command: ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-sol', '--thinking', 'high'], fallbacks: [{ model: 'gpt-6.2-astra', effort: 'high' }, { model: 'claude-fable-5-2', effort: 'high' }] },
+        'deep-review': { command: ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-astra', '--thinking', 'high', '--exclude-tools', 'edit,write'], readOnly: true, fallbacks: [{ model: 'claude-fable-5-2', effort: 'high' }, { model: 'gemini-4-neon', effort: 'high' }] },
+      },
+    }),
+  });
+  box.save(preset({
+    id: 'scaled', name: 'Scaled',
+    roles: [
+      role('dev', { route: 'implement', scalable: true }),
+      role('qa', { route: 'deep-review', readOnly: true, verify: true, after: ['dev'] }),
+      role('perf', { route: 'deep-review', readOnly: true, verify: true, after: ['dev'] }),
+    ],
+  }));
+
+  mockHc(box, { trackRuns: true, terminals: [{ address: 'tpo', state: 'live', reported: true, status: { state: 'idle' } }] });
+  const launched = box.json(['launch', 'scaled', '--cwd', repo, '--parent', 'tpo', '--roles', 'dev=2,qa,perf', '--allow-harnesses', 'pi,claude', '--dynamic-models']);
+  const runId = launched.runId;
+  const poEnv = { HC_TERMINAL_ID: 'tpo' };
+  const lbl = rid => ({ 'hc.team.run': runId, 'hc.team.preset': 'scaled', 'hc.team.role': rid, 'hc.team.cwd': repo, 'hc.team.parent': 'tpo' });
+  const liveTerms = [
+    { address: 'tpo', state: 'live', reported: true, status: { state: 'idle' } },
+    { address: 'tdev', name: `${runId}-dev`, state: 'live', cwd: repo, status: { state: 'blocked' }, labels: lbl('dev') },
+    { address: 'tdev-2', name: `${runId}-dev-2`, state: 'live', cwd: repo, status: { state: 'idle' }, labels: lbl('dev-2') },
+    { address: 'tqa', name: `${runId}-qa`, state: 'live', cwd: repo, status: { state: 'idle' }, labels: lbl('qa') },
+    { address: 'tperf', name: `${runId}-perf`, state: 'live', cwd: repo, status: { state: 'idle' }, labels: lbl('perf') },
+  ];
+
+  // 1. Tightened QUOTA_LIMIT_RE ignores ordinary rate-limit engineering prose, while flagging exited quota crashes.
+  mockHc(box, {
+    terminals: [
+      ...liveTerms.filter(x => x.address !== 'tdev-2'),
+      { address: 'tdev-2', name: `${runId}-dev-2`, state: 'finished', cwd: repo, status: { state: 'idle' }, labels: lbl('dev-2') },
+    ],
+    readText: {
+      tdev: 'Please approve testing rate limit handling in auth middleware',
+      'tdev-2': "Error: You've hit your 5-hour limit · out of usage credits",
+    },
+  });
+  const [st] = box.json(['status', runId], { env: poEnv });
+  assert.equal(st.roles.find(r => r.id === 'dev').quotaExhausted, undefined, 'ordinary rate-limit prose must not false-positive');
+  assert.equal(st.exitedQuotaRoles.length, 1);
+  assert.equal(st.exitedQuotaRoles[0].id, 'dev-2');
+
+  // 2. Spawn failure during fallback leaves old terminal unkilled and metadata untouched.
+  mockHc(box, { terminals: liveTerms, failSpawn: 'dev-2' });
+  const failFb = box.command(['fallback', 'dev-2', '--run', runId, '--json'], { env: poEnv });
+  assert.equal(failFb.status, 1);
+  assert.ok(!readLog(box.log).some(x => x.args[0] === 'kill' && x.args[1] === 'tdev-2'), 'old terminal must survive failed staging spawn');
+  assert.equal(readJson(join(launched.runDir, 'meta.json')).instanceCommands?.['dev-2'], undefined);
+
+  // 3. Successful fallback on dev-2 updates ONLY meta.instanceCommands['dev-2'], leaving dev template in preset.json intact!
+  mockHc(box, { terminals: liveTerms });
+  const dev2Fb = box.json(['fallback', 'dev-2', '--run', runId], { env: poEnv });
+  assert.equal(dev2Fb.to.model, 'gpt-6.2-astra');
+  assert.deepEqual(readJson(join(launched.runDir, 'meta.json')).instanceCommands['dev-2'], ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-astra', '--thinking', 'high']);
+  assert.deepEqual(readJson(join(launched.runDir, 'preset.json')).roles.find(r => r.id === 'dev').command, ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-sol', '--thinking', 'high']);
+
+  // 4. --to respects meta.modelPool (agy disallowed unless --force).
+  const disallowed = box.command(['fallback', 'dev-2', '--run', runId, '--to', 'gemini-4-neon:high', '--json'], { env: poEnv });
+  assert.equal(disallowed.status, 1);
+  assert.match(disallowed.stderr + disallowed.stdout, /outside run .* allowed model pool/);
+  const forced = box.json(['fallback', 'dev-2', '--run', runId, '--to', 'gemini-4-neon:high', '--force', '--dry-run'], { env: poEnv });
+  assert.equal(forced.to.model, 'gemini-4-neon');
+
+  // 5. Fallback on readOnly deep-review role preserves CLI read-only restriction on Claude (--disallowedTools)
+  //    AND restores pending review for perf even after qa already failed S1 (phase === 'fixing')!
+  const s1 = box.json(['send', 'dev', 'Implement cache', '--accept', 'Cache works', '--run', runId], { env: poEnv });
+  writeFileSync(join(repo, 'app.js'), 'export const x = 2;\n');
+  box.json(['ready', s1.slice, 'Cache v1', '--no-preview'], { env: { HC_TERMINAL_ID: 'tdev' } });
+  box.json(['send', 'dev', 'Cache miss bug', '--slice', s1.slice, '--verdict', 'fail'], { env: { HC_TERMINAL_ID: 'tqa' } });
+  assert.equal(deriveSlices(readLog(join(launched.runDir, 'events.jsonl'))).find(s => s.id === s1.slice).phase, 'fixing');
+  const perfFb = box.json(['fallback', 'perf', '--run', runId, '--exhausted-harness', 'pi'], { env: poEnv });
+  assert.equal(perfFb.to.harness, 'claude');
+  assert.ok(perfFb.command.includes('--disallowedTools') && perfFb.command.includes('Edit,Write,NotebookEdit'));
+  assert.deepEqual(perfFb.pendingReviews, [s1.slice], 'unsubmitted verifier review is still restored during fixing phase');
+
+  // 6. Enforced read-only refuses fallback when only a harness with no CLI read-only flag (agy) remains.
+  const noRoDry = box.command(['launch', 'scaled', '--cwd', repo, '--no-parent', '--roles', 'qa', '--allow-harnesses', 'agy', '--dry-run', '--json']);
+  assert.equal(noRoDry.status, 1);
+  assert.match(noRoDry.stderr + noRoDry.stdout, /읽기 전용 도구 제한/);
+});
+
+test('launch --dynamic-models automatically retries a role on fallback model when initial spawn blocks on quota', t => {
+  const box = sandbox(t);
+  const repo = join(box.cwd, 'repo');
+  mkdirSync(repo, { recursive: true });
+  execFileSync('git', ['init', '-q', repo]);
+  for (const binName of ['claude', 'pi-bolt']) box.executable(binName, 'process.exit(0);');
+  box.run(['routes', 'save', '--stdin'], {
+    input: JSON.stringify({
+      schemaVersion: 1, reviewed: '2026-12-03',
+      models: {
+        'claude-fable-5-2': { harness: 'claude', command: ['claude', '--model', 'claude-fable-5-2'], effortFlag: '--effort', efforts: ['high', 'xhigh'], tier: 3 },
+        'gpt-6.2-astra': { harness: 'pi', command: ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-astra'], effortFlag: '--thinking', efforts: ['high', 'xhigh'], tier: 3 },
+      },
+      routes: {
+        plan: { command: ['claude', '--model', 'claude-fable-5-2', '--effort', 'xhigh'], fallbacks: [{ model: 'gpt-6.2-astra', effort: 'xhigh' }] },
+      },
+    }),
+  });
+  box.save(preset({ id: 'solo', name: 'Solo', roles: [role('advisor', { route: 'plan', readOnly: true })] }));
+  mockHc(box, {
+    blockedOnceDuringWait: ['tadvisor'],
+    readText: { tadvisor: "You've hit your 5-hour limit · out of usage credits" },
+  });
+  const res = box.json(['launch', 'solo', '--cwd', repo, '--no-parent', '--dynamic-models']);
+  assert.equal(res.roles[0].sent, true);
+  assert.equal(res.roles[0].fallback.from.model, 'claude-fable-5-2');
+  assert.equal(res.roles[0].fallback.to.model, 'gpt-6.2-astra');
+  assert.equal(res.roles[0].fallback.to.effort, 'xhigh');
+  const snap = readJson(join(res.runDir, 'preset.json'));
+  assert.deepEqual(snap.roles[0].command, ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-astra', '--thinking', 'xhigh']);
+});
+
+test('explicit close, parallel rework safety, persistent human queue, atomic --human, dedupe --key, and cross-run listing', t => {
+  const box = sandbox(t);
+  const repo = join(box.cwd, 'repo');
+  mkdirSync(repo, { recursive: true });
+  execFileSync('git', ['init', '-q', repo]);
+  writeFileSync(join(repo, 'app.js'), 'export const v = 1;\n');
+  execFileSync('git', ['-C', repo, 'add', '.']);
+  execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init']);
+
+  box.save(preset({
+    id: 'squad', name: 'Squad',
+    roles: [
+      role('dev'),
+      role('qa', { readOnly: true, verify: true, after: ['dev'] }),
+    ],
+  }));
+  mockHc(box, {
+    terminals: [{ address: 'tpo', name: 'po', state: 'live', status: 'idle', program: { agent: true } }],
+  });
+  const launched = box.json(['launch', 'squad', '--cwd', repo, '--parent', 'tpo']);
+  const runId = launched.runId;
+  const devAddr = launched.roles.find(r => r.id === 'dev').address;
+  const qaAddr = launched.roles.find(r => r.id === 'qa').address;
+  const poEnv = { HC_TERMINAL_ID: 'tpo' };
+  const devEnv = { HC_TERMINAL_ID: devAddr };
+  const qaEnv = { HC_TERMINAL_ID: qaAddr };
+  mockHc(box, {
+    terminals: [
+      { address: 'tpo', name: 'po', state: 'live', status: 'idle', program: { agent: true } },
+      { address: devAddr, name: `${runId}-dev`, state: 'live', status: 'idle', labels: launchLabels(runId, 'dev', repo, 'tpo') },
+      { address: qaAddr, name: `${runId}-qa`, state: 'live', status: 'idle', labels: launchLabels(runId, 'qa', repo, 'tpo') },
+    ],
+  });
+
+  // 1. S1 fails QA and atomically records persistent human item H1 with --key staging-sso.
+  const s1 = box.json(['send', 'dev', 'Build billing', '--accept', 'Billing works', '--run', runId], { env: poEnv });
+  writeFileSync(join(repo, 'app.js'), 'export const v = 2;\n');
+  box.json(['ready', s1.slice, 'Billing v1', '--no-preview'], { env: devEnv });
+  const failS1 = box.json([
+    'send', 'dev', 'Needs SSO login on /billing', '--slice', s1.slice, '--verdict', 'fail',
+    '--human', '스테이징 SSO 로그인 필요',
+    '--human-category', 'auth',
+    '--human-action', 'ego-browser에서 staging.example.com 로그인',
+    '--human-impact', '결제 페이지 QA 보류 (비로그인 영역만 확인)',
+    '--human-url', 'https://staging.example.com/login',
+    '--human-key', 'staging-sso',
+  ], { env: qaEnv });
+  assert.equal(failS1.humanItem.id, 'H1');
+  assert.equal(deriveSlices(readLog(join(launched.runDir, 'events.jsonl'))).find(s => s.id === s1.slice).phase, 'fixing');
+
+  // 2. Regression for c7ff6c S7: PO dispatching S2 while S1 is fixing MUST NOT auto-close S1!
+  const s2 = box.json(['send', 'dev', 'Build public landing', '--accept', 'Landing works', '--run', runId], { env: poEnv });
+  let slices = deriveSlices(readLog(join(launched.runDir, 'events.jsonl')));
+  assert.equal(slices.find(s => s.id === s1.slice).phase, 'fixing', 'parallel S2 dispatch must not close S1');
+  assert.equal(slices.find(s => s.id === s2.slice).phase, 'active');
+
+  // Dev can still finish S1 r2 and pass QA while S2 is also open!
+  writeFileSync(join(repo, 'app.js'), 'export const v = 2.5;\n');
+  const s1r2 = box.json(['ready', s1.slice, 'Billing v2', '--no-preview'], { env: devEnv });
+  assert.equal(s1r2.round, 2);
+  box.json(['send', 'dev', 'Billing looks good', '--slice', s1.slice, '--verdict', 'pass'], { env: qaEnv });
+  assert.equal(deriveSlices(readLog(join(launched.runDir, 'events.jsonl'))).find(s => s.id === s1.slice).phase, 'done');
+
+  // 3. Regression for c7ff6c S34: plain parent `result` on S2 does NOT close S2!
+  writeFileSync(join(repo, 'app.js'), 'export const v = 3;\n');
+  box.json(['ready', s2.slice, 'Landing v1', '--no-preview'], { env: devEnv });
+  box.json(['send', 'dev', 'Out of scope', '--slice', s2.slice, '--verdict', 'fail'], { env: qaEnv });
+  box.json(['send', 'dev', 'Technical note on S2', '--slice', s2.slice, '--kind', 'result', '--run', runId], { env: poEnv });
+  assert.equal(deriveSlices(readLog(join(launched.runDir, 'events.jsonl'))).find(s => s.id === s2.slice).phase, 'fixing');
+
+  // 4. Teammate role cannot call `close` or `human resolve`.
+  assert.equal(box.command(['close', s2.slice, 'try close', '--run', runId, '--json'], { env: devEnv }).status, 1);
+  assert.equal(box.command(['human', 'resolve', 'H1', '--run', runId, '--json'], { env: qaEnv }).status, 1);
+
+  // 5. Explicit `hc-team close` with atomic --human dedupes into H1 via --human-key, sets outcome:'closed', and rejects late verdicts!
+  const closed = box.json([
+    'close', s2.slice, 'PO withdrew S2', '--run', runId,
+    '--human', '스테이징 SSO 로그인 필요', '--human-category', 'auth', '--human-key', 'staging-sso',
+  ], { env: poEnv });
+  assert.equal(closed.closed, true);
+  assert.equal(closed.humanItem.id, 'H1');
+  assert.equal(closed.humanItem.merged, true);
+  slices = deriveSlices(readLog(join(launched.runDir, 'events.jsonl')));
+  const s2State = slices.find(s => s.id === s2.slice);
+  assert.equal(s2State.phase, 'done');
+  assert.equal(s2State.outcome, 'closed');
+  assert.match(formatSliceLine(s2State), /S2 closed/);
+  assert.equal(box.command(['send', 'dev', 'Late pass', '--slice', s2.slice, '--verdict', 'pass'], { env: qaEnv }).status, 1, 'late verdict on closed slice must be rejected');
+
+  // 6. Closing an ACTIVE slice automatically dequeues the owner's next queued slice!
+  const s3 = box.json(['send', 'dev', 'Task 3', '--accept', 'T3', '--run', runId], { env: poEnv });
+  const s4 = box.json(['send', 'dev', 'Task 4', '--accept', 'T4', '--run', runId], { env: poEnv });
+  assert.equal(s4.queued, true);
+  const closedActive = box.json(['close', s3.slice, 'skip T3', '--run', runId], { env: poEnv });
+  assert.equal(closedActive.nextSlice.slice, s4.slice);
+  assert.equal(closedActive.nextSlice.sent, true);
+  assert.equal(deriveSlices(readLog(join(launched.runDir, 'events.jsonl'))).find(s => s.id === s4.slice).phase, 'active');
+
+  // 7. H1 merged both S1 and S2 into slices: ['S1', 'S2'] and persists in `human list` & `status`.
+  const listOpen = box.json(['human', 'list', '--run', runId]);
+  assert.equal(listOpen.items.length, 1);
+  assert.equal(listOpen.items[0].id, 'H1');
+  assert.deepEqual(listOpen.items[0].slices, [s1.slice, s2.slice]);
+  assert.equal(listOpen.items[0].impact, '결제 페이지 QA 보류 (비로그인 영역만 확인)');
+  const [st] = box.json(['status', runId], { env: poEnv });
+  assert.equal(st.humanItems.length, 1);
+  assert.match(box.run(['status', runId], { env: poEnv }).stdout, /human \(.*\): H1 \[auth\] 스테이징 SSO 로그인 필요/);
+
+  // 8. H2 dismissed without notifying parent; H1 resolved idempotently (second resolve doesn't re-notify PO).
+  const h2 = box.json(['human', 'add', '프로덕션 삭제 승인', '--category', 'decision', '--run', runId], { env: poEnv });
+  assert.equal(h2.id, 'H2');
+  const sendCountBeforeDismiss = readLog(box.log).filter(x => x.args[0] === 'send' && x.args.at(-2) === 'tpo').length;
+  const dismissed = box.json(['human', 'resolve', 'H2', '--dismiss', '--notify-parent', '--run', runId]);
+  assert.equal(dismissed.item.dismissed, true);
+  assert.equal(dismissed.parentNotified, false);
+  assert.equal(readLog(box.log).filter(x => x.args[0] === 'send' && x.args.at(-2) === 'tpo').length, sendCountBeforeDismiss);
+
+  const resolved = box.json(['human', 'resolve', 'H1', '로그인 완료함', '--notify-parent', '--run', runId]);
+  assert.equal(resolved.item.resolved, true);
+  assert.equal(resolved.parentNotified, true);
+  const sendCountAfterResolve = readLog(box.log).filter(x => x.args[0] === 'send' && x.args.at(-2) === 'tpo').length;
+  const resolvedAgain = box.json(['human', 'resolve', 'H1', '중복 호출', '--notify-parent', '--run', runId]);
+  assert.equal(resolvedAgain.alreadyResolved, true);
+  assert.equal(resolvedAgain.parentNotified, false);
+  assert.equal(readLog(box.log).filter(x => x.args[0] === 'send' && x.args.at(-2) === 'tpo').length, sendCountAfterResolve);
+  assert.deepEqual(box.json(['human', 'list', '--run', runId]).items, []);
+
+  // 9. Unresolved H3 remains visible across ended runs via `human list --cwd` AND `status <runId>`.
+  const h3 = box.json(['human', 'add', '외부 API 키 발급 필요', '--category', 'secret', '--run', runId], { env: qaEnv });
+  assert.equal(h3.id, 'H3');
+  mockHc(box, { terminals: [] });
+  const across = box.json(['human', 'list', '--cwd', repo]);
+  assert.equal(across.items.length, 1);
+  assert.equal(across.items[0].id, 'H3');
+  assert.equal(across.items[0].runId, runId);
+  assert.equal(across.items[0].live, false);
+  const [endedSt] = box.json(['status', runId]);
+  assert.equal(endedSt.live, false);
+  assert.equal(endedSt.humanItems.length, 1);
+  assert.equal(endedSt.humanItems[0].id, 'H3');
+
+  // 10. --no-parent run keeps needsOperator=true so ready with no verifiers still raises needs-human for operator.
+  const opRun = box.json(['launch', 'squad', '--cwd', repo, '--roles', 'dev', '--no-parent']);
+  const opDev = opRun.roles[0].address;
+  mockHc(box, {
+    terminals: [{ address: opDev, name: `${opRun.runId}-dev`, state: 'live', labels: launchLabels(opRun.runId, 'dev', repo) }],
+  });
+  const opS1 = box.json(['send', 'dev', 'Operator task', '--accept', 'Done', '--run', opRun.runId, '--from', 'parent']);
+  writeFileSync(join(repo, 'app.js'), 'export const v = 5;\n');
+  box.json(['ready', opS1.slice, 'Finished operator task', '--no-preview'], { env: { HC_TERMINAL_ID: opDev } });
+  assert.equal(deriveSlices(readLog(join(opRun.runDir, 'events.jsonl'))).find(s => s.id === opS1.slice).phase, 'needs-human');
+});
+
+test('status/send surface unclosed fixing slices explicitly, and close is strictly terminal and idempotent', t => {
+  const box = sandbox(t);
+  const repo = join(box.cwd, 'repo');
+  mkdirSync(repo, { recursive: true });
+  execFileSync('git', ['init', '-q', repo]);
+  writeFileSync(join(repo, 'app.js'), 'export const v = 1;\n');
+  execFileSync('git', ['-C', repo, 'add', '.']);
+  execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init']);
+
+  box.save(preset({
+    id: 'squad', name: 'Squad',
+    roles: [
+      role('dev'),
+      role('qa', { readOnly: true, verify: true, after: ['dev'] }),
+    ],
+  }));
+  mockHc(box, {
+    terminals: [{ address: 'tpo', name: 'po', state: 'live', status: 'idle', program: { agent: true } }],
+  });
+  const launched = box.json(['launch', 'squad', '--cwd', repo, '--parent', 'tpo']);
+  const runId = launched.runId;
+  const devAddr = launched.roles.find(r => r.id === 'dev').address;
+  const qaAddr = launched.roles.find(r => r.id === 'qa').address;
+  const poEnv = { HC_TERMINAL_ID: 'tpo' };
+  const devEnv = { HC_TERMINAL_ID: devAddr };
+  const qaEnv = { HC_TERMINAL_ID: qaAddr };
+  mockHc(box, {
+    terminals: [
+      { address: 'tpo', name: 'po', state: 'live', status: 'idle', program: { agent: true } },
+      { address: devAddr, name: `${runId}-dev`, state: 'live', status: 'idle', labels: launchLabels(runId, 'dev', repo, 'tpo') },
+      { address: qaAddr, name: `${runId}-qa`, state: 'live', status: 'idle', labels: launchLabels(runId, 'qa', repo, 'tpo') },
+    ],
+  });
+
+  // 1. S1 fails QA -> status prints `fixing (dev)` (NOT `settled`) plus dedicated `open` callout line.
+  const s1 = box.json(['send', 'dev', 'Build billing', '--accept', 'Billing works', '--run', runId], { env: poEnv });
+  writeFileSync(join(repo, 'app.js'), 'export const v = 2;\n');
+  box.json(['ready', s1.slice, 'Billing v1', '--no-preview'], { env: devEnv });
+  box.json(['send', 'dev', 'Fails check', '--slice', s1.slice, '--verdict', 'fail'], { env: qaEnv });
+  const statusWhileFixing = box.run(['status', runId], { env: poEnv }).stdout;
+  assert.match(statusWhileFixing, /S1 r1 fixing \(dev\) · qa ✗/);
+  assert.match(statusWhileFixing, new RegExp(`open \\(${runId}\\): S1 fixing \\(dev\\).*hc-team close`));
+
+  // 2. Plain PO result on open S1 reminds PO that plain messages do not close the slice.
+  const noteRes = box.json(['send', 'dev', 'Withdrawing S1', '--slice', s1.slice, '--kind', 'result', '--run', runId], { env: poEnv });
+  assert.match(noteRes.next, /plain messages do not close a slice/);
+  assert.match(noteRes.next, new RegExp(`hc-team close ${s1.slice}`));
+
+  // 3. Opening S2 on the same owner warns about open unclosed S1 without auto-closing it.
+  const s2 = box.json(['send', 'dev', 'Next task', '--accept', 'S2 works', '--run', runId], { env: poEnv });
+  assert.deepEqual(s2.openUnclosedSlices, [{ slice: 'S1', phase: 'fixing' }]);
+  assert.match(s2.next, /Open unclosed slice\(s\) on dev: S1 \(fixing\)/);
+  assert.equal(deriveSlices(readLog(join(launched.runDir, 'events.jsonl'))).find(s => s.id === 'S1').phase, 'fixing');
+
+  // 4. Explicit close removes S1 from `open (...)`, is idempotent, and blocks late reopen events.
+  const firstClose = box.json(['close', 'S1', 'Withdrawn by PO', '--run', runId], { env: poEnv });
+  assert.equal(firstClose.closed, true);
+  assert.equal(firstClose.alreadyClosed, undefined);
+  const logCountAfterClose = readLog(join(launched.runDir, 'events.jsonl')).length;
+  const secondClose = box.json(['close', 'S1', 'Duplicate close', '--run', runId], { env: poEnv });
+  assert.equal(secondClose.alreadyClosed, true);
+  assert.equal(readLog(join(launched.runDir, 'events.jsonl')).length, logCountAfterClose);
+  const statusAfterClose = box.run(['status', runId], { env: poEnv }).stdout;
+  assert.doesNotMatch(statusAfterClose, new RegExp(`open \\(${runId}\\):`));
+
+  // 5. Closing an already-passed slice preserves outcome='passed', and late blocked/ready events never reopen a closed slice.
+  writeFileSync(join(repo, 'app.js'), 'export const v = 3;\n');
+  box.json(['ready', s2.slice, 'S2 done', '--no-preview'], { env: devEnv });
+  box.json(['send', 'dev', 'LGTM', '--slice', s2.slice, '--verdict', 'pass'], { env: qaEnv });
+  const closePassed = box.json(['close', 'S2', 'Already passed', '--run', runId], { env: poEnv });
+  assert.equal(closePassed.alreadyClosed, true);
+  assert.equal(closePassed.outcome, 'passed');
+
+  const derivedAfterLateEvents = deriveSlices([
+    { ts: '2026-12-03T00:00:00Z', from: 'parent', to: 'dev', kind: 'handoff', slice: 'S9', summary: 'Work', accept: 'OK' },
+    { ts: '2026-12-03T00:01:00Z', from: 'dev', to: 'qa', kind: 'ready', slice: 'S9', round: 1, summary: 'r1' },
+    { ts: '2026-12-03T00:02:00Z', from: 'qa', to: 'dev', kind: 'review', slice: 'S9', round: 1, verdict: 'fail', summary: 'Broken' },
+    { ts: '2026-12-03T00:03:00Z', from: 'parent', to: 'dev', kind: 'close', slice: 'S9', summary: 'PO closed' },
+    { ts: '2026-12-03T00:04:00Z', from: 'system', to: 'parent', kind: 'blocked', slice: 'S9', reason: 'round-cap' },
+    { ts: '2026-12-03T00:05:00Z', from: 'dev', to: 'qa', kind: 'ready', slice: 'S9', round: 2, summary: 'Late ready' },
+  ], { hasParent: true });
+  assert.equal(derivedAfterLateEvents[0].phase, 'done');
+  assert.equal(derivedAfterLateEvents[0].outcome, 'closed');
+  assert.equal(derivedAfterLateEvents[0].blocked, false);
+  assert.match(formatSliceLine(derivedAfterLateEvents[0]), /^S9 closed \(PO closed\)$/);
+});
+
+test('context telemetry, hc-team refresh (clean context injection without exhaustion), and po-brief compaction survival hooks', t => {
+  // 1. parseContextUsage handles Pi, Codex, Claude/generic footers cleanly.
+  assert.equal(parseContextUsage('↑2.3M ↓495k 76.2%/272k (auto)  gpt-6.2-sol'), 76);
+  assert.equal(parseContextUsage('Codex · 28% context left'), 72);
+  assert.equal(parseContextUsage('status: context: 69% used'), 69);
+  assert.equal(parseContextUsage('no percentage here'), null);
+
+  const box = sandbox(t);
+  const repo = join(box.cwd, 'repo');
+  mkdirSync(repo, { recursive: true });
+  execFileSync('git', ['init', '-q', repo]);
+  writeFileSync(join(repo, 'app.js'), 'export const v = 1;\n');
+  execFileSync('git', ['-C', repo, 'add', '.']);
+  execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init']);
+
+  box.save(preset({
+    id: 'squad', name: 'Squad',
+    po: 'Keep slices small and verify every UI change with screenshots.',
+    roles: [
+      role('dev'),
+      role('qa', { readOnly: true, verify: true, after: ['dev'] }),
+    ],
+  }));
+  mockHc(box, {
+    terminals: [{ address: 'tpo', name: 'po', state: 'live', status: 'idle', program: { agent: true } }],
+  });
+  const launched = box.json(['launch', 'squad', '--cwd', repo, '--parent', 'tpo', '--notify-parent']);
+  const runId = launched.runId;
+  const devAddr = launched.roles.find(r => r.id === 'dev').address;
+  const qaAddr = launched.roles.find(r => r.id === 'qa').address;
+  const poEnv = { HC_TERMINAL_ID: 'tpo' };
+  const devEnv = { HC_TERMINAL_ID: devAddr };
+
+  // Launch brief & PO.md include sub-session context hygiene and compaction survival rules.
+  const poMd = readFileSync(launched.poGuide, 'utf8');
+  assert.match(poMd, /hc-team refresh <role>/);
+  assert.match(poMd, /hc-team po-brief/);
+
+  mockHc(box, {
+    terminals: [
+      { address: 'tpo', name: 'po', state: 'live', status: 'idle', program: { agent: true } },
+      { address: devAddr, name: `${runId}-dev`, cwd: repo, state: 'live', status: 'idle', turn: 32, labels: launchLabels(runId, 'dev', repo, 'tpo') },
+      { address: qaAddr, name: `${runId}-qa`, cwd: repo, state: 'live', status: 'idle', turn: 3, labels: launchLabels(runId, 'qa', repo, 'tpo') },
+    ],
+    readText: {
+      [devAddr]: 'old polluted output line\n↑2.1M ↓400k 78.4%/272k (auto)  gpt-6.2-sol • high\n',
+    },
+  });
+
+  // 2. status detects high context % + turn count and prints context refresh hint + PO recovery line.
+  const [st] = box.json(['status', runId], { env: poEnv });
+  const devRole = st.roles.find(r => r.id === 'dev');
+  const qaRole = st.roles.find(r => r.id === 'qa');
+  assert.equal(devRole.turn, 32);
+  assert.equal(devRole.contextPct, 78);
+  assert.equal(devRole.contextHeavy, true);
+  assert.equal(qaRole.contextHeavy, undefined);
+  const statusText = box.run(['status', runId], { env: poEnv }).stdout;
+  assert.match(statusText, /dev\ttdev\tidle\t78% 32t!/);
+  assert.match(statusText, /qa\ttqa\tidle\t3t/);
+  assert.match(statusText, new RegExp(`context \\(${runId}\\): dev \\(78%, 32t\\).*hc-team refresh`));
+  assert.match(statusText, new RegExp(`PO dispatch \\(${runId}\\):.*hc-team po-brief`));
+
+  // 3. Teammate role cannot refresh itself; PO can refresh dev on the SAME model with curated context + file, no exhaustion, no stale screen tail.
+  assert.equal(box.command(['refresh', 'dev', '--run', runId, '--json'], { env: devEnv }).status, 1);
+  const s1 = box.json(['send', 'dev', 'Fix navbar spacing', '--accept', 'Navbar aligns cleanly', '--run', runId], { env: poEnv });
+  const ctxFile = join(box.cwd, 'clean-context.md');
+  writeFileSync(ctxFile, 'Only edit app.js. Ignore legacy v1 notes.\n');
+  const refreshed = box.json([
+    'refresh', 'dev', '--run', runId,
+    '--context', 'Current invariant: keep export const v.',
+    '--context-file', ctxFile,
+    '--reason', 'context 78% bloated',
+  ], { env: poEnv });
+  assert.equal(refreshed.mode, 'refresh');
+  assert.equal(refreshed.sent, true);
+  assert.equal(refreshed.curatedContext, true);
+  assert.equal(refreshed.handoffPath, null, 'refresh omits polluted old screen tail by default');
+  assert.deepEqual(refreshed.resumedSlices, [s1.slice]);
+  assert.equal(refreshed.exhaustedHarnesses, undefined, 'refresh never records model/harness exhaustion');
+  assert.deepEqual(readJson(join(launched.runDir, 'meta.json')).modelPool?.exhaustedModels ?? [], []);
+  const refreshBrief = readFileSync(refreshed.briefPath, 'utf8');
+  assert.match(refreshBrief, /## Clean Context Refresh \(from PO\)/);
+  assert.match(refreshBrief, /Current invariant: keep export const v\./);
+  assert.match(refreshBrief, /Only edit app\.js\. Ignore legacy v1 notes\./);
+  assert.doesNotMatch(refreshBrief, /Previous session tail transcript/);
+  assert.match(refreshBrief, new RegExp(s1.slice));
+  assert.ok(readLog(join(launched.runDir, 'events.jsonl')).some(e => e.kind === 'refresh' && e.to === 'dev'));
+
+  // 4. --no-resume refresh starts a clean standby session without re-sending old active slices.
+  const cleanDry = box.json(['refresh', 'dev', '--run', runId, '--no-resume', '--dry-run'], { env: poEnv });
+  assert.deepEqual(cleanDry.resumedSlices, []);
+  assert.equal(cleanDry.keepTail, false);
+
+  // 5. po-brief: silent no-op for non-PO terminals; full live PO Anchor for PO across Claude/Codex/AGY hooks.
+  const nonPoClaude = box.run(['po-brief', '--hook', 'claude'], { env: { HC_TERMINAL_ID: 'tother' } });
+  assert.equal(nonPoClaude.stdout, '', 'non-PO terminal gets empty stdout');
+  const nonPoAgy = box.run(['po-brief', '--hook', 'agy'], { env: { HC_TERMINAL_ID: 'tother' } });
+  assert.equal(nonPoAgy.stdout.trim(), '{}', 'non-PO AGY hook gets empty JSON object');
+
+  const claudeHookOut = JSON.parse(box.run(['po-brief', '--hook', 'claude'], { env: poEnv }).stdout);
+  assert.equal(claudeHookOut.hookSpecificOutput.hookEventName, 'SessionStart');
+  assert.match(claudeHookOut.hookSpecificOutput.additionalContext, /\[Herdr Teams PO Anchor · parent tpo\]/);
+  assert.match(claudeHookOut.hookSpecificOutput.additionalContext, /Keep slices small and verify every UI change with screenshots\./);
+  assert.match(claudeHookOut.hookSpecificOutput.additionalContext, /hc-team refresh <role>/);
+  assert.match(claudeHookOut.hookSpecificOutput.additionalContext, /hc-team close <S#>/);
+  assert.match(claudeHookOut.hookSpecificOutput.additionalContext, /dev\(tdev, idle, 78%\/32t heavy\)/);
+  assert.match(claudeHookOut.hookSpecificOutput.additionalContext, new RegExp(`${s1.slice} active \\(dev\\)`));
+
+  // AGY PreInvocation hook injects once initially, skips normal turns, then re-injects after a new compaction marker appears in transcript.
+  const agyTranscript = join(box.cwd, 'transcript.jsonl');
+  writeFileSync(agyTranscript, '{"type":"USER_INPUT"}\n');
+  const convId = `conv-po-test-${Date.now()}`;
+  const runAgyHook = () => JSON.parse(spawnSync(process.execPath, [cli, 'po-brief', '--hook', 'agy'], {
+    env: { ...box.env, ...poEnv },
+    input: JSON.stringify({ conversationId: convId, transcriptPath: agyTranscript, hookEventName: 'PreInvocation' }),
+    encoding: 'utf8',
+  }).stdout);
+  const agy1 = runAgyHook();
+  assert.equal(agy1.injectSteps?.length, 1);
+  assert.match(agy1.injectSteps[0].systemMessage.systemMessage, /\[Herdr Teams PO Anchor/);
+  const agy2 = runAgyHook();
+  assert.deepEqual(agy2, {}, 'normal turn after injection does not re-spam');
+  writeFileSync(agyTranscript, '{"type":"USER_INPUT"}\n{"type":"CONTEXT_SUMMARY"}\n');
+  const agy3 = runAgyHook();
+  assert.equal(agy3.injectSteps?.length, 1, 're-injects automatically after compaction');
+  const agy4 = runAgyHook();
+  assert.deepEqual(agy4, {}, 'skips again until next compaction');
+});
+
+test('human decision packet stores context/options/recommend/resume, delivers full resume dispatch on choice, and supports PO self-pruning', t => {
+  assert.deepEqual(
+    parseHumanOptions('A: 자동 생성 — 티켓 키로 바로 생성 | B: 직접 입력 — 매번 확인'),
+    [
+      { id: 'A', label: '자동 생성', detail: '티켓 키로 바로 생성' },
+      { id: 'B', label: '직접 입력', detail: '매번 확인' },
+    ],
+  );
+  assert.deepEqual(
+    parseHumanOptions('[{"id":"X","label":"유지","detail":"기존 동작 유지"}]'),
+    [{ id: 'X', label: '유지', detail: '기존 동작 유지' }],
+  );
+
+  const box = sandbox(t);
+  const repo = join(box.cwd, 'repo');
+  mkdirSync(repo, { recursive: true });
+  execFileSync('git', ['init', '-q', repo]);
+  writeFileSync(join(repo, 'app.js'), 'export const v = 1;\n');
+  execFileSync('git', ['-C', repo, 'add', '.']);
+  execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init']);
+
+  box.save(preset({
+    id: 'squad', name: 'Squad',
+    roles: [role('dev'), role('advisor', { readOnly: true })],
+  }));
+  mockHc(box, {
+    terminals: [{ address: 'tpo', name: 'po', state: 'live', status: 'idle', program: { agent: true } }],
+  });
+  const launched = box.json(['launch', 'squad', '--cwd', repo, '--parent', 'tpo']);
+  const runId = launched.runId;
+  const devAddr = launched.roles.find(r => r.id === 'dev').address;
+  const poEnv = { HC_TERMINAL_ID: 'tpo' };
+  mockHc(box, {
+    terminals: [
+      { address: 'tpo', name: 'po', state: 'live', status: 'idle', program: { agent: true } },
+      { address: devAddr, name: `${runId}-dev`, cwd: repo, state: 'live', status: 'idle', labels: launchLabels(runId, 'dev', repo, 'tpo') },
+    ],
+  });
+
+  const resumeDoc = join(box.cwd, 'branch-decision-resume.md');
+  writeFileSync(resumeDoc, '# Resume plan for branch naming\n');
+  const h1 = box.json([
+    'human', 'add', '티켓 연결 시 브랜치 이름을 자동 생성할까요?',
+    '--category', 'decision',
+    '--context', '하루 수십 번 티켓에서 브랜치를 만드는 핵심 흐름입니다.',
+    '--options', 'A: 자동 생성 — 티켓 키+슬러그로 즉시 생성 | B: 매번 입력 — 다이얼로그 확인',
+    '--recommend', 'A — 마찰 감소',
+    '--impact', '티켓→브랜치 원클릭 생성만 보류',
+    '--resume', 'target=dev, files=app.js, if A -> auto-slugify; if B -> prompt modal',
+    '--resume-file', resumeDoc,
+    '--run', runId,
+  ], { env: poEnv });
+  assert.equal(h1.id, 'H1');
+  assert.equal(h1.context, '하루 수십 번 티켓에서 브랜치를 만드는 핵심 흐름입니다.');
+  assert.equal(h1.options.length, 2);
+  assert.equal(h1.recommend, 'A — 마찰 감소');
+  assert.equal(h1.resume, 'target=dev, files=app.js, if A -> auto-slugify; if B -> prompt modal');
+  assert.equal(h1.resumeFile, resumeDoc);
+
+  // PO status includes compact prune command for open human items.
+  assert.match(box.run(['status', runId], { env: poEnv }).stdout, /\(prune: hc-team human resolve <H#> --dismiss/);
+
+  // User picks choice A from Herdr (--notify-parent) -> PO gets complete self-contained resumption dispatch.
+  const decided = box.json(['human', 'resolve', 'H1', 'A로 하되 40자 제한', '--choice', 'A', '--notify-parent', '--run', runId]);
+  assert.equal(decided.item.choice, 'A');
+  assert.equal(decided.parentNotified, true);
+  const poDelivery = readLog(box.log).filter(x => x.args[0] === 'send' && x.args.at(-2) === 'tpo').at(-1).args.at(-1);
+  assert.match(poDelivery, /\[human H1 decided · decision\]/);
+  assert.match(poDelivery, /\[A\] 자동 생성 — A로 하되 40자 제한/);
+  assert.match(poDelivery, /Original context: 하루 수십 번/);
+  assert.match(poDelivery, /Resume packet: target=dev, files=app\.js/);
+  assert.match(poDelivery, new RegExp(`Resume file: ${resumeDoc.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+
+  // PO proactively prunes an item that later became unnecessary (--dismiss does not ping PO).
+  const h2 = box.json(['human', 'add', '임시 설정 포맷 확인', '--category', 'decision', '--run', runId], { env: poEnv });
+  const sendsBeforePrune = readLog(box.log).filter(x => x.args[0] === 'send' && x.args.at(-2) === 'tpo').length;
+  const pruned = box.json(['human', 'resolve', h2.id, '기존 설정 마이그레이션으로 해결되어 사용자 결정 불필요', '--dismiss', '--run', runId], { env: poEnv });
+  assert.equal(pruned.item.dismissed, true);
+  assert.equal(pruned.parentNotified, false);
+  assert.equal(readLog(box.log).filter(x => x.args[0] === 'send' && x.args.at(-2) === 'tpo').length, sendsBeforePrune);
+  assert.deepEqual(box.json(['human', 'list', '--run', runId]).items, []);
+});
+
+test('efficiency & token-budget guardrails: status open-only slices (--all-slices), inline meter, compact cross-presets, lean prompts, and signal-only send', t => {
+  const box = sandbox(t);
+  const repo = join(box.cwd, 'repo');
+  mkdirSync(repo, { recursive: true });
+  execFileSync('git', ['init', '-q', repo]);
+  writeFileSync(join(repo, 'app.js'), 'export const v = 1;\n');
+  execFileSync('git', ['-C', repo, 'add', '.']);
+  execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init']);
+
+  const longPoProtocol = 'Custom PO protocol: '.concat('keep slices tight and verify evidence. '.repeat(20)).trim();
+  box.save(preset({
+    id: 'squad', name: 'Squad', po: longPoProtocol,
+    roles: [
+      role('dev', { title: 'Developer' }),
+      role('qa', { title: 'QA', readOnly: true, verify: true, after: ['dev'] }),
+    ],
+  }));
+  // Seed 8 other presets so cross-preset catalog has >6 roles.
+  for (let i = 1; i <= 8; i++) {
+    box.save(preset({
+      id: `extra-${i}`, name: `Extra ${i}`,
+      roles: [role(`spec-${i}`, { title: `Specialist ${i}`, readOnly: true })],
+    }));
+  }
+
+  mockHc(box, {
+    terminals: [{ address: 'tpo', name: 'po', state: 'live', status: 'idle', program: { agent: true } }],
+  });
+  const launched = box.json(['launch', 'squad', '--cwd', repo, '--parent', 'tpo', '--notify-parent']);
+  const runId = launched.runId;
+  const devAddr = launched.roles.find(r => r.id === 'dev').address;
+  const qaAddr = launched.roles.find(r => r.id === 'qa').address;
+  const poEnv = { HC_TERMINAL_ID: 'tpo' };
+
+  // 1. Prompt & doc size budgets (Freehand descriptive minimalism).
+  const poMd = readFileSync(launched.poGuide, 'utf8');
+  const devBrief = readFileSync(launched.roles.find(r => r.id === 'dev').briefPath, 'utf8');
+  const qaBrief = readFileSync(launched.roles.find(r => r.id === 'qa').briefPath, 'utf8');
+  const launchNote = readLog(box.log).findLast(x => x.args[0] === 'send' && x.args.at(-2) === 'tpo').args.at(-1);
+  const skillMd = readFileSync(new URL('../skills/hc-team/SKILL.md', import.meta.url), 'utf8');
+  const wordsOf = s => s.trim().split(/\s+/).filter(Boolean).length;
+
+  assert.match(poMd, /8 roles across extra-1/, 'PO.md collapses large cross-preset catalogs into 1 summary line');
+  assert.ok(wordsOf(poMd) < 500, `PO.md should stay concise (got ${wordsOf(poMd)} words)`);
+  assert.ok(wordsOf(devBrief) < 260, `dev brief should stay concise (got ${wordsOf(devBrief)} words)`);
+  assert.ok(wordsOf(qaBrief) < 250, `qa brief should stay concise (got ${wordsOf(qaBrief)} words)`);
+  assert.ok(wordsOf(launchNote) < 420, `launch notification should stay concise (got ${wordsOf(launchNote)} words)`);
+  assert.ok(wordsOf(skillMd) < 1600, `SKILL.md should stay concise (got ${wordsOf(skillMd)} words)`);
+
+  // 2. Seed 30 passed slices + 5 closed slices + 2 open slices in events.jsonl.
+  const eventsPath = join(launched.runDir, 'events.jsonl');
+  const lines = [];
+  for (let i = 1; i <= 30; i++) {
+    lines.push(JSON.stringify({ ts: '2026-12-03T00:00:00Z', from: 'parent', to: 'dev', kind: 'handoff', slice: `S${i}`, summary: `Done ${i}`, accept: `Check ${i}` }));
+    lines.push(JSON.stringify({ ts: '2026-12-03T00:00:01Z', from: 'dev', to: 'qa', kind: 'ready', slice: `S${i}`, round: 1, summary: `r1` }));
+    lines.push(JSON.stringify({ ts: '2026-12-03T00:00:02Z', from: 'qa', to: 'dev', kind: 'review', slice: `S${i}`, round: 1, verdict: 'pass', summary: 'OK' }));
+    lines.push(JSON.stringify({ ts: '2026-12-03T00:00:02Z', from: 'system', to: 'parent', kind: 'result', slice: `S${i}`, round: 1, settled: true, summary: 'qa ✓', verdicts: { qa: 'pass' } }));
+  }
+  for (let i = 31; i <= 35; i++) {
+    lines.push(JSON.stringify({ ts: '2026-12-03T00:00:03Z', from: 'parent', to: 'dev', kind: 'handoff', slice: `S${i}`, summary: `Closed ${i}`, accept: `Check ${i}` }));
+    lines.push(JSON.stringify({ ts: '2026-12-03T00:00:04Z', from: 'parent', to: 'dev', kind: 'close', slice: `S${i}`, summary: 'Withdrawn' }));
+  }
+  lines.push(JSON.stringify({ ts: '2026-12-03T00:00:05Z', from: 'parent', to: 'dev', kind: 'handoff', slice: 'S36', summary: 'Active fix', accept: 'Fix passes' }));
+  lines.push(JSON.stringify({ ts: '2026-12-03T00:00:06Z', from: 'dev', to: 'qa', kind: 'ready', slice: 'S36', round: 1, summary: 'r1' }));
+  lines.push(JSON.stringify({ ts: '2026-12-03T00:00:07Z', from: 'qa', to: 'dev', kind: 'review', slice: 'S36', round: 1, verdict: 'fail', summary: 'Broken' }));
+  lines.push(JSON.stringify({ ts: '2026-12-03T00:00:08Z', from: 'parent', to: 'dev', kind: 'handoff', slice: 'S37', summary: 'Active feature', accept: 'Feature works' }));
+  writeFileSync(eventsPath, `${lines.join('\n')}\n`);
+
+  mockHc(box, {
+    terminals: [
+      { address: 'tpo', name: 'po', state: 'live', status: 'idle', program: { agent: true } },
+      { address: devAddr, name: `${runId}-dev`, cwd: repo, state: 'live', status: 'working', turn: 28, labels: launchLabels(runId, 'dev', repo, 'tpo') },
+      { address: qaAddr, name: `${runId}-qa`, cwd: repo, state: 'live', status: 'idle', turn: 6, labels: launchLabels(runId, 'qa', repo, 'tpo') },
+    ],
+    readText: {
+      [devAddr]: '↑1.2M ↓200k 72.4%/272k (auto)\n',
+      [qaAddr]: '↑100k ↓20k 14.1%/272k (auto)\n',
+    },
+  });
+
+  // Default status hides 35 completed slices, keeps exact counts + open slices + inline meters + 1-line other presets.
+  const compactStatus = box.run(['status', runId], { env: poEnv }).stdout;
+  assert.match(compactStatus, /dev\t.*\tworking\t72% 28t!/);
+  assert.match(compactStatus, /qa\t.*\tidle\t14% 6t/);
+  assert.match(compactStatus, /slices \(.*\): S36 r1 fixing \(dev\) · qa ✗ \| S37 active \(dev\) \(30 done, 5 closed; --all-slices\)/);
+  assert.doesNotMatch(compactStatus, /\bS1\b|\bS15\b|\bS35\b/, 'default status must not dump historical done/closed slices');
+  assert.match(compactStatus, /other presets \(.*\): 8 roles in extra-1/);
+  assert.ok(compactStatus.length < 1300, `default status text should stay compact (got ${compactStatus.length} chars)`);
+
+  // --all-slices dumps full slice history when explicitly requested, and --json always returns all 37 slices.
+  const allStatus = box.run(['status', runId, '--all-slices'], { env: poEnv }).stdout;
+  assert.match(allStatus, /\bS1\b/);
+  assert.match(allStatus, /\bS35 closed\b/);
+  assert.equal(box.json(['status', runId], { env: poEnv })[0].slices.length, 37);
+
+  // po-brief truncates long preset.po with a PO.md pointer and stays lightweight.
+  const poBriefOut = box.run(['po-brief', '--run', runId], { env: poEnv }).stdout;
+  assert.match(poBriefOut, /… \(full protocol in PO\.md\)/);
+  assert.ok(wordsOf(poBriefOut) < 220, `po-brief should stay concise (got ${wordsOf(poBriefOut)} words)`);
+
+  // Plain PO message without open --slice carries no boilerplate next nag.
+  const plainAsk = box.json(['send', 'dev', 'Status check?', '--kind', 'ask', '--run', runId], { env: poEnv });
+  assert.equal(plainAsk.next, undefined);
+});
+
+test('decision importance routing (with/without advisor) and auditable >=3 decision log (decisions.md + CLI)', t => {
+  // 1. Pure routing matrix + property test: 0..10 partitioned cleanly without overlap or gaps, and quotaExhausted advisor excluded.
+  assert.deepEqual(decisionRoutingFor([{ id: 'dev' }, { id: 'advisor' }]), {
+    hasAdvisor: true, poMax: 3, advisorMin: 4, advisorMax: 8, userMin: 9, logMin: 3,
+  });
+  assert.deepEqual(decisionRoutingFor([{ id: 'dev' }, { id: 'advisor', quotaExhausted: true }]), {
+    hasAdvisor: false, poMax: 7, advisorMin: null, advisorMax: null, userMin: 8, logMin: 3,
+  });
+  assert.deepEqual(decisionRoutingFor([{ id: 'dev' }, { id: 'qa' }]), {
+    hasAdvisor: false, poMax: 7, advisorMin: null, advisorMax: null, userMin: 8, logMin: 3,
+  });
+  for (const roles of [[{ id: 'dev' }, { id: 'advisor' }], [{ id: 'dev' }]]) {
+    const r = decisionRoutingFor(roles);
+    for (let imp = 0; imp <= 10; imp++) {
+      const owners = [
+        imp <= r.poMax ? 'po' : null,
+        r.hasAdvisor && imp >= r.advisorMin && imp <= r.advisorMax ? 'advisor' : null,
+        imp >= r.userMin ? 'user' : null,
+      ].filter(Boolean);
+      assert.equal(owners.length, 1, `importance ${imp} must map to exactly one owner (hasAdvisor=${r.hasAdvisor})`);
+    }
+  }
+
+  // Property test: across 60 randomized event streams, CLI deriveDecisions(e).length === UI deriveSliceBoard(jsonl).decisionCount,
+  // and renderDecisionsMarkdown is deterministic.
+  let seed = 424242;
+  const nextRand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 0x100000000; };
+  const pick = arr => arr[Math.floor(nextRand() * arr.length)];
+  for (let trial = 0; trial < 60; trial++) {
+    const evs = [];
+    let dSeq = 1, hSeq = 1;
+    const openH = [];
+    const n = 5 + Math.floor(nextRand() * 14);
+    for (let i = 0; i < n; i++) {
+      const ts = new Date(Date.UTC(2026, 11, 3, 0, i)).toISOString();
+      const roll = nextRand();
+      if (roll < 0.35) {
+        const imp = Math.floor(nextRand() * 11);
+        const linkH = openH.length && nextRand() < 0.4 ? pick(openH) : null;
+        evs.push({
+          ts, from: pick(['parent', 'advisor']), to: 'log', kind: 'decision',
+          decisionId: `D${dSeq++}`, importance: imp, decidedBy: pick(['po', 'advisor']),
+          summary: `Topic ${i}`, decision: `Choice ${i}`,
+          ...(linkH ? { humanId: linkH } : {}),
+          ...(nextRand() < 0.3 ? { slice: 'S1' } : {}),
+        });
+      } else if (roll < 0.7) {
+        const hid = `H${hSeq++}`;
+        openH.push(hid);
+        const cat = pick(['decision', 'auth', 'secret', 'verify']);
+        const imp = nextRand() < 0.75 ? Math.floor(nextRand() * 11) : undefined;
+        evs.push({
+          ts, from: pick(['parent', 'dev']), to: 'human', kind: 'human-need',
+          humanId: hid, category: cat, ...(imp !== undefined ? { importance: imp } : {}),
+          summary: `Need ${i}`,
+        });
+      } else if (openH.length) {
+        const hid = pick(openH);
+        evs.push({
+          ts, from: pick(['human', 'parent']), to: 'parent', kind: 'human-resolve',
+          humanId: hid, ...(nextRand() < 0.5 ? { dismissed: true } : {}), summary: `Resolved ${i}`,
+        });
+      }
+    }
+    const cliDecisions = deriveDecisions(evs);
+    const uiBoard = uiDeriveSliceBoard(evs.map(e => JSON.stringify(e)).join('\n'), { hasParent: true });
+    assert.equal(cliDecisions.length, uiBoard.decisionCount, `trial ${trial}: CLI/UI decisionCount parity`);
+    assert.equal(
+      renderDecisionsMarkdown(cliDecisions, { runId: 'abc123', presetId: 'squad' }),
+      renderDecisionsMarkdown(cliDecisions, { runId: 'abc123', presetId: 'squad' }),
+      'renderDecisionsMarkdown must be deterministic',
+    );
+  }
+
+  const box = sandbox(t);
+  const repo = join(box.cwd, 'repo');
+  mkdirSync(repo, { recursive: true });
+  execFileSync('git', ['init', '-q', repo]);
+  writeFileSync(join(repo, 'app.js'), 'export const v = 1;\n');
+  execFileSync('git', ['-C', repo, 'add', '.']);
+  execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init']);
+
+  box.save(preset({
+    id: 'squad', name: 'Squad',
+    roles: [
+      role('dev', { title: 'Developer' }),
+      role('advisor', { title: 'Advisor', readOnly: true, default: false }),
+    ],
+  }));
+  const poEnv = { HC_TERMINAL_ID: 'tpo' };
+
+  // 2. Run WITHOUT advisor -> PO.md uses conditional rule (never drifts on mid-run changes), launch notice reflects 0-7 PO / 8-10 user, dev brief excludes `decision` from external human add.
+  mockHc(box, { terminals: [{ address: 'tpo', name: 'po', state: 'live', status: 'idle', program: { agent: true } }] });
+  const runNoAdv = box.json(['launch', 'squad', '--cwd', repo, '--roles', 'dev', '--parent', 'tpo', '--notify-parent']);
+  assert.match(readFileSync(runNoAdv.poGuide, 'utf8'), /with live `advisor`, 0–3 PO \/ 4–8 `advisor` \/ 9–10 user; without `advisor`, 0–7 PO \/ 8–10 user/);
+  const devBrief = readFileSync(runNoAdv.roles.find(r => r.id === 'dev').briefPath, 'utf8');
+  assert.match(devBrief, /settle imp 0–2 internal details yourself; escalate imp ≥3 choices/);
+  assert.doesNotMatch(devBrief, /--category <[^>]*decision/);
+
+  // 3. Adding advisor mid-run -> advisor brief names imp 4-8 ownership and single-owner logging (without redundant --by).
+  const addedAdv = box.json(['launch', 'squad', '--cwd', repo, '--run', runNoAdv.runId, '--roles', 'advisor', '--notify-parent']);
+  const runId = runNoAdv.runId;
+  const advisorBrief = readFileSync(addedAdv.roles.find(r => r.id === 'advisor').briefPath, 'utf8');
+  assert.match(advisorBrief, /you own imp 4–8.*hc-team decision log/);
+
+  const devAddr = runNoAdv.roles.find(r => r.id === 'dev').address;
+  const advAddr = addedAdv.roles.find(r => r.id === 'advisor').address;
+  const advEnv = { HC_TERMINAL_ID: advAddr };
+  mockHc(box, {
+    terminals: [
+      { address: 'tpo', name: 'po', state: 'live', status: 'idle', program: { agent: true } },
+      { address: devAddr, name: `${runId}-dev`, cwd: repo, state: 'live', status: 'idle', labels: launchLabels(runId, 'dev', repo, 'tpo') },
+      { address: advAddr, name: `${runId}-advisor`, cwd: repo, state: 'live', status: 'idle', labels: launchLabels(runId, 'advisor', repo, 'tpo') },
+    ],
+  });
+
+  // 4. Importance 0..2 is skipped (no log file created).
+  const skipped = box.json(['decision', 'log', '변수명 camelCase 선택', '--importance', '2', '--decision', 'camelCase', '--run', runId], { env: poEnv });
+  assert.equal(skipped.logged, false);
+  assert.equal(skipped.skipped, true);
+  assert.equal(existsSync(join(runNoAdv.runDir, 'decisions.md')), false);
+
+  // 5. Write-path invariant enforcement: PO logging imp 9 without --force is rejected; PO logging imp 6 with advisor live warns; nonexistent --human H99 is rejected.
+  const rejectUserTier = box.command(['decision', 'log', '영구 삭제 정책', '--importance', '9', '--decision', '즉시 삭제', '--run', runId, '--json'], { env: poEnv });
+  assert.equal(rejectUserTier.status, 1);
+  assert.match(JSON.parse(rejectUserTier.stdout).error.message, /requires user decision \(9–10 with advisor\)/);
+  const rejectUnknownH = box.command(['decision', 'log', '링크 검증', '--importance', '3', '--decision', 'OK', '--human', 'H99', '--run', runId, '--json'], { env: poEnv });
+  assert.equal(rejectUnknownH.status, 1);
+  assert.match(JSON.parse(rejectUnknownH.stdout).error.message, /Unknown human item H99/);
+
+  // 6. Importance 3 (PO) and 6 (advisor) are logged to events.jsonl and rendered to decisions.md (and never touch slice state).
+  const d1 = box.json([
+    'decision', 'log', '기본 페이징 크기', '--importance', '3', '--decision', '페이지당 50건',
+    '--why', '초기 로딩 속도 확보', '--slice', 'S1', '--run', runId,
+  ], { env: poEnv });
+  assert.equal(d1.logged, true);
+  assert.equal(d1.id, 'D1');
+  assert.equal(d1.decidedBy, 'po');
+  assert.ok(existsSync(d1.logPath));
+  assert.deepEqual(deriveSlices(readLog(join(runNoAdv.runDir, 'events.jsonl'))), []);
+
+  const d2 = box.json([
+    'decision', 'log', '로컬 캐시 무효화 전략', '--importance', '6', '--decision', 'LRU 500 + 5분 TTL',
+    '--why', '메모리 상한과 재접속 즉시 복원 균형', '--options', 'TTL 전용 | 무제한 캐시', '--slice', 'S2', '--run', runId,
+  ], { env: advEnv });
+  assert.equal(d2.id, 'D2');
+  assert.equal(d2.decidedBy, 'advisor');
+
+  // 7. human add --category decision below threshold warns; invalid --choice rejected; PO resolving H attributes `human (via po)`.
+  const lowWarn = box.run([
+    'human', 'add', '내부 모듈 분리 방식', '--category', 'decision', '--importance', '6', '--run', runId, '--json',
+  ], { env: poEnv });
+  assert.equal(lowWarn.status, 0);
+  assert.match(lowWarn.stderr, /Warning: importance 6 is below the user threshold \(9–10 with advisor\)/);
+  const hLow = JSON.parse(lowWarn.stdout);
+  box.json(['human', 'resolve', hLow.id, 'advisor가 처리함', '--dismiss', '--run', runId], { env: poEnv });
+
+  // Passing --importance without --category infers category='decision'.
+  const hUserRes = box.run([
+    'human', 'add', '삭제 시 영구 삭제 vs 휴지통', '--importance', '9',
+    '--context', '사용자 데이터 복구 가능성에 직접 영향',
+    '--options', 'A: 휴지통 30일 — 복구 가능 | B: 즉시 영구 삭제 — 단순',
+    '--recommend', 'A — 데이터 손실 방지',
+    '--resume', 'dev가 삭제 핸들러 구현',
+    '--run', runId, '--json',
+  ], { env: poEnv });
+  assert.equal(hUserRes.stderr, '');
+  const hUser = JSON.parse(hUserRes.stdout);
+  assert.equal(hUser.category, 'decision');
+  assert.equal(hUser.importance, 9);
+  assert.equal(hUser.logPath, d1.logPath);
+
+  // Unknown --choice Z is rejected.
+  assert.equal(box.command(['human', 'resolve', hUser.id, '--choice', 'Z', '--run', runId, '--json']).status, 1);
+
+  let md = readFileSync(d1.logPath, 'utf8');
+  assert.match(md, /\| D1 \|.*\| 3\/10 \| po \| 확정 \| S1 \| 기본 페이징 크기 \| 페이지당 50건 \|/);
+  assert.match(md, /\| D2 \|.*\| 6\/10 \| advisor \| 확정 \| S2 \| 로컬 캐시 무효화 전략 \| LRU 500 \+ 5분 TTL \|/);
+  assert.match(md, new RegExp(`\\| ${hLow.id} \\|.*\\| 6\\/10 \\| po \\| 철회 \\|`));
+  assert.match(md, new RegExp(`\\| ${hUser.id} \\|.*\\| 9\\/10 \\| human \\| 대기 중 \\|.*삭제 시 영구 삭제 vs 휴지통`));
+
+  // Linking D3 -> hUser while hUser is NOT dismissed keeps BOTH D3 and hUser visible in decisions.md!
+  const d3 = box.json(['decision', 'log', '휴지통 기본 보관일 선행 조사', '--importance', '4', '--decision', '30일 기본안 준비', '--human', hUser.id, '--run', runId], { env: advEnv });
+  assert.equal(d3.humanId, hUser.id);
+  // Resolving hUser as PO records `human (via po)` (never silently masquerades as direct human).
+  box.json(['human', 'resolve', hUser.id, 'A로 진행', '--choice', 'A', '--run', runId], { env: poEnv });
+  md = readFileSync(d1.logPath, 'utf8');
+  assert.match(md, new RegExp(`\\| ${hUser.id} \\|.*\\| 9\\/10 \\| human \\(via po\\) \\| 확정 \\|.*\\[A\\] 휴지통 30일 — A로 진행`));
+  assert.match(md, /\| D3 \|.*휴지통 기본 보관일 선행 조사/);
+
+  // 8. Lazy sync: removing decisions.md and running `decision list` regenerates it automatically.
+  rmSync(d1.logPath);
+  assert.equal(existsSync(d1.logPath), false);
+  const allList = box.json(['decision', 'list', '--run', runId], { env: poEnv });
+  assert.equal(allList.count, 5);
+  assert.equal(existsSync(d1.logPath), true, 'decision list lazily regenerates missing decisions.md');
+  const advOnly = box.json(['decision', 'list', '--by', 'advisor', '--run', runId], { env: poEnv });
+  assert.deepEqual(advOnly.items.map(x => x.id), ['D2', 'D3']);
+  const highOnly = box.json(['decision', 'list', '--min-importance', '8', '--run', runId], { env: poEnv });
+  assert.deepEqual(highOnly.items.map(x => x.id), [hUser.id]);
+
+  const statusText = box.run(['status', runId], { env: poEnv }).stdout;
+  assert.match(statusText, new RegExp(`decisions \\(${runId}\\): 5 logged \\(imp 0–3 PO · 4–8 \`advisor\` · 9–10 user\\) → .*decisions\\.md`));
+  const poBriefText = box.run(['po-brief', '--run', runId], { env: poEnv }).stdout;
+  assert.match(poBriefText, /Decisions \(imp 0–3 PO · 4–8 `advisor` · 9–10 user\)/);
+  assert.match(poBriefText, /Decisions logged: 5 \(.*decisions\.md\)/);
 });

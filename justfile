@@ -48,11 +48,19 @@ build:
     "{{bin_dir}}/ego-rec" install
     cd external/chrome-extensions/ego-recorder/extension && bun install --frozen-lockfile && bun run build
 
+# Build hj-desk in release and install it as ~/Applications/HjDesk.app, where Spotlight and Raycast find it
+hj-desk:
+    PROFILE=release sh crates/hj-desk/bundle.sh "$HOME/Applications/HjDesk.app" dev.hj.desk
+
+# Measure hj-desk against its GitKraken-derived budget; fails when a number is over it
+hj-desk-perf:
+    crates/hj-desk/scripts/perf-budget.sh
+
 # Exercise ego-recorder in the running ego lite against a local mock shop
 e2e-ego-recorder: build
     node external/chrome-extensions/ego-recorder/e2e/run.mjs
 
-# Install the hc-team CLI wrapper (~/.herdr/hj-team/ presets are owned per user; run `hc-team seed` or onboard via UI if desired)
+# Install the hc-team CLI (direct Rust Mach-O frontdoor + ultra-compact hc-teamd daemon + Node fallback)
 hc-team:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -60,21 +68,55 @@ hc-team:
     chmod +x "$PWD/skills/hc-team/scripts/hc-team.mjs"
     NODE_BIN="$(command -v node || true)"
     if [ -z "$NODE_BIN" ]; then echo "node (>= 22) is required to install hc-team" >&2; exit 1; fi
-    cat > "{{bin_dir}}/hc-team.tmp" <<EOF
+    # Prefer stable mise shim path over version-pinned mise/installs/node/<ver>/bin/node
+    if [ -x "$HOME/.local/share/mise/shims/node" ]; then
+      FALLBACK_NODE_BIN="$HOME/.local/share/mise/shims/node"
+    else
+      FALLBACK_NODE_BIN="$NODE_BIN"
+    fi
+    if [ "$(uname -s)" = "Darwin" ]; then
+      if ! command -v rustc >/dev/null 2>&1; then
+        echo "hc-team: rustc is required on Darwin to keep hc-teamd, hc-team-fast, and hc-team at the same revision" >&2
+        exit 1
+      fi
+      rustc --edition 2021 -C opt-level=z -C lto=fat -C codegen-units=1 -C panic=abort -C strip=symbols -lsqlite3 \
+        "$PWD/skills/hc-team/scripts/hc-teamd.rs" -o "{{bin_dir}}/hc-teamd.tmp"
+      chmod 755 "{{bin_dir}}/hc-teamd.tmp"
+      mv -f "{{bin_dir}}/hc-teamd.tmp" "{{bin_dir}}/hc-teamd"
+
+      rustc --edition 2021 -C opt-level=z -C lto=fat -C codegen-units=1 -C panic=abort -C strip=symbols \
+        "$PWD/skills/hc-team/scripts/hc-team-fast.rs" -o "{{bin_dir}}/hc-team-fast.tmp"
+      chmod 755 "{{bin_dir}}/hc-team-fast.tmp"
+      mv -f "{{bin_dir}}/hc-team-fast.tmp" "{{bin_dir}}/hc-team-fast"
+
+      HC_TEAM_BUILD_FALLBACK_SCRIPT="$PWD/skills/hc-team/scripts/hc-team.mjs" \
+      HC_TEAM_BUILD_NODE_BIN="$FALLBACK_NODE_BIN" \
+        rustc --edition 2021 -C opt-level=z -C lto=fat -C codegen-units=1 -C panic=abort -C strip=symbols \
+        "$PWD/skills/hc-team/scripts/hc-team-fast.rs" -o "{{bin_dir}}/hc-team.tmp"
+      chmod 755 "{{bin_dir}}/hc-team.tmp"
+      mv -f "{{bin_dir}}/hc-team.tmp" "{{bin_dir}}/hc-team"
+
+      # Restart launchd hc-teamd daemon cleanly if installed so binary upgrades take effect immediately.
+      if launchctl print "gui/$(id -u)/com.hj.hc-teamd" >/dev/null 2>&1; then
+        launchctl kickstart -k "gui/$(id -u)/com.hj.hc-teamd" >/dev/null 2>&1 || true
+      fi
+    else
+      cat > "{{bin_dir}}/hc-team.tmp" <<EOF
     #!/usr/bin/env bash
     set -euo pipefail
-    if [ -x "$NODE_BIN" ]; then
-      exec "$NODE_BIN" "$PWD/skills/hc-team/scripts/hc-team.mjs" "\$@"
-    fi
     NODE_BIN="\$(command -v node 2>/dev/null || true)"
+    if [ -z "\$NODE_BIN" ] && [ -x "$FALLBACK_NODE_BIN" ]; then
+      NODE_BIN="$FALLBACK_NODE_BIN"
+    fi
     if [ -z "\$NODE_BIN" ]; then
       echo "hc-team: node not found; reinstall with \`just hc-team\`" >&2
       exit 127
     fi
     exec "\$NODE_BIN" "$PWD/skills/hc-team/scripts/hc-team.mjs" "\$@"
     EOF
-    chmod 755 "{{bin_dir}}/hc-team.tmp"
-    mv -f "{{bin_dir}}/hc-team.tmp" "{{bin_dir}}/hc-team"
+      chmod 755 "{{bin_dir}}/hc-team.tmp"
+      mv -f "{{bin_dir}}/hc-team.tmp" "{{bin_dir}}/hc-team"
+    fi
 
 # Copy the Herdr mods (and the shared helpers in herdr/lib) into the app's home, which loads them live
 herdr-mods:
@@ -82,17 +124,53 @@ herdr-mods:
     set -euo pipefail
     home="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
     if [ ! -d "$home" ]; then echo "no Herdr app home at $home: mods skipped"; exit 0; fi
+    # Stage the registry before copying. Only the currently generated names are protected from --delete.
+    registry=$(mktemp -d)
+    trap 'rm -rf -- "$registry"' EXIT
+    index="$registry/settings-index.js"
+    printf 'import { HJ_CONFIG } from "./hj-config.js";\n' > "$index"
+    entries=" HJ_CONFIG.settings," i=0
+    for source in herdr/hj-*/settings.js; do
+      [ -f "$source" ] || continue
+      name=${source%/*}
+      name=${name##*/}
+      cp -f "$source" "$registry/settings-$name.js"
+      printf 'import s%s from "./settings-%s.js";\n' "$i" "$name" >> "$index"
+      entries="$entries s$i,"
+      i=$((i+1))
+    done
+    printf '\nexport default [%s ];\n' "$entries" >> "$index"
     for mod in herdr/hj-*/; do
       dest="$home/mods/$(basename "$mod")"
       mkdir -p "$dest"
       libs=()
-      for lib in herdr/lib/*.js; do cp -f "$lib" "$dest/"; libs+=("--exclude=$(basename "$lib")"); done
+      # Leave unchanged helpers alone: a write into a mod folder can reload that mod and cut off its running work.
+      for lib in herdr/lib/*.js; do
+        name=${lib##*/}
+        cmp -s "$lib" "$dest/$name" || cp -f "$lib" "$dest/$name"
+        libs+=("--exclude=$name")
+      done
+      if [ "$mod" = herdr/hj-config/ ]; then
+        for generated in "$registry"/settings-*.js; do
+          name=${generated##*/}
+          cmp -s "$generated" "$dest/$name" || cp -f "$generated" "$dest/$name"
+          libs+=("--exclude=$name")
+        done
+      fi
+      if [ "$mod" = herdr/hj-team/ ]; then
+        cmp -s skills/hc-team/scripts/model-pool.mjs "$dest/model-pool.js" || cp -f skills/hc-team/scripts/model-pool.mjs "$dest/model-pool.js"
+        libs+=("--exclude=model-pool.js")
+      fi
       rsync -a --delete --exclude=gpui-kit.d.ts --exclude=jsconfig.json "${libs[@]}" "$mod" "$dest/"
     done
 
 # Rebuild hj-review's Lezer parsers (herdr/hj-review/lezer) from herdr/lezer's pinned packages
 herdr-lezer:
     cd herdr/lezer && npm ci && node build.mjs
+
+# Rebuild hj-icons' glyphs (herdr/hj-icons/icons) from the packages herdr/icons/build.mjs pins
+herdr-icons:
+    node herdr/icons/build.mjs
 
 register:
     claude plugin marketplace add {{github}}

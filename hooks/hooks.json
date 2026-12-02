@@ -1,0 +1,17 @@
+{
+  "description": "Re-inject the active Herdr Teams PO role, workflow, sub-session context hygiene rules, and live slice state after context compaction or session resume.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "compact|resume|clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v hc-team >/dev/null 2>&1; then hc-team po-brief --hook claude; elif [ -x \"$HOME/.local/bin/hc-team\" ]; then \"$HOME/.local/bin/hc-team\" po-brief --hook claude; else node \"${CLAUDE_PLUGIN_ROOT}/skills/hc-team/scripts/hc-team.mjs\" po-brief --hook claude; fi 2>/dev/null || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
