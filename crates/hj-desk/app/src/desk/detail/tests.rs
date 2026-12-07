@@ -34,6 +34,67 @@ fn select(cx: &mut TestAppContext, handle: AnyWindowHandle, desk: &Entity<HjDesk
     cx.run_until_parked();
 }
 
+#[test]
+fn jira_summary_reuses_live_detail_author_ids() {
+    use crate::model::feed::{FeedRefresh, FeedRequest, load_feed};
+    use hj_desk_core::{feed::FeedTarget, ticket::TrackerSource};
+    use hj_desk_providers::{
+        http::{Http, Request},
+        jira::Jira,
+    };
+    use serde_json::{Value, json};
+
+    struct Viewer;
+    impl Http for Viewer {
+        fn send(&self, request: &Request) -> anyhow::Result<Value> {
+            if request.url.ends_with("/search/jql") {
+                return Ok(json!({"issues":[]}));
+            }
+            assert!(request.url.ends_with("/myself"), "unexpected Jira request: {}", request.url);
+            Ok(json!({"accountId":"viewer"}))
+        }
+    }
+
+    let (mut config, mut backend) = crate::demo::build().unwrap();
+    config.summary.include_assigned_tickets = true;
+    let source = TrackerSource::new(SHOP, "jira");
+    let connection = model::TicketConnection::from_source(&config, source.clone()).unwrap();
+    backend.trackers.connect_tracker(
+        SHOP,
+        "jira",
+        Ok(Arc::new(Jira::new(Arc::new(Viewer), "https://example.atlassian.net", "demo@example.test", "demo", None))),
+    );
+    let now = 1_800_000_000;
+    let ticket = Ticket { updated: time::iso_utc(now), comment_count: 2, ..hj_desk_core::fixture::ticket("ABC-136", "Ticket with thread", "할 일", None) };
+    let comments = [("mine", "viewer"), ("other", "someone-else")].map(|(id, author)| Comment {
+        id: id.into(),
+        author: "Same name".into(),
+        author_id: Some(author.into()),
+        created: time::iso_utc(now),
+        body: id.into(),
+    });
+    let mut snapshot = Snapshot::default();
+    // The production Detail load installs a TicketView and saves its as_detail() output.
+    let view = TicketView::new(TicketDetail { ticket: ticket.clone(), transitions: Vec::new(), comments: comments.to_vec() }, &snapshot);
+    assert!(snapshot.remember_ticket_detail(connection.clone(), view.as_detail()));
+    let tickets = std::collections::BTreeMap::from([(source, vec![ticket.clone()])]);
+    let feed = load_feed(
+        &config,
+        &backend,
+        FeedRequest { active_desk: SHOP, tickets: &tickets, snapshot: &snapshot, previous: &FeedRefresh::default(), only: None, now },
+    );
+    let ids = feed
+        .items
+        .iter()
+        .filter_map(|item| match &item.target {
+            FeedTarget::Ticket { comment_id: Some(id), .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["other"]);
+    assert_eq!(snapshot.ticket_detail(&ticket.key, &connection).unwrap().comments, comments);
+}
+
 #[gpui_kit::test]
 fn detail_uses_the_tickets_own_workflow_even_from_another_desk(cx: &mut TestAppContext) {
     let (handle, desk) = open(cx);
@@ -379,6 +440,7 @@ fn long_comment_thread_renders_only_a_window_and_reaches_its_last_comment(cx: &m
                     .map(|index| hj_desk_core::ticket::Comment {
                         id: index.to_string(),
                         author: "qa".into(),
+                        author_id: None,
                         created: String::new(),
                         body: if index == 999 { final_body.clone() } else { format!("Comment {index}") }.into(),
                     })
@@ -1065,8 +1127,8 @@ fn ticket_images_follow_the_viewport_and_viewer(cx: &mut TestAppContext) {
             ticket.description = image(800);
             let mut spacer = TicketBody::from("A paragraph above the images.\n\n".repeat(40).as_str());
             spacer.blocks.extend(image(801).blocks);
-            let comments = std::iter::once(Comment { id: "spacer".into(), author: "qa".into(), created: String::new(), body: spacer })
-                .chain((802..=850).map(|id| Comment { id: id.to_string(), author: "qa".into(), created: String::new(), body: image(id) }))
+            let comments = std::iter::once(Comment { id: "spacer".into(), author: "qa".into(), author_id: None, created: String::new(), body: spacer })
+                .chain((802..=850).map(|id| Comment { id: id.to_string(), author: "qa".into(), author_id: None, created: String::new(), body: image(id) }))
                 .collect();
             let thread = Arc::new(TicketView::new(TicketDetail { ticket, transitions: Vec::new(), comments }, &desk.snapshot));
             desk.ui.selected = Some(selection.clone());

@@ -23,6 +23,7 @@ struct Probe {
     busy: AtomicUsize,
     peak: AtomicUsize,
     fail_repo: AtomicBool,
+    attributed_jira: bool,
 }
 
 impl Http for Probe {
@@ -34,14 +35,19 @@ impl Http for Probe {
         self.busy.fetch_sub(1, Relaxed);
         if request.url.ends_with("/comment?orderBy=-created&maxResults=3&expand=renderedBody") {
             assert_eq!(request.method, Method::Get);
-            let comments = if request.url.contains("/issue/IN-1/") {
+            let comments = if request.url.contains("/issue/IN-1/") && self.attributed_jira {
+                vec![
+                    json!({"id":"mine","author":{"accountId":"viewer"},"created":time::iso_utc(NOW - 1),"body":"Mine"}),
+                    json!({"id":"other","author":{"accountId":"other"},"created":time::iso_utc(NOW - 1),"body":"Other"}),
+                ]
+            } else if request.url.contains("/issue/IN-1/") {
                 vec![json!({"id":"one","author":{"displayName":"QA"},"created":time::iso_utc(NOW - 1),"body":"Old site comment"})]
             } else {
                 Vec::new()
             };
             return Ok(json!({"comments": comments}));
         }
-        if request.url.ends_with("/pullrequests/activity?pagelen=30") {
+        if request.url.ends_with("/pullrequests/activity?pagelen=40") {
             assert_eq!(request.method, Method::Get);
             if self.fail_repo.load(Relaxed) {
                 bail!("unavailable");
@@ -50,14 +56,19 @@ impl Http for Probe {
                 "id":9, "created_on": time::iso_utc(NOW), "pull_request":{"id":1}, "content":{"raw":"A review note"}
             }}]}));
         }
+        if request.url.ends_with("/myself") {
+            assert_eq!(request.method, Method::Get);
+            return Ok(json!({"accountId":"viewer"}));
+        }
         assert_eq!(request.method, Method::Post);
         let body = request.body.as_ref().unwrap();
         if request.url.ends_with("/search/jql") {
-            assert!(body["jql"].as_str().unwrap().contains("assignee = currentUser()"));
+            let query = body["jql"].as_str().unwrap();
+            assert!(query.contains("assignee = currentUser()") && query.contains("watcher = currentUser()"));
             return Ok(json!({"issues":[]}));
         }
         if body["query"].as_str().unwrap().starts_with("query SummaryIssues") {
-            assert_eq!(body["variables"]["filter"]["assignee"], json!({"isMe":{"eq":true}}));
+            assert_eq!(body["variables"]["filter"]["or"], json!([{"assignee":{"isMe":{"eq":true}}},{"subscribers":{"some":{"isMe":{"eq":true}}}}]));
             return Ok(json!({"data":{"issues":{"nodes":[]}}}));
         }
         assert!(body["query"].as_str().unwrap().starts_with("query RecentComments"));
@@ -673,7 +684,7 @@ fn repeated_manual_all_with_watches_leaves_room_and_rotates_through_each_read_ki
             if request.url.ends_with("/comment?orderBy=-created&maxResults=3&expand=renderedBody") {
                 return Ok(json!({"comments":[{"id":"watch-note","created":at,"body":"Jira watch note"}]}));
             }
-            if request.url.ends_with("/pullrequests/activity?pagelen=30") {
+            if request.url.ends_with("/pullrequests/activity?pagelen=40") {
                 return Ok(json!({"values":[{"comment":{"id":9,"created_on":at,"pull_request":{"id":1},"content":{"raw":"Forge note"}}}]}));
             }
             let query = request.body.as_ref().unwrap()["query"].as_str().unwrap();
@@ -720,7 +731,7 @@ fn repeated_manual_all_with_watches_leaves_room_and_rotates_through_each_read_ki
         );
         let calls = std::mem::take(&mut *probe.0.lock().unwrap());
         assert!(calls.len() <= MAX_FEED_REQUESTS_TOTAL);
-        assert!(calls.iter().any(|url| url.ends_with("/pullrequests/activity?pagelen=30")), "Forge cannot be starved on round {round}");
+        assert!(calls.iter().any(|url| url.ends_with("/pullrequests/activity?pagelen=40")), "Forge cannot be starved on round {round}");
         if round == 0 {
             for note in ["Jira watch note", "Linear watch note", "Forge note"] {
                 assert!(feed.items.iter().any(|item| item.desk == active && item.excerpt == note), "active Desk must surface {note} on the first click");
@@ -768,11 +779,12 @@ fn feed_reads_active_desk_first_and_skips_settled_fingerprints_within_the_global
     };
     let first = run(&FeedRefresh::default(), None);
     let calls = std::mem::take(&mut *probe.calls.lock().unwrap());
-    assert_eq!(calls.len(), 24);
+    assert_eq!(calls.len(), MAX_FEED_REQUESTS_TOTAL);
+    assert!(calls.iter().all(|url| !url.ends_with("/myself")), "unattributed and empty comment pages don't resolve identity");
     assert_eq!(calls.iter().filter(|url| url.contains("//active.example.test")).count(), 9);
     assert_eq!(calls.iter().filter(|url| url.contains("//first.example.test")).count(), 9);
-    assert_eq!(calls.iter().filter(|url| url.contains("//next.example.test")).count(), 3);
-    assert_eq!(calls.iter().filter(|url| url.contains("//last.example.test")).count(), 1, "only discovery fits for the last Desk");
+    assert_eq!(calls.iter().filter(|url| url.contains("//next.example.test")).count(), 2, "an unused identity reservation admits one comment read");
+    assert_eq!(calls.iter().filter(|url| url.contains("//last.example.test")).count(), 2, "a final slot can read comments if no identity lookup is needed");
     let jira_calls: Vec<_> = calls.iter().filter(|url| !url.contains("//api.linear.app/")).collect();
     assert_eq!(jira_calls.iter().collect::<BTreeSet<_>>().len(), jira_calls.len());
     assert!((2..=4).contains(&probe.peak.load(Relaxed)));
@@ -780,7 +792,7 @@ fn feed_reads_active_desk_first_and_skips_settled_fingerprints_within_the_global
     assert_eq!(probe.calls.lock().unwrap().len(), 20, "still-unread candidates, at most 8 for last");
     probe.calls.lock().unwrap().clear();
     let third = run(&second, None);
-    assert_eq!(probe.calls.lock().unwrap().len(), 2, "last Desk's remaining candidates");
+    assert_eq!(probe.calls.lock().unwrap().len(), 2, "next and last Desk's remaining candidates");
     probe.calls.lock().unwrap().clear();
     let settled = run(&third, None);
     assert_eq!(probe.calls.lock().unwrap().len(), 0);
@@ -801,6 +813,196 @@ fn feed_reads_active_desk_first_and_skips_settled_fingerprints_within_the_global
     let calls = probe.calls.lock().unwrap();
     assert_eq!(calls.len(), 11, "discover on both trackers, then read eight Jira tickets and one Linear comment batch");
     assert!(calls.iter().all(|url| url.contains("//active.example.test") || url.contains("//api.linear.app/")));
+}
+
+#[test]
+fn jira_identity_reads_share_the_global_budget_with_live_and_cached_comments() {
+    assert_jira_refresh_defers_identity_when_out_of_room(true);
+}
+
+#[test]
+fn a_final_jira_comment_read_does_not_get_an_extra_request_for_identity() {
+    assert_jira_refresh_defers_identity_when_out_of_room(false);
+}
+
+fn assert_jira_refresh_defers_identity_when_out_of_room(with_cached_detail: bool) {
+    let (mut config, mut backend) = demo::build().unwrap();
+    config.desks = ["first", "active", "next", "last"].map(|name| Desk { name: name.into(), ..Desk::default() }).into();
+    config.repos.clear();
+    let probe = Arc::new(Probe { attributed_jira: true, ..Default::default() });
+    let mut tickets = BTreeMap::new();
+    for desk in ["first", "active", "next", "last"] {
+        let source = jira(&probe, desk, &mut config, &mut backend);
+        let ids = match desk {
+            "last" => 1..=1,
+            "next" if !with_cached_detail => 2..=2, // empty page returns one request to the pool
+            _ => 1..=10,
+        };
+        tickets.insert(source, ids.map(view_ticket).collect::<Vec<_>>());
+    }
+    let mut snapshot = Snapshot::default();
+    if with_cached_detail {
+        let last = TrackerSource::new("last", "jira");
+        let connection = TicketConnection::from_source(&config, last.clone()).unwrap();
+        let comments = [("cached-mine", "viewer"), ("cached-other", "other")].map(|(id, author_id)| hj_desk_core::ticket::Comment {
+            id: id.into(),
+            author: "Same name".into(),
+            author_id: Some(author_id.into()),
+            created: time::iso_utc(NOW - 1),
+            body: id.into(),
+        });
+        assert!(snapshot.remember_ticket_detail(
+            connection,
+            crate::model::TicketDetail { ticket: tickets[&last][0].clone(), comments: comments.into(), transitions: Vec::new() },
+        ));
+    }
+    let run = |previous: &FeedRefresh| {
+        load_feed(&config, &backend, FeedRequest { active_desk: "active", tickets: &tickets, snapshot: &snapshot, previous, only: None, now: NOW })
+    };
+    let comment_ids = |feed: &FeedRefresh| {
+        feed.items
+            .iter()
+            .filter_map(|item| match &item.target {
+                FeedTarget::Ticket { comment_id: Some(id), .. } => Some((item.desk.clone(), id.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let last_reads_comments = |calls: &[String]| calls.iter().any(|url| url.contains("//last.example.test") && url.contains("/comment?"));
+
+    let first = run(&FeedRefresh::default());
+    let calls = std::mem::take(&mut *probe.calls.lock().unwrap());
+    assert_eq!(calls.len(), MAX_FEED_REQUESTS_TOTAL);
+    let expected = if with_cached_detail { 3 } else { 2 };
+    assert_eq!(calls.iter().filter(|url| url.ends_with("/myself")).count(), expected);
+    assert!(!calls.iter().any(|url| url.contains("//last.example.test") && url.ends_with("/myself")));
+    assert_eq!(last_reads_comments(&calls), !with_cached_detail);
+    let ids = comment_ids(&first);
+    assert_eq!(ids.len(), expected);
+    assert!(ids.iter().all(|(desk, id)| desk != "last" && id == "other"));
+
+    let second = run(&first);
+    let calls = probe.calls.lock().unwrap();
+    assert!(calls.len() <= MAX_FEED_REQUESTS_TOTAL);
+    assert_eq!(calls.iter().filter(|url| url.ends_with("/myself")).collect::<Vec<_>>(), ["https://last.example.test/rest/api/3/myself"]);
+    assert_eq!(last_reads_comments(&calls), !with_cached_detail);
+    let ids = comment_ids(&second);
+    let other = if with_cached_detail { "cached-other" } else { "other" };
+    assert!(ids.iter().any(|(desk, id)| desk == "last" && id == other));
+    assert!(!ids.iter().any(|(_, id)| id == "mine" || id == "cached-mine"));
+}
+
+#[test]
+fn cold_forge_viewer_reads_bitbucket() {
+    assert_cold_forge_viewer_budget(false);
+}
+
+#[test]
+fn cold_forge_viewer_reads_github() {
+    assert_cold_forge_viewer_budget(true);
+}
+
+fn assert_cold_forge_viewer_budget(use_github: bool) {
+    use hj_desk_core::run::{Cmd, Output, Runner};
+    use hj_desk_providers::github::Github;
+
+    #[derive(Default)]
+    struct ForgeBudgetProbe(Mutex<Vec<String>>);
+    impl Http for ForgeBudgetProbe {
+        fn send(&self, request: &Request) -> Result<Value> {
+            let url = &request.url;
+            self.0.lock().unwrap().push(url.clone());
+            let at = time::iso_utc(NOW);
+            if url.ends_with("/user") {
+                return Ok(json!({"uuid":"{viewer}"}));
+            }
+            assert!(url.ends_with("/pullrequests/activity?pagelen=40"));
+            if !url.contains("/last/") {
+                return Ok(json!({"values":[]}));
+            }
+            Ok(json!({"values":[
+                {"comment":{"id":1,"created_on":at,"pull_request":{"id":1},"user":{"uuid":"{viewer}"},"content":{"raw":"Mine"}}},
+                {"comment":{"id":2,"created_on":at,"pull_request":{"id":1},"user":{"uuid":"{other}"},"content":{"raw":"Other"},"inline":{}}},
+                {"approval":{"date":at,"pull_request":{"id":1},"user":{"display_name":"Reviewer"}}},
+                {"update":{"date":at,"pull_request":{"id":1},"state":"MERGED"}}
+            ]}))
+        }
+    }
+    impl Runner for ForgeBudgetProbe {
+        fn run(&self, cmd: &Cmd) -> Result<Output> {
+            assert_eq!(cmd.program, "gh");
+            let at = time::iso_utc(NOW);
+            let value = match cmd.args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+                ["pr", "list", ..] => json!([{"number":1,"state":"OPEN","title":"Fix","headRefName":"feature","baseRefName":"main",
+                    "url":"https://github.com/demo/last/pull/1","updatedAt":at,
+                    "comments":[{"id":"mine","body":"Mine","createdAt":at,"author":{"login":"VIEWER"}}],
+                    "latestReviews":[{"state":"APPROVED","submittedAt":at,"author":{"login":"reviewer"}}],
+                    "statusCheckRollup":[{"conclusion":"FAILURE","completedAt":at,"name":"CI"}]}]),
+                ["api", "--hostname", "github.com", "user"] => {
+                    self.0.lock().unwrap().push("github-user".into());
+                    json!({"login":"viewer"})
+                }
+                ["api", endpoint] if endpoint.starts_with("repos/demo/last/pulls/comments?") => {
+                    self.0.lock().unwrap().push((*endpoint).into());
+                    json!([{"id":2,"pull_request_url":"https://api.github.com/repos/demo/last/pulls/1","updated_at":at,"user":{"login":"other"},"body":"Other"}])
+                }
+                _ => panic!("unexpected gh command: {}", cmd.display()),
+            };
+            Ok(Output { code: 0, stdout: value.to_string(), stderr: String::new() })
+        }
+    }
+
+    {
+        let (mut config, mut backend) = demo::build().unwrap();
+        let probe = Arc::new(ForgeBudgetProbe::default());
+        let order = (1..MAX_FEED_REQUESTS_TOTAL).map(|i| format!("busy-{i}")).chain(["last".into()]).collect::<Vec<_>>();
+        let template = config.repo("shop").unwrap().clone();
+        config.repos = order.iter().map(|id| hj_desk_core::config::Repo { id: id.clone(), projects: Vec::new(), ..template.clone() }).collect();
+        config.desks = vec![Desk { name: "forge".into(), repos: order.clone(), ..Desk::default() }];
+        config.summary.ticket_comments = false;
+        config.summary.ticket_status_changes = false;
+        let mut snapshot = Snapshot::default();
+        for id in order {
+            let (forge, kind, prs): (Box<dyn Forge>, _, Vec<PullRequest>) = if id == "last" && use_github {
+                let forge = Github::new(probe.clone(), "demo", &id);
+                let prs = forge.pull_requests().unwrap();
+                (Box::new(forge), ForgeRef::Github { owner: "demo".into(), repo: id.clone() }, prs)
+            } else {
+                let pr = serde_json::from_value(
+                    json!({"id":1,"title":"Fix","source":"feature","target":"main","state":"open","url":"https://example.test/pr/1","updated_at":NOW}),
+                )
+                .unwrap();
+                let forge = Bitbucket::new(probe.clone(), "demo", &id, "me@example.test", "fake");
+                (Box::new(forge), ForgeRef::Bitbucket { workspace: "demo".into(), slug: id.clone() }, vec![pr])
+            };
+            backend.forges.insert(id.clone(), forge);
+            backend.forge_refs.insert(id.clone(), kind);
+            snapshot.repos.push(RepoData { id, prs, ..RepoData::default() });
+        }
+        let tickets = BTreeMap::<TrackerSource, Vec<Ticket>>::new();
+        let run = |previous: &FeedRefresh| {
+            load_feed(&config, &backend, FeedRequest { active_desk: "forge", tickets: &tickets, snapshot: &snapshot, previous, only: None, now: NOW })
+        };
+        let first = run(&FeedRefresh::default());
+        let calls = std::mem::take(&mut *probe.0.lock().unwrap());
+        assert_eq!(calls.len(), MAX_FEED_REQUESTS_TOTAL, "cold {} read", if use_github { "GitHub" } else { "Bitbucket" });
+        assert!(calls.iter().all(|url| !url.ends_with("/user") && url != "github-user"));
+        assert!(first.items.iter().any(|item| matches!(item.kind, FeedKind::PrReview { .. })));
+        assert!(
+            first
+                .items
+                .iter()
+                .any(|item| { if use_github { matches!(item.kind, FeedKind::PrBuild { .. }) } else { matches!(item.kind, FeedKind::PrState { .. }) } })
+        );
+        assert!(!first.items.iter().any(|item| matches!(item.kind, FeedKind::PrComment { .. })));
+
+        let second = run(&first);
+        let calls = probe.0.lock().unwrap();
+        assert_eq!(calls.len(), 2, "only the deferred Forge activity and viewer are read: {calls:?}");
+        assert_eq!(calls.iter().filter(|url| url.ends_with("/user") || *url == "github-user").count(), 1);
+        let comments = second.items.iter().filter(|item| matches!(item.kind, FeedKind::PrComment { .. })).map(|item| item.excerpt.as_str()).collect::<Vec<_>>();
+        assert_eq!(comments, ["Other"]);
+    }
 }
 
 #[test]
@@ -860,7 +1062,7 @@ fn feed_keeps_cached_rows_on_error_retries_and_persists_shared_repos_in_both_des
     assert_eq!(unchanged.items, good.items);
     assert_eq!(unchanged.fetched_at, recovered.fetched_at);
     let calls = probe.calls.lock().unwrap();
-    assert_eq!(calls.iter().filter(|url| url.ends_with("/activity?pagelen=30")).count(), 3);
+    assert_eq!(calls.iter().filter(|url| url.ends_with("/activity?pagelen=40")).count(), 3);
     assert_eq!(calls.iter().filter(|url| url.contains("/issue/")).count(), 1);
     drop(calls);
 
@@ -967,7 +1169,7 @@ fn shared_forge_recovers_the_latest_observation_independent_of_desk_order_and_vi
     let assert_both_orders = |expected: Option<&str>| {
         for desks in [[shop, pay], [pay, shop]] {
             let loaded = desks.map(|desk| crate::model::load_startup_cache(&backend.state_dir, &config, desk).unwrap());
-            let cold = FeedRefresh::from_snapshots(loaded.iter().map(|(stored, _)| &stored.data), &config.summary, NOW);
+            let cold = FeedRefresh::from_snapshots(loaded.iter().map(|(stored, _)| &stored.data), &config, NOW);
             assert_eq!(cold.problems.get("repo/shop").map(String::as_str), expected);
             let restored = FeedRefresh::restore_after_connect(&config, &backend, loaded.map(|(_, staged)| staged), NOW);
             assert_eq!(restored.problems.get("repo/shop").map(String::as_str), expected);
@@ -990,6 +1192,95 @@ fn shared_forge_recovers_the_latest_observation_independent_of_desk_order_and_vi
     save(pay, &recovered);
     touch_views(shop);
     assert_both_orders(None);
+}
+
+#[test]
+fn summary_cached_jira_comments_keep_detail_and_exclude_only_the_viewer() {
+    let (mut config, mut backend) = demo::build().unwrap();
+    let probe = Arc::new(Probe::default());
+    config.desk_mut(demo::SHOP).unwrap().projects.clear();
+    let source = jira(&probe, demo::SHOP, &mut config, &mut backend);
+    let connection = TicketConnection::from_source(&config, source.clone()).unwrap();
+    let mine = |id: &str| json!({"id":id,"author":"Same name","author_id":"viewer","created":time::iso_utc(NOW-2),"body":hj_desk_core::ticket::TicketBody::from("Mine")});
+    let other = json!({"id":"other","author":"Same name","author_id":"someone-else","created":time::iso_utc(NOW-2),"body":hj_desk_core::ticket::TicketBody::from("Other")});
+    let mut snapshot = Snapshot::default();
+    let tickets = vec![view_ticket(1), view_ticket(2)];
+    for (ticket, comments) in tickets.iter().zip([vec![mine("mine-1"), other], vec![mine("mine-2")]]) {
+        assert!(snapshot.remember_ticket_detail(
+            connection.clone(),
+            crate::model::TicketDetail { ticket: ticket.clone(), comments: serde_json::from_value(json!(comments)).unwrap(), transitions: Vec::new() }
+        ));
+    }
+    let ticket_sets = BTreeMap::from([(source, tickets.clone())]);
+    let result = load_feed(
+        &config,
+        &backend,
+        FeedRequest { active_desk: demo::SHOP, tickets: &ticket_sets, snapshot: &snapshot, previous: &FeedRefresh::default(), only: None, now: NOW },
+    );
+    let ids = result
+        .items
+        .iter()
+        .filter_map(|item| match &item.target {
+            FeedTarget::Ticket { comment_id: Some(id), .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["other"]);
+    assert!(result.items.iter().any(|item| matches!((&item.target, &item.kind),
+        (FeedTarget::Ticket { key, .. }, FeedKind::TicketStatus { .. }) if key == &tickets[1].key)));
+    assert_eq!(snapshot.ticket_detail(&tickets[0].key, &connection).unwrap().comments.len(), 2);
+    let calls = probe.calls.lock().unwrap();
+    assert_eq!(calls.iter().filter(|url| url.ends_with("/myself")).count(), 1);
+    assert!(calls.iter().all(|url| !url.contains("/comment?")));
+}
+
+#[test]
+fn summary_pr_burst_preserves_older_ticket_rows_across_refresh_and_restore() {
+    let (mut config, mut backend) = demo::build().unwrap();
+    let probe = Arc::new(Probe::default());
+    config.desk_mut(demo::SHOP).unwrap().projects.clear();
+    let source = jira(&probe, demo::SHOP, &mut config, &mut backend);
+    config.summary.ticket_comments = false;
+    let tickets = (1..=40).map(|id| Ticket { updated: time::iso_utc(NOW - 86_400 - i64::from(id)), ..view_ticket(id) }).collect::<Vec<_>>();
+    let prs = (1..=48)
+        .map(|id| {
+            serde_json::from_value(json!({
+                "id":id, "title":"Fix", "source":"feature", "target":"main", "state":"open", "url":"https://example.test/pr/1", "updated_at":NOW - id
+            }))
+            .unwrap()
+        })
+        .collect::<Vec<PullRequest>>();
+    let work = Snapshot { repos: vec![RepoData { id: "shop".into(), prs: prs.clone(), ..RepoData::default() }], ..Snapshot::default() };
+    let ticket_sets = BTreeMap::from([(source.clone(), tickets.clone())]);
+    let mut previous = FeedRefresh::default();
+    let read = |previous: &FeedRefresh| {
+        load_feed(&config, &backend, FeedRequest { active_desk: demo::SHOP, tickets: &ticket_sets, snapshot: &work, previous, only: None, now: NOW })
+    };
+    let counts = |items: &[FeedItem]| {
+        (
+            items.iter().filter(|item| matches!(item.target, FeedTarget::Ticket { .. })).count(),
+            items.iter().filter(|item| matches!(item.target, FeedTarget::PullRequest { .. })).count(),
+        )
+    };
+    let live = read(&previous);
+    assert_eq!(counts(&live.items), (40, 40));
+
+    // An overfull disk Snapshot must receive the same two independent quotas.
+    let since = config.summary.since(NOW);
+    previous = live;
+    previous.items = prs.iter().flat_map(|pr| feed::pr_updates(demo::SHOP, "shop", pr, since, &[])).collect();
+    previous.items.extend(tickets.iter().filter_map(|ticket| feed::ticket_update(&source, ticket, time::epoch_seconds(&ticket.updated).unwrap(), since, &[])));
+    assert_eq!(counts(&previous.items), (40, 48));
+    let mut staged = Snapshot::default();
+    previous.apply(&mut staged);
+    let desk = config.desk(demo::SHOP).unwrap();
+    let cold = |mut snapshot: Snapshot| {
+        scope_snapshot(&mut snapshot, &config, desk);
+        counts(&snapshot.feed)
+    };
+    assert_eq!(cold(staged.clone()), (40, 40));
+    assert_eq!(counts(&FeedRefresh::from_snapshots([&staged], &config, NOW).items), (40, 40));
+    assert_eq!(counts(&FeedRefresh::restore_after_connect(&config, &backend, [FeedRefresh::cached_snapshot(&staged)], NOW).items), (40, 40));
 }
 
 #[test]
@@ -1016,6 +1307,6 @@ fn large_settled_jira_scope_borrows_views_and_makes_no_reads() {
     assert!(calls[0].ends_with("/search/jql"));
     let settled = run(&first);
     assert_eq!(settled.items, first.items);
-    assert_eq!(settled.items.len(), FEED_PER_DESK_CAP);
+    assert_eq!(settled.items.len(), FEED_PER_CATEGORY_CAP);
     assert!(probe.calls.lock().unwrap().is_empty());
 }

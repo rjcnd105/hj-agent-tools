@@ -79,7 +79,7 @@ fn summary_rules_exposes_sources_events_and_save(cx: &mut TestAppContext) {
     frame(cx, handle, |window, cx| window.click("summary-rules", cx));
     frame(cx, handle, |window, _| {
         assert_eq!(semantic(window, "summary-rules-dialog", Role::Group).label(), Some("Summary collection rules"));
-        assert_eq!(semantic(window, "summary-rule-watched", Role::CheckBox).checked(), Some(false));
+        assert_eq!(semantic(window, "summary-rule-watched", Role::CheckBox).checked(), Some(true));
         assert_eq!(semantic(window, "summary-rule-ticket-status", Role::CheckBox).checked(), Some(true));
         semantic(window, "summary-rule-extra-jql", Role::TextInput);
         semantic(window, "summary-rules-save", Role::Button);

@@ -1,5 +1,5 @@
 {
-  "version": 7,
+  "version": 8,
   "key_paths": [
     "/data",
     "/data/envs",
@@ -225,6 +225,7 @@
     "/data/ticket_details/[]/detail",
     "/data/ticket_details/[]/detail/comments",
     "/data/ticket_details/[]/detail/comments/[]/author",
+    "/data/ticket_details/[]/detail/comments/[]/author_id",
     "/data/ticket_details/[]/detail/comments/[]/body",
     "/data/ticket_details/[]/detail/comments/[]/body/blocks",
     "/data/ticket_details/[]/detail/comments/[]/body/blocks/[]/file",

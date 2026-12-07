@@ -150,6 +150,7 @@ impl TicketProvider for Linear {
             .map(|comment| Comment {
                 id: comment.id,
                 author: comment.user.map_or_else(|| "Unknown author".to_owned(), |user| user.name),
+                author_id: None,
                 created: comment.created_at,
                 body: ticket_body::linear(&comment.body),
             })
@@ -215,6 +216,7 @@ impl TicketProvider for Linear {
                 comment: Comment {
                     id: row.id,
                     author: row.user.map_or_else(|| "Unknown author".to_owned(), |user| user.name),
+                    author_id: None,
                     created: row.created_at,
                     body: ticket_body::linear(&row.body),
                 },
@@ -469,7 +471,12 @@ mod tests {
             json!({"errors": [{"message": "subscriptions unavailable"}]}),
         ]));
         let linear = Linear::new(fake.clone(), "token");
-        let rules = SummaryRules { include_assigned_tickets: false, extra_jql: Some("project = ABC".into()), ..SummaryRules::default() };
+        let rules = SummaryRules {
+            include_assigned_tickets: false,
+            include_watched_tickets: false,
+            extra_jql: Some("project = ABC".into()),
+            ..SummaryRules::default()
+        };
         let projects = ["SYN".into()];
         assert!(linear.recent_summary_tickets(&rules, &projects, 0).unwrap().is_empty());
         assert!(fake.calls().is_empty(), "Jira JQL is never sent to Linear");

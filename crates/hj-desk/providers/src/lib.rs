@@ -170,8 +170,12 @@ impl ForgeAccountCache {
         attempt
     }
 
+    pub(crate) fn cached(&self) -> Option<&str> {
+        self.identity.get().map(String::as_str)
+    }
+
     pub(crate) fn resolve(&self, fetch: impl FnOnce() -> Option<String>) -> Option<&str> {
-        if let Some(identity) = self.identity.get() {
+        if let Some(identity) = self.cached() {
             return Some(identity);
         }
 
@@ -185,7 +189,7 @@ impl ForgeAccountCache {
                 self.identity.get_or_init(|| identity);
             }
         });
-        self.identity.get().map(String::as_str)
+        self.cached()
     }
 }
 

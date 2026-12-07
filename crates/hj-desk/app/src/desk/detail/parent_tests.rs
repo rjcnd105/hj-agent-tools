@@ -185,7 +185,13 @@ impl TicketProvider for Probe {
 }
 
 fn fixture_comment(index: usize) -> Comment {
-    Comment { id: index.to_string(), author: "QA".into(), created: "2026-12-01T15:20:00.000+0900".into(), body: format!("Fixture comment {index}").into() }
+    Comment {
+        id: index.to_string(),
+        author: "QA".into(),
+        author_id: None,
+        created: "2026-12-01T15:20:00.000+0900".into(),
+        body: format!("Fixture comment {index}").into(),
+    }
 }
 
 fn open_probe(cx: &mut TestAppContext, long_thread: bool) -> (AnyWindowHandle, Entity<HjDesk>, Arc<Probe>, Arc<Probe>) {

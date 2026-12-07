@@ -560,12 +560,19 @@ fn cache_refresh_persists_herdr_activity_and_cross_desk_terminal_moves(cx: &mut 
 }
 
 #[test]
-fn older_snapshots_load_without_ticket_parents_but_unsupported_versions_are_ignored() {
+fn older_snapshots_load_without_ticket_parents_or_comment_author_ids_but_unknown_versions_are_ignored() {
     let (config, backend) = demo::build().unwrap();
     let shop = config.desk(demo::SHOP).unwrap();
     let view = &shop.views[0].id;
     let view_data = (view.clone(), tickets(&config, &backend));
-    model::save_cache(&backend.state_dir, &config, shop, &model::Snapshot::default(), Some(view_data)).unwrap();
+    let source = hj_desk_core::ticket::TrackerSource::new(demo::SHOP, "jira");
+    let connection = model::TicketConnection::from_source(&config, source.clone()).unwrap();
+    let detail_key = TicketKey::parse(hj_desk_core::fixture::demo_keys::RESET_MAIL).unwrap();
+    let detail = model::load_ticket_detail(&backend, &detail_key, Some(&source)).unwrap();
+    assert!(!detail.comments.is_empty());
+    let mut snapshot = model::Snapshot::default();
+    assert!(snapshot.remember_ticket_detail(connection.clone(), detail));
+    model::save_cache(&backend.state_dir, &config, shop, &snapshot, Some(view_data)).unwrap();
     let path = std::fs::read_dir(backend.state_dir.join("snapshot")).unwrap().next().unwrap().unwrap().path();
     let mut legacy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     let rows = legacy["data"]["ticket_views"][view]["tickets"].as_array_mut().unwrap();
@@ -573,7 +580,7 @@ fn older_snapshots_load_without_ticket_parents_but_unsupported_versions_are_igno
     for row in rows {
         row.as_object_mut().unwrap().remove("parent");
     }
-    for version in [5, 6] {
+    for version in [5, 6, 7] {
         legacy["version"] = json!(version);
         std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
         let cache = model::load_cache(&backend.state_dir, &config, shop).unwrap_or_else(|| panic!("snapshot version {version} must still load"));
@@ -581,8 +588,9 @@ fn older_snapshots_load_without_ticket_parents_but_unsupported_versions_are_igno
         let child_key = hj_desk_core::fixture::demo_keys::RESET_MAIL;
         let child = cache.data.ticket_views[view].tickets.iter().find(|ticket| ticket.key.as_str() == child_key).unwrap();
         assert!(child.parent.is_none());
+        assert!(cache.data.ticket_detail(&detail_key, &connection).unwrap().comments.iter().all(|comment| comment.author_id.is_none()));
     }
-    for version in [4, 8] {
+    for version in [4, 9] {
         legacy["version"] = json!(version);
         std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
         assert!(model::load_cache(&backend.state_dir, &config, shop).is_none(), "snapshot version {version} must be a cache miss");
@@ -605,6 +613,7 @@ fn demo_snapshot_schema_is_versioned() {
     let key = TicketKey::parse(hj_desk_core::fixture::DOCUMENT_KEY).unwrap();
     let mut detail = model::load_ticket_detail(&backend, &key, Some(&source)).unwrap();
     detail.ticket.source = None;
+    detail.comments.first_mut().unwrap().author_id = Some("fixture-account".into());
     assert!(demo.remember_ticket_detail(connection.clone(), detail.clone()));
     let child_key = TicketKey::parse(hj_desk_core::fixture::demo_keys::RESET_MAIL).unwrap();
     let mut child = model::load_ticket_detail(&backend, &child_key, Some(&source)).unwrap();
@@ -619,7 +628,7 @@ fn demo_snapshot_schema_is_versioned() {
             (hj_desk_core::ticket::TrackerSource::new(&desk.name, &view.tracker), backend.trackers.search(&desk.name, &view.tracker, &view.query).unwrap())
         })
         .collect();
-    let previous = model::feed::FeedRefresh::from_snapshot(&demo);
+    let previous = model::feed::FeedRefresh::from_snapshot(&demo, &config);
     model::feed::load_feed(
         &config,
         &backend,

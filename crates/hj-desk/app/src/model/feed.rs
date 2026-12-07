@@ -3,7 +3,9 @@
 use super::{Backend, Slack, Snapshot, TicketConnection, each_bounded};
 use anyhow::Result;
 use hj_desk_core::config::{Config, Desk, SummaryRules, Tracker};
-use hj_desk_core::feed::{self, FEED_PER_DESK_CAP, FeedItem, FeedKind, FeedTarget, RECENT_TICKET_LIMIT, RecentTicketScope, TicketCommentEntry};
+use hj_desk_core::feed::{
+    self, CategoryCap, FEED_PER_CATEGORY_CAP, FeedItem, FeedKind, FeedTarget, RECENT_TICKET_LIMIT, RecentTicketScope, SummaryIdentityLookup, TicketCommentEntry,
+};
 use hj_desk_core::forge::{BuildState, Forge, ForgeRef, PrState, PullRequest};
 use hj_desk_core::ticket::{ReadOnlyTicketProvider, Status, Ticket, TicketKey, TicketProvider, TrackerSource};
 use hj_desk_providers::{jira::RECENT_ISSUE_LIMIT, slack, time};
@@ -151,10 +153,25 @@ fn finish_scope(snapshot: &mut Snapshot, config: &Config) {
     retain_bound(&mut snapshot.feed, config, &snapshot.feed_connections);
     retain_allowed(&mut snapshot.feed, &snapshot.feed_rules, &config.summary, |_| {});
     snapshot.feed.sort_unstable_by(feed::order);
-    snapshot.feed.truncate(FEED_PER_DESK_CAP);
+    let mut cap = CategoryCap::default();
+    snapshot.feed.retain(|item| cap.admit(&item.target));
     if snapshot.feed_connections.is_empty() {
         snapshot.feed_fetched_at = None;
     }
+}
+
+/// Keep the union of each Desk's slice: a shared Repository can qualify
+/// in one Desk even if it is over quota in another.
+fn cap_desk_union(items: &mut Vec<FeedItem>, config: &Config) {
+    let mut caps: Vec<_> = config.desks.iter().map(|desk| (desk, CategoryCap::default())).collect();
+    items.retain(|item| {
+        let origin = FeedOrigin::of(item);
+        let mut keep = false;
+        for (desk, cap) in &mut caps {
+            keep |= origin.belongs_to(config, desk) && cap.admit(&item.target);
+        }
+        keep
+    });
 }
 
 /// A cold Desk has not re-identified its inferred Forges. Their history
@@ -249,11 +266,12 @@ pub struct FeedRefresh {
 impl FeedRefresh {
     /// A disk Snapshot starts with no fingerprints: it can display cached rows,
     /// but cannot assume that this connection has completed a provider read.
-    pub fn from_snapshot(snapshot: &Snapshot) -> Self {
-        Self::from_snapshots([snapshot], &snapshot.feed_rules, time::now())
+    pub fn from_snapshot(snapshot: &Snapshot, config: &Config) -> Self {
+        Self::from_snapshots([snapshot], config, time::now())
     }
 
-    pub fn from_snapshots<'a>(snapshots: impl IntoIterator<Item = &'a Snapshot>, rules: &SummaryRules, now: i64) -> Self {
+    pub fn from_snapshots<'a>(snapshots: impl IntoIterator<Item = &'a Snapshot>, config: &Config, now: i64) -> Self {
+        let rules = &config.summary;
         let mut result = Self { rules: rules.clone(), ..Self::default() };
         for snapshot in snapshots {
             let mut cached = Self::cached_snapshot(snapshot);
@@ -261,6 +279,7 @@ impl FeedRefresh {
             result.merge_history(cached);
         }
         result.items = feed::merge_and_sort_since(result.items, rules.since(now), usize::MAX);
+        cap_desk_union(&mut result.items, config);
         result
     }
 
@@ -289,7 +308,7 @@ impl FeedRefresh {
             let mut per_desk = BTreeMap::<_, usize>::new();
             hidden.retain(|item| {
                 let count = per_desk.entry(item.desk.clone()).or_default();
-                if *count >= FEED_PER_DESK_CAP || !seen.insert(item.id.clone()) {
+                if *count >= FEED_PER_CATEGORY_CAP || !seen.insert(item.id.clone()) {
                     return false;
                 }
                 *count += 1;
@@ -333,6 +352,7 @@ impl FeedRefresh {
             restored.merge_history(cached);
         }
         restored.items = feed::merge_and_sort_since(restored.items, config.summary.since(now), usize::MAX);
+        cap_desk_union(&mut restored.items, config);
         restored
     }
 
@@ -699,7 +719,7 @@ fn ticket_scope<'a, T: Borrow<Ticket>>(
 
 enum Read<'a> {
     Tickets(ReadOnlyTicketProvider, RecentTicketScope),
-    Repo(&'a dyn Forge, &'a [PullRequest]),
+    Repo(&'a dyn Forge, &'a [PullRequest], SummaryIdentityLookup),
 }
 
 struct Job<'a> {
@@ -710,19 +730,71 @@ struct Job<'a> {
     result: OnceLock<Result<Vec<FeedItem>>>,
 }
 
+// Every live Summary read needs at least one slot for the activity itself.
+fn plan_identity(cold: bool, room: usize) -> (SummaryIdentityLookup, usize) {
+    if !cold {
+        (SummaryIdentityLookup::CachedOnly, 0)
+    } else if room > 1 {
+        (SummaryIdentityLookup::reserved(), 1)
+    } else {
+        (SummaryIdentityLookup::cached_or_defer(), 0)
+    }
+}
+
 impl Job<'_> {
+    fn identity(&self) -> &SummaryIdentityLookup {
+        match &self.read {
+            Read::Tickets(_, scope) => &scope.identity_lookup,
+            Read::Repo(_, _, identity) => identity,
+        }
+    }
+
     fn run(&self, since: i64) {
         let result = match (&self.read, &self.origin) {
             (Read::Tickets(provider, scope), FeedOrigin::Tracker(source)) => provider
-                .recent_comments(scope, since, FEED_PER_DESK_CAP)
-                .map(|entries| entries.into_iter().take(FEED_PER_DESK_CAP).map(|entry| FeedItem::ticket_comment(source, entry)).collect()),
-            (Read::Repo(forge, prs), FeedOrigin::Repo(repo)) => forge
-                .recent_activity(prs, since, FEED_PER_DESK_CAP)
-                .map(|entries| entries.into_iter().take(FEED_PER_DESK_CAP).map(|entry| FeedItem::pr_activity(self.desk, repo, entry)).collect()),
+                .recent_comments(scope, since, FEED_PER_CATEGORY_CAP)
+                .map(|entries| entries.into_iter().take(FEED_PER_CATEGORY_CAP).map(|entry| FeedItem::ticket_comment(source, entry)).collect()),
+            (Read::Repo(forge, prs, identity), FeedOrigin::Repo(repo)) => forge
+                .recent_activity(prs, since, FEED_PER_CATEGORY_CAP, identity)
+                .map(|entries| entries.into_iter().take(FEED_PER_CATEGORY_CAP).map(|entry| FeedItem::pr_activity(self.desk, repo, entry)).collect()),
             _ => unreachable!("read and origin are planned together"),
         };
         let _ = self.result.set(result);
     }
+}
+
+fn finish_jobs(jobs: Vec<Job<'_>>, refresh: &mut FeedRefresh, discovery_errors: &BTreeSet<FeedOrigin>, since: i64, now: i64) -> usize {
+    each_bounded(FEED_JOBS, &jobs, |job| job.run(since));
+    let mut unused = 0;
+    for job in jobs {
+        unused += usize::from(job.identity().unused_reservation());
+        let deferred = job.identity().deferred();
+        let key = job.origin.problem_key();
+        match job.result.into_inner().expect("all planned Summary jobs ran") {
+            Ok(items) => {
+                refresh.items.extend(items.into_iter().filter(|item| refresh.rules.includes(&item.kind)));
+                if !discovery_errors.contains(&job.origin) {
+                    refresh.observe(key, None);
+                }
+                if !deferred {
+                    refresh.fingerprints.insert(job.origin, job.stamp);
+                } else if !matches!(job.stamp, Fingerprint::Jira { .. }) {
+                    // Jira already left the attempted keys unsettled before dispatch.
+                    refresh.fingerprints.remove(&job.origin);
+                }
+                refresh.fetched_at = Some(now);
+            }
+            Err(error) => {
+                // A forced attempt can fail even if the prior fingerprint
+                // matched. Invalidate it so the next general refresh retries.
+                if !matches!(job.stamp, Fingerprint::Jira { .. }) {
+                    refresh.fingerprints.remove(&job.origin);
+                }
+                refresh.observe(key, Some(feed::excerpt(&error.to_string())));
+            }
+        }
+    }
+    unused
 }
 
 fn collect_ticket_statuses(refresh: &mut FeedRefresh, ticket_sets: BTreeMap<&TrackerSource, TicketIndex<'_>>, since: i64, derived: &mut Vec<FeedItem>) {
@@ -775,20 +847,28 @@ fn collect_ticket_statuses(refresh: &mut FeedRefresh, ticket_sets: BTreeMap<&Tra
     }
 }
 
-fn cached_comments(snapshot: &Snapshot, connection: &TicketConnection, ticket: &Ticket, since: i64) -> Option<Vec<FeedItem>> {
+fn cached_comments<'a>(
+    snapshot: &Snapshot,
+    connection: &TicketConnection,
+    ticket: &Ticket,
+    since: i64,
+    mut viewer: impl FnMut() -> Result<Option<&'a str>, ()>,
+) -> Option<Vec<FeedItem>> {
     let cached = snapshot.ticket_details.iter().find(|entry| &entry.connection == connection && entry.detail.ticket.key == ticket.key)?;
     if TicketStamp::of(&cached.detail.ticket) != TicketStamp::of(ticket) {
         return None;
     }
-    let mut comments: Vec<_> = cached
-        .detail
-        .comments
-        .iter()
-        .filter_map(|comment| {
-            let at = time::epoch_seconds(&comment.created).filter(|at| *at >= since)?;
-            Some((at, comment))
-        })
-        .collect();
+    let mut comments = Vec::new();
+    for comment in &cached.detail.comments {
+        let Some(at) = time::epoch_seconds(&comment.created).filter(|at| *at >= since) else { continue };
+        // A cold identity with no room defers this ticket without settling its stamp.
+        if let Some(id) = comment.author_id.as_deref()
+            && viewer().ok()? == Some(id)
+        {
+            continue;
+        }
+        comments.push((at, comment));
+    }
     comments.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
     Some(
         comments
@@ -927,8 +1007,13 @@ pub fn load_feed_coalesced<T: Borrow<Ticket>>(
     let mut ticket_sets = BTreeMap::new();
     let mut repo_sets = Vec::new();
     for origin in &sources {
-        if !includes_origin(origin) {
+        if !includes_origin(origin) || matches!(origin, FeedOrigin::Slack(_)) {
             continue;
+        }
+        // Flush early only when a cold origin could be blocked by outstanding
+        // reservations. Empty and unattributed pages return that capacity.
+        if room <= 1 && jobs.iter().any(|job: &Job<'_>| job.identity().unused_reservation()) {
+            room += finish_jobs(std::mem::take(&mut jobs), &mut refresh, &discovery_errors, since, now);
         }
         let forced = forced(origin);
         let previous_stamp = refresh.fingerprints.get(origin);
@@ -956,6 +1041,7 @@ pub fn load_feed_coalesced<T: Borrow<Ticket>>(
                         };
                         issues.retain(|key, _| candidates.contains_key(key));
                         let mut pending = Vec::new();
+                        let viewer = std::cell::OnceCell::new();
                         for &Candidate { ticket, at } in candidates.values() {
                             let Some(at) = at.filter(|at| *at >= since || forced) else { continue };
                             if !forced && issues.get(&ticket.key).is_some_and(|stamp| stamp.0 == ticket.updated && stamp.1 == ticket.comment_count) {
@@ -963,7 +1049,17 @@ pub fn load_feed_coalesced<T: Borrow<Ticket>>(
                             }
                             if ticket.comment_count == 0 && !forced {
                                 issues.insert(ticket.key.clone(), TicketStamp::of(ticket));
-                            } else if !forced && let Some(items) = cached_comments(snapshot, &connection, ticket, since) {
+                            } else if !forced
+                                && let Some(items) = cached_comments(snapshot, &connection, ticket, since, || {
+                                    *viewer.get_or_init(|| {
+                                        if let Some(id) = provider.cached_account_id() {
+                                            return Ok(Some(id));
+                                        }
+                                        room = room.checked_sub(1).ok_or(())?;
+                                        Ok(provider.account_id())
+                                    })
+                                })
+                            {
                                 refresh.items.extend(items);
                                 issues.insert(ticket.key.clone(), TicketStamp::of(ticket));
                             } else if room > 0 {
@@ -971,7 +1067,10 @@ pub fn load_feed_coalesced<T: Borrow<Ticket>>(
                             }
                         }
                         pending.sort_unstable_by_key(|&(at, key, _)| (at, key));
-                        pending.truncate(room.min(RECENT_ISSUE_LIMIT));
+                        // One lazy lookup can serve the entire batch; if a cached thread already
+                        // tried it, don't charge or retry it in the live path for this refresh.
+                        let (identity_lookup, identity_cost) = plan_identity(viewer.get().is_none() && provider.cached_account_id().is_none(), room);
+                        pending.truncate(room.saturating_sub(identity_cost).min(RECENT_ISSUE_LIMIT));
                         // Keep the stamps of settled tickets even if this batch
                         // fails; only the attempted keys need a retry.
                         let tracker = connection.tracker;
@@ -983,12 +1082,13 @@ pub fn load_feed_coalesced<T: Borrow<Ticket>>(
                             continue;
                         }
                         refresh.fingerprints.insert(origin.clone(), Fingerprint::Jira { tracker: tracker.clone(), issues: issues.clone() });
-                        room -= pending.len();
+                        room -= pending.len() + identity_cost;
                         issues.extend(pending.iter().map(|&(_, key, ticket)| (key.clone(), TicketStamp::of(ticket))));
                         let scope = RecentTicketScope {
                             projects,
                             candidates: pending.into_iter().map(|(_, _, ticket)| ticket.clone()).collect(),
                             only_candidates: !rules.include_assigned_tickets,
+                            identity_lookup,
                         };
                         (&*source.desk, Read::Tickets(provider, scope), Fingerprint::Jira { tracker, issues })
                     }
@@ -1001,7 +1101,12 @@ pub fn load_feed_coalesced<T: Borrow<Ticket>>(
                             continue;
                         }
                         room -= 1;
-                        let scope = RecentTicketScope { projects, candidates: additional.cloned().collect(), only_candidates: !rules.include_assigned_tickets };
+                        let scope = RecentTicketScope {
+                            projects,
+                            candidates: additional.cloned().collect(),
+                            only_candidates: !rules.include_assigned_tickets,
+                            identity_lookup: SummaryIdentityLookup::CachedOnly,
+                        };
                         (&*source.desk, Read::Tickets(provider, scope), stamp)
                     }
                 }
@@ -1026,9 +1131,10 @@ pub fn load_feed_coalesced<T: Borrow<Ticket>>(
                 if data.prs.is_empty() || room == 0 || forge_room == 0 || (!forced && previous_stamp == Some(&stamp)) {
                     continue;
                 }
-                room -= 1;
+                let (identity, identity_cost) = plan_identity(rules.pr_comments && forge.cached_account_id().is_none(), room);
+                room -= 1 + identity_cost;
                 forge_room -= 1;
-                (desk, Read::Repo(forge.as_ref(), &data.prs), stamp)
+                (desk, Read::Repo(forge.as_ref(), &data.prs, identity), stamp)
             }
             FeedOrigin::Slack(_) => continue,
         };
@@ -1042,28 +1148,7 @@ pub fn load_feed_coalesced<T: Borrow<Ticket>>(
         }
         jobs.push(Job { origin: origin.clone(), desk, stamp, read, result: OnceLock::new() });
     }
-    each_bounded(FEED_JOBS, &jobs, |job| job.run(since));
-    for job in jobs {
-        let key = job.origin.problem_key();
-        match job.result.into_inner().expect("all planned Summary jobs ran") {
-            Ok(items) => {
-                refresh.items.extend(items.into_iter().filter(|item| rules.includes(&item.kind)));
-                if !discovery_errors.contains(&job.origin) {
-                    refresh.observe(key, None);
-                }
-                refresh.fingerprints.insert(job.origin, job.stamp);
-                refresh.fetched_at = Some(now);
-            }
-            Err(error) => {
-                // A forced attempt can fail even if the prior fingerprint
-                // matched. Invalidate it so the next general refresh retries.
-                if !matches!(job.stamp, Fingerprint::Jira { .. }) {
-                    refresh.fingerprints.remove(&job.origin);
-                }
-                refresh.observe(key, Some(feed::excerpt(&error.to_string())));
-            }
-        }
-    }
+    finish_jobs(jobs, &mut refresh, &discovery_errors, since, now);
     if slack_enabled(rules) {
         let desks = sources.iter().filter(|origin| includes_origin(origin)).filter_map(|origin| match origin {
             FeedOrigin::Slack(desk) => Some((desk.as_str(), forced(origin))),
@@ -1079,14 +1164,7 @@ pub fn load_feed_coalesced<T: Borrow<Ticket>>(
     for (desk, repo, prs) in repo_sets {
         derived.extend(prs.iter().flat_map(|pr| feed::pr_updates(desk, repo, pr, since, &refresh.items)).filter(|item| rules.includes(&item.kind)));
     }
-    let sorted = feed::merge_and_sort_since(refresh.items.into_iter().chain(derived), since, usize::MAX);
-    // Keep what can appear in a Desk's persisted slice, including a shared Repo
-    // even when its primary Desk already hit its cap.
-    let keep: BTreeSet<_> = config
-        .desks
-        .iter()
-        .flat_map(|desk| sorted.iter().filter(move |item| FeedOrigin::of(item).belongs_to(config, desk)).take(FEED_PER_DESK_CAP).map(|item| item.id.as_str()))
-        .collect();
-    refresh.items = sorted.iter().filter(|item| keep.contains(item.id.as_str())).cloned().collect();
+    refresh.items = feed::merge_and_sort_since(refresh.items.into_iter().chain(derived), since, usize::MAX);
+    cap_desk_union(&mut refresh.items, config);
     refresh
 }

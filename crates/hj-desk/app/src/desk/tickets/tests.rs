@@ -420,6 +420,82 @@ fn view_creation_plus_stays_at_the_right_of_the_ticket_tabs(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn watching_view_is_added_selected_and_disabled_without_a_settings_watch(cx: &mut TestAppContext) {
+    const ADD: &str = r#"Add "Watching" view"#;
+
+    let (handle, desk) = demo(cx);
+    let path = frame(cx, handle, |window, cx| {
+        let path = desk.update(cx, |desk, _| {
+            desk.config_watch = None;
+            desk.config_path.clone().unwrap()
+        });
+        window.click("tickets-view-add", cx);
+        path
+    });
+    frame(cx, handle, |window, cx| {
+        let menu = window.within("popup-menu");
+        let add = menu.find_by_label(ADD);
+        assert_ne!(add.disabled(), Some(true));
+        assert!(menu.find_by_label("Write a query…").bounds().top() < add.bounds().top());
+        assert!(add.bounds().top() < menu.find_by_label(r#"Edit "Mine" query…"#).bounds().top());
+        click_menu(window, ADD, cx);
+    });
+    cx.run_until_parked();
+    frame(cx, handle, |window, cx| {
+        assert!(!window.has_active_dialog(cx));
+        assert_eq!(window.within("tickets-views").find_by_label("Watching").selected(), Some(true));
+        window.click("tickets-view-add", cx);
+    });
+    frame(cx, handle, |window, _| {
+        assert_eq!(window.within("popup-menu").find_by_label(ADD).disabled(), Some(true));
+    });
+    let saved = Config::load(&path).unwrap();
+    let view = saved.desk(SHOP).unwrap().views.last().unwrap();
+    assert_eq!((view.id.as_str(), view.name.as_str(), view.tracker.as_str()), ("watching", "Watching", "jira"));
+    assert_eq!(view.query, "watcher = currentUser() AND statusCategory != Done ORDER BY updated DESC");
+    assert_eq!(view.group_by, GroupBy::Status);
+}
+
+#[gpui_kit::test]
+fn watching_view_menu_uses_the_active_view_tracker(cx: &mut TestAppContext) {
+    use hj_desk_core::config::Tracker;
+    const ADD: &str = r#"Add "Watching" view"#;
+
+    let (mut config, backend) = crate::demo::build().unwrap();
+    let shop = config.desk_mut(SHOP).unwrap();
+    shop.upsert_tracker("linear".into(), Tracker::Linear { workspace: "demo".into() });
+    shop.views[0].query = "project = ABC AND watcher=currentUser()".into();
+    shop.views[1].tracker = "linear".into();
+    let path = backend.config_path.clone();
+    config.save(&path).unwrap();
+    let (handle, desk) = super::super::cache_tests::open_with(cx, config, backend, Duration::ZERO);
+    wait_for_first_snapshot(cx, &desk);
+    frame(cx, handle, |window, cx| window.click("tickets-view-add", cx));
+    frame(cx, handle, |window, cx| {
+        assert_eq!(window.within("popup-menu").find_by_label(ADD).disabled(), Some(true));
+        window.press("escape", cx);
+    });
+    frame(cx, handle, |window, cx| {
+        let mut tabs = window.within("tickets-views");
+        let sprint = tabs.find_by_label("Sprint").path().last().unwrap().clone();
+        tabs.click(sprint, cx);
+    });
+    frame(cx, handle, |window, cx| window.click("tickets-view-add", cx));
+    frame(cx, handle, |window, cx| {
+        assert_ne!(window.within("popup-menu").find_by_label(ADD).disabled(), Some(true));
+        click_menu(window, ADD, cx);
+    });
+    cx.run_until_parked();
+    frame(cx, handle, |window, _| {
+        assert_eq!(window.within("tickets-views").find_by_label("Watching").selected(), Some(true));
+    });
+    let saved = Config::load(&path).unwrap();
+    let view = saved.desk(SHOP).unwrap().views.last().unwrap();
+    assert_eq!(view.tracker, "linear");
+    assert_eq!(view.query, r#"{"subscribers":{"some":{"isMe":{"eq":true}}},"state":{"type":{"nin":["completed","canceled"]}}}"#);
+}
+
+#[gpui_kit::test]
 fn view_creation_query_preview_and_add_select_the_new_tab(cx: &mut TestAppContext) {
     let (handle, _) = demo(cx);
     frame(cx, handle, |window, cx| window.click("tickets-view-add", cx));

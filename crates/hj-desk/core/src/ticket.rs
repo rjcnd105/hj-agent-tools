@@ -302,6 +302,8 @@ pub struct Ticket {
 pub struct Comment {
     pub id: String,
     pub author: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_id: Option<String>,
     pub created: String,
     pub body: TicketBody,
 }
@@ -399,6 +401,14 @@ pub trait TicketProvider: Send + Sync {
     fn recent_summary_tickets(&self, _rules: &SummaryRules, _assigned_projects: &[String], _since: i64) -> Result<Vec<Ticket>> {
         Ok(Vec::new())
     }
+    /// A viewer ID already available without network access.
+    fn cached_account_id(&self) -> Option<&str> {
+        None
+    }
+    /// Resolve the viewer ID, spending at most one request if not already known.
+    fn account_id(&self) -> Option<&str> {
+        self.cached_account_id()
+    }
     /// Recent comments from a bounded, read-only Summary request.
     fn recent_comments(&self, _scope: &RecentTicketScope, _since: i64, _limit: usize) -> Result<Vec<TicketCommentEntry>> {
         Ok(Vec::new())
@@ -486,6 +496,12 @@ impl TicketProvider for ReadOnlyTicketProvider {
     }
     fn recent_comments(&self, scope: &RecentTicketScope, since: i64, limit: usize) -> Result<Vec<TicketCommentEntry>> {
         self.inner.recent_comments(scope, since, limit)
+    }
+    fn cached_account_id(&self) -> Option<&str> {
+        self.inner.cached_account_id()
+    }
+    fn account_id(&self) -> Option<&str> {
+        self.inner.account_id()
     }
     fn ticket_with_comments(&self, key: &TicketKey) -> Result<(Ticket, Vec<Comment>)> {
         self.inner.ticket_with_comments(key)

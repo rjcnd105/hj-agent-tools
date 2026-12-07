@@ -171,7 +171,7 @@ fn work_is_below_tickets_and_reveals_its_branch_in_the_center_graph(cx: &mut Tes
         assert!(head_scope.try_find("graph-ref-origin/main").is_none());
         let sha = head_row.path().last().unwrap().to_string();
         let sha = sha.trim_start_matches("graph-commit-");
-        assert_eq!(head_scope.find(format!("graph-ref-stack-trigger-shop-{sha}")).label(), Some(format!("Show all 3 refs for {}", &sha[..7]).as_str()));
+        assert_eq!(head_scope.find(format!("graph-ref-stack-trigger-shop-{sha}")).label(), Some(format!("Show all 2 refs for {}", &sha[..7]).as_str()));
         let row = window.within("graph-pane").find_all_by_role(Role::ListItem).into_iter().find(|row| chip.path().starts_with(row.path())).unwrap();
         window.click(SharedString::from(format!("work-item-shop-{PAGING}")), cx);
         let row_id = row.path().last().unwrap().clone();
@@ -452,6 +452,133 @@ fn ref_stack_fixture(cx: &mut TestAppContext, desk: &Entity<HjDesk>, refs: &[&st
 }
 
 #[gpui_kit::test]
+fn synced_graph_ref_pair_has_one_chip_with_or_without_configured_upstream(cx: &mut TestAppContext) {
+    let (handle, desk, _, _) = checkout_demo(cx);
+    let (sha, template) = desk.read_with(cx, |desk, _| {
+        let row = desk.graph.history.as_ref().unwrap().rows.iter().find(|row| row.refs.head).unwrap();
+        let repo = desk.snapshot.repos.iter().find(|repo| repo.id == "shop").unwrap();
+        let branch = repo.branches.iter().find(|branch| branch.is_head).unwrap();
+        (row.commit.sha.clone(), branch.clone())
+    });
+    let trigger = format!("graph-ref-stack-trigger-shop-{sha}");
+    for upstream in [Some("origin/feat/a"), None] {
+        desk.update(cx, |desk, cx| {
+            let history = desk.graph.history.as_mut().unwrap();
+            let row = history.rows.iter_mut().find(|row| row.commit.sha == sha).unwrap();
+            row.commit.refs = ["refs/remotes/origin/feat/a", "refs/heads/feat/a"].map(str::to_owned).into();
+            let local = git::Branch { name: "feat/a".into(), upstream: upstream.map(str::to_owned), is_head: false, ..template.clone() };
+            let refs = install_commit_refs(std::slice::from_mut(row), &[local], &history.repo);
+            assert_eq!(refs, BTreeSet::from(["refs/heads/feat/a".into(), "refs/remotes/origin/feat/a".into()]));
+            cx.notify();
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let mut row = window.within(format!("graph-commit-{sha}"));
+            assert_eq!(row.find("graph-ref-feat/a").label(), Some("feat/a · origin/feat/a"));
+            assert!(row.try_find(trigger.clone()).is_none(), "a synced pair has no +1 disclosure ({upstream:?})");
+            row.hover("graph-ref-feat/a", cx);
+            assert!(window.try_find("graph-ref-stack").is_none());
+            let history = desk.read(cx).graph.history.as_ref().unwrap();
+            let refs = &history.rows.iter().find(|row| row.commit.sha == sha).unwrap().refs;
+            assert!(matches!(refs.primary(), Some(CommitChip::Ref { tracking: true, icon: IconName::CloudCheck, target, .. })
+                if matches!(target.as_ref(), Target::Branch { kind: RefKind::Local, upstream: actual, .. } if actual.as_deref() == upstream)));
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn synced_graph_ref_pairs_collapse_primary_and_secondary_stack_rows(cx: &mut TestAppContext) {
+    use gpui_kit::base::test_support::texts;
+
+    let (handle, desk, _, _) = checkout_demo(cx);
+    let sha = ref_stack_fixture(cx, &desk, &["HEAD", "refs/remotes/origin/feat/a", "refs/heads/feat/a", "refs/heads/main", "refs/remotes/origin/main"]);
+    let trigger = format!("graph-ref-stack-trigger-shop-{sha}");
+    let item = |name: &str| format!("graph-ref-stack-item-shop-{sha}-{name}");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let disclosure = window.find(trigger.clone());
+        assert_eq!(disclosure.label(), Some(format!("Show all 2 refs for {}", &sha[..7]).as_str()));
+        assert!(texts(window).iter().any(|t| t.path().starts_with(disclosure.path()) && t.text() == "+1"));
+        window.hover(trigger, cx);
+        let card = window.within("graph-ref-stack");
+        assert_eq!(card.find(item("refs/heads/main")).label(), Some("Local branch: main · origin/main · HEAD"));
+        assert_eq!(card.find(item("refs/heads/feat/a")).label(), Some("Local branch: feat/a · origin/feat/a"));
+        for name in ["refs/remotes/origin/main", "refs/remotes/origin/feat/a"] {
+            assert!(card.try_find(item(name)).is_none());
+        }
+        let stack = desk.read(cx).graph.ref_stack.as_ref().unwrap();
+        for (chip, expected) in stack.anchor.items.iter().zip(["main", "feat/a"]) {
+            let StackRef(_, name, icon, _, _) = chip.stack_row();
+            assert_eq!(name.as_ref(), expected);
+            assert!(matches!(icon, Some(IconName::CloudCheck)));
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn synced_graph_ref_matching_does_not_cross_commits(cx: &mut TestAppContext) {
+    let (handle, desk, _, _) = checkout_demo(cx);
+    let shas = desk.update(cx, |desk, cx| {
+        let history = desk.graph.history.as_mut().unwrap();
+        let rows = &mut history.rows[..2];
+        let repo = desk.snapshot.repos.iter().find(|repo| repo.id == "shop").unwrap();
+        let template = repo.branches.iter().find(|branch| branch.is_head).unwrap();
+        let local =
+            git::Branch { name: "feat/a".into(), sha: rows[0].commit.sha.clone(), upstream: Some("origin/feat/a".into()), is_head: false, ..template.clone() };
+        for (row, raw) in rows.iter_mut().zip(["refs/heads/feat/a", "refs/remotes/origin/feat/a"]) {
+            row.commit.refs = vec![raw.into()];
+        }
+        install_commit_refs(rows, &[local], &history.repo);
+        cx.notify();
+        [rows[0].commit.sha.clone(), rows[1].commit.sha.clone()]
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let history = desk.read(cx).graph.history.as_ref().unwrap();
+        for ((sha, label), icon) in shas.iter().zip(["feat/a", "origin/feat/a"]).zip([IconName::Laptop, REMOTE_ICON]) {
+            let row = window.within(format!("graph-commit-{sha}"));
+            assert_eq!(row.find(format!("graph-ref-{label}")).label(), Some(label));
+            assert!(row.try_find(format!("graph-ref-stack-trigger-shop-{sha}")).is_none());
+            let chip = history.rows.iter().find(|row| &row.commit.sha == sha).unwrap().refs.primary().unwrap();
+            assert!(matches!(chip, CommitChip::Ref { tracking: false, icon: actual, .. } if *actual == icon));
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn synced_graph_ref_pair_keeps_the_other_remote_and_prefers_configured_upstream(cx: &mut TestAppContext) {
+    let (handle, desk, _, _) = checkout_demo(cx);
+    for (upstream, matched, other) in [
+        (None, "origin/main", "upstream/main"),
+        (Some("upstream/main"), "upstream/main", "origin/main"),
+        (Some("upstream/not-on-this-commit"), "origin/main", "upstream/main"),
+    ] {
+        desk.update(cx, |desk, _| {
+            let repo = Arc::make_mut(&mut desk.snapshot).repos.iter_mut().find(|repo| repo.id == "shop").unwrap();
+            repo.branches.iter_mut().find(|branch| branch.is_head).unwrap().upstream = upstream.map(str::to_owned);
+        });
+        let sha = ref_stack_fixture(cx, &desk, &["HEAD", "refs/remotes/upstream/main", "refs/heads/main", "refs/remotes/origin/main"]);
+        let trigger = format!("graph-ref-stack-trigger-shop-{sha}");
+        let item = |raw: &str| format!("graph-ref-stack-item-shop-{sha}-{raw}");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find(trigger.clone()).label(), Some(format!("Show all 2 refs for {}", &sha[..7]).as_str()));
+            window.hover("graph-column-lanes", cx);
+            window.hover(trigger, cx);
+            let card = window.within("graph-ref-stack");
+            assert_eq!(card.find(item("refs/heads/main")).label(), Some(format!("Local branch: main · {matched} · HEAD").as_str()));
+            assert_eq!(card.find(item(&format!("refs/remotes/{other}"))).label(), Some(format!("Remote branch: {other}").as_str()));
+            assert!(card.try_find(item(&format!("refs/remotes/{matched}"))).is_none());
+            window.press("escape", cx);
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn graph_ref_stack_opens_on_chip_hover_and_debounces_leave(cx: &mut TestAppContext) {
     use std::time::Duration;
     let (handle, desk) = crate::tests::open_demo(cx);
@@ -512,6 +639,7 @@ fn graph_ref_stack_disclosure_keeps_canonical_refs_and_keyboard_focus(cx: &mut T
             "tag: refs/tags/v1.0.0",
             "refs/remotes/origin/main",
             "refs/remotes/origin/main",
+            "refs/remotes/upstream/main",
         ],
     );
     let trigger = SharedString::from(format!("graph-ref-stack-trigger-shop-{sha}"));
@@ -528,10 +656,10 @@ fn graph_ref_stack_disclosure_keeps_canonical_refs_and_keyboard_focus(cx: &mut T
         assert_eq!(window.find(trigger.clone()).expanded(), Some(true));
         let mut prev = px(0.);
         for (canonical, label) in [
-            ("refs/heads/main", "Local branch: main · HEAD"),
+            ("refs/heads/main", "Local branch: main · origin/main · HEAD"),
             ("refs/heads/a-local", "Local branch: a-local"),
             ("refs/heads/z-local", "Local branch: z-local"),
-            ("refs/remotes/origin/main", "Remote branch: origin/main"),
+            ("refs/remotes/upstream/main", "Remote branch: upstream/main"),
             ("refs/tags/v1.0.0", "Tag: v1.0.0"),
         ] {
             let row = window.find(item(canonical));
@@ -539,6 +667,7 @@ fn graph_ref_stack_disclosure_keeps_canonical_refs_and_keyboard_focus(cx: &mut T
             assert!(row.bounds().top() > prev);
             prev = row.bounds().top();
         }
+        assert!(window.try_find(item("refs/remotes/origin/main")).is_none());
         assert!(window.try_find("graph-ref-main").is_none_or(|chip| !chip.visible()), "the primary has only one visible action");
         window.press("escape", cx);
         assert!(window.try_find("graph-ref-stack-list").is_none());
@@ -550,7 +679,7 @@ fn graph_ref_stack_disclosure_keeps_canonical_refs_and_keyboard_focus(cx: &mut T
         window.press("end", cx);
         assert_eq!(window.find(item("refs/tags/v1.0.0")).focused(), Some(true));
         window.press("up", cx);
-        assert_eq!(window.find(item("refs/remotes/origin/main")).focused(), Some(true));
+        assert_eq!(window.find(item("refs/remotes/upstream/main")).focused(), Some(true));
         window.press("shift-f10", cx);
         window.within("popup-menu").find_by_label("Copy branch name");
         window.press("escape", cx);
@@ -559,9 +688,9 @@ fn graph_ref_stack_disclosure_keeps_canonical_refs_and_keyboard_focus(cx: &mut T
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("popup-menu").is_none());
-        assert_eq!(window.find(item("refs/remotes/origin/main")).focused(), Some(true));
+        assert_eq!(window.find(item("refs/remotes/upstream/main")).focused(), Some(true));
         window.press("enter", cx);
-        assert_eq!(desk.read(cx).ui.selected, Some(in_repo("shop", Kind::RemoteBranch, "origin/main")));
+        assert_eq!(desk.read(cx).ui.selected, Some(in_repo("shop", Kind::RemoteBranch, "upstream/main")));
         window.press("home", cx);
         assert_eq!(window.find(item("refs/heads/main")).focused(), Some(true));
         window.press("tab", cx);
@@ -612,8 +741,8 @@ fn graph_ref_stack_dispatches_the_non_primary_target_and_pins_its_menu(cx: &mut 
 #[gpui_kit::test]
 fn graph_ref_stack_preserves_a_branch_drag_after_dismissing_the_card(cx: &mut TestAppContext) {
     let (handle, desk, runner, repo) = checkout_demo(cx);
-    let sha = ref_stack_fixture(cx, &desk, &["HEAD", "refs/heads/main", "refs/remotes/origin/main"]);
-    let item = format!("graph-ref-stack-item-shop-{sha}-refs/remotes/origin/main");
+    let sha = ref_stack_fixture(cx, &desk, &["HEAD", "refs/heads/main", "refs/remotes/origin/main", "refs/remotes/origin/stack-drag"]);
+    let item = format!("graph-ref-stack-item-shop-{sha}-refs/remotes/origin/stack-drag");
     cx.update_window(handle, |_, window, cx| {
         let alternate = desk.read(cx).graph.history.as_ref().unwrap().rows.iter().rev().find(|row| row.commit.sha != sha).unwrap().commit.sha.clone();
         let id = format!("graph-commit-{alternate}");
@@ -623,7 +752,7 @@ fn graph_ref_stack_preserves_a_branch_drag_after_dismissing_the_card(cx: &mut Te
         window.drag(from, to, cx);
         assert!(window.try_find("graph-ref-stack").is_none());
         let popup = window.within("popup-menu");
-        popup.find_by_label(&format!("Compare origin/main with {}", short(&alternate)));
+        popup.find_by_label(&format!("Compare origin/stack-drag with {}", short(&alternate)));
     })
     .unwrap();
     cx.run_until_parked();
@@ -847,14 +976,15 @@ fn a_commit_with_many_refs_refreshes_its_cached_overflow_when_tracking_changes(c
         row.commit.sha.clone()
     });
     let trigger = SharedString::from(format!("graph-ref-stack-trigger-shop-{row_id}"));
-    let label = format!("Show all 1001 refs for {}", &row_id[..7]);
+    let label = |count| format!("Show all {count} refs for {}", &row_id[..7]);
+    let (before, after) = (label(1001), label(1000));
     let row_id = SharedString::from(format!("graph-commit-{row_id}"));
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         let row = window.within(row_id.clone());
         assert_eq!(row.find("graph-ref-main").label(), Some("main"));
         let more = row.find(trigger.clone());
-        assert_eq!(more.label(), Some(label.as_str()));
+        assert_eq!(more.label(), Some(before.as_str()));
         assert!(texts(window).iter().any(|t| t.path().starts_with(more.path()) && t.text() == "+1000"));
 
         desk.update(cx, |desk, cx| {
@@ -868,8 +998,8 @@ fn a_commit_with_many_refs_refreshes_its_cached_overflow_when_tracking_changes(c
         let row = window.within(row_id);
         assert_eq!(row.find("graph-ref-main").label(), Some("main · origin/fixture-0"));
         let more = row.find(trigger);
-        assert_eq!(more.label(), Some(label.as_str()), "the synced remote remains an independent target");
-        assert!(texts(window).iter().any(|t| t.path().starts_with(more.path()) && t.text() == "+1000"));
+        assert_eq!(more.label(), Some(after.as_str()), "the synced remote no longer contributes a second row");
+        assert!(texts(window).iter().any(|t| t.path().starts_with(more.path()) && t.text() == "+999"));
     })
     .unwrap();
 }

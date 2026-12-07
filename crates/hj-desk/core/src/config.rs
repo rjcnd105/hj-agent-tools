@@ -82,7 +82,7 @@ impl Default for SummaryRules {
         Self {
             days: 14,
             include_assigned_tickets: true,
-            include_watched_tickets: false,
+            include_watched_tickets: true,
             include_prs: true,
             include_slack_mentions: true,
             include_slack_dms: true,
@@ -493,11 +493,8 @@ impl Config {
         if self.editors.is_empty() {
             self.editors = vec![Editor { name: "Zed".into(), app: "Zed Preview".into() }, Editor { name: "Cursor".into(), app: "Cursor".into() }];
         }
-        // A connected desk with no views would show nothing, so it starts with one.
         for desk in &mut self.desks {
-            if desk.views.is_empty() && !desk.trackers.is_empty() {
-                desk.views.push(desk.starter_view());
-            }
+            desk.ensure_starter_views();
         }
     }
 
@@ -717,7 +714,14 @@ impl Desk {
         Ok(())
     }
 
-    /// The view a newly connected desk starts with, so its tab shows tickets at once.
+    /// Give a Desk its first Views once it has a Tracker. Leave saved Views alone.
+    pub fn ensure_starter_views(&mut self) {
+        if self.views.is_empty() && !self.trackers.is_empty() {
+            self.views = vec![self.starter_view(), self.watching_view("")];
+        }
+    }
+
+    /// The first view a newly connected desk shows, so its tab shows tickets at once.
     pub fn starter_view(&self) -> View {
         let id = self.trackers.first().map_or("", |entry| entry.id.as_str());
         let keys: Vec<&str> = self.projects.iter().filter(|project| project.tracker == id).map(|project| project.key.as_str()).collect();
@@ -734,6 +738,23 @@ impl Desk {
                 Some(Tracker::Linear { .. }) => r#"{"assignee":{"isMe":{"eq":true}},"state":{"type":{"nin":["completed","canceled"]}}}"#.into(),
                 _ => format!("{scope}assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC"),
             },
+            group_by: GroupBy::Status,
+        }
+    }
+
+    /// Open Tickets watched by the current user across all projects on the Tracker.
+    pub fn watching_view(&self, tracker_id: &str) -> View {
+        let id = if tracker_id.is_empty() { self.trackers.first().map_or("", |entry| entry.id.as_str()) } else { tracker_id };
+        let name = "Watching";
+        View {
+            id: unique_view_id(name, &self.views),
+            name: name.into(),
+            tracker: id.into(),
+            query: match self.tracker(id) {
+                Some(Tracker::Linear { .. }) => r#"{"subscribers":{"some":{"isMe":{"eq":true}}},"state":{"type":{"nin":["completed","canceled"]}}}"#,
+                _ => "watcher = currentUser() AND statusCategory != Done ORDER BY updated DESC",
+            }
+            .into(),
             group_by: GroupBy::Status,
         }
     }
@@ -779,11 +800,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn summary_rules_load_legacy_and_partial_configs_and_round_trip() {
-        let legacy: Config = serde_json::from_str(r#"{"desks":[{"name":"work"}]}"#).unwrap();
-        assert_eq!(legacy.summary, SummaryRules::default());
-        assert_eq!(legacy.summary.days(), 14);
-        assert!(!legacy.summary.include_watched_tickets);
+    fn summary_rules_load_partial_configs_and_round_trip() {
         let configured: Config =
             serde_json::from_str(r#"{"summary":{"days":150,"include_watched_tickets":true,"ticket_comments":false,"extra_jql":" project = ABC "}}"#).unwrap();
         assert_eq!(configured.summary.days(), 90);
@@ -796,6 +813,21 @@ mod tests {
         assert!(!configured.summary.ticket_comments);
         assert_eq!(configured.summary.extra_jql(), Some("project = ABC"));
         assert_eq!(serde_json::from_str::<Config>(&serde_json::to_string(&configured).unwrap()).unwrap(), configured);
+    }
+
+    #[test]
+    fn summary_watches_by_default_in_config_files_but_preserves_an_explicit_opt_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let rules = [r#"{"desks":[{"name":"work"}]}"#, r#"{"summary":{"days":7}}"#, r#"{"summary":{"include_watched_tickets":false}}"#].map(|json| {
+            std::fs::write(&path, json).unwrap();
+            Config::load(&path).unwrap()
+        });
+        assert_eq!(rules.each_ref().map(|config| config.summary.include_watched_tickets), [true, true, false]);
+        assert_eq!(rules[0].summary, SummaryRules::default());
+        assert_eq!(rules[0].summary.days(), 14);
+        rules[2].save(&path).unwrap();
+        assert!(!Config::load(&path).unwrap().summary.include_watched_tickets);
     }
 
     #[test]
@@ -1010,7 +1042,7 @@ mod tests {
     }
 
     #[test]
-    fn a_connected_desk_without_views_starts_with_its_open_issues() {
+    fn a_connected_desk_without_views_starts_with_my_open_issues_and_watching() {
         let dir = std::env::temp_dir().join(format!("hj-desk-config-first-{}", std::process::id()));
         let path = dir.join("config.json");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1018,18 +1050,59 @@ mod tests {
         std::fs::write(
             &path,
             format!(
-                r#"{{"desks": [{{"name": "work", "tracker": {tracker}, "projects": [{{"key": "ABC"}}, {{"key": "XYZ"}}]}}, {{"name": "one", "tracker": {tracker}, "projects": [{{"key": "OPS"}}]}}, {{"name": "any", "tracker": {tracker}}}, {{"name": "off"}}]}}"#
+                r#"{{"desks": [{{"name": "work", "tracker": {tracker}, "projects": [{{"key": "ABC"}}, {{"key": "XYZ"}}]}}, {{"name": "one", "tracker": {tracker}, "projects": [{{"key": "OPS"}}]}}, {{"name": "any", "tracker": {tracker}}}, {{"name": "off"}}, {{"name": "lf", "trackers": [{{"id": "linear-team", "tracker": {{"provider": "linear", "workspace": "example"}}}}]}}]}}"#
             ),
         )
         .unwrap();
         let config = Config::load(&path).unwrap();
-        assert_eq!(config.desks[0].views.iter().map(|v| (v.id.as_str(), v.group_by)).collect::<Vec<_>>(), [("mine", GroupBy::Status)]);
+        for desk in config.desks.iter().filter(|desk| !desk.trackers.is_empty()) {
+            assert_eq!(
+                desk.views.iter().map(|v| (v.id.as_str(), v.name.as_str(), v.tracker.as_str(), v.group_by)).collect::<Vec<_>>(),
+                [
+                    ("mine", "My open issues", desk.trackers[0].id.as_str(), GroupBy::Status),
+                    ("watching", "Watching", desk.trackers[0].id.as_str(), GroupBy::Status),
+                ]
+            );
+        }
         let rest = "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC";
         assert_eq!(config.desks[0].views[0].query, format!("project in (ABC, XYZ) AND {rest}"));
         assert_eq!(config.desks[1].views[0].query, format!("project = OPS AND {rest}"));
         assert_eq!(config.desks[2].views[0].query, rest, "no project listed: everything of mine on the site");
+        for desk in &config.desks[..3] {
+            assert_eq!(desk.views[1].query, "watcher = currentUser() AND statusCategory != Done ORDER BY updated DESC");
+        }
         assert!(config.desks[3].views.is_empty(), "no tracker, no view");
+        let linear = &config.desks[4];
+        assert_eq!(linear.views[0].query, r#"{"assignee":{"isMe":{"eq":true}},"state":{"type":{"nin":["completed","canceled"]}}}"#);
+        assert_eq!(linear.views[1].query, r#"{"subscribers":{"some":{"isMe":{"eq":true}}},"state":{"type":{"nin":["completed","canceled"]}}}"#);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn watching_view_uses_the_selected_tracker_and_allocates_a_free_id() {
+        let mut desk = Desk {
+            trackers: vec![
+                DeskTracker::new("jira", Tracker::jira("example.atlassian.net", "demo@example.test")),
+                DeskTracker::new("linear", Tracker::Linear { workspace: "test".into() }),
+            ],
+            projects: vec![Project { tracker: "jira".into(), ..project("OPS") }],
+            ..Default::default()
+        };
+        let jira = desk.watching_view("");
+        assert_eq!(
+            jira,
+            View {
+                id: "watching".into(),
+                name: "Watching".into(),
+                tracker: "jira".into(),
+                query: "watcher = currentUser() AND statusCategory != Done ORDER BY updated DESC".into(),
+                group_by: GroupBy::Status,
+            }
+        );
+        desk.views.push(jira);
+        let linear = desk.watching_view("linear");
+        assert_eq!((linear.id.as_str(), linear.name.as_str(), linear.tracker.as_str(), linear.group_by), ("watching-2", "Watching", "linear", GroupBy::Status));
+        assert_eq!(linear.query, r#"{"subscribers":{"some":{"isMe":{"eq":true}}},"state":{"type":{"nin":["completed","canceled"]}}}"#);
     }
 
     #[test]

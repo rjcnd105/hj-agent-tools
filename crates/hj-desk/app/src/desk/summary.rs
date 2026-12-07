@@ -14,7 +14,7 @@ use gpui_kit::{App, AppContext as _, Context, FocusHandle, KeyBinding, ListAlign
 use hj_desk_core::{
     action::ViewOp,
     config::Config,
-    feed::{FEED_ALL_DESKS_CAP, FEED_PER_DESK_CAP, FeedItem, FeedKind, FeedTarget},
+    feed::{CategoryCap, FEED_ALL_DESKS_CAP, FEED_PER_DESK_CAP, FeedItem, FeedKind, FeedTarget},
     forge::PrState,
     ticket::{TicketKey, TrackerSource},
 };
@@ -158,12 +158,13 @@ impl HjDesk {
 
     pub(super) fn summary_cached(&mut self) {
         let Some(config) = self.presentation_config() else { return };
-        let feed = FeedRefresh::from_snapshots(self.cached_desks.values().map(|cache| cache.data.as_ref()), &config.summary, time::now());
+        let feed = FeedRefresh::from_snapshots(self.cached_desks.values().map(|cache| cache.data.as_ref()), config, time::now());
         self.summary_replace(feed, true);
     }
 
     pub(super) fn summary_connected_snapshot(&mut self, snapshot: &Snapshot, cold: bool) {
-        let feed = FeedRefresh::from_snapshot(snapshot);
+        let Some(config) = self.presentation_config() else { return };
+        let feed = FeedRefresh::from_snapshot(snapshot, config);
         if cold {
             self.summary.seen_before = self.summary.seen_before.max(feed.items.first().map(|item| item.at));
         }
@@ -214,6 +215,7 @@ impl HjDesk {
         };
         let config = self.presentation_config();
         let since = config.map(|config| config.summary.since(time::now()));
+        let mut category_cap = CategoryCap::default();
         let in_scope = |item: &FeedItem| {
             self.summary.scope == Scope::All
                 || self.desk().zip(self.presentation_config()).is_some_and(|(desk, config)| FeedOrigin::of(item).belongs_to(config, desk))
@@ -234,6 +236,7 @@ impl HjDesk {
                         Kind::Slack => matches!(item.target, FeedTarget::Slack { .. }),
                     }
             })
+            .filter(|(_, item)| self.summary.scope == Scope::All || category_cap.admit(&item.target))
             .take(cap)
             .map(|(ix, _)| ix)
             .collect()

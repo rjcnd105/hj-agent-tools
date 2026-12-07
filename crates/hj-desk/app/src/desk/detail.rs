@@ -486,6 +486,7 @@ struct TicketView {
 struct TicketComment {
     id: String,
     author: SharedString,
+    author_id: Option<String>,
     body: TicketBody,
     created: String,
     created_at: Option<i64>,
@@ -493,7 +494,14 @@ struct TicketComment {
 
 impl From<Comment> for TicketComment {
     fn from(comment: Comment) -> Self {
-        Self { id: comment.id, author: comment.author.into(), body: comment.body, created_at: time::epoch_seconds(&comment.created), created: comment.created }
+        Self {
+            id: comment.id,
+            author: comment.author.into(),
+            author_id: comment.author_id,
+            body: comment.body,
+            created_at: time::epoch_seconds(&comment.created),
+            created: comment.created,
+        }
     }
 }
 
@@ -531,7 +539,13 @@ impl TicketView {
         let comments = self
             .comments
             .iter()
-            .map(|comment| Comment { id: comment.id.clone(), author: comment.author.to_string(), created: comment.created.clone(), body: comment.body.clone() })
+            .map(|comment| Comment {
+                id: comment.id.clone(),
+                author: comment.author.to_string(),
+                author_id: comment.author_id.clone(),
+                created: comment.created.clone(),
+                body: comment.body.clone(),
+            })
             .collect();
         TicketDetail { ticket: self.ticket.clone(), transitions: self.transitions.clone(), comments }
     }

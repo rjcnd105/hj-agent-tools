@@ -264,6 +264,7 @@ mod tests {
         let thread = (1..=7)
             .map(|number| Comment {
                 id: number.to_string(),
+                author_id: None,
                 author: "QA".into(),
                 created: format!("2026-10-01T00:00:0{number}Z"),
                 body: format!("Comment {number} marker. {}", "맥".repeat(300)).into(),

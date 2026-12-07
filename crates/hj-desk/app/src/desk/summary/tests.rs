@@ -1,4 +1,4 @@
-use super::{FeedItem, FeedOrigin, FeedRefresh, FeedTarget, HjDesk, Selection, SelectionKind, Snapshot};
+use super::{FeedItem, FeedOrigin, FeedRefresh, FeedTarget, HjDesk, Kind, Scope, Selection, SelectionKind, Snapshot};
 use crate::{
     demo::{self, PAY, SHOP},
     desk::cache_tests::open_with,
@@ -158,12 +158,21 @@ fn summary_rules_save_and_refresh_watched_status_without_disabled_events(cx: &mu
         (desk.config_path.clone().unwrap(), desk.session.as_ref().unwrap().backend.demo_runner.as_ref().unwrap().clone())
     });
     let watched = fixture::demo_keys::WATCHED_TICKET;
+    let is_watched = |item: &FeedItem| matches!(&item.target, FeedTarget::Ticket { key, .. } if key.as_str() == watched);
     cx.read(|cx| {
         let feed = &desk.read(cx).summary.feed.items;
-        assert!(!feed.iter().any(|item| matches!(&item.target, FeedTarget::Ticket { key, .. } if key.as_str() == watched)));
+        assert!(feed.iter().any(is_watched));
         assert!(feed.iter().any(|item| matches!(item.kind, FeedKind::TicketComment)));
         assert!(feed.iter().any(|item| matches!(item.kind, FeedKind::PrBuild { .. })));
     });
+    click(cx, handle, "summary-rules");
+    frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("summary-rule-watched").checked(), Some(true));
+        window.click("summary-rule-watched", cx);
+    });
+    click(cx, handle, "summary-rules-save");
+    assert!(!Config::load(&path).unwrap().summary.include_watched_tickets);
+    cx.read(|cx| assert!(!desk.read(cx).summary.feed.items.iter().any(is_watched)));
     click(cx, handle, "summary-rules");
     frame(cx, handle, |window, cx| {
         assert_eq!(window.find("summary-rule-watched").checked(), Some(false));
@@ -402,7 +411,6 @@ fn scope_and_kind_filters_compose_and_ignore_the_desk_filter(cx: &mut TestAppCon
     wait_for_first_snapshot(cx, &desk);
     let all = cx.read(|cx| rows(desk.read(cx)).cloned().collect::<Vec<_>>());
     assert_eq!(all.first().map(|item| item.desk.as_str()), Some(PAY));
-    assert_eq!(all.get(1).map(|item| item.desk.as_str()), Some(SHOP));
     assert!(all.windows(2).all(|pair| pair[0].at >= pair[1].at));
     let all_rows = all.iter().collect::<Vec<_>>();
     let shop = all.iter().filter(|item| item.desk == SHOP).collect::<Vec<_>>();
@@ -434,6 +442,35 @@ fn scope_and_kind_filters_compose_and_ignore_the_desk_filter(cx: &mut TestAppCon
     });
     click(cx, handle, "summary-kind-all");
     frame(cx, handle, |window, cx| assert_rows(window, desk.read(cx), "All Desks", &all_rows));
+}
+
+#[gpui_kit::test]
+fn this_desk_summary_shows_a_full_quota_for_each_kind(cx: &mut TestAppContext) {
+    let (_, desk) = open_demo(cx);
+    wait_for_first_snapshot(cx, &desk);
+    desk.update(cx, |desk, _| {
+        let ticket =
+            desk.summary.feed.items.iter().find(|item| matches!(&item.target, FeedTarget::Ticket { source, .. } if source.desk == SHOP)).unwrap().clone();
+        let pr = desk.summary.feed.items.iter().find(|item| matches!(&item.target, FeedTarget::PullRequest { repo, .. } if repo == "shop")).unwrap().clone();
+        let slack = FeedItem { kind: FeedKind::SlackMention, target: FeedTarget::Slack { channel_id: "room".into() }, ..ticket.clone() };
+        let now = time::now();
+        let mut sample = FeedRefresh::default();
+        for (offset, item) in [pr, ticket, slack].into_iter().enumerate() {
+            for id in 0..90 {
+                sample.items.push(FeedItem { id: format!("{offset}-{id}"), at: now - (offset as i64 * 90 + id), ..item.clone() });
+            }
+        }
+        desk.summary.scope = Scope::This;
+        desk.summary_replace(sample, true);
+        for (kind, expected) in [(Kind::Prs, 40), (Kind::Tickets, 40), (Kind::Slack, 40), (Kind::All, 120)] {
+            desk.summary.kind = kind;
+            let rows = desk.summary_rows();
+            assert_eq!(rows.len(), expected);
+            assert!(rows.windows(2).all(|pair| pair[0] < pair[1]));
+        }
+        desk.summary.scope = Scope::All;
+        assert_eq!(desk.summary_rows().len(), 240);
+    });
 }
 
 #[gpui_kit::test]
@@ -767,16 +804,19 @@ impl Forge for Counted<Box<dyn Forge>> {
     fn id(&self) -> &str {
         self.inner.id()
     }
+    fn cached_account_id(&self) -> Option<&str> {
+        self.inner.cached_account_id()
+    }
     fn account_id(&self) -> Option<&str> {
         self.inner.account_id()
     }
     fn pull_requests(&self) -> anyhow::Result<Vec<PullRequest>> {
         self.inner.pull_requests()
     }
-    fn recent_activity(&self, prs: &[PullRequest], since: i64, limit: usize) -> anyhow::Result<Vec<PrActivity>> {
+    fn recent_activity(&self, prs: &[PullRequest], since: i64, limit: usize, identity: &feed::SummaryIdentityLookup) -> anyhow::Result<Vec<PrActivity>> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         anyhow::ensure!(!self.offline.load(Ordering::Relaxed), "fixture Forge offline");
-        self.inner.recent_activity(prs, since, limit)
+        self.inner.recent_activity(prs, since, limit, identity)
     }
     fn create(&self, _: &NewPullRequest) -> anyhow::Result<PullRequest> {
         panic!("unexpected Forge write")
@@ -858,9 +898,13 @@ fn persisted_feed_paints_before_connect_and_does_not_poll_when_idle(cx: &mut Tes
     let counts = || (tracker_calls.load(Ordering::Relaxed), forge_calls.load(Ordering::Relaxed));
     cx.run_until_parked();
     frame(cx, handle, |window, cx| {
-        assert!(desk.read(cx).session.is_none(), "connector must still be pending at the cached frame");
-        let labels = [0, 1].map(|ix| window.find(format!("summary-item-{ix}")).label().unwrap().to_owned());
-        assert!(labels[0].contains("Pay disk-only update") && labels[1].contains("Shop disk-only update"), "{labels:?}");
+        let desk = desk.read(cx);
+        assert!(desk.session.is_none(), "connector must still be pending at the cached frame");
+        for title in ["Pay disk-only update", "Shop disk-only update"] {
+            let ix = rows(desk).position(|item| item.title == title).expect("cached card from each Desk");
+            let card = window.find(format!("summary-item-{ix}"));
+            assert!(card.label().is_some_and(|label| label.contains(title)), "{card:?}");
+        }
         assert!(window.try_find("summary-loading").is_none());
     });
     assert_eq!(counts(), (0, 0));
@@ -979,7 +1023,8 @@ fn empty_summary_distinguishes_unconnected_filtered_and_expired_history(cx: &mut
             let mut expired = rows(desk).next().unwrap().clone();
             expired.at = feed::since(time::now()) - 1;
             let snapshot = Snapshot { feed: vec![expired], ..Snapshot::default() };
-            desk.summary_replace(FeedRefresh::from_snapshot(&snapshot), false);
+            let feed = FeedRefresh::from_snapshot(&snapshot, desk.presentation_config().unwrap());
+            desk.summary_replace(feed, false);
             cx.notify();
         });
     });

@@ -360,7 +360,14 @@ fn jira_connect_rejects_wrong_token_then_saves_and_disconnects(cx: &mut TestAppC
     let desk = expected.desk_mut("XYZ").unwrap();
     desk.upsert_tracker("jira".into(), tracker);
     desk.views.push(desk.starter_view());
-    assert_eq!(Config::load(&path).unwrap(), expected);
+    desk.views.push(hj_desk_core::config::View {
+        id: "watching".into(),
+        name: "Watching".into(),
+        tracker: "jira".into(),
+        query: "watcher = currentUser() AND statusCategory != Done ORDER BY updated DESC".into(),
+        group_by: hj_desk_core::ticket::GroupBy::Status,
+    });
+    assert_eq!(Config::load(&path).unwrap(), expected, "a first connection persists both starter views");
     assert!(secret::kept(runner.as_ref(), &token_name).is_some_and(|value| value == "good-demo-token"));
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);

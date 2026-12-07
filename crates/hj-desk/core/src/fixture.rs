@@ -137,6 +137,7 @@ pub fn demo_document() -> (Ticket, Vec<Comment>) {
     let comment = |id: usize, author: &str, body: TicketBody| Comment {
         id: format!("document-{id}"),
         author: author.to_owned(),
+        author_id: None,
         created: "2026-12-01T15:20:00.000+0900".into(),
         body,
     };
@@ -185,8 +186,13 @@ impl Tickets {
         use demo_keys::*;
 
         let reset = TicketKey::parse(RESET_MAIL).expect("a fixture key is PROJECT-123");
-        let seen =
-            Comment { id: "1".into(), author: "qa".into(), created: "2026-12-01T15:20:00.000+0900".into(), body: "Seen again on the 2.14 build.".into() };
+        let seen = Comment {
+            id: "1".into(),
+            author: "qa".into(),
+            author_id: None,
+            created: "2026-12-01T15:20:00.000+0900".into(),
+            body: "Seen again on the 2.14 build.".into(),
+        };
         let board = Self::new(vec![
             ticket(LOGIN, "Fix login redirect loop", "할 일", Some("Sprint 42")),
             ticket(SIGNUP, "Signup form loses the email on error", "할 일", Some("Sprint 42")),
@@ -245,6 +251,7 @@ impl Tickets {
                     Comment {
                         id: "refund-qa".into(),
                         author: "Alex".into(),
+                        author_id: None,
                         created: ticket.updated.clone(),
                         body: "Confirmed duplicate webhook deliveries stop after the idempotency key check.".into(),
                     },
@@ -385,7 +392,7 @@ impl TicketProvider for Tickets {
         })?;
         let mut comments = self.comments.lock().unwrap();
         let id = (comments.len() + 1).to_string();
-        comments.push((key.clone(), Comment { id, author: "me".into(), created, body }));
+        comments.push((key.clone(), Comment { id, author: "me".into(), author_id: None, created, body }));
         Ok(())
     }
 
@@ -464,7 +471,7 @@ impl Prs {
 }
 
 impl Forge for Prs {
-    fn account_id(&self) -> Option<&str> {
+    fn cached_account_id(&self) -> Option<&str> {
         Some("demo-account")
     }
 
@@ -526,7 +533,7 @@ impl Forge for Prs {
         Ok(comments.into_iter().skip(start).map(|(_, comment)| comment).collect())
     }
 
-    fn recent_activity(&self, prs: &[PullRequest], since: i64, limit: usize) -> Result<Vec<PrActivity>> {
+    fn recent_activity(&self, prs: &[PullRequest], since: i64, limit: usize, _identity: &crate::feed::SummaryIdentityLookup) -> Result<Vec<PrActivity>> {
         let mut entries: Vec<_> =
             self.activities.lock().unwrap().iter().filter(|entry| entry.at >= since && prs.iter().any(|pr| pr.id == entry.pr_id)).cloned().collect();
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.at));

@@ -2,7 +2,7 @@
 
 use crate::time::{epoch_seconds, iso_utc, now};
 use anyhow::{Context, Result};
-use hj_desk_core::feed::{PrActivity, PrActivityKind};
+use hj_desk_core::feed::{PrActivity, PrActivityKind, SummaryIdentityLookup};
 use hj_desk_core::forge::{BuildState, Forge, ForgeRef, MergeStrategy, NewPullRequest, PrComment, PrState, PullRequest, ReviewState, Reviewer};
 use hj_desk_core::run::{Cmd, Runner};
 use serde_json::Value;
@@ -54,6 +54,10 @@ impl Github {
 impl Forge for Github {
     fn id(&self) -> &str {
         "github"
+    }
+
+    fn cached_account_id(&self) -> Option<&str> {
+        self.account.cached()
     }
 
     fn account_id(&self) -> Option<&str> {
@@ -171,7 +175,7 @@ impl Forge for Github {
         Ok(Some(entry.filter(|entry| entry.id == comment).context("GitHub response did not contain the requested comment")?))
     }
 
-    fn recent_activity(&self, prs: &[PullRequest], since: i64, limit: usize) -> Result<Vec<PrActivity>> {
+    fn recent_activity(&self, prs: &[PullRequest], since: i64, limit: usize, identity: &SummaryIdentityLookup) -> Result<Vec<PrActivity>> {
         if limit == 0 || prs.is_empty() {
             return Ok(Vec::new());
         }
@@ -194,6 +198,14 @@ impl Forge for Github {
             item.url = comment["html_url"].as_str().unwrap_or(&pr.url).to_owned();
             item.location = inline_location(comment);
             activity.push(item);
+        }
+        let is_attributed_comment = |item: &PrActivity| matches!(item.kind, PrActivityKind::Comment { .. }) && !item.author.is_empty();
+        if activity.iter().any(is_attributed_comment) {
+            match identity.resolve(self.cached_account_id(), || self.account_id()) {
+                Ok(Some(viewer)) => activity.retain(|item| !is_attributed_comment(item) || !item.author.eq_ignore_ascii_case(viewer)),
+                Err(_) => activity.retain(|item| !is_attributed_comment(item)),
+                Ok(None) => {}
+            }
         }
         activity.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.id.cmp(&b.id)));
         activity.truncate(limit.min(200));
@@ -413,18 +425,41 @@ mod tests {
     fn recent_activity_reuses_list_and_fetches_one_bounded_inline_page() {
         let list = r#"[{"number":7,"state":"OPEN","title":"Title","headRefName":"feature","url":"https://github.com/o/r/pull/7","comments":[{"id":"C1","body":"hello","createdAt":"2026-01-02T00:00:00Z","author":{"login":"a"}}],"latestReviews":[{"state":"APPROVED","submittedAt":"2026-01-03T00:00:00Z","author":{"login":"b"}}],"statusCheckRollup":[{"conclusion":"FAILURE","completedAt":"2026-01-04T00:00:00Z","name":"ci"}]}]"#;
         let inline = r#"[{"id":22,"pull_request_url":"https://api.github.com/repos/o/r/pulls/7","updated_at":"2026-01-05T00:00:00Z","body":"inline","path":"src/a.rs","line":4,"user":{"login":"c"},"html_url":"https://github.com/o/r/pull/7#discussion_r22"},{"id":23,"pull_request_url":"https://api.github.com/repos/o/r/pulls/99","updated_at":"2026-01-05T00:00:00Z"}]"#;
-        let runner = Arc::new(FakeRunner::new([(0, list), (0, inline)]));
+        let runner = Arc::new(FakeRunner::new([(0, list), (0, inline), (0, r#"{"login":"viewer"}"#)]));
         let forge = github(&runner);
         let prs = forge.pull_requests().unwrap();
-        assert!(forge.recent_activity(&prs, 0, 0).unwrap().is_empty());
-        let activity = forge.recent_activity(&prs, epoch_seconds("2026-01-03T00:00:00Z").unwrap(), 2).unwrap();
+        assert!(forge.recent_activity(&prs, 0, 0, &SummaryIdentityLookup::reserved()).unwrap().is_empty());
+        let activity = forge.recent_activity(&prs, epoch_seconds("2026-01-03T00:00:00Z").unwrap(), 2, &SummaryIdentityLookup::reserved()).unwrap();
         assert_eq!(activity.len(), 2);
         assert_eq!(activity[0].location.as_deref(), Some("src/a.rs:4"));
         assert!(matches!(activity[0].kind, PrActivityKind::Comment { inline: true, .. }));
         assert!(matches!(activity[1].kind, PrActivityKind::Build { state: BuildState::Failed }));
         let calls = runner.argvs();
-        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.len(), 3);
         assert_eq!(calls[1], ["gh", "api", "repos/o/r/pulls/comments?sort=updated&direction=desc&per_page=20&since=2026-01-03T00:00:00Z"]);
+        assert_eq!(calls[2], ["gh", "api", "--hostname", "github.com", "user"]);
+    }
+
+    #[test]
+    fn summary_excludes_my_github_conversation_and_inline_comments_case_insensitively() {
+        let date = "2026-01-05T00:00:00Z";
+        let discussion = |id, login| json!({"id":id,"createdAt":date,"author":{"login":login}});
+        let list = json!([{
+            "number":7, "state":"OPEN", "comments":[discussion("mine","ME"), discussion("other","Lee")],
+            "latestReviews":[{"state":"APPROVED","submittedAt":date,"author":{"login":"ME"}}]
+        }])
+        .to_string();
+        let inline = |id, login| json!({"id":id,"updated_at":date,"user":{"login":login},"pull_request_url":"https://api.github.com/repos/o/r/pulls/7"});
+        let comments = json!([inline(10, "mE"), inline(11, "Lee")]).to_string();
+        let runner = Arc::new(FakeRunner::new([(0, list), (0, comments), (0, r#"{"login":"Me"}"#.to_owned())]));
+        let forge = github(&runner);
+        let prs = forge.pull_requests().unwrap();
+        let items = forge.recent_activity(&prs, 0, 40, &SummaryIdentityLookup::reserved()).unwrap();
+        assert_eq!(items.len(), 3);
+        assert!(items.iter().any(|item| item.id == "comment:other"));
+        assert!(items.iter().any(|item| item.id == "inline:11"));
+        assert!(items.iter().any(|item| matches!(item.kind, PrActivityKind::Review { state: ReviewState::Approved }) && item.author == "ME"));
+        assert_eq!(runner.argvs().iter().filter(|args| args.last().is_some_and(|arg| arg == "user")).count(), 1);
     }
 
     #[test]
@@ -488,16 +523,27 @@ mod tests {
     #[test]
     fn recent_activity_keeps_list_comments_and_reviews_and_propagates_api_errors() {
         let list = r#"[{"number":7,"state":"OPEN","title":"Title","headRefName":"feature","url":"https://github.com/o/r/pull/7","comments":[{"id":"C1","body":"hello","createdAt":"2026-01-02T00:00:00Z","author":{"login":"a"}}],"latestReviews":[{"state":"CHANGES_REQUESTED","body":"fix","submittedAt":"2026-01-03T00:00:00Z","author":{"login":"b"}}]}]"#;
-        let runner = Arc::new(FakeRunner::new([(0, list), (0, "[]"), (1, "failed")]));
+        let runner = Arc::new(FakeRunner::new([(0, list), (0, "[]"), (0, r#"{"login":"viewer"}"#), (1, "failed")]));
         let forge = github(&runner);
         let prs = forge.pull_requests().unwrap();
-        let activity = forge.recent_activity(&prs, 0, 100).unwrap();
+        let activity = forge.recent_activity(&prs, 0, 100, &SummaryIdentityLookup::reserved()).unwrap();
         assert_eq!(activity.len(), 2);
         assert!(matches!(activity[0].kind, PrActivityKind::Review { state: ReviewState::ChangesRequested }));
         assert!(matches!(&activity[1].kind, PrActivityKind::Comment { comment_id, inline: false } if comment_id == "C1"));
         assert_eq!(activity[1].excerpt, "hello");
-        assert!(forge.recent_activity(&prs, 0, 1).is_err());
-        assert_eq!(runner.argvs().len(), 3);
+        assert!(forge.recent_activity(&prs, 0, 1, &SummaryIdentityLookup::reserved()).is_err());
+        assert_eq!(runner.argvs().len(), 4);
+    }
+
+    #[test]
+    fn summary_github_does_not_look_up_identity_for_out_of_scope_comments() {
+        let list = r#"[{"number":7,"state":"OPEN","comments":[{"id":"old","createdAt":"2026-01-01T00:00:00Z","author":{"login":"me"}}]}]"#;
+        let inline = r#"[{"id":22,"pull_request_url":"https://api.github.com/repos/o/r/pulls/99","updated_at":"2026-01-05T00:00:00Z","user":{"login":"me"}}]"#;
+        let runner = Arc::new(FakeRunner::new([(0, list), (0, inline)]));
+        let forge = github(&runner);
+        let prs = forge.pull_requests().unwrap();
+        assert!(forge.recent_activity(&prs, epoch_seconds("2026-01-02T00:00:00Z").unwrap(), 40, &SummaryIdentityLookup::reserved()).unwrap().is_empty());
+        assert_eq!(runner.argvs().len(), 2);
     }
 
     // Trimmed from a live `gh pr list --repo cli/cli --json ...` run.

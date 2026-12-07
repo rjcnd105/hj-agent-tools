@@ -6,13 +6,15 @@ use crate::ticket::{Comment, StatusCategory, Ticket, TicketKey, TrackerSource};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 #[cfg(test)]
 mod tests;
 
-pub const RECENT_TICKET_LIMIT: usize = 20;
-pub const FEED_PER_DESK_CAP: usize = 60;
-pub const FEED_ALL_DESKS_CAP: usize = 150;
+pub const FEED_PER_CATEGORY_CAP: usize = 40;
+pub const RECENT_TICKET_LIMIT: usize = FEED_PER_CATEGORY_CAP;
+pub const FEED_PER_DESK_CAP: usize = FEED_PER_CATEGORY_CAP * 3;
+pub const FEED_ALL_DESKS_CAP: usize = FEED_PER_DESK_CAP * 2;
 pub const FEED_EXCERPT_MAX_BYTES: usize = 240;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,7 +70,72 @@ pub enum FeedTarget {
     },
 }
 
-#[derive(Clone, Debug, Default)]
+/// One Desk's quotas. Admit items in display order, after filtering to the Desk.
+#[derive(Default)]
+pub struct CategoryCap([usize; 3]);
+
+impl CategoryCap {
+    pub fn admit(&mut self, target: &FeedTarget) -> bool {
+        let count = &mut self.0[match target {
+            FeedTarget::Ticket { .. } => 0,
+            FeedTarget::PullRequest { .. } => 1,
+            FeedTarget::Slack { .. } => 2,
+        }];
+        if *count == FEED_PER_CATEGORY_CAP {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+}
+
+/// How this Summary read may resolve an uncached provider identity.
+#[derive(Debug, Default)]
+pub enum SummaryIdentityLookup {
+    #[default]
+    CachedOnly,
+    /// There is room to read activity, but not to resolve a cold identity.
+    CachedOrDefer(OnceLock<()>),
+    Reserved(OnceLock<()>),
+}
+
+impl SummaryIdentityLookup {
+    pub fn reserved() -> Self {
+        Self::Reserved(OnceLock::new())
+    }
+
+    pub fn cached_or_defer() -> Self {
+        Self::CachedOrDefer(OnceLock::new())
+    }
+
+    /// Spend the reservation before doing I/O so failed lookups still count.
+    pub fn resolve<'a>(&self, known: Option<&'a str>, lookup: impl FnOnce() -> Option<&'a str>) -> Result<Option<&'a str>, SummaryIdentityDeferred> {
+        if known.is_some() {
+            return Ok(known);
+        }
+        match self {
+            Self::CachedOnly => Ok(None),
+            Self::CachedOrDefer(deferred) => {
+                deferred.get_or_init(|| ());
+                Err(SummaryIdentityDeferred)
+            }
+            Self::Reserved(attempt) => Ok(if attempt.set(()).is_ok() { lookup() } else { None }),
+        }
+    }
+
+    pub fn unused_reservation(&self) -> bool {
+        matches!(self, Self::Reserved(attempt) if attempt.get().is_none())
+    }
+
+    pub fn deferred(&self) -> bool {
+        matches!(self, Self::CachedOrDefer(deferred) if deferred.get().is_some())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SummaryIdentityDeferred;
+
+#[derive(Debug, Default)]
 pub struct RecentTicketScope {
     /// Project keys configured on the selected Tracker, for providers that can query by Project.
     pub projects: Vec<String>,
@@ -76,6 +143,7 @@ pub struct RecentTicketScope {
     pub candidates: Vec<Ticket>,
     /// Without Desk-view tickets, never broaden a provider's comment query past these candidate tickets.
     pub only_candidates: bool,
+    pub identity_lookup: SummaryIdentityLookup,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

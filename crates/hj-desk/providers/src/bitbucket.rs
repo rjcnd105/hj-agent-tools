@@ -4,7 +4,7 @@ use crate::ForgeAccount;
 use crate::http::{Http, Method, Refused, Request, basic_auth, query};
 use crate::time::{epoch_seconds, iso_utc, now};
 use anyhow::{Context, Result};
-use hj_desk_core::feed::{PrActivity, PrActivityKind};
+use hj_desk_core::feed::{FEED_PER_CATEGORY_CAP, PrActivity, PrActivityKind, SummaryIdentityLookup};
 use hj_desk_core::forge::{BuildState, Forge, ForgeRef, MergeStrategy, NewPullRequest, PrComment, PrState, PullRequest, ReviewState, Reviewer};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -115,6 +115,10 @@ impl Forge for Bitbucket {
         "bitbucket"
     }
 
+    fn cached_account_id(&self) -> Option<&str> {
+        self.account.cached()
+    }
+
     fn account_id(&self) -> Option<&str> {
         self.account.resolve(|| {
             let user = self.http.send(&self.request(Method::Get, format!("{ROOT}/user"))).ok()?;
@@ -154,13 +158,14 @@ impl Forge for Bitbucket {
         Ok(Some(parse_comment(&entry).filter(|entry| entry.id == comment).context("Bitbucket response did not contain the requested comment")?))
     }
 
-    fn recent_activity(&self, prs: &[PullRequest], since: i64, limit: usize) -> Result<Vec<PrActivity>> {
+    fn recent_activity(&self, prs: &[PullRequest], since: i64, limit: usize, identity: &SummaryIdentityLookup) -> Result<Vec<PrActivity>> {
         if limit == 0 || prs.is_empty() {
             return Ok(Vec::new());
         }
-        let page = self.http.send(&self.request(Method::Get, format!("{}/activity?pagelen=30", self.base)))?;
+        let page = self.http.send(&self.request(Method::Get, format!("{}/activity?pagelen={FEED_PER_CATEGORY_CAP}", self.base)))?;
         let mut activities = Vec::new();
-        for item in page["values"].as_array().into_iter().flatten().take(30) {
+        let viewer = std::cell::OnceCell::new();
+        for item in page["values"].as_array().into_iter().flatten().take(FEED_PER_CATEGORY_CAP) {
             let (entry, kind_name) = ["comment", "approval", "changes_requested", "update"]
                 .into_iter()
                 .find_map(|key| item.get(key).filter(|v| v.is_object()).map(|v| (v, key)))
@@ -175,6 +180,14 @@ impl Forge for Bitbucket {
             let kind = match kind_name {
                 "comment" if entry["deleted"].as_bool() != Some(true) => {
                     let Some(comment_id) = comment_id else { continue };
+                    let author_id = account_id(&entry["user"]).or_else(|| account_id(&entry["author"]));
+                    if let Some(id) = author_id.as_deref() {
+                        match *viewer.get_or_init(|| identity.resolve(self.cached_account_id(), || self.account_id())) {
+                            Ok(Some(me)) if id == me => continue,
+                            Err(_) => continue,
+                            _ => {}
+                        }
+                    }
                     PrActivityKind::Comment { comment_id, inline: entry["inline"].is_object() }
                 }
                 "approval" => PrActivityKind::Review { state: ReviewState::Approved },
@@ -208,7 +221,7 @@ impl Forge for Bitbucket {
             });
         }
         activities.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.id.cmp(&b.id)));
-        activities.truncate(limit.min(30));
+        activities.truncate(limit.min(FEED_PER_CATEGORY_CAP));
         Ok(activities)
     }
 
@@ -480,12 +493,29 @@ mod tests {
         let fake = Arc::new(Fake::new([page]));
         let forge = bitbucket(&fake);
         let prs = [parse_pull_request(&pr(1, "OPEN", false)).unwrap()];
-        assert!(forge.recent_activity(&prs, 0, 0).unwrap().is_empty());
-        let activity = forge.recent_activity(&prs, epoch_seconds("2026-01-01T00:00:00Z").unwrap(), 1).unwrap();
+        assert!(forge.recent_activity(&prs, 0, 0, &SummaryIdentityLookup::reserved()).unwrap().is_empty());
+        let activity = forge.recent_activity(&prs, epoch_seconds("2026-01-01T00:00:00Z").unwrap(), 1, &SummaryIdentityLookup::reserved()).unwrap();
         assert_eq!(activity.len(), 1);
         assert_eq!(activity[0].location.as_deref(), Some("src/a.rs:7"));
         assert!(matches!(activity[0].kind, PrActivityKind::Comment { inline: true, .. }));
-        assert_eq!(fake.calls(), [(Method::Get, format!("{BASE}/activity?pagelen=30"), None)]);
+        assert_eq!(fake.calls(), [(Method::Get, format!("{BASE}/activity?pagelen=40"), None)]);
+    }
+
+    #[test]
+    fn summary_excludes_my_bitbucket_comments_but_keeps_approvals() {
+        let page = json!({"values": [
+            {"comment":{"id":9,"created_on":"2026-01-05T00:00:00Z","pull_request":{"id":1},"user":{"uuid":"{mine}","display_name":"Same name"}}},
+            {"comment":{"id":8,"created_on":"2026-01-04T00:00:00Z","pull_request":{"id":1},"author":{"uuid":"{mine}"},"inline":{"path":"a.rs","to":1}}},
+            {"comment":{"id":7,"created_on":"2026-01-03T00:00:00Z","pull_request":{"id":1},"author":{"uuid":"{theirs}","display_name":"Same name"}}},
+            {"approval":{"date":"2026-01-02T00:00:00Z","pull_request":{"id":1},"user":{"uuid":"{mine}"}}}
+        ]});
+        let fake = Arc::new(Fake::new([page, json!({"uuid":"{mine}"})]));
+        let prs = [parse_pull_request(&pr(1, "OPEN", false)).unwrap()];
+        let items = bitbucket(&fake).recent_activity(&prs, 0, 40, &SummaryIdentityLookup::reserved()).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, "comment:7");
+        assert!(matches!(items[1].kind, PrActivityKind::Review { state: ReviewState::Approved }));
+        assert_eq!(fake.calls(), [(Method::Get, format!("{BASE}/activity?pagelen=40"), None), (Method::Get, format!("{ROOT}/user"), None)]);
     }
 
     #[test]
@@ -493,18 +523,19 @@ mod tests {
         let page = json!({"values": [
             {"changes_requested":{"date":"2026-01-05T00:00:00Z","pull_request":{"id":1},"user":{"display_name":"A"}}},
             {"update":{"date":"2026-01-04T00:00:00Z","pull_request":{"id":1},"state":"MERGED"}},
-            {"approval":{"date":"2026-01-03T00:00:00Z","pull_request":{"id":1}}}
+            {"approval":{"date":"2026-01-03T00:00:00Z","pull_request":{"id":1}}},
+            {"comment":{"id":25,"created_on":"2026-01-03T00:00:00Z","pull_request":{"id":9},"user":{"uuid":"{mine}"}}}
         ]});
         let fake = Arc::new(Fake::of([Ok(page), Err(anyhow::anyhow!("unavailable"))]));
         let forge = bitbucket(&fake);
         let prs = [parse_pull_request(&pr(1, "OPEN", false)).unwrap()];
-        assert!(forge.recent_activity(&[], 0, 5).unwrap().is_empty());
-        let activity = forge.recent_activity(&prs, 0, 50).unwrap();
+        assert!(forge.recent_activity(&[], 0, 5, &SummaryIdentityLookup::reserved()).unwrap().is_empty());
+        let activity = forge.recent_activity(&prs, 0, 50, &SummaryIdentityLookup::reserved()).unwrap();
         assert_eq!(activity.len(), 3);
         assert!(matches!(activity[0].kind, PrActivityKind::Review { state: ReviewState::ChangesRequested }));
         assert!(matches!(activity[1].kind, PrActivityKind::State { state: PrState::Merged }));
         assert!(matches!(activity[2].kind, PrActivityKind::Review { state: ReviewState::Approved }));
-        assert!(forge.recent_activity(&prs, 0, 1).is_err());
+        assert!(forge.recent_activity(&prs, 0, 1, &SummaryIdentityLookup::reserved()).is_err());
         assert_eq!(fake.calls().len(), 2);
     }
 

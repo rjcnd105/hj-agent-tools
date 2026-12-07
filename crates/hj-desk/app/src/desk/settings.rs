@@ -1645,9 +1645,7 @@ fn apply_connection_change(path: &Path, before: &Config, name: &str, change: &Co
                         let desk = next.desk_mut(name).unwrap();
                         let id = target.tracker.clone().expect("tracker connection has an id");
                         desk.upsert_tracker(id, tracker.clone());
-                        if desk.views.is_empty() {
-                            desk.views.push(desk.starter_view());
-                        }
+                        desk.ensure_starter_views();
                         save(&next)?;
                     }
                     Ok(())

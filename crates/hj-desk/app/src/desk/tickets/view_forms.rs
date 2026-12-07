@@ -62,8 +62,14 @@ impl ViewUi {
 }
 
 #[derive(Clone)]
+enum NewView {
+    Query { name: String, query: String, group: GroupBy },
+    Watching,
+}
+
+#[derive(Clone)]
 enum Change {
-    Add { name: String, query: String, tracker: String, group: GroupBy },
+    Add { tracker: String, input: NewView },
     Edit { original: View, name: String, query: String, tracker: String, group: GroupBy },
     Rename { id: String, name: String },
     Move { id: String, delta: isize },
@@ -73,10 +79,19 @@ enum Change {
 impl Change {
     fn apply(self, desk: &mut Desk) -> anyhow::Result<()> {
         let id = match self {
-            Self::Add { name, query, tracker, group } => {
+            Self::Add { tracker, input } => {
                 anyhow::ensure!(desk.tracker(&tracker).is_some(), "This Tracker is no longer in the Desk");
-                let id = unique_view_id(&name, &desk.views);
-                desk.views.push(View { id, name, tracker, query, group_by: group });
+                let view = match input {
+                    NewView::Query { name, query, group } => {
+                        let id = unique_view_id(&name, &desk.views);
+                        View { id, name, tracker, query, group_by: group }
+                    }
+                    NewView::Watching => {
+                        anyhow::ensure!(!has_watching_view(desk, &tracker), "This Tracker already has a Watching View");
+                        desk.watching_view(&tracker)
+                    }
+                };
+                desk.views.push(view);
                 return Ok(());
             }
             Self::Edit { ref original, .. } => &original.id,
@@ -111,6 +126,91 @@ impl Change {
     }
 }
 
+fn has_watching_view(desk: &Desk, tracker: &str) -> bool {
+    let linear = matches!(desk.tracker(tracker), Some(Tracker::Linear { .. }));
+    desk.views.iter().filter(|view| view.tracker == tracker).any(|view| {
+        view.id == "watching"
+            || if linear { serde_json::from_str(&view.query).is_ok_and(|filter| has_subscribers(&filter)) } else { has_jira_watcher(&view.query) }
+    })
+}
+
+// Only a watcher equality in a positive clause can count as a Watching View.
+fn has_jira_watcher(mut query: &str) -> bool {
+    let mut at_clause_start = true;
+    let mut negate_next = false;
+    let mut depth = 0_usize;
+    let mut negated_groups = Vec::new();
+    while let Some(token) = next_jql_token(&mut query) {
+        match token {
+            "(" => {
+                depth += 1;
+                if negate_next {
+                    negated_groups.push(depth);
+                }
+                at_clause_start = true;
+            }
+            ")" => {
+                if negated_groups.last() == Some(&depth) {
+                    negated_groups.pop();
+                }
+                depth = depth.saturating_sub(1);
+                at_clause_start = false;
+            }
+            word if word.eq_ignore_ascii_case("and") || word.eq_ignore_ascii_case("or") => at_clause_start = true,
+            word if at_clause_start && word.eq_ignore_ascii_case("not") => {
+                negate_next = !negate_next;
+                continue;
+            }
+            field => {
+                let positive = negated_groups.len().is_multiple_of(2) != negate_next;
+                let mut rest = query;
+                if at_clause_start
+                    && positive
+                    && ["watcher", "\"watcher\"", "'watcher'"].iter().any(|name| field.eq_ignore_ascii_case(name))
+                    && next_jql_token(&mut rest) == Some("=")
+                    && next_jql_token(&mut rest).is_some_and(|name| name.eq_ignore_ascii_case("currentUser"))
+                    && next_jql_token(&mut rest) == Some("(")
+                    && next_jql_token(&mut rest) == Some(")")
+                {
+                    return true;
+                }
+                at_clause_start = false;
+            }
+        }
+        negate_next = false;
+    }
+    false
+}
+
+// Quotes (including escaped delimiters) stay in one token, separate from JQL syntax.
+fn next_jql_token<'a>(query: &mut &'a str) -> Option<&'a str> {
+    let rest = query.trim_start();
+    let first = *rest.as_bytes().first()?;
+    let end = match first {
+        quote @ (b'\'' | b'"') => {
+            let mut escaped = false;
+            rest.bytes()
+                .enumerate()
+                .skip(1)
+                .find_map(|(index, byte)| {
+                    let closes = !escaped && byte == quote;
+                    escaped = !escaped && byte == b'\\';
+                    closes.then_some(index + 1)
+                })
+                .unwrap_or(rest.len())
+        }
+        b'=' | b'(' | b')' => 1,
+        _ => rest.find(|ch: char| ch.is_whitespace() || matches!(ch, '=' | '(' | ')' | '\'' | '"')).unwrap_or(rest.len()),
+    };
+    let (token, tail) = rest.split_at(end);
+    *query = tail;
+    Some(token)
+}
+
+fn has_subscribers(filter: &serde_json::Value) -> bool {
+    filter.get("subscribers").is_some() || ["and", "or"].iter().any(|key| filter[*key].as_array().is_some_and(|parts| parts.iter().any(has_subscribers)))
+}
+
 fn edit_file(path: &Path, desk: &str, edit: Change) -> anyhow::Result<()> {
     let before = Config::load(path)?;
     let mut next = before.clone();
@@ -130,6 +230,7 @@ struct AgentRequest {
 #[derive(Clone)]
 enum Open {
     Add,
+    AddWatching(String),
     Edit(String),
     Ask,
     Rename(View),
@@ -150,7 +251,10 @@ impl HjDesk {
         let can_ask = self.session.as_ref().is_some_and(|session| session.config.agents.iter().any(|agent| !agent.argv.is_empty()));
         let pending = self.tickets.view_ui.agent_pending(&desk.name);
         let owner = cx.entity().downgrade();
-        let active = self.ticket_view().map(|view| (view.id.clone(), view.name.clone()));
+        let active = self.ticket_view();
+        let tracker = active.map(|view| view.tracker.clone()).or_else(|| desk.trackers.first().map(|entry| entry.id.clone()));
+        let active = active.map(|view| (view.id.clone(), view.name.clone()));
+        let config = self.presentation_config().cloned();
         let desk = desk.name.clone();
         dropdown_trigger("tickets-view-add")
             .ghost()
@@ -163,6 +267,12 @@ impl HjDesk {
             .disabled(!connected || self.session.is_none() || self.group_save_pending() || self.tickets.view_ui.writing())
             .dropdown_menu(move |menu, _, _| {
                 let menu = menu.item(view_item("Write a query…", owner.clone(), desk.clone(), Open::Add));
+                let menu = if let Some(tracker) = &tracker {
+                    let disabled = config.as_ref().and_then(|config| config.desk(&desk)).is_none_or(|desk| has_watching_view(desk, tracker));
+                    menu.item(view_item(r#"Add "Watching" view"#, owner.clone(), desk.clone(), Open::AddWatching(tracker.clone())).disabled(disabled))
+                } else {
+                    menu
+                };
                 let menu = if let Some((id, name)) = &active {
                     menu.item(view_item(format!("Edit \"{name}\" query…"), owner.clone(), desk.clone(), Open::Edit(id.clone())))
                 } else {
@@ -202,6 +312,10 @@ impl HjDesk {
         }
         let (title, width, submit_id, submit_label, body_id) = match open {
             Open::Add => ("Add a view", 420., "view-form-submit", "Add view", "view-form"),
+            Open::AddWatching(tracker) => {
+                self.edit_views(desk.to_owned(), Change::Add { tracker, input: NewView::Watching }, None, window, cx);
+                return;
+            }
             Open::Edit(_) => ("Edit view", 420., "view-form-submit", "Save", "view-form"),
             Open::Ask => ("Make with an agent in Herdr", 420., "view-ask-submit", "Ask agent", "view-ask"),
             Open::Rename(_) => ("Rename view", 360., "view-rename-submit", "Rename", "view-rename"),
@@ -294,28 +408,29 @@ impl HjDesk {
             return finish_form(form, Err(anyhow::anyhow!("The settings file is busy")), window, cx);
         };
         let edited = if let Change::Edit { original, .. } = &edit { Some(original.id.clone()) } else { None };
-        let refresh_on_error = edited.is_some();
+        let apply_locally = edited.is_some() || matches!(edit, Change::Add { input: NewView::Watching, .. });
         self.tickets.view_ui.write = Some(cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
                     edit_file(&path, &desk, edit)?;
-                    Ok(edited.map(|id| (desk, id, crate::desk::read_settings(&path))))
+                    Ok(apply_locally.then(|| (desk, edited, crate::desk::read_settings(&path))))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.tickets.view_ui.write = None;
                 let result = result.map(|edited| {
                     if let Some((desk, id, settings)) = edited {
-                        // Reuse normal settings reconciliation, including query generations.
-                        // Apply the local edit without waiting for a file watcher round trip.
+                        // Settings reconciliation selects new Views and updates query generations.
                         this.config_changed(settings, window, cx);
-                        if let Some(index) = this.desk().filter(|active| active.name == desk).and_then(|desk| desk.views.iter().position(|view| view.id == id))
+                        if let Some(id) = id
+                            && let Some(index) =
+                                this.desk().filter(|active| active.name == desk).and_then(|desk| desk.views.iter().position(|view| view.id == id))
                         {
                             this.switch_ticket_view(index, window, cx);
                         }
                     }
                 });
-                if refresh_on_error && result.is_err() {
+                if apply_locally && result.is_err() {
                     this.check_settings(window, cx);
                 }
                 if form.is_none()
@@ -548,7 +663,7 @@ impl ViewForm {
             },
             Open::Rename(view) => Body::Rename { id: view.id, name: cx.new(|cx| InputState::new(window, cx).default_value(view.name)) },
             Open::Delete(view) => Body::Delete(view),
-            Open::Move(..) => unreachable!(),
+            Open::Move(..) | Open::AddWatching(_) => unreachable!(),
         };
         let mut listeners = Vec::new();
         let text_changed = |form: &mut Self, _: Entity<InputState>, input: &InputEvent, cx: &mut Context<Self>| {
@@ -638,7 +753,7 @@ impl ViewForm {
                 let name = name.read(cx).value().trim().to_owned();
                 match original {
                     Some(original) => Change::Edit { original: original.clone(), name, query, tracker, group },
-                    None => Change::Add { name, query, tracker, group },
+                    None => Change::Add { tracker, input: NewView::Query { name, query, group } },
                 }
             }
             Body::Ask { request, tracker, agent } => {
@@ -772,6 +887,69 @@ impl Render for ViewForm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watching_preset_rejects_existing_queries_on_the_target_tracker_only() {
+        let mut desk = Desk {
+            trackers: vec![
+                DeskTracker::new("jira", Tracker::jira("example.atlassian.net", "demo@example.test")),
+                DeskTracker::new("linear", Tracker::Linear { workspace: "demo".into() }),
+            ],
+            ..Default::default()
+        };
+        let add = |tracker: &str| Change::Add { tracker: tracker.into(), input: NewView::Watching };
+        desk.views.push(View {
+            id: "custom".into(),
+            name: "Custom".into(),
+            query: "project = ABC AND (WATCHER=CurrentUser ( ))".into(),
+            tracker: "jira".into(),
+            group_by: GroupBy::None,
+        });
+        assert!(add("jira").apply(&mut desk).is_err());
+        add("linear").apply(&mut desk).unwrap();
+        assert_eq!(desk.views[1].tracker, "linear");
+        assert!(add("linear").apply(&mut desk).is_err());
+        desk.views[1].id = "subscribed".into();
+        desk.views[1].query = r#"{"and":[{"subscribers":{"some":{"isMe":{"eq":true}}}},{"team":{"key":{"eq":"ABC"}}}]}"#.into();
+        assert!(add("linear").apply(&mut desk).is_err());
+        assert_eq!(desk.views.len(), 2);
+    }
+
+    #[test]
+    fn watching_guard_matches_only_positive_jira_field_clauses() {
+        let mut desk = Desk { trackers: vec![DeskTracker::new("jira", Tracker::jira("example.atlassian.net", "demo@example.test"))], ..Default::default() };
+        let mut custom = desk.watching_view("jira");
+        custom.id = "custom".into();
+        desk.views.push(custom);
+        let cases = [
+            (r#"summary ~ "watcher = currentUser()""#, false),
+            (r#""watcher" = currentUser()"#, true),
+            ("project = ABC AND (WATCHER=CurrentUser ( ))", true),
+            (r#"summary ~ "escaped \"quote\" and watcher = currentUser()""#, false),
+            (r#"summary ~ 'escaped \'quote\' and watcher = currentUser()'"#, false),
+            (r#"summary ~ "trailing backslash \\" AND "WATCHER" = CurrentUser ( )"#, true),
+            (r#"summary ~ "escaped \"quote\"" OR ('watcher'=currentUser())"#, true),
+            ("watcher != currentUser()", false),
+            (r#"watcher = "currentUser()""#, false),
+            ("NOT watcher = currentUser()", false),
+            ("NOT (watcher = currentUser())", false),
+            ("project = ABC AND NOT (watcher = currentUser())", false),
+            (r#"NOT (project = ABC OR ("watcher" = currentUser()))"#, false),
+            (r#"NOT (watcher = currentUser()) OR "watcher" = currentUser()"#, true),
+            ("NOT (NOT (watcher = currentUser()))", true),
+            ("NOT (NOT (status = Done) OR watcher = currentUser())", false),
+            ("project NOT IN (ABC) AND watcher = currentUser()", true),
+        ];
+        let mismatches: Vec<_> = cases
+            .into_iter()
+            .filter_map(|(query, expected)| {
+                desk.views[0].query = query.into();
+                let actual = has_watching_view(&desk, "jira");
+                (actual != expected).then_some((query, expected, actual))
+            })
+            .collect();
+        assert!(mismatches.is_empty(), "(query, expected, actual): {mismatches:?}");
+    }
 
     #[test]
     fn view_edit_updates_in_place_and_rejects_invalid_edits_before_mutating() {

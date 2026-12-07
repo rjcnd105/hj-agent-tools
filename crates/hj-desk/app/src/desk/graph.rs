@@ -3264,11 +3264,13 @@ fn install_commit_refs(rows: &mut [Entry], branches: &[git::Branch], repo: &str)
         let head = commit.refs.iter().any(|r| r == "HEAD");
         let head_branch = attached.as_ref().filter(|(sha, name)| head && *sha == &commit.sha && commit.refs.contains(name)).map(|(_, name)| name.as_str());
         let mut seen = HashSet::new();
+        let mut has_remotes = false;
         let mut visible = commit
             .refs
             .iter()
             .filter_map(|raw| {
                 let name = graph_ref_name(raw)?;
+                has_remotes |= raw.starts_with("refs/remotes/");
                 (seen.insert(raw.as_str()) && !(raw == "HEAD" && head_branch.is_some())).then_some((raw.as_str(), name))
             })
             .collect::<Vec<_>>();
@@ -3286,17 +3288,22 @@ fn install_commit_refs(rows: &mut [Entry], branches: &[git::Branch], repo: &str)
         }
 
         let items = (!visible.is_empty()).then(|| {
+            // Locals sort before remotes. Keep every raw branch in the lane
+            // index even when a preceding local has absorbed its remote row.
+            let mut collapsed = HashSet::new();
             visible
                 .into_iter()
-                .enumerate()
-                .map(|(index, (raw, name))| {
+                .filter_map(|(raw, name)| {
                     if raw == "HEAD" {
-                        return CommitChip::DetachedHead;
+                        return Some(CommitChip::DetachedHead);
                     }
-                    let (icon, visible, target) = if raw.starts_with("tag: ") {
-                        (IconName::Tag, name, Target::Tag { repo: repo.to_owned(), name: name.to_owned() })
+                    let (icon, visible, target, tracking) = if raw.starts_with("tag: ") {
+                        (IconName::Tag, name, Target::Tag { repo: repo.to_owned(), name: name.to_owned() }, None)
                     } else {
                         branch_refs.insert(raw.to_owned());
+                        if collapsed.contains(raw) {
+                            return None;
+                        }
                         let (icon, visible, kind) = if raw.starts_with("refs/heads/") {
                             (IconName::Laptop, name, RefKind::Local)
                         } else {
@@ -3304,25 +3311,29 @@ fn install_commit_refs(rows: &mut [Entry], branches: &[git::Branch], repo: &str)
                             (REMOTE_ICON, bare, RefKind::Remote { remote: remote.to_owned() })
                         };
                         let upstream = by_name.get(&(name, kind == RefKind::Local)).and_then(|branch| branch.upstream.clone());
-                        (icon, visible, Target::Branch { repo: repo.to_owned(), name: name.to_owned(), kind, upstream, sha: commit.sha.clone() })
+                        let tracking = if kind == RefKind::Local && has_remotes {
+                            upstream
+                                .as_ref()
+                                .and_then(|upstream| seen.get(format!("refs/remotes/{upstream}").as_str()).copied())
+                                .or_else(|| seen.get(format!("refs/remotes/origin/{name}").as_str()).copied())
+                                .map(|matched| {
+                                    collapsed.insert(matched);
+                                    matched.strip_prefix("refs/remotes/").expect("matched a remote ref")
+                                })
+                        } else {
+                            None
+                        };
+                        (icon, visible, Target::Branch { repo: repo.to_owned(), name: name.to_owned(), kind, upstream, sha: commit.sha.clone() }, tracking)
                     };
-                    let tracking = match &target {
-                        Target::Branch { kind: RefKind::Local, upstream: Some(upstream), .. }
-                            if index == 0 && seen.contains(format!("refs/remotes/{upstream}").as_str()) =>
-                        {
-                            Some(upstream)
-                        }
-                        _ => None,
-                    };
-                    CommitChip::Ref {
+                    Some(CommitChip::Ref {
                         id: format!("graph-ref-{name}").into(),
-                        label: tracking.map_or_else(|| SharedString::from(name), |upstream| format!("{name} · {upstream}").into()),
+                        label: tracking.map_or_else(|| SharedString::from(name), |remote| format!("{name} · {remote}").into()),
                         visible: visible.into(),
-                        icon,
+                        icon: if tracking.is_some() { IconName::CloudCheck } else { icon },
                         head: head_branch == Some(raw),
                         tracking: tracking.is_some(),
                         target: Arc::new(target),
-                    }
+                    })
                 })
                 .collect::<Arc<[_]>>()
         });
@@ -3413,7 +3424,8 @@ fn ref_stack_trigger(chip: AnyElement, anchor: RefStackAnchor, open: bool, owner
 }
 
 fn render_stack_ref(anchor: &RefStackAnchor, index: usize, focus: Option<&FocusHandle>, owner: &WeakEntity<HjDesk>, window: &Window, cx: &App) -> AnyElement {
-    let StackRef(prefix, name, icon, head, target) = anchor.items[index].stack_row();
+    let chip = &anchor.items[index];
+    let StackRef(prefix, name, icon, head, target) = chip.stack_row();
     let kind = match prefix {
         "refs/heads/" => "Local branch",
         "refs/remotes/" => "Remote branch",
@@ -3422,7 +3434,12 @@ fn render_stack_ref(anchor: &RefStackAnchor, index: usize, focus: Option<&FocusH
     };
     let tooltip = name.clone();
     let id = anchor.item_id(prefix, &name);
-    let label = if head && target.is_some() { format!("{kind}: {name} · HEAD") } else { format!("{kind}: {name}") };
+    let label = match chip {
+        CommitChip::Ref { label, .. } => label,
+        CommitChip::DetachedHead => &name,
+    };
+    let head_suffix = if head && target.is_some() { " · HEAD" } else { "" };
+    let label = format!("{kind}: {label}{head_suffix}");
     let background = cx.theme().list_hover;
     let outline = cx.theme().ring;
     let active = focus.is_some_and(|focus| focus.is_focused(window));
@@ -3504,7 +3521,7 @@ fn commit_chip(
     (in_trigger, hidden): (bool, bool),
     cx: &App,
 ) -> AnyElement {
-    let CommitChip::Ref { id, label, visible, icon, head, tracking, target } = chip else {
+    let CommitChip::Ref { id, label, visible, icon, head, target, .. } = chip else {
         return h_flex()
             .id("graph-ref-HEAD")
             .when(hidden, |chip| chip.invisible())
@@ -3556,11 +3573,7 @@ fn commit_chip(
                 .text_overflow(gpui_kit::TextOverflow::TruncateMiddle("…".into()))
                 .child(visible.clone()),
         )
-        .when(icon != IconName::Tag, |chip| {
-            // A synced local+remote branch collapses the laptop+cloud pair into a single CloudCheck icon.
-            let badge = if *tracking { IconName::CloudCheck } else { icon };
-            chip.child(ref_icon(badge).with_size(px(10. * scale)))
-        })
+        .when(icon != IconName::Tag, |chip| chip.child(ref_icon(icon).with_size(px(10. * scale))))
         .on_click(move |event, window, cx| {
             cx.stop_propagation();
             let _ = click.update(cx, |desk, cx| {

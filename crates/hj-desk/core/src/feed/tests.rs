@@ -8,7 +8,7 @@ fn ticket_comment(source: &TrackerSource, at: i64) -> FeedItem {
             key: TicketKey::parse("IN-1").unwrap(),
             ticket_title: "Title".into(),
             ticket_url: "https://example.test/browse/IN-1?secret=value".into(),
-            comment: Comment { id: "comment-1".into(), author: "Mina".into(), created: String::new(), body: "A comment".into() },
+            comment: Comment { id: "comment-1".into(), author: "Mina".into(), author_id: None, created: String::new(), body: "A comment".into() },
             at,
         },
     )
@@ -56,12 +56,25 @@ fn keeps_retention_boundary_and_both_caps() {
     let now = 1_800_000_000;
     let cutoff = since(now);
     let source = TrackerSource::new("Shop", "jira");
-    let every = (0..181).map(|i| FeedItem { id: format!("{i:03}"), ..ticket_comment(&source, cutoff - 1 + i) });
+    let every = (0..=FEED_ALL_DESKS_CAP as i64 + 1).map(|i| FeedItem { id: format!("{i:03}"), ..ticket_comment(&source, cutoff - 1 + i) });
     let uncapped = merge_and_sort(every.clone(), now, usize::MAX);
-    assert_eq!(uncapped.len(), 180);
+    assert_eq!(uncapped.len(), FEED_ALL_DESKS_CAP + 1);
     assert_eq!(uncapped.last().unwrap().at, cutoff);
-    assert_eq!(merge_and_sort(every.clone(), now, FEED_PER_DESK_CAP), uncapped[..60]);
-    assert_eq!(merge_and_sort(every, now, FEED_ALL_DESKS_CAP), uncapped[..150]);
+    assert_eq!(merge_and_sort(every.clone(), now, FEED_PER_DESK_CAP), uncapped[..FEED_PER_DESK_CAP]);
+    assert_eq!(merge_and_sort(every, now, FEED_ALL_DESKS_CAP), uncapped[..FEED_ALL_DESKS_CAP]);
+}
+
+#[test]
+fn caps_each_category_independently_without_reordering() {
+    let source = TrackerSource::new("Shop", "jira");
+    let at = 1_800_000_000;
+    let pr = activity("Shop", at, PrActivityKind::State { state: PrState::Open });
+    let ticket = ticket_comment(&source, at - 1);
+    let slack = FeedItem { target: FeedTarget::Slack { channel_id: "DM".into() }, kind: FeedKind::SlackDm, at: at - 2, ..ticket.clone() };
+    let mut cap = CategoryCap::default();
+    let items = [&pr, &ticket, &slack].into_iter().flat_map(|item| std::iter::repeat_n(item, 48)).filter(|item| cap.admit(&item.target));
+    let expected = [&pr, &ticket, &slack].into_iter().flat_map(|item| std::iter::repeat_n(item, 40));
+    assert!(items.eq(expected));
 }
 
 #[test]

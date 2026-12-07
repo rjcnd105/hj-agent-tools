@@ -17,7 +17,7 @@ use std::{
     fs::File,
     io::Read,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, OnceLock},
 };
 
 pub const DEFAULT_SPRINT_FIELD: &str = "customfield_10020";
@@ -33,7 +33,7 @@ pub struct Jira {
     host: String,
     auth: String,
     sprint_field: String,
-    account_id: Mutex<Option<String>>,
+    account_id: OnceLock<String>,
 }
 
 /// Who an email and token sign in as on a site. This is the check a new token must pass before it is kept.
@@ -50,7 +50,7 @@ impl Jira {
             host: host.trim().trim_end_matches('/').to_owned(),
             auth: basic_auth(email, token),
             sprint_field: sprint_field.unwrap_or(DEFAULT_SPRINT_FIELD).to_owned(),
-            account_id: Mutex::new(None),
+            account_id: OnceLock::new(),
         }
     }
 
@@ -87,14 +87,13 @@ impl Jira {
         }
     }
 
-    fn account_id(&self) -> Result<String> {
-        if let Some(id) = self.account_id.lock().unwrap().clone() {
+    fn resolve_account_id(&self) -> Result<&str> {
+        if let Some(id) = self.cached_account_id() {
             return Ok(id);
         }
         let me = self.http.send(&self.request(Method::Get, "/rest/api/3/myself"))?;
-        let id = me["accountId"].as_str().context("Jira /myself has no accountId")?.to_owned();
-        *self.account_id.lock().unwrap() = Some(id.clone());
-        Ok(id)
+        let id = me["accountId"].as_str().context("Jira /myself has no accountId")?;
+        Ok(self.account_id.get_or_init(|| id.to_owned()))
     }
 }
 
@@ -180,26 +179,35 @@ impl TicketProvider for Jira {
         Ok(tickets.into_iter().filter(|ticket| epoch_seconds(&ticket.updated).is_some_and(|at| at >= since)).collect())
     }
 
+    fn cached_account_id(&self) -> Option<&str> {
+        self.account_id.get().map(String::as_str)
+    }
+
+    fn account_id(&self) -> Option<&str> {
+        self.resolve_account_id().ok()
+    }
+
     fn recent_comments(&self, scope: &RecentTicketScope, since: i64, limit: usize) -> Result<Vec<TicketCommentEntry>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
         let mut entries = Vec::new();
+        let viewer = std::cell::OnceCell::new();
         for ticket in scope.candidates.iter().take(RECENT_ISSUE_LIMIT) {
             let path = format!("/rest/api/2/issue/{}/comment?orderBy=-created&maxResults=3&expand=renderedBody", ticket.key);
             let page = self.http.send(&self.request(Method::Get, &path))?;
             let rows = page["comments"].as_array().map(Vec::as_slice).unwrap_or_default();
             let mut document = JiraDocument::new(&self.host, &ticket.url, &[]);
             for comment in parse_comments(&rows[..rows.len().min(3)], &mut document) {
-                if let Some(at) = epoch_seconds(&comment.created).filter(|at| *at >= since) {
-                    entries.push(TicketCommentEntry {
-                        key: ticket.key.clone(),
-                        ticket_title: ticket.title.clone(),
-                        ticket_url: ticket.url.clone(),
-                        comment,
-                        at,
-                    });
+                let Some(at) = epoch_seconds(&comment.created).filter(|at| *at >= since) else { continue };
+                if let Some(id) = comment.author_id.as_deref() {
+                    match *viewer.get_or_init(|| scope.identity_lookup.resolve(self.cached_account_id(), || self.account_id())) {
+                        Ok(Some(me)) if id == me => continue,
+                        Err(_) => continue,
+                        _ => {}
+                    }
                 }
+                entries.push(TicketCommentEntry { key: ticket.key.clone(), ticket_title: ticket.title.clone(), ticket_url: ticket.url.clone(), comment, at });
             }
         }
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.at));
@@ -312,7 +320,7 @@ impl TicketProvider for Jira {
     }
 
     fn assign_to_me(&self, key: &TicketKey) -> Result<()> {
-        let account_id = self.account_id()?;
+        let account_id = self.resolve_account_id()?;
         let path = format!("/rest/api/3/issue/{key}/assignee");
         self.http.send(&self.request(Method::Put, &path).json(json!({ "accountId": account_id }))).map(drop)
     }
@@ -467,6 +475,7 @@ fn parse_comments(rows: &[Value], document: &mut JiraDocument<'_>) -> Vec<Commen
         .map(|row| Comment {
             id: text(&row["id"]),
             author: text(&row["author"]["displayName"]),
+            author_id: row["author"]["accountId"].as_str().filter(|id| !id.is_empty()).map(str::to_owned),
             created: text(&row["created"]),
             body: document.body(row["renderedBody"].as_str(), row["body"].as_str().unwrap_or_default()),
         })
@@ -581,7 +590,7 @@ mod tests {
 
     #[test]
     fn summary_discovery_combines_enabled_ticket_rules_in_one_bounded_read() {
-        let disabled = SummaryRules { include_assigned_tickets: false, ..SummaryRules::default() };
+        let disabled = SummaryRules { include_assigned_tickets: false, include_watched_tickets: false, ..SummaryRules::default() };
         let fake = Arc::new(Fake::default());
         assert!(jira(&fake).recent_summary_tickets(&disabled, &[], 0).unwrap().is_empty());
         assert!(fake.calls().is_empty());
@@ -660,6 +669,50 @@ mod tests {
         let entries = jira(&fake).recent_comments(&one, 10, 10).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].comment.id, "edge");
+    }
+
+    #[test]
+    fn summary_excludes_my_jira_comments_but_detail_keeps_them() {
+        let issue = search_page(&["A-1"], None)["issues"][0].clone();
+        let ticket = parse_issue(&issue, HOST, DEFAULT_SPRINT_FIELD).unwrap();
+        let comments = json!({"total":3,"comments":[
+            {"id":"mine","created":"1970-01-01T00:00:12Z","author":{"accountId":"my-account","displayName":"Same name"}},
+            {"id":"other","created":"1970-01-01T00:00:11Z","author":{"accountId":"other-account","displayName":"Same name"}},
+            {"id":"unknown","created":"1970-01-01T00:00:10Z","author":{"displayName":"Same name"}}
+        ]});
+        let fake = Arc::new(Fake::new([comments.clone(), json!({"accountId":"my-account"}), issue, comments]));
+        let jira = jira(&fake);
+        let scope = RecentTicketScope {
+            candidates: vec![ticket.clone()],
+            identity_lookup: hj_desk_core::feed::SummaryIdentityLookup::reserved(),
+            ..Default::default()
+        };
+        let rows = jira.recent_comments(&scope, 10, 40).unwrap();
+        assert_eq!(rows.iter().map(|row| row.comment.id.as_str()).collect::<Vec<_>>(), ["other", "unknown"]);
+        let (_, detail) = jira.ticket_with_comments(&ticket.key).unwrap();
+        assert_eq!(detail.iter().map(|comment| comment.id.as_str()).collect::<Vec<_>>(), ["mine", "other", "unknown"]);
+        assert_eq!(fake.calls().iter().filter(|(_, url, _)| url.ends_with("/myself")).count(), 1);
+    }
+
+    #[test]
+    fn summary_does_not_look_up_jira_identity_for_empty_or_old_comments() {
+        let issue = search_page(&["A-1"], None)["issues"][0].clone();
+        let scope = RecentTicketScope {
+            candidates: vec![parse_issue(&issue, HOST, DEFAULT_SPRINT_FIELD).unwrap()],
+            identity_lookup: hj_desk_core::feed::SummaryIdentityLookup::reserved(),
+            ..Default::default()
+        };
+        let fake = Arc::new(Fake::new([
+            json!({"comments":[]}),
+            json!({"comments":[
+                {"id":"old","created":"1970-01-01T00:00:09Z","author":{"accountId":"my-account"}}
+            ]}),
+        ]));
+        let jira = jira(&fake);
+        assert!(jira.recent_comments(&scope, 10, 40).unwrap().is_empty());
+        assert!(jira.recent_comments(&scope, 10, 40).unwrap().is_empty());
+        assert_eq!(fake.calls().len(), 2);
+        assert!(fake.calls().iter().all(|(_, url, _)| !url.ends_with("/myself")));
     }
 
     #[test]
@@ -849,7 +902,13 @@ mod tests {
         assert_eq!(comments.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["1", "2", "3"]);
         assert_eq!(
             comments[0],
-            Comment { id: "1".into(), author: "Bartłomiej".into(), created: "2021-06-07T02:01:07.003-0500".into(), body: "Any news?\n\nCheers".into() }
+            Comment {
+                id: "1".into(),
+                author: "Bartłomiej".into(),
+                author_id: Some("5c1".into()),
+                created: "2021-06-07T02:01:07.003-0500".into(),
+                body: "Any news?\n\nCheers".into()
+            }
         );
         let urls: Vec<String> = fake.calls().into_iter().map(|c| c.1).collect();
         assert_eq!(

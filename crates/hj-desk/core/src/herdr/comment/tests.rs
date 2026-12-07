@@ -11,7 +11,7 @@ fn ticket() -> Ticket {
 }
 
 fn comment(index: usize, body: String) -> Comment {
-    Comment { id: index.to_string(), author: "Mina".into(), created: format!("2026-12-08T12:{:02}:00Z", index % 60), body: body.into() }
+    Comment { id: index.to_string(), author: "Mina".into(), author_id: None, created: format!("2026-12-08T12:{:02}:00Z", index % 60), body: body.into() }
 }
 
 #[test]

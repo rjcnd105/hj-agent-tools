@@ -242,7 +242,7 @@ pub struct TerminalActivity {
 }
 
 /// The cache schema (including nested core types) is covered by the demo golden test.
-pub const SNAPSHOT_VERSION: u32 = 7;
+pub const SNAPSHOT_VERSION: u32 = 8;
 
 fn desk_cache_name(desk: &Desk) -> String {
     let slug = workitem::slug(&desk.name, 40);
@@ -263,8 +263,8 @@ pub fn state_dir() -> PathBuf {
 fn read_desk_cache(state_dir: &Path, desk: &Desk) -> Option<store::Stored<Snapshot>> {
     let dir = state_dir.join("snapshot");
     let name = desk_cache_name(desk);
-    // Version 6 has no Ticket parents; version 5 also omits Draft facts.
-    store::load_versions(&dir, &name, &[SNAPSHOT_VERSION, 6, 5])
+    // Version 7 lacks comment author IDs, 6 also lacks Ticket parents, and 5 omits Draft facts.
+    store::load_versions(&dir, &name, &[SNAPSHOT_VERSION, 7, 6, 5])
 }
 
 pub fn load_startup_cache(state_dir: &Path, config: &Config, desk: &Desk) -> Option<(store::Stored<Snapshot>, feed::FeedRefresh)> {

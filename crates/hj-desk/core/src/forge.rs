@@ -129,9 +129,13 @@ pub trait Forge: Send + Sync {
     fn is_read_only(&self) -> bool {
         false
     }
+    /// The signed-in account's identifier already available without a request.
+    fn cached_account_id(&self) -> Option<&str> {
+        None
+    }
     /// The signed-in Forge account's identifier, when the connection can read it.
     fn account_id(&self) -> Option<&str> {
-        None
+        self.cached_account_id()
     }
     /// Open pull requests, plus recently merged or declined ones.
     fn pull_requests(&self) -> Result<Vec<PullRequest>>;
@@ -145,7 +149,7 @@ pub trait Forge: Send + Sync {
         Ok(None)
     }
     /// Bounded, read-only Summary activity for this Repository.
-    fn recent_activity(&self, _prs: &[PullRequest], _since: i64, _limit: usize) -> Result<Vec<PrActivity>> {
+    fn recent_activity(&self, _prs: &[PullRequest], _since: i64, _limit: usize, _identity: &crate::feed::SummaryIdentityLookup) -> Result<Vec<PrActivity>> {
         Ok(Vec::new())
     }
     fn create(&self, new: &NewPullRequest) -> Result<PullRequest>;
@@ -180,6 +184,9 @@ impl Forge for ReadOnlyForge {
     fn is_read_only(&self) -> bool {
         true
     }
+    fn cached_account_id(&self) -> Option<&str> {
+        self.inner.cached_account_id()
+    }
     fn account_id(&self) -> Option<&str> {
         self.inner.account_id()
     }
@@ -192,8 +199,8 @@ impl Forge for ReadOnlyForge {
     fn pr_comment(&self, pr: u64, comment: &str, inline: bool) -> Result<Option<PrComment>> {
         self.inner.pr_comment(pr, comment, inline)
     }
-    fn recent_activity(&self, prs: &[PullRequest], since: i64, limit: usize) -> Result<Vec<PrActivity>> {
-        self.inner.recent_activity(prs, since, limit)
+    fn recent_activity(&self, prs: &[PullRequest], since: i64, limit: usize, identity: &crate::feed::SummaryIdentityLookup) -> Result<Vec<PrActivity>> {
+        self.inner.recent_activity(prs, since, limit, identity)
     }
     fn compare_url(&self, source: &str, target: &str) -> String {
         self.inner.compare_url(source, target)
@@ -354,7 +361,13 @@ mod tests {
             fn compare_url(&self, source: &str, target: &str) -> String {
                 self.called("compare_url", format!("{source} -> {target}"))
             }
-            fn recent_activity(&self, prs: &[PullRequest], since: i64, limit: usize) -> Result<Vec<PrActivity>> {
+            fn recent_activity(
+                &self,
+                prs: &[PullRequest],
+                since: i64,
+                limit: usize,
+                _identity: &crate::feed::SummaryIdentityLookup,
+            ) -> Result<Vec<PrActivity>> {
                 assert_eq!(prs[0].title, "A change");
                 assert_eq!((since, limit), (120, 3));
                 Ok(self.called("recent_activity", vec![]))
@@ -397,7 +410,7 @@ mod tests {
         let prs = read_only.pull_requests().unwrap();
         assert_eq!(prs, [existing]);
         assert_eq!(read_only.compare_url("branch", "base"), "branch -> base");
-        assert!(read_only.recent_activity(&prs, 120, 3).unwrap().is_empty());
+        assert!(read_only.recent_activity(&prs, 120, 3, &crate::feed::SummaryIdentityLookup::default()).unwrap().is_empty());
         assert!(read_only.pr_comments(1).unwrap().is_empty());
         assert!(read_only.pr_comment(1, "42", true).unwrap().is_none());
         assert_eq!(*calls.lock().unwrap(), ["id", "account_id", "pull_requests", "compare_url", "recent_activity", "pr_comments", "pr_comment"]);
