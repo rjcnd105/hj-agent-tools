@@ -1,12 +1,12 @@
 //! Bounded Summary reads after Views and pull requests have settled.
 
-use super::{Backend, Snapshot, TicketConnection, each_bounded};
+use super::{Backend, Slack, Snapshot, TicketConnection, each_bounded};
 use anyhow::Result;
 use hj_desk_core::config::{Config, Desk, SummaryRules, Tracker};
 use hj_desk_core::feed::{self, FEED_PER_DESK_CAP, FeedItem, FeedKind, FeedTarget, RECENT_TICKET_LIMIT, RecentTicketScope, TicketCommentEntry};
 use hj_desk_core::forge::{BuildState, Forge, ForgeRef, PrState, PullRequest};
 use hj_desk_core::ticket::{ReadOnlyTicketProvider, Status, Ticket, TicketKey, TicketProvider, TrackerSource};
-use hj_desk_providers::{jira::RECENT_ISSUE_LIMIT, time};
+use hj_desk_providers::{jira::RECENT_ISSUE_LIMIT, slack, time};
 use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,11 +19,15 @@ mod tests;
 const FEED_JOBS: usize = 4;
 const MAX_FEED_REQUESTS_TOTAL: usize = 24;
 const DISCOVERY_COOLDOWN: i64 = 60;
+const SLACK_COOLDOWN: i64 = 60;
+const SLACK_DESKS_PER_REFRESH: usize = 2;
+const SLACK_ITEMS_PER_KIND: usize = 20;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FeedOrigin {
     Tracker(TrackerSource),
     Repo(String),
+    Slack(String),
 }
 
 impl FeedOrigin {
@@ -31,6 +35,7 @@ impl FeedOrigin {
         match &item.target {
             FeedTarget::Ticket { source, .. } => Self::Tracker(source.clone()),
             FeedTarget::PullRequest { repo, .. } => Self::Repo(repo.clone()),
+            FeedTarget::Slack { .. } => Self::Slack(item.desk.clone()),
         }
     }
 
@@ -39,6 +44,7 @@ impl FeedOrigin {
         match self {
             Self::Tracker(source) => format!("tracker/{}/{}", segment(&source.desk), segment(&source.id)),
             Self::Repo(repo) => format!("repo/{}", segment(repo)),
+            Self::Slack(desk) => format!("slack/{}", segment(desk)),
         }
     }
 
@@ -46,6 +52,7 @@ impl FeedOrigin {
         match self {
             Self::Tracker(source) => source.desk == desk.name && desk.tracker(&source.id).is_some(),
             Self::Repo(id) => config.repo(id).is_some_and(|repo| repo.in_desk(desk)),
+            Self::Slack(name) => *name == desk.name,
         }
     }
 }
@@ -53,8 +60,16 @@ impl FeedOrigin {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub(crate) enum FeedConnection {
-    Tracker { tracker: Tracker },
-    Repo { path: PathBuf, configured: Option<ForgeRef>, resolved: Option<ForgeRef> },
+    Tracker {
+        tracker: Tracker,
+    },
+    Repo {
+        path: PathBuf,
+        configured: Option<ForgeRef>,
+        resolved: Option<ForgeRef>,
+    },
+    /// Only a live connection, never accepted when restoring persisted history.
+    Slack,
 }
 
 type Bindings = BTreeMap<String, FeedConnection>;
@@ -67,6 +82,7 @@ impl FeedConnection {
                 let repo = config.repo(id)?;
                 Some(Self::Repo { path: repo.path.clone(), configured: repo.forge.clone(), resolved: backend.forge_refs.get(id).cloned() })
             }
+            FeedOrigin::Slack(desk) => (slack_enabled(&config.summary) && backend.slack.contains_key(desk)).then_some(Self::Slack),
         }
     }
 
@@ -102,6 +118,8 @@ fn desk_origins(desk: &Desk) -> impl Iterator<Item = FeedOrigin> + '_ {
 }
 
 fn valid_keys(bindings: &Bindings, config: &Config, desk: &Desk) -> BTreeSet<String> {
+    // Slack messages (including DMs) are only held in the live app. Never copy
+    // their snippets, links, or source information into a Desk's disk Snapshot.
     desk_origins(desk)
         .filter_map(|origin| {
             let key = origin.problem_key();
@@ -142,7 +160,7 @@ fn finish_scope(snapshot: &mut Snapshot, config: &Config) {
 /// A cold Desk has not re-identified its inferred Forges. Their history
 /// belongs only to the staged feed until connect can verify the remote.
 pub(super) fn withhold_inferred(snapshot: &mut Snapshot, config: &Config) {
-    snapshot.feed_connections.retain(|_, binding| !matches!(binding, FeedConnection::Repo { configured: None, .. }));
+    snapshot.feed_connections.retain(|_, binding| !matches!(binding, FeedConnection::Repo { configured: None, .. } | FeedConnection::Slack));
     retain_bound(&mut snapshot.feed, config, &snapshot.feed_connections);
     snapshot.feed_problems.retain(|key, _| snapshot.feed_connections.contains_key(key));
     snapshot.feed_observations.retain(|key, _| snapshot.feed_connections.contains_key(key));
@@ -173,6 +191,7 @@ enum Fingerprint {
 #[derive(Clone, Debug)]
 struct Discovered {
     at: i64,
+    assigned_projects: Vec<String>,
     tickets: Vec<Ticket>,
 }
 
@@ -222,6 +241,9 @@ pub struct FeedRefresh {
     // read must establish current eligibility before showing them again.
     hidden_status_cards: Vec<FeedItem>,
     read_cursor: ReadCursor,
+    slack_attempted: BTreeMap<String, i64>,
+    slack_dm_scans: BTreeMap<String, SlackDmScan>,
+    slack_cursor: Option<String>,
 }
 
 impl FeedRefresh {
@@ -275,11 +297,23 @@ impl FeedRefresh {
             });
             self.fingerprints.clear();
             self.read_cursor = ReadCursor::default();
-            if self.rules.include_watched_tickets != rules.include_watched_tickets
+            if self.rules.days() != rules.days()
+                || self.rules.include_slack_mentions != rules.include_slack_mentions
+                || self.rules.include_slack_dms != rules.include_slack_dms
+            {
+                self.slack_attempted.clear();
+                self.slack_cursor = None;
+                self.problems.retain(|key, _| !key.starts_with("slack/"));
+            }
+            if self.rules.include_assigned_tickets != rules.include_assigned_tickets
+                || self.rules.include_watched_tickets != rules.include_watched_tickets
                 || self.rules.extra_jql() != rules.extra_jql()
                 || self.rules.days() != rules.days()
             {
                 self.discovered.clear();
+            }
+            if !rules.include_slack_dms {
+                self.slack_dm_scans.clear();
             }
             self.rules.clone_from(rules);
         }
@@ -289,7 +323,9 @@ impl FeedRefresh {
     /// Validate each source before merging: shared Repo copies can have
     /// different origins if the last publication stopped partway through.
     pub fn restore_after_connect(config: &Config, backend: &Backend, history: impl IntoIterator<Item = Self>, now: i64) -> Self {
-        let live = live_bindings(config, backend);
+        let mut live = live_bindings(config, backend);
+        // A reconnect may have replaced the Slack token with another account.
+        live.retain(|_, binding| *binding != FeedConnection::Slack);
         let mut restored = Self { rules: config.summary.clone(), ..Self::default() };
         for mut cached in history {
             cached.verify(config, &live);
@@ -347,11 +383,20 @@ impl FeedRefresh {
         self.observations.retain(|key, _| self.bindings.contains_key(key));
         self.fingerprints.retain(|origin, _| self.bindings.contains_key(&origin.problem_key()));
         let connected = |source: &TrackerSource| self.bindings.contains_key(&FeedOrigin::Tracker(source.clone()).problem_key());
-        self.discovered.retain(|source, _| connected(source));
+        self.discovered.retain(|source, batch| {
+            connected(source) && (!config.summary.include_assigned_tickets || batch.assigned_projects == tracker_projects(config, source))
+        });
         self.ticket_statuses.retain(|source, _| connected(source));
+        let slack_connected = |desk: &String| self.bindings.contains_key(&FeedOrigin::Slack(desk.clone()).problem_key());
+        self.slack_attempted.retain(|desk, _| slack_connected(desk));
+        self.slack_dm_scans.retain(|desk, _| slack_connected(desk));
         if self.bindings.is_empty() {
             self.fetched_at = None;
         }
+    }
+
+    pub fn slack_problem(&self, desk: &str) -> Option<&str> {
+        self.problems.get(&FeedOrigin::Slack(desk.to_owned()).problem_key()).map(String::as_str)
     }
 
     pub fn has_problem_in(&self, config: &Config, desk: &Desk) -> bool {
@@ -404,6 +449,164 @@ fn live_bindings(config: &Config, backend: &Backend) -> Bindings {
     origins(config, "").into_iter().filter_map(|origin| Some((origin.problem_key(), FeedConnection::identify(&origin, config, backend)?))).collect()
 }
 
+fn slack_enabled(rules: &SummaryRules) -> bool {
+    rules.include_slack_mentions || rules.include_slack_dms
+}
+
+/// Live-only state: a cursor and its retained DM rows belong to one Desk
+/// and an authenticated Slack identity, never to the next connection.
+#[derive(Clone, Debug)]
+struct SlackDmScan {
+    user: String,
+    workspace: String,
+    next: slack::DmCursor,
+    // Only channels with cached cards at the start of the sweep. Tracking these
+    // candidates instead of every listed channel keeps the scan bounded.
+    unlisted: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct SlackRead {
+    items: Vec<FeedItem>,
+    note: Option<String>,
+    scan: Option<SlackDmScan>,
+    /// None invalidates all prior DMs; Some removes old cards from the named channels.
+    replaced_dm_channels: Option<BTreeSet<String>>,
+}
+
+fn read_slack(reader: &Slack, desk: &str, rules: &SummaryRules, since: i64, previous: Option<&SlackDmScan>, previous_items: &[FeedItem]) -> SlackRead {
+    if reader.is_bot() {
+        return SlackRead { note: Some(slack::SummaryNote::UserTokenRequired.to_string()), ..SlackRead::default() };
+    }
+    let me = match reader.identity() {
+        Ok(me) => me,
+        Err(error) => return SlackRead { note: Some(error.to_string()), ..SlackRead::default() },
+    };
+    let mentions = rules.include_slack_mentions.then(|| reader.recent_mentions(&me, since, SLACK_ITEMS_PER_KIND));
+    let mut read = SlackRead::default();
+    let dms = rules.include_slack_dms.then(|| {
+        let previous = previous.filter(|scan| scan.user == me.user_id && scan.workspace == me.url);
+        let mut scan = previous.cloned().unwrap_or_else(|| SlackDmScan {
+            user: me.user_id.clone(),
+            workspace: me.url.clone(),
+            next: slack::DmCursor::default(),
+            unlisted: BTreeSet::new(),
+        });
+        if previous.is_some() {
+            read.replaced_dm_channels = Some(BTreeSet::new());
+            if scan.next.is_start() {
+                scan.unlisted = previous_items
+                    .iter()
+                    .filter_map(|item| match &item.target {
+                        FeedTarget::Slack { channel_id } if item.desk == desk && item.kind == FeedKind::SlackDm => Some(channel_id.clone()),
+                        _ => None,
+                    })
+                    .collect();
+            }
+        }
+        let batch = reader.recent_dms(&me, since, SLACK_ITEMS_PER_KIND, &scan.next).map(|page| {
+            scan.next = page.next;
+            if page.access_denied {
+                read.replaced_dm_channels = None;
+            } else if previous.is_some() {
+                let mut replaced = page.replaced_channels;
+                scan.unlisted.retain(|id| !page.listed_channels.contains(id));
+                if page.list_complete {
+                    replaced.append(&mut scan.unlisted);
+                }
+                read.replaced_dm_channels = Some(replaced);
+            }
+            // Both a completed sweep and a cursor reset start over next time.
+            if scan.next.is_start() {
+                scan.unlisted.clear();
+            }
+            page.batch
+        });
+        read.scan = Some(scan);
+        batch
+    });
+    let mut items = BTreeMap::<_, FeedItem>::new();
+    let mut notes = BTreeSet::new();
+    // A mention in a DM can appear in both results. Retain one card, preferring
+    // the DM result with its conversation title and resolved sender name.
+    for (kind, batch) in [(FeedKind::SlackMention, mentions), (FeedKind::SlackDm, dms)] {
+        let Some(batch) = batch else { continue };
+        match batch {
+            Ok(batch) => {
+                notes.extend(batch.notes.into_iter().map(|note| note.to_string()));
+                for message in batch.messages {
+                    let id = format!("slack:{}:{}:{}", desk.replace('%', "%25").replace(':', "%3A"), message.channel_id, message.ts);
+                    items.insert(
+                        id.clone(),
+                        FeedItem {
+                            id,
+                            at: message.at,
+                            desk: desk.into(),
+                            kind: kind.clone(),
+                            target: FeedTarget::Slack { channel_id: message.channel_id },
+                            author: feed::excerpt(&message.author),
+                            title: feed::excerpt(&message.conversation),
+                            excerpt: feed::excerpt(&message.text),
+                            location: (!me.team.is_empty()).then(|| feed::excerpt(&me.team)),
+                            url: message.url,
+                        },
+                    );
+                }
+            }
+            Err(error) => {
+                notes.insert(error.to_string());
+            }
+        }
+    }
+    read.items = items.into_values().collect();
+    read.note = (!notes.is_empty()).then(|| notes.into_iter().collect::<Vec<_>>().join(" "));
+    read
+}
+
+fn refresh_slack<'a>(refresh: &mut FeedRefresh, backend: &Backend, rules: &SummaryRules, now: i64, desks: impl Iterator<Item = (&'a str, bool)>) {
+    let mut readers: Vec<_> = desks.filter_map(|(desk, forced)| Some((desk, forced, backend.slack.get(desk)?))).collect();
+    if let Some(index) = refresh.slack_cursor.as_ref().and_then(|last| readers.iter().position(|(desk, _, _)| desk == last)) {
+        let next = (index + 1) % readers.len();
+        readers.rotate_left(next);
+    }
+    let jobs: Vec<_> = readers
+        .into_iter()
+        .filter(|(desk, forced, _)| *forced || refresh.slack_attempted.get(*desk).is_none_or(|at| now.saturating_sub(*at) >= SLACK_COOLDOWN))
+        .take(SLACK_DESKS_PER_REFRESH)
+        .map(|(desk, _, reader)| (desk, reader, OnceLock::new()))
+        .collect();
+    each_bounded(FEED_JOBS, &jobs, |(desk, reader, result)| {
+        let _ = result.set(read_slack(reader, desk, rules, rules.since(now), refresh.slack_dm_scans.get(*desk), &refresh.items));
+    });
+    for (desk, _, result) in jobs {
+        let SlackRead { mut items, note, scan, replaced_dm_channels } = result.into_inner().expect("all planned Slack reads ran");
+        if let Some(scan) = scan {
+            refresh.slack_dm_scans.insert(desk.into(), scan);
+        } else {
+            refresh.slack_dm_scans.remove(desk);
+        }
+        refresh.items.retain(|item| {
+            if item.desk != desk {
+                return true;
+            }
+            match (&item.target, &item.kind) {
+                (FeedTarget::Slack { channel_id }, FeedKind::SlackDm) => replaced_dm_channels.as_ref().is_some_and(|channels| !channels.contains(channel_id)),
+                (FeedTarget::Slack { .. }, _) => false,
+                _ => true,
+            }
+        });
+        let kept_dms: BTreeSet<_> = refresh.items.iter().filter(|item| item.desk == desk && item.kind == FeedKind::SlackDm).map(|item| &item.id).collect();
+        items.retain(|item| item.kind != FeedKind::SlackMention || !kept_dms.contains(&item.id));
+        if note.is_none() || !items.is_empty() {
+            refresh.fetched_at = Some(now);
+        }
+        refresh.items.extend(items);
+        refresh.observe(FeedOrigin::Slack(desk.into()).problem_key(), note);
+        refresh.slack_attempted.insert(desk.into(), now);
+        refresh.slack_cursor = Some(desk.into());
+    }
+}
+
 pub enum ManualFeedScope {
     All,
     Desk(String),
@@ -434,7 +637,7 @@ fn origins(config: &Config, active: &str) -> Vec<FeedOrigin> {
         .flat_map(|desk| {
             let trackers = desk.trackers.iter().map(|tracker| FeedOrigin::Tracker(TrackerSource::new(&desk.name, &tracker.id)));
             let repos = config.repos.iter().filter(move |repo| repo.in_desk(desk)).map(|repo| FeedOrigin::Repo(repo.id.clone()));
-            trackers.chain(repos)
+            trackers.chain(repos).chain(std::iter::once(FeedOrigin::Slack(desk.name.clone())))
         })
         .filter(|source| seen.insert(source.clone()))
         .collect()
@@ -448,13 +651,8 @@ struct Candidate<'a> {
     at: Option<i64>,
 }
 
-fn ticket_scope<'a, T: Borrow<Ticket>>(
-    config: &Config,
-    tickets: &'a BTreeMap<TrackerSource, Vec<T>>,
-    source: &TrackerSource,
-    discovered: &'a [Ticket],
-) -> (Vec<String>, TicketIndex<'a>) {
-    let projects: Vec<_> = config
+fn tracker_projects(config: &Config, source: &TrackerSource) -> Vec<String> {
+    config
         .desk(&source.desk)
         .into_iter()
         .flat_map(|desk| &desk.projects)
@@ -462,9 +660,19 @@ fn ticket_scope<'a, T: Borrow<Ticket>>(
         .map(|project| project.key.clone())
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .collect();
+        .collect()
+}
+
+fn ticket_scope<'a, T: Borrow<Ticket>>(
+    config: &Config,
+    tickets: &'a BTreeMap<TrackerSource, Vec<T>>,
+    source: &TrackerSource,
+    discovered: &'a [Ticket],
+) -> (Vec<String>, TicketIndex<'a>) {
+    let projects = tracker_projects(config, source);
+    let in_projects = |ticket: &Ticket| projects.is_empty() || projects.binary_search_by(|project| project.as_str().cmp(ticket.key.project())).is_ok();
     let mut newest = TicketIndex::new();
-    for ticket in config
+    for (ticket, from_discovery) in config
         .summary
         .include_assigned_tickets
         .then(|| tickets.get(source))
@@ -472,12 +680,17 @@ fn ticket_scope<'a, T: Borrow<Ticket>>(
         .into_iter()
         .flatten()
         .map(Borrow::borrow)
-        .filter(|ticket| projects.is_empty() || projects.binary_search_by(|project| project.as_str().cmp(ticket.key.project())).is_ok())
-        .chain(discovered)
+        .filter(|ticket| in_projects(ticket))
+        .map(|ticket| (ticket, false))
+        // Discovery is already scoped per rule; watches and extra Jira JQL can match other Projects.
+        .chain(discovered.iter().map(|ticket| (ticket, true)))
     {
         let candidate = Candidate { ticket, at: time::epoch_seconds(&ticket.updated) };
-        let order = |row: Candidate<'_>| (row.at, row.ticket.comment_count);
-        if newest.get(&ticket.key).is_none_or(|old| order(candidate) >= order(*old)) {
+        // Tracker discovery is a fresh observation even when the timestamp ties.
+        if newest
+            .get(&ticket.key)
+            .is_none_or(|old| candidate.at > old.at || (candidate.at == old.at && (from_discovery || ticket.comment_count >= old.ticket.comment_count)))
+        {
             newest.insert(&ticket.key, candidate);
         }
     }
@@ -637,7 +850,8 @@ pub fn load_feed_coalesced<T: Borrow<Ticket>>(
     let mut room = MAX_FEED_REQUESTS_TOTAL;
     let mut discovered = std::mem::take(&mut refresh.discovered);
     let mut discovery_errors = BTreeSet::new();
-    let discovery_enabled = (rules.ticket_comments || rules.ticket_status_changes) && (rules.include_watched_tickets || rules.extra_jql().is_some());
+    let discover_for_viewer = rules.include_assigned_tickets || rules.include_watched_tickets;
+    let discovery_enabled = (rules.ticket_comments || rules.ticket_status_changes) && (discover_for_viewer || rules.extra_jql().is_some());
     let forge_enabled = rules.include_prs && (rules.pr_comments || rules.pr_reviews || rules.pr_state_changes || rules.pr_build_failures);
     let rotate = discovery_enabled && only.is_none() && touched.is_empty();
     if discovery_enabled {
@@ -653,13 +867,16 @@ pub fn load_feed_coalesced<T: Borrow<Ticket>>(
         for origin in discovery_sources.iter().filter(|origin| includes_origin(origin)) {
             let FeedOrigin::Tracker(source) = origin else { continue };
             let tracker = config.desk(&source.desk).and_then(|desk| desk.tracker(&source.id));
-            if tracker.is_none_or(|tracker| !rules.include_watched_tickets && !matches!(tracker, Tracker::Jira { .. }))
+            if tracker.is_none_or(|tracker| !discover_for_viewer && !matches!(tracker, Tracker::Jira { .. }))
                 || (!forced(origin) && discovered.get(source).is_some_and(|batch| now.saturating_sub(batch.at) < DISCOVERY_COOLDOWN))
             {
                 continue;
             }
             match backend.trackers.for_summary(source) {
-                Ok(provider) => reads.push((origin, source, provider, OnceLock::new())),
+                Ok(provider) => {
+                    let assigned_projects = if rules.include_assigned_tickets { tracker_projects(config, source) } else { Vec::new() };
+                    reads.push((origin, source, provider, assigned_projects, OnceLock::new()));
+                }
                 Err(error) => {
                     discovery_errors.insert(origin.clone());
                     refresh.observe(origin.problem_key(), Some(feed::excerpt(&error.to_string())));
@@ -669,18 +886,18 @@ pub fn load_feed_coalesced<T: Borrow<Ticket>>(
                 break;
             }
         }
-        if rotate && let Some((origin, _, _, _)) = reads.last() {
+        if rotate && let Some((origin, _, _, _, _)) = reads.last() {
             refresh.read_cursor.discovery = Some((*origin).clone());
         }
         room -= reads.len();
-        each_bounded(FEED_JOBS, &reads, |(_, _, provider, result)| {
-            let _ = result.set(provider.recent_summary_tickets(rules, since));
+        each_bounded(FEED_JOBS, &reads, |(_, _, provider, projects, result)| {
+            let _ = result.set(provider.recent_summary_tickets(rules, projects, since));
         });
-        for (origin, source, _, result) in reads {
+        for (origin, source, _, assigned_projects, result) in reads {
             match result.into_inner().expect("all planned discovery jobs ran") {
                 Ok(tickets) => {
                     let tickets = tickets.into_iter().take(RECENT_TICKET_LIMIT).collect();
-                    discovered.insert(source.clone(), Discovered { at: now, tickets });
+                    discovered.insert(source.clone(), Discovered { at: now, assigned_projects, tickets });
                     refresh.observe(origin.problem_key(), None);
                     refresh.fetched_at = Some(now);
                 }
@@ -777,13 +994,14 @@ pub fn load_feed_coalesced<T: Borrow<Ticket>>(
                     }
                     Tracker::Linear { .. } => {
                         let latest = candidates.values().filter_map(|candidate| candidate.at).max();
-                        let watched = additional.iter().map(|ticket| ticket.key.clone()).collect();
+                        let additional = additional.iter().filter(|ticket| candidates.contains_key(&ticket.key));
+                        let watched = additional.clone().map(|ticket| ticket.key.clone()).collect();
                         let stamp = Fingerprint::Linear { tracker: connection.tracker, projects: projects.clone(), latest, watched };
                         if room == 0 || (!forced && previous_stamp == Some(&stamp)) {
                             continue;
                         }
                         room -= 1;
-                        let scope = RecentTicketScope { projects, candidates: additional.to_vec(), only_candidates: !rules.include_assigned_tickets };
+                        let scope = RecentTicketScope { projects, candidates: additional.cloned().collect(), only_candidates: !rules.include_assigned_tickets };
                         (&*source.desk, Read::Tickets(provider, scope), stamp)
                     }
                 }
@@ -812,11 +1030,13 @@ pub fn load_feed_coalesced<T: Borrow<Ticket>>(
                 forge_room -= 1;
                 (desk, Read::Repo(forge.as_ref(), &data.prs), stamp)
             }
+            FeedOrigin::Slack(_) => continue,
         };
         if rotate {
             let last = match origin {
                 FeedOrigin::Tracker(_) => &mut refresh.read_cursor.comments,
                 FeedOrigin::Repo(_) => &mut refresh.read_cursor.forge,
+                FeedOrigin::Slack(_) => unreachable!("Slack has a separate read budget"),
             };
             *last = Some(origin.clone());
         }
@@ -843,6 +1063,13 @@ pub fn load_feed_coalesced<T: Borrow<Ticket>>(
                 refresh.observe(key, Some(feed::excerpt(&error.to_string())));
             }
         }
+    }
+    if slack_enabled(rules) {
+        let desks = sources.iter().filter(|origin| includes_origin(origin)).filter_map(|origin| match origin {
+            FeedOrigin::Slack(desk) => Some((desk.as_str(), forced(origin))),
+            _ => None,
+        });
+        refresh_slack(&mut refresh, backend, rules, now, desks);
     }
     let mut derived = Vec::new();
     if rules.ticket_status_changes {

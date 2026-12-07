@@ -140,6 +140,11 @@ pub struct BoundedOutput {
 pub trait Runner: Send + Sync {
     fn run(&self, cmd: &Cmd) -> Result<Output>;
 
+    /// The local shell argv configured for new Herdr terminals, if known.
+    fn herdr_shell(&self) -> Option<Vec<String>> {
+        None
+    }
+
     /// Keep a prefix of stdout and preserve the exit status.
     fn run_bounded(&self, cmd: &Cmd, limit: StdoutLimit) -> Result<BoundedOutput> {
         let mut output = self.run(cmd)?;
@@ -173,6 +178,12 @@ pub(crate) const DEADLINE: Duration = Duration::from_secs(300);
 impl Runner for System {
     fn run(&self, cmd: &Cmd) -> Result<Output> {
         run_within(&with_login_path(cmd), DEADLINE)
+    }
+
+    fn herdr_shell(&self) -> Option<Vec<String>> {
+        let core_home = std::env::var_os("HERDR_CORE_HOME");
+        let home = std::env::var_os("HOME");
+        read_herdr_shell(core_home.as_deref().map(Path::new), home.as_deref().map(Path::new))
     }
 
     fn run_bounded(&self, cmd: &Cmd, limit: StdoutLimit) -> Result<BoundedOutput> {
@@ -235,6 +246,32 @@ impl Runner for System {
             }
         })))
     }
+}
+
+fn read_herdr_shell(core_home: Option<&Path>, home: Option<&Path>) -> Option<Vec<String>> {
+    let config = match core_home.filter(|dir| !dir.as_os_str().is_empty()) {
+        Some(dir) => dir.join("config.toml"),
+        None => home?.join(".config/herdr-core/config.toml"),
+    };
+    parse_herdr_shell(&std::fs::read_to_string(config).ok()?)
+}
+
+fn parse_herdr_shell(text: &str) -> Option<Vec<String>> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Shell {
+        Argv(Vec<String>),
+        Program(String),
+    }
+    #[derive(serde::Deserialize)]
+    struct Settings {
+        shell: Option<Shell>,
+    }
+    let argv = match toml::from_str::<Settings>(text).ok()?.shell? {
+        Shell::Argv(argv) => argv,
+        Shell::Program(program) => vec![program],
+    };
+    (argv.first().is_some_and(|program| !program.trim().is_empty()) && !argv.iter().any(|arg| arg.contains('\0'))).then_some(argv)
 }
 
 fn line_command(cmd: &Cmd) -> smol::process::Command {
@@ -472,6 +509,31 @@ mod tests {
     }
 
     #[test]
+    fn herdr_shell_config_reads_only_the_top_level_shell_and_preserves_argv() {
+        assert_eq!(
+            parse_herdr_shell("# config\nshell = [\n  '/opt/shared tools/fish', # executable\n  \"--lo\\u0067in\",\n]\n[unrelated]\nother = true\n"),
+            Some(vec!["/opt/shared tools/fish".into(), "--login".into()])
+        );
+        assert_eq!(parse_herdr_shell("shell = '/opt/shared tools/zsh'\n"), Some(vec!["/opt/shared tools/zsh".into()]));
+        for invalid in ["", "[nested]\nshell = 'fish'", "shell = []", "shell = ''", "shell = [7]", "shell = ['fish'", "shell = ['fish', '\0']"] {
+            assert_eq!(parse_herdr_shell(invalid), None, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn herdr_shell_config_prefers_the_override_without_reading_the_real_home() {
+        let home = tempfile::tempdir().unwrap();
+        let override_dir = tempfile::tempdir().unwrap();
+        let default = home.path().join(".config/herdr-core");
+        std::fs::create_dir_all(&default).unwrap();
+        std::fs::write(default.join("config.toml"), "shell = 'zsh'\n").unwrap();
+        std::fs::write(override_dir.path().join("config.toml"), "shell = ['fish', '--login']\n").unwrap();
+        assert_eq!(read_herdr_shell(Some(override_dir.path()), Some(home.path())), Some(vec!["fish".into(), "--login".into()]));
+        assert_eq!(read_herdr_shell(None, Some(home.path())), Some(vec!["zsh".into()]));
+        assert_eq!(read_herdr_shell(Some(&default.join("missing")), Some(home.path())), None);
+    }
+
+    #[test]
     fn the_login_path_is_the_line_after_the_mark() {
         assert_eq!(path_after_mark("welcome!\n__HJ_DESK_PATH__\n/a/bin:/usr/bin\n").as_deref(), Some("/a/bin:/usr/bin"));
         assert_eq!(
@@ -481,6 +543,36 @@ mod tests {
         );
         assert_eq!(path_after_mark("no mark\n/a:/b\n"), None);
         assert_eq!(path_after_mark("__HJ_DESK_PATH__\n\n"), None, "a shell that printed no PATH");
+    }
+
+    #[test]
+    fn login_path_starts_without_waiting_and_reaches_the_first_command() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const GATE: &str = "HJ_DESK_TEST_LOGIN_PATH_GATE";
+        const PATH: &str = "/probe/bin:/usr/bin:/bin";
+        if let Some(gate) = std::env::var_os(GATE) {
+            // The isolated process leaves the login shell blocked until startup can continue.
+            adopt_login_path();
+            std::fs::write(gate, []).unwrap();
+            let path = System.run(&Cmd::new("/usr/bin/printenv").arg("PATH")).unwrap().ok().unwrap();
+            assert_eq!(path.trim(), PATH, "the first command must wait for the probe, not use the inherited PATH");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let shell = dir.path().join("shell");
+        std::fs::write(&shell, format!("#!/bin/sh\nwhile [ ! -f \"${GATE}\" ]; do /bin/sleep 0.02; done\nprintf '%s\\n' '{PATH_MARK}' '{PATH}'\n")).unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Login PATH lives in a process-wide OnceLock; isolate it from the other Runner tests.
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "run::tests::login_path_starts_without_waiting_and_reaches_the_first_command"])
+            .env(GATE, dir.path().join("continue"))
+            .env("SHELL", shell)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed"), "isolated login-path test failed: {stdout}");
     }
 
     #[test]

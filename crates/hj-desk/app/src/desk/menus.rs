@@ -4270,6 +4270,7 @@ mod tests {
         let (handle, desk) = crate::tests::open_demo(cx);
         crate::tests::wait_for_first_snapshot(cx, &desk);
         let runner = cx.read(|cx| desk.read(cx).session.as_ref().unwrap().backend.demo_runner.clone().unwrap());
+        runner.clear_herdr_spaces();
         let offset = runner.commands().len();
         let key = TicketKey::parse(hj_desk_core::fixture::demo_keys::RESET_MAIL).unwrap();
         cx.update_window(handle, |_, window, cx| {

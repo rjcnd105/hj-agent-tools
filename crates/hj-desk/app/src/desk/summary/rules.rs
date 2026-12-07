@@ -167,6 +167,16 @@ impl Render for RulesForm {
                         cx,
                     ))
                     .child(self.checkbox("summary-rule-prs", "Pull requests", draft.include_prs, |rules| &mut rules.include_prs, cx))
+                    .child(h_flex().gap_2().children([
+                        self.checkbox(
+                            "summary-rule-slack-mentions",
+                            "Slack mentions",
+                            draft.include_slack_mentions,
+                            |rules| &mut rules.include_slack_mentions,
+                            cx,
+                        ),
+                        self.checkbox("summary-rule-slack-dms", "Slack DMs", draft.include_slack_dms, |rules| &mut rules.include_slack_dms, cx),
+                    ]))
                     .child(heading("Extra Jira JQL", cx))
                     .child(
                         Input::new(&self.jql)

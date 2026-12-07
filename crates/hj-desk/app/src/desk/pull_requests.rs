@@ -197,7 +197,8 @@ fn row_content(
 }
 
 impl HjDesk {
-    pub(super) fn render_left_column(&self, height: Pixels, rem: Pixels, cx: &mut Context<Self>) -> ResizablePanelGroup {
+    pub(super) fn render_left_column(&self, height: Pixels, window: &Window, cx: &mut Context<Self>) -> ResizablePanelGroup {
+        let rem = window.rem_size();
         let pane = &self.pull_requests;
         let desk = self.desk().map(|desk| desk.name.clone());
         let layout = desk.as_ref().and_then(|name| pane.layouts.get(name)).copied().unwrap_or_default();
@@ -207,6 +208,12 @@ impl HjDesk {
         let prs = if layout.collapsed { section_header_h } else { layout.pull_requests.unwrap_or(px(208.)).clamp(section_header_h, pr_max) };
         let tickets = layout.tickets.unwrap_or((height - prs) * 0.55).clamp(pane_header_h, (height - prs - section_header_h).max(pane_header_h));
         let owner = cx.weak_entity();
+        // At the minimum only the header fits, and the next split handle
+        // already separates that header from the following pane.
+        let sizes = pane.split.read(cx).sizes();
+        let has_body = |index: usize, header: Pixels| sizes.get(index).is_none_or(|&size| size == px(0.) || size > header);
+        let tickets_have_body = has_body(0, pane_header_h);
+        let work_has_body = has_body(1, section_header_h);
         v_resizable("desk-left-split")
             .with_state(&pane.split)
             .on_resize(move |state, _, cx| {
@@ -230,9 +237,13 @@ impl HjDesk {
                 resizable_panel()
                     .size(tickets)
                     .size_range(pane_header_h..Pixels::MAX)
-                    .child(div().size_full().overflow_hidden().child(self.render_tickets(cx))),
+                    .child(div().size_full().overflow_hidden().child(self.render_tickets(tickets_have_body, cx))),
             )
-            .child(resizable_panel().size_range(section_header_h..Pixels::MAX).child(div().size_full().overflow_hidden().child(self.render_work(cx))))
+            .child(resizable_panel().size_range(section_header_h..Pixels::MAX).child(div().size_full().overflow_hidden().child(self.render_work(
+                work_has_body,
+                window,
+                cx,
+            ))))
             .child(
                 resizable_panel()
                     .size(prs)
@@ -312,8 +323,7 @@ impl HjDesk {
             .flex_none()
             .px_3()
             .gap_2()
-            .border_b_1()
-            .border_color(cx.theme().border)
+            .when(!collapsed, |header| header.border_b_1().border_color(cx.theme().border))
             .child(div().flex_1().min_w_0().truncate().font_semibold().text_size(UI_FONT).child("Pull requests"))
             .when_some(pane.stale.as_deref(), |header, error| {
                 header.child(div().id("pr-stale").test_support().role(Role::Label).aria_label(format!("Stale: {error}")).child(stale_chip(error)))
@@ -328,7 +338,7 @@ impl HjDesk {
                     .accessibility_id("pull-requests-collapse")
                     .accessibility_label(if collapsed { "Expand Pull requests" } else { "Collapse Pull requests" })
                     .icon(chevron)
-                    .small()
+                    .xsmall()
                     .ghost()
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_pull_requests(window, cx))),
             );

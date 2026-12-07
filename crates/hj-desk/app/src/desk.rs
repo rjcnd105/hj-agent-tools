@@ -311,6 +311,18 @@ fn zoom_rem(level: i8) -> gpui_kit::Pixels {
     px(BASE_REM * zoom_scale(level))
 }
 
+fn saved_zoom(dir: &Path) -> Option<i8> {
+    hj_desk_core::store::load::<i8>(dir, ZOOM_STATE, ZOOM_STATE_VERSION).map(|stored| stored.data.clamp(ZOOM_MIN_LEVEL, ZOOM_MAX_LEVEL))
+}
+
+fn set_zoom_metrics(level: i8, window: &mut Window, theme: &mut Theme) {
+    let rem = zoom_rem(level);
+    window.set_rem_size(rem);
+    theme.font_size = rem;
+    // Diff/File viewer derives code size from rem; mono_font_size stays at its 100% base.
+    theme.notification.margins.bottom = FOOTER_H.to_pixels(rem) + px(8.);
+}
+
 // Desk typography and chrome heights are expressed relative to the 16 px base rem so
 // Cmd+Shift+-/+ zooms the entire UI uniformly while preserving exact pixel geometry at 100%.
 const UI_FONT: gpui_kit::Rems = gpui_kit::rems(11. / BASE_REM);
@@ -319,8 +331,9 @@ const ROW_META_FONT: gpui_kit::Rems = gpui_kit::rems(10. / BASE_REM);
 
 const TITLEBAR_H: gpui_kit::Rems = gpui_kit::rems(32. / BASE_REM);
 const TOOLBAR_H: gpui_kit::Rems = gpui_kit::rems(28. / BASE_REM);
-const PANE_HEADER_H: gpui_kit::Rems = gpui_kit::rems(28. / BASE_REM);
-const SECTION_HEADER_H: gpui_kit::Rems = gpui_kit::rems(26. / BASE_REM);
+const PANE_HEADER_H: gpui_kit::Rems = gpui_kit::rems(32. / BASE_REM);
+const SECTION_HEADER_H: gpui_kit::Rems = gpui_kit::rems(32. / BASE_REM);
+const HEADER_CONTROL_H: gpui_kit::Rems = gpui_kit::rems(20. / BASE_REM);
 const PANE_SUBBAR_H: gpui_kit::Rems = gpui_kit::rems(24. / BASE_REM);
 const BULK_BAR_H: gpui_kit::Rems = gpui_kit::rems(28. / BASE_REM);
 const FOOTER_H: gpui_kit::Rems = gpui_kit::rems(22. / BASE_REM);
@@ -777,12 +790,16 @@ impl HjDesk {
 
     fn open(demo: bool, initial: Option<InitialSession>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.on_app_quit(Self::cancel_queued_reviews_on_quit).detach();
+        let zoom_state_dir = initial
+            .as_ref()
+            .map(|initial| initial.state_dir.clone())
+            .or_else(|| if demo { demo::cached_settings().map(|(_, dir)| dir) } else { Some(model::state_dir()) });
+        let zoom_level = zoom_state_dir.as_deref().and_then(saved_zoom).unwrap_or_default();
         let theme = Theme::global_mut(cx);
         theme.mono_font_size = px(10.);
-        let notifications = &mut theme.notification;
-        notifications.placement = Anchor::BottomCenter;
-        notifications.margins.bottom = FOOTER_H.to_pixels(window.rem_size()) + px(8.);
-        notifications.max_items = 2;
+        theme.notification.placement = Anchor::BottomCenter;
+        theme.notification.max_items = 2;
+        set_zoom_metrics(zoom_level, window, theme);
 
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder(FILTER_PLACEHOLDER));
         let filter_sub = cx.subscribe_in(&filter, window, |this, input, ev: &InputEvent, window, cx| {
@@ -799,7 +816,7 @@ impl HjDesk {
                 this.window_activated(window, cx);
             }
         });
-        let work = WorkPane::new(window, cx);
+        let work = WorkPane::new(zoom_state_dir.clone(), window, cx);
         work.focus.focus(window, cx);
         let mut desk = Self {
             tickets: TicketsPane::new(cx),
@@ -859,9 +876,9 @@ impl HjDesk {
             updated_text: String::new(),
             config_problem: None,
             blocked: None,
-            zoom_level: 0,
+            zoom_level,
             zoom_touched: false,
-            zoom_state_dir: None,
+            zoom_state_dir,
             zoom_task: None,
         };
         desk.refresh_queue.request(RefreshKind::Reload);
@@ -1007,6 +1024,7 @@ impl HjDesk {
         self.sync_view_agent_settings(&session.config);
         let state_dir = session.backend.state_dir.clone();
         self.session = Some(session);
+        self.work.install_preference_dir(&state_dir);
         self.load_zoom(state_dir.clone(), window, cx);
         self.load_reviews(state_dir, window, cx);
         self.restore_desk(previous, self.desk.clone(), window, cx);
@@ -1023,6 +1041,7 @@ impl HjDesk {
             self.seed_ticket_views(name, std::mem::take(&mut Arc::make_mut(&mut cache.data).ticket_views));
         }
         self.desk = chosen_desk(&config, self.desk.as_deref()).map(|desk| desk.name.clone());
+        self.ui.work_visible_only = self.work.visible_only(self.desk.as_deref());
         self.cached_config = Some(config);
         self.cached_desks = caches;
         self.summary_cached();
@@ -1208,21 +1227,21 @@ impl HjDesk {
             self.ui.reveal = None;
         }
         // A mixed action may reveal a ref that doesn't exist until its refresh lands.
-        let mut revealed = false;
+        let mut revealed = None;
         if let Some((repo, rev)) = self.ui.reveal.clone() {
             let ref_section = self.snapshot.repos.iter().find(|data| data.id == repo).and_then(|data| {
                 data.branches
                     .iter()
                     .find(|branch| branch.name == rev)
                     .map(|branch| match &branch.kind {
-                        hj_desk_core::git::RefKind::Local => (SectionKind::Local, None),
-                        hj_desk_core::git::RefKind::Remote { remote } => (SectionKind::Remote, Some(remote.as_str())),
+                        hj_desk_core::git::RefKind::Local => (SectionKind::Local, None, model::SelectionKind::Local),
+                        hj_desk_core::git::RefKind::Remote { remote } => (SectionKind::Remote, Some(remote.as_str()), model::SelectionKind::RemoteBranch),
                     })
-                    .or_else(|| data.tags.iter().any(|tag| tag.name == rev).then_some((SectionKind::Tags, None)))
+                    .or_else(|| data.tags.iter().any(|tag| tag.name == rev).then_some((SectionKind::Tags, None, model::SelectionKind::Tag)))
             });
             if ref_section.is_some() || self.snapshot.item(&repo, &rev).is_some() {
                 self.ui.collapsed_repos.remove(&repo);
-                if let Some((section, remote)) = ref_section {
+                if let Some((section, remote, _)) = ref_section {
                     self.ui.collapsed.remove(&section.key(&repo));
                     if let Some(remote) = remote {
                         self.ui.set_remote_expanded(&repo, remote, true);
@@ -1232,19 +1251,25 @@ impl HjDesk {
                     self.ui.filter.clear();
                     self.filter.update(cx, |filter, cx| filter.set_value("", window, cx));
                 }
+                let kind = ref_section.map_or(model::SelectionKind::Item, |(_, _, kind)| kind);
                 self.reset_work_query_for_reveal(window, cx);
-                revealed = true;
+                revealed = Some(model::Selection::InRepo { repo, kind, name: rev });
             }
         }
         let rows = self.desk_work_rows();
-        if revealed && let Some((repo, rev)) = self.ui.reveal.take() {
-            self.ui.selected = rows.iter().find(|row| row.ref_name() == Some((repo.as_str(), rev.as_str()))).and_then(Row::selection);
+        let did_reveal = revealed.is_some();
+        if let Some(fallback) = revealed
+            && let Some((repo, rev)) = self.ui.reveal.take()
+        {
+            // An explicit Reveal still opens Detail when its ref is outside
+            // the installed Graph pages, without changing the Work scope.
+            self.ui.selected = rows.iter().find(|row| row.ref_name() == Some((repo.as_str(), rev.as_str()))).and_then(Row::selection).or(Some(fallback));
         }
         let has_repos = self.desk().is_some_and(|desk| !desk.repos.is_empty());
         self.work.replace_rows(rows, &self.ui, &self.snapshot, has_repos);
         self.rebuild_pull_requests();
         self.rebuild_ticket_rows();
-        if revealed {
+        if did_reveal {
             self.work.scroll_to_selected();
         }
         self.rebuild_toolbar();
@@ -1649,6 +1674,7 @@ impl HjDesk {
         self.pull_requests.retain_desks(&config);
         self.active_repos.retain(|key, id| config.desk(key).zip(config.repo(id)).is_some_and(|(desk, repo)| repo.in_desk(desk)));
         self.desk = next;
+        self.ui.work_visible_only = self.work.visible_only(self.desk.as_deref());
     }
 
     fn step_zoom(&mut self, delta: i8, window: &mut Window, cx: &mut Context<Self>) {
@@ -1669,13 +1695,7 @@ impl HjDesk {
     fn apply_zoom(&mut self, level: i8, persist: bool, window: &mut Window, cx: &mut Context<Self>) {
         let level = level.clamp(ZOOM_MIN_LEVEL, ZOOM_MAX_LEVEL);
         self.zoom_level = level;
-        let scale = zoom_scale(level);
-        let rem = zoom_rem(level);
-        window.set_rem_size(rem);
-        let theme = Theme::global_mut(cx);
-        theme.font_size = px(BASE_REM * scale);
-        // Diff/File viewer derives code size as `rem * (mono_font_size / 16.)`, so mono_font_size stays at its 100% base.
-        theme.notification.margins.bottom = FOOTER_H.to_pixels(rem) + px(8.);
+        set_zoom_metrics(level, window, Theme::global_mut(cx));
         if persist && let Some(dir) = self.zoom_state_dir.clone() {
             self.zoom_task = Some(cx.background_spawn(async move {
                 if let Err(error) = hj_desk_core::store::save(&dir, ZOOM_STATE, ZOOM_STATE_VERSION, &level) {
@@ -1692,11 +1712,10 @@ impl HjDesk {
         }
         self.zoom_state_dir = Some(dir.clone());
         self.zoom_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let loaded =
-                cx.background_spawn(async move { hj_desk_core::store::load::<i8>(&dir, ZOOM_STATE, ZOOM_STATE_VERSION).map(|stored| stored.data) }).await;
+            let loaded = cx.background_spawn(async move { saved_zoom(&dir) }).await;
             if let Some(level) = loaded {
                 let _ = this.update_in(cx, |desk, window, cx| {
-                    if !desk.zoom_touched {
+                    if !desk.zoom_touched && desk.zoom_level != level {
                         desk.apply_zoom(level, false, window, cx);
                     }
                 });
@@ -2787,7 +2806,10 @@ impl Render for HjDesk {
             h_flex()
                 .size_full()
                 .child(div().flex_1().min_w_0().size_full().child(empty))
-                .when(docked, |row| row.child(div().w(summary_width).h_full().flex_none().child(self.render_summary(false, cx))))
+                .when(docked, |row| {
+                    // The empty Desk uses a plain row, so there is no split handle here.
+                    row.child(div().w(summary_width).h_full().flex_none().border_l_1().border_color(cx.theme().border).child(self.render_summary(false, cx)))
+                })
                 .into_any_element()
         } else {
             div()
@@ -2801,9 +2823,9 @@ impl Render for HjDesk {
                                 .size(left)
                                 .size_range(rem * 20. ..left_max)
                                 .when(docked, |panel| panel.fixed())
-                                .child(div().id("desk-left-column").test_support().size_full().child(self.render_left_column(pane_height, rem, cx))),
+                                .child(div().id("desk-left-column").test_support().size_full().child(self.render_left_column(pane_height, window, cx))),
                         )
-                        .child(resizable_panel().size_range(rem * 26. ..rem * 200.).child(self.render_graph(cx)))
+                        .child(resizable_panel().size_range(rem * 26. ..rem * 200.).child(self.render_graph(window, cx)))
                         .child(
                             resizable_panel().size(detail).size_range(rem * 22. ..detail_max).when(docked, |panel| panel.fixed()).child(self.render_detail(cx)),
                         )
@@ -3249,13 +3271,15 @@ mod desk_tabs_tests {
         cx.simulate_window_resize(handle, size(px(1440.), px(900.)));
         frame(cx, handle, |window, _| {
             let toolbar = window.find("desk-toolbar-row").bounds();
+            let baseline = window.find("graph-header").bounds().bottom();
             for id in ["tickets-header", "graph-header", "detail-header", "summary-header"] {
                 let header = window.find(id).bounds();
                 assert_eq!(header.top(), toolbar.bottom(), "{id} starts off the shared baseline");
-                assert_eq!(header.size.height, px(28.), "{id}");
+                assert_eq!(header.bottom(), baseline, "{id} ends off the shared baseline");
+                assert_eq!(header.size.height, px(32.), "{id}");
             }
             for id in ["work-header", "pull-requests-header"] {
-                assert_eq!(window.find(id).bounds().size.height, px(26.), "{id}");
+                assert_eq!(window.find(id).bounds().size.height, px(32.), "{id}");
             }
             for id in ["tickets-groups", "summary-filters"] {
                 assert_eq!(window.find(id).bounds().size.height, px(24.), "{id}");
@@ -3265,6 +3289,95 @@ mod desk_tabs_tests {
             assert_eq!(badge.size.height, px(15.));
             assert!(badge.right() <= close.left());
             assert!((badge.center().y - close.center().y).abs() <= px(1.));
+        });
+    }
+
+    fn assert_header_clearance(header: gpui_kit::Bounds<gpui_kit::Pixels>, control: gpui_kit::Bounds<gpui_kit::Pixels>, label: &str) {
+        let top_gap = control.top() - header.top();
+        let bottom_gap = header.bottom() - px(1.) - control.bottom();
+        assert!(top_gap >= px(4.) && bottom_gap >= px(4.), "{label}: top {top_gap:?}, bottom {bottom_gap:?} clear of divider");
+    }
+
+    fn assert_inset_header_focus(window: &Window, cx: &App, header_id: &'static str, control_id: &'static str) {
+        let scale = window.scale_factor();
+        let control = window.find(control_id).bounds().scale(scale);
+        let header = window.find(header_id).bounds().scale(scale);
+        let stroke = gpui_kit::Edges::all(px(2.)).scale(scale);
+        let gap = px(4.).scale(scale);
+        let rings: Vec<_> = window
+            .painted_quads()
+            .into_iter()
+            .filter(|quad| {
+                quad.bounds.contains(&control.center())
+                    && quad.border_widths.top > px(0.).scale(scale)
+                    && quad.border_color.alpha(1.) == cx.theme().ring.alpha(1.)
+            })
+            .collect();
+        let ring = rings.first().unwrap_or_else(|| panic!("{control_id}: focus must paint a border"));
+        // The renderer may split one outlined quad into bands with different masks.
+        assert!(rings.iter().all(|part| part.bounds == ring.bounds && part.border_widths == stroke), "{control_id}: more than one focus border");
+        assert_eq!((ring.bounds.top(), ring.bounds.bottom()), (control.top().round(), control.bottom().round()), "{control_id}: focus escapes the control");
+        assert!(
+            ring.bounds.top() - header.top() >= gap && header.bottom() - px(1.).scale(scale) - ring.bounds.bottom() >= gap,
+            "{control_id}: painted ring {:?} in {header:?}",
+            ring.bounds
+        );
+    }
+
+    #[gpui_kit::test]
+    fn graph_tabs_clear_the_header_divider(cx: &mut TestAppContext) {
+        let (handle, desk) = open_demo(cx);
+        wait_for_first_snapshot(cx, &desk);
+        frame(cx, handle, |window, cx| {
+            let ids = ["graph-show-history", "graph-show-refs", "graph-show-changes"];
+            assert_eq!(window.find(ids[0]).checked(), Some(true));
+            for _ in 0..100 {
+                if window.find(ids[1]).focused() == Some(true) {
+                    break;
+                }
+                window.press("tab", cx);
+            }
+            assert_eq!(window.find(ids[1]).focused(), Some(true));
+            for zoom in [0, 1] {
+                desk.update(cx, |desk, cx| desk.apply_zoom(zoom, false, window, cx));
+                window.render_frame(cx);
+                let header = window.find("graph-header").bounds();
+                let track = window.find("graph-tabs").bounds();
+                assert_header_clearance(header, track, "graph-tabs");
+                for id in ids {
+                    let control = window.find(id).bounds();
+                    assert!(control.top() >= track.top() && control.bottom() <= track.bottom(), "{id} exceeds the painted track");
+                }
+                assert_inset_header_focus(window, cx, "graph-header", ids[1]);
+            }
+            window.press("space", cx);
+            assert_eq!(window.find(ids[1]).checked(), Some(true));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn work_filter_clears_the_header_divider_when_focused(cx: &mut TestAppContext) {
+        let (handle, desk) = open_demo(cx);
+        wait_for_first_snapshot(cx, &desk);
+        frame(cx, handle, |window, cx| {
+            let clearance = |window: &Window| assert_header_clearance(window.find("work-header").bounds(), window.find("work-filter").bounds(), "work-filter");
+            clearance(window);
+            window.click("work-filter", cx);
+            for zoom in [0, 1] {
+                desk.update(cx, |desk, cx| desk.apply_zoom(zoom, false, window, cx));
+                window.render_frame(cx);
+                let input = window.find("work-filter");
+                assert_eq!(input.focused(), Some(true));
+                assert_eq!(input.role(), Some(Role::TextInput));
+                assert_eq!(input.label(), Some("Filter Work branches"));
+                assert!((input.bounds().size.height - HEADER_CONTROL_H.to_pixels(window.rem_size())).abs() <= px(0.5));
+                clearance(window);
+                assert_inset_header_focus(window, cx, "work-header", "work-filter");
+            }
+            window.input("paging", cx);
+            assert_eq!(window.find("work-filter").value(), Some("paging"));
+            window.within("work-header").click("clean", cx);
+            assert_eq!(window.find("work-filter").value(), Some(""));
         });
     }
 

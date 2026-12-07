@@ -1,12 +1,12 @@
 use super::{
-    CHIP_H, DeskButtonLabel, HjDesk, ROW_FONT, ROW_META_FONT, SECTION_HEADER_H, UI_FONT, compact_tag,
-    graph::{REMOTE_ICON, ref_icon},
+    BASE_REM, CHIP_H, DeskButtonLabel, HEADER_CONTROL_H, HjDesk, ROW_FONT, ROW_META_FONT, SECTION_HEADER_H, UI_FONT, compact_tag,
+    graph::{GraphScope, REMOTE_ICON, ref_icon},
     repo_mark, repo_mark_dot, tabular_numbers,
 };
-use crate::model::{self, DragRef, RepoData, Row, Selection, Snapshot, UiState};
+use crate::model::{self, BranchGroups, DragRef, RepoData, Row, Selection, Snapshot, UiState};
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, FocusableExt as _, Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -19,20 +19,40 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, AssetSource as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement, KeyBinding, ListAlignment,
-    ListState, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
+    AnyElement, App, AppContext as _, AssetSource as _, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, KeyBinding,
+    ListAlignment, ListState, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
     TestSupportExt as _, WeakEntity, Window, div, list, point, prelude::FluentBuilder as _, px,
 };
 use hj_desk_core::action::{RefTarget, RepoEnv, Target, ViewOp};
 use hj_desk_core::diff::DraftStat;
 use hj_desk_core::forge::{BuildState, PrState, PullRequest};
-use hj_desk_core::git::{Branch, RefKind, Worktree};
+use hj_desk_core::git::{Branch, GraphRoots, RefKind, Worktree};
 use hj_desk_core::herdr::Terminal;
 use hj_desk_core::workitem::WorkItem;
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap},
+    path::{Path, PathBuf},
     sync::Arc,
 };
+
+mod branches;
+use branches::WorkBranches;
+
+const WORK_PREFERENCES: &str = "ui";
+const WORK_PREFERENCES_VERSION: u32 = 1;
+
+#[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
+struct WorkPreferences {
+    #[serde(default)]
+    all_work_branches: BTreeSet<String>,
+}
+
+impl WorkPreferences {
+    fn load(dir: &Path) -> Self {
+        hj_desk_core::store::load(dir, WORK_PREFERENCES, WORK_PREFERENCES_VERSION).map_or_else(Self::default, |stored| stored.data)
+    }
+}
 
 gpui_kit::actions!(desk_work, [Previous, Next, First, Last, PreviousRepo, NextRepo, Fold, Unfold, Open, EscapeFilter]);
 gpui_kit::assets::icon_assets!(WorkIcons, [Check, FolderGit2, MessageCircle, Server]);
@@ -79,7 +99,12 @@ pub(super) fn init(cx: &mut App) {
 pub(super) struct WorkPane {
     rows: Vec<WorkRow>,
     repos: HashMap<String, RepoRow>,
+    branch_index: WorkBranches,
+    preferences: WorkPreferences,
+    preference_dir: Option<PathBuf>,
+    preference_writes: smol::channel::Sender<(PathBuf, WorkPreferences)>,
     pub(super) focus: FocusHandle,
+    visible_focus: FocusHandle,
     filter: Entity<InputState>,
     _filter_sub: Subscription,
     scroll: ListState,
@@ -106,6 +131,13 @@ struct RepoRow {
     count: usize,
     blocked: usize,
     hidden: Option<Arc<[String]>>,
+    hidden_source: HiddenSource,
+}
+
+#[derive(Default)]
+struct HiddenSource {
+    explicit: BTreeSet<String>,
+    solo: Option<String>,
 }
 
 struct ItemRow {
@@ -142,7 +174,17 @@ enum Move {
 }
 
 impl WorkPane {
-    pub(super) fn new(window: &mut Window, cx: &mut Context<HjDesk>) -> Self {
+    pub(super) fn new(dir: Option<PathBuf>, window: &mut Window, cx: &mut Context<HjDesk>) -> Self {
+        let preferences = dir.as_deref().map(WorkPreferences::load).unwrap_or_default();
+        let (writes, jobs) = smol::channel::unbounded::<(PathBuf, WorkPreferences)>();
+        cx.background_spawn(async move {
+            while let Ok((dir, preferences)) = jobs.recv().await {
+                if let Err(error) = hj_desk_core::store::save(&dir, WORK_PREFERENCES, WORK_PREFERENCES_VERSION, &preferences) {
+                    eprintln!("Could not save Work preferences: {error}");
+                }
+            }
+        })
+        .detach();
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter branches…"));
         let filter_sub = cx.subscribe_in(&filter, window, |desk, filter, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) {
@@ -153,7 +195,12 @@ impl WorkPane {
         Self {
             rows: Vec::new(),
             repos: HashMap::new(),
+            branch_index: WorkBranches::default(),
+            preferences,
+            preference_dir: dir,
+            preference_writes: writes,
             focus: cx.focus_handle(),
+            visible_focus: cx.focus_handle(),
             filter,
             _filter_sub: filter_sub,
             scroll: ListState::new(0, ListAlignment::Top, px(128.)),
@@ -173,8 +220,22 @@ impl WorkPane {
 
     pub(super) fn replace_rows(&mut self, rows: Vec<Row>, ui: &UiState, snapshot: &Snapshot, has_repos: bool) {
         self.has_repos = has_repos;
-        self.repos.clear();
         self.install_rows(rows, ui, snapshot);
+    }
+
+    pub(super) fn install_preference_dir(&mut self, dir: &Path) {
+        if self.preference_dir.as_deref() != Some(dir) {
+            self.preferences = WorkPreferences::load(dir);
+            self.preference_dir = Some(dir.to_owned());
+        }
+    }
+
+    pub(super) fn visible_only(&self, desk: Option<&str>) -> bool {
+        desk.is_none_or(|desk| !self.preferences.all_work_branches.contains(desk))
+    }
+
+    pub(super) fn graph_roots(&self, repo: &str, scope: GraphScope) -> Option<&GraphRoots> {
+        self.branch_index.roots(repo, scope)
     }
 
     fn install_rows(&mut self, rows: Vec<Row>, ui: &UiState, snapshot: &Snapshot) {
@@ -200,22 +261,32 @@ impl WorkPane {
                     stale: data.error.clone(),
                     count: 0,
                     blocked: 0,
-                    hidden: hidden_refs(data, env, snapshot, ui),
+                    hidden: None,
+                    hidden_source: HiddenSource::default(),
                 }
             });
-            summary.count = 0;
-            summary.blocked = 0;
+            let explicit = ui.hidden.get(&data.id);
+            let solo = solo_ref(ui, &data.id);
+            if solo != summary.hidden_source.solo.as_deref()
+                || explicit.map_or(!summary.hidden_source.explicit.is_empty(), |explicit| explicit != &summary.hidden_source.explicit)
+            {
+                let groups = self.branch_index.groups(&data.id, ui.work_visible_only);
+                summary.hidden = hidden_refs(data, groups, envs.get(data.id.as_str()).copied(), snapshot, ui);
+                summary.hidden_source = HiddenSource { explicit: explicit.cloned().unwrap_or_default(), solo: solo.map(str::to_owned) };
+            }
         }
         let mut items = HashMap::new();
-        for (ix, item) in snapshot.items.iter().enumerate() {
-            if !shown.contains(item.repo.as_str()) {
-                continue;
+        for repo in shown {
+            let groups = self.branch_index.groups(repo, ui.work_visible_only);
+            let summary = self.repos.get_mut(repo).expect("shown repositories have metadata");
+            summary.count = groups.items.len();
+            summary.blocked = 0;
+            for &ix in &groups.items {
+                let item = &snapshot.items[ix];
+                let blocked = item.agents.iter().filter(|agent| blocked(agent)).count();
+                summary.blocked += blocked;
+                items.insert((item.repo.as_str(), item.branch.as_str()), (ix, blocked != 0));
             }
-            let summary = self.repos.get_mut(&item.repo).expect("shown repositories have metadata");
-            let blocked = item.agents.iter().filter(|agent| blocked(agent)).count();
-            summary.count += 1;
-            summary.blocked += blocked;
-            items.insert((item.repo.as_str(), item.branch.as_str()), (ix, blocked != 0));
         }
         // Keep the current viewport on refresh; only invalidate heights when the row shape changes.
         if rows.len() != self.rows.len() || rows.iter().zip(&self.rows).any(|(new, old)| row_height(new) != row_height(&old.row)) {
@@ -256,12 +327,11 @@ impl WorkPane {
                 let item = match &row {
                     Row::Item { repo, branch } => items.get(&(repo.as_str(), branch.as_str())).map(|&(ix, blocked)| {
                         let item = &snapshot.items[ix];
-                        let branch = item.local.as_ref().or(item.remote.as_ref()).map(|branch| Row::Branch { repo: repo.clone(), branch: branch.clone() });
+                        let branch = item.local.as_ref().or(item.remote.as_ref());
                         let target = branch
-                            .as_ref()
-                            .and_then(|row| model::target(row, snapshot))
+                            .map(|branch| model::branch_target(repo, branch))
                             .or_else(|| Some(Target::Worktree { repo: repo.clone(), tree: item.worktree.clone()? }));
-                        Box::new(ItemRow { index: ix, target, drag: branch.as_ref().and_then(|row| model::drag(row, snapshot)), blocked })
+                        Box::new(ItemRow { index: ix, target, drag: branch.map(|branch| DragRef::for_branch(repo, branch)), blocked })
                     }),
                     _ => None,
                 };
@@ -693,17 +763,17 @@ fn solo_ref<'a>(ui: &'a UiState, repo: &str) -> Option<&'a str> {
     ui.solo.as_ref().filter(|(id, _)| id == repo).map(|(_, rev)| rev.as_str())
 }
 
-fn hidden_refs(data: &RepoData, env: Option<&RepoEnv>, snapshot: &Snapshot, ui: &UiState) -> Option<Arc<[String]>> {
+fn hidden_refs(data: &RepoData, branches: &BranchGroups, env: Option<&RepoEnv>, snapshot: &Snapshot, ui: &UiState) -> Option<Arc<[String]>> {
     let repo = &data.id;
     let mut refs: BTreeSet<_> = ui.hidden.get(repo).into_iter().flatten().map(String::as_str).collect();
     let solo = solo_ref(ui, repo);
     if let Some(solo) = solo {
         #[cfg(test)]
         tests::SOLO_REF_PASSES.with(|passes| passes.set(passes.get() + 1));
-        refs.extend(data.branches.iter().map(|b| b.name.as_str()).filter(|name| *name != solo));
+        refs.extend(branches.indices().map(|ix| data.branches[ix].name.as_str()).filter(|name| *name != solo));
         refs.extend(data.tags.iter().map(|t| t.name.as_str()).filter(|name| *name != solo));
         refs.extend(data.stashes.iter().map(|s| s.name.as_str()).filter(|name| *name != solo));
-        refs.extend(snapshot.items.iter().filter(|item| item.repo == *repo && item.branch != solo).map(|item| item.branch.as_str()));
+        refs.extend(branches.items.iter().map(|&ix| &snapshot.items[ix]).filter(|item| item.branch != solo).map(|item| item.branch.as_str()));
         if let Some(env) = env {
             refs.extend(env.worktrees.iter().map(|tree| tree.branch.as_deref().unwrap_or(&tree.sha)).filter(|name| *name != solo));
         }
@@ -963,7 +1033,7 @@ impl WorkRow {
                 item = item.pl(px(REF_X));
                 (h_flex().w_full().child(ref_label(tag.name.clone())), tag.name.clone())
             }
-            Row::Remote { name, url, .. } => {
+            Row::Remote { name, url, count, .. } => {
                 item = item.pl(px(REF_X));
                 let body = h_flex()
                     .w_full()
@@ -972,8 +1042,9 @@ impl WorkRow {
                     .child(ref_icon(REMOTE_ICON).size(px(CHEVRON)).text_color(cx.theme().muted_foreground))
                     .child(ref_label(name.clone()).id("work-row-text").test_support().when_some(url.clone(), |name, url| {
                         name.tooltip(move |window, cx| Tooltip::new(url.clone()).text_size(ROW_META_FONT).build(window, cx))
-                    }));
-                (body, name.clone())
+                    }))
+                    .child(meta(count.to_string(), cx).font_features(tabular_numbers()).id("work-remote-count").test_support());
+                (body, format!("{name} ({count})"))
             }
             Row::Problem { message, .. } => {
                 item = item.pl(px(NAME_X)).text_size(ROW_META_FONT).text_color(cx.theme().warning);
@@ -1012,9 +1083,112 @@ impl WorkRow {
 }
 
 impl HjDesk {
-    pub(super) fn desk_work_rows(&self) -> Vec<Row> {
+    fn sync_work_branch_index(&mut self) -> (bool, bool) {
+        let config = self.session.as_ref().map(|session| &session.config).or(self.cached_config.as_ref());
+        let Some(desk) = config.and_then(|config| super::chosen_desk(config, self.desk.as_deref())) else { return (false, false) };
+        let (new_snapshot, changed) = self.work.branch_index.sync(&self.snapshot, desk, &self.graph);
+        if new_snapshot {
+            self.work.repos.clear();
+        } else if changed && self.ui.work_visible_only {
+            self.invalidate_work_hidden_scope();
+        }
+        (new_snapshot, changed)
+    }
+
+    pub(super) fn desk_work_rows(&mut self) -> Vec<Row> {
+        self.sync_work_branch_index();
+        self.indexed_work_rows()
+    }
+
+    fn indexed_work_rows(&self) -> Vec<Row> {
         let Some((desk, config)) = self.desk().zip(self.presentation_config()) else { return Vec::new() };
-        model::rows_in(&self.snapshot, &self.ui, |id| config.repo(id).is_some_and(|repo| repo.in_desk(desk)))
+        model::rows_with_branches(
+            &self.snapshot,
+            &self.ui,
+            |id| config.repo(id).is_some_and(|repo| repo.in_desk(desk)),
+            |repo| Cow::Borrowed(self.work.branch_index.groups(&repo.id, self.ui.work_visible_only)),
+        )
+    }
+
+    pub(super) fn refresh_work_for_graph(&mut self, cx: &mut Context<Self>) {
+        let (new_snapshot, visible_changed) = self.sync_work_branch_index();
+        // A new Snapshot invalidates metadata for installed rows in either mode.
+        if new_snapshot || (self.ui.work_visible_only && visible_changed) {
+            let rows = self.indexed_work_rows();
+            self.work.install_rows(rows, &self.ui, &self.snapshot);
+            cx.notify();
+        }
+    }
+
+    fn invalidate_work_hidden_scope(&mut self) {
+        for summary in self.work.repos.values_mut() {
+            summary.hidden_source.solo = None;
+        }
+    }
+
+    fn set_work_visible_only(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let Some(desk) = self.desk().map(|desk| desk.name.clone()) else { return };
+        self.ui.work_visible_only = enabled;
+        self.invalidate_work_hidden_scope();
+        if enabled {
+            self.work.preferences.all_work_branches.remove(&desk);
+        } else {
+            self.work.preferences.all_work_branches.insert(desk);
+        }
+        if let Some(dir) = &self.work.preference_dir {
+            let _ = self.work.preference_writes.try_send((dir.clone(), self.work.preferences.clone()));
+        }
+        let rows = self.desk_work_rows();
+        self.work.install_rows(rows, &self.ui, &self.snapshot);
+        cx.notify();
+    }
+
+    fn work_visible_toggle(&self, disabled: bool, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let enabled = self.ui.work_visible_only;
+        let focused = !disabled && self.work.visible_focus.is_focused(window) && window.last_input_was_keyboard();
+        let theme = cx.theme();
+        let tooltip = if enabled {
+            "Showing branches in Graph and checked-out branches. Turn off to include all local and remote branches."
+        } else {
+            "Showing all local and remote branches. Turn on to limit this list to Graph and checked-out branches."
+        };
+        Button::new("work-visible-only")
+            .accessibility_id("work-visible-only")
+            .accessibility_label("Limit Work branches to Graph")
+            .role(Role::Button)
+            .toggled(enabled)
+            .disabled(disabled)
+            .track_focus(&self.work.visible_focus)
+            .focus_ring(false)
+            .small()
+            .ghost()
+            .p_0()
+            .w(gpui_kit::rems(72. / BASE_REM))
+            .h(gpui_kit::rems(24. / BASE_REM))
+            .flex_none()
+            .tooltip(tooltip)
+            .on_click(cx.listener(move |desk, _, _, cx| desk.set_work_visible_only(!enabled, cx)))
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(HEADER_CONTROL_H)
+                    .rounded(theme.radius)
+                    .justify_center()
+                    .gap_1()
+                    .border_1()
+                    .border_color(if enabled { theme.secondary } else { theme.border })
+                    .when(focused, |body| body.border_2().border_color(theme.ring))
+                    .when(enabled, |body| body.bg(theme.secondary))
+                    .when(disabled, |body| body.opacity(0.5))
+                    .text_size(UI_FONT)
+                    .text_color(theme.foreground)
+                    .child(
+                        h_flex()
+                            .w(gpui_kit::rems(12. / BASE_REM))
+                            .when(enabled, |slot| slot.child(Icon::new(IconName::Check).size(gpui_kit::rems(12. / BASE_REM)))),
+                    )
+                    .child("In Graph"),
+            )
     }
 
     fn apply_work_filter(&mut self, value: &str, cx: &mut Context<Self>) {
@@ -1043,7 +1217,8 @@ impl HjDesk {
         }
     }
 
-    pub(super) fn render_work(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_work(&self, has_body: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let filter_disabled = !self.work.has_repos || self.loading();
         let content = if self.loading() {
             h_flex().size_full().justify_center().gap_2().child(Spinner::new().small()).child("Loading…").into_any_element()
         } else if !self.work.has_repos {
@@ -1122,26 +1297,34 @@ impl HjDesk {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(div().font_semibold().text_size(UI_FONT).child("Work"))
+                    .when(has_body, |header| header.border_b_1().border_color(cx.theme().border))
+                    .child(div().flex_1().font_semibold().text_size(UI_FONT).child("Work"))
+                    .child(self.work_visible_toggle(filter_disabled, window, cx))
                     .child(
                         div()
                             .key_context("WorkBranchFilter")
                             .on_action(cx.listener(|desk, _: &EscapeFilter, window, cx| desk.clear_work_filter(window, cx)))
-                            .w(px(152.))
+                            .relative()
+                            .min_w_0()
+                            .w(gpui_kit::rems(152. / BASE_REM))
                             .child(
                                 Input::new(&self.work.filter)
                                     .id("work-filter")
                                     .accessibility_id("work-filter")
                                     .aria_label("Filter Work branches")
                                     .xsmall()
+                                    .h(HEADER_CONTROL_H)
                                     .text_size(UI_FONT)
                                     .cleanable(true)
-                                    .disabled(!self.work.has_repos || self.loading())
-                                    .prefix(Icon::new(IconName::Search).size(px(12.)).text_color(cx.theme().muted_foreground))
+                                    .disabled(filter_disabled)
+                                    .prefix(Icon::new(IconName::Search).size(window.rem_size() * (12. / BASE_REM)).text_color(cx.theme().muted_foreground))
+                                    .focus_bordered(false)
                                     .w_full(),
-                            ),
+                            )
+                            .when(!filter_disabled && self.work.filter.read(cx).focus_handle(cx).is_focused(window), |frame| {
+                                // The input owns editing and the clear button; this stroke takes no space or hits.
+                                frame.child(div().absolute().inset_0().rounded(cx.theme().radius).border_2().border_color(cx.theme().ring))
+                            }),
                     ),
             )
             .child(div().flex_1().min_h_0().text_color(cx.theme().muted_foreground).child(content))
@@ -1241,6 +1424,9 @@ impl HjDesk {
 }
 
 #[cfg(test)]
+mod visibility_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::demo::{MAIL, PAGING, PAY, SHOP};
@@ -1272,7 +1458,7 @@ mod tests {
         let mail = SharedString::from(format!("work-item-shop-{MAIL}"));
         let paging = SharedString::from(format!("work-item-shop-{PAGING}"));
         work_frame(cx, handle, |window, cx| {
-            assert_eq!(window.find("work-header").bounds().size.height, px(26.));
+            assert_eq!(window.find("work-header").bounds().size.height, px(32.));
             assert_eq!(window.find("work-filter").bounds().size.height, px(20.));
             window.find(mail.clone());
             window.find("tickets-row-ABC-134");
@@ -1411,6 +1597,7 @@ mod tests {
                 desk.ui.collapsed_repos.insert("shop".into());
                 desk.ui.collapsed.insert(SectionKind::Remote.key("shop"));
                 desk.ui.collapsed.insert(SectionKind::Worktrees.key("shop"));
+                desk.set_work_visible_only(false, cx);
                 desk.rebuild(window, cx);
             });
             window.render_frame(cx);
@@ -1452,6 +1639,8 @@ mod tests {
                 let repo = Arc::make_mut(&mut desk.snapshot).repos.iter_mut().find(|repo| repo.id == "shop").unwrap();
                 let template = repo.branches.iter().find(|branch| branch.kind == RefKind::Local).unwrap().clone();
                 repo.branches.extend((0..10_000).map(|i| Branch { name: format!("s144-load-{i:04}"), ..template.clone() }));
+                // Exercise searching all local refs, including ones not in Graph.
+                desk.set_work_visible_only(false, cx);
                 desk.rebuild(window, cx);
             });
             let runner = desk.read(cx).session.as_ref().unwrap().backend.demo_runner.as_ref().unwrap().clone();
@@ -1893,11 +2082,13 @@ mod tests {
             desk.update(cx, |desk, cx| {
                 let data = Arc::make_mut(&mut desk.snapshot).repos.iter_mut().find(|data| data.id == "shop").unwrap();
                 data.remotes = vec![Remote { name: "origin".into(), url: "https://example.test/shop.git".into() }];
+                data.branches.retain(|branch| branch.kind == RefKind::Local);
                 let branch = data.branches.iter().find(|branch| branch.kind == RefKind::Local).unwrap().clone();
                 for (remote, name) in [("origin", ORIGIN), ("backup", BACKUP)] {
                     data.branches.push(Branch { name: name.into(), kind: RefKind::Remote { remote: remote.into() }, is_head: false, ..branch.clone() });
                 }
                 desk.ui.filter = BARE.into();
+                desk.set_work_visible_only(false, cx);
                 desk.rebuild(window, cx);
                 let target = |name| {
                     desk.work.rows.iter().find(|row| matches!(&row.row, Row::Remote { name: remote, .. } if remote == name)).unwrap().target(&desk.snapshot)
@@ -2298,6 +2489,8 @@ mod tests {
         let (handle, desk) = crate::tests::open_demo_with_refs_visible(cx);
         crate::tests::wait_for_first_snapshot(cx, &desk);
         cx.update_window(handle, |_, window, cx| {
+            desk.update(cx, |desk, cx| desk.set_work_visible_only(false, cx));
+            window.render_frame(cx);
             window.click("work-remote-shop-origin", cx);
             window.drag_to(SharedString::from(format!("work-item-shop-{PAGING}")), "work-remote-branch-shop-origin/dev", cx);
         })

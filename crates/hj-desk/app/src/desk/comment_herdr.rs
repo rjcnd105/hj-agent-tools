@@ -149,14 +149,15 @@ impl Thread {
         }
     }
 
-    fn excerpt(item: &FeedItem) -> Self {
+    fn excerpt(item: &FeedItem) -> Option<Self> {
         let (subject, label) = match &item.target {
             FeedTarget::Ticket { key, source, .. } => (Subject::Ticket(key.clone(), Some(source.clone())), format!("{key} · {}", by(&item.author))),
             FeedTarget::PullRequest { repo, pr_id, source_branch, .. } => {
                 (Subject::Pr(repo.clone(), *pr_id, source_branch.clone()), format!("PR #{pr_id} · {}", by(&item.author)))
             }
+            FeedTarget::Slack { .. } => return None,
         };
-        Self { subject, label, prepared: herdr::prepare_comment_excerpt_context(item), pr_scope: None }
+        Some(Self { subject, label, prepared: herdr::prepare_comment_excerpt_context(item), pr_scope: None })
     }
 
     fn pr_window_note(&self) -> Option<&'static str> {
@@ -248,7 +249,11 @@ impl HjDesk {
         let desk = item.desk.clone();
         match cached {
             Some(thread) => self.open_comment_herdr(thread, desk, None, window, cx),
-            None => self.open_comment_herdr(Thread::excerpt(&item), desk, Some(item), window, cx),
+            None => {
+                if let Some(thread) = Thread::excerpt(&item) {
+                    self.open_comment_herdr(thread, desk, Some(item), window, cx);
+                }
+            }
         }
     }
 

@@ -1,9 +1,13 @@
-//! A tiny blocking JSON client. Providers talk to `dyn Http`, so tests swap the
+//! A tiny blocking HTTP client. Providers talk to `dyn Http`, so tests swap the
 //! network for canned responses and read back what would have been sent.
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, ensure};
 use serde_json::Value;
-use std::time::Duration;
+use std::{
+    hash::{BuildHasher as _, RandomState},
+    sync::Arc,
+    time::Duration,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -29,11 +33,12 @@ pub struct Request {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<Value>,
+    multipart: Option<Arc<Vec<u8>>>,
 }
 
 impl Request {
     pub fn new(method: Method, url: impl Into<String>) -> Self {
-        Self { method, url: url.into(), headers: Vec::new(), body: None }
+        Self { method, url: url.into(), headers: Vec::new(), body: None, multipart: None }
     }
 
     pub fn header(mut self, name: &str, value: impl Into<String>) -> Self {
@@ -44,6 +49,26 @@ impl Request {
     pub fn json(mut self, body: Value) -> Self {
         self.body = Some(body);
         self
+    }
+
+    /// A single Jira-style `file` part. `bytes` has already been size-checked by the caller.
+    pub fn multipart_file(mut self, filename: &str, mime: &str, bytes: Vec<u8>) -> Result<Self> {
+        ensure!(self.method == Method::Post && self.body.is_none(), "Multipart upload needs an empty POST request");
+        ensure!(!filename.contains(['\"', '\\']) && !filename.chars().any(char::is_control), "Invalid multipart filename");
+        ensure!(!mime.chars().any(char::is_control), "Invalid multipart content type");
+        let random = RandomState::new();
+        let boundary = (0_u64..)
+            .map(|attempt| format!("hjdesk-{:016x}", random.hash_one(attempt)))
+            .find(|candidate| !bytes.windows(candidate.len()).any(|window| window == candidate.as_bytes()))
+            .expect("a bounded file cannot contain every boundary");
+        let head = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n");
+        let tail = format!("\r\n--{boundary}--\r\n");
+        let mut payload = Vec::with_capacity(head.len() + bytes.len() + tail.len());
+        payload.extend_from_slice(head.as_bytes());
+        payload.extend(bytes);
+        payload.extend_from_slice(tail.as_bytes());
+        self.multipart = Some(Arc::new(payload));
+        Ok(self.header("Content-Type", format!("multipart/form-data; boundary={boundary}")))
     }
 }
 
@@ -92,14 +117,22 @@ impl Http for Ureq {
                 builder.call()
             }
             Method::Post | Method::Put => {
-                let mut builder = if request.method == Method::Post { self.agent.post(&request.url) } else { self.agent.put(&request.url) };
+                let mut builder = if request.multipart.is_some() {
+                    // Never forward a local file to a redirect destination.
+                    self.agent.post(&request.url).config().max_redirects(0).build()
+                } else if request.method == Method::Post {
+                    self.agent.post(&request.url)
+                } else {
+                    self.agent.put(&request.url)
+                };
                 builder = builder.header("Accept", "application/json");
                 for (name, value) in &request.headers {
                     builder = builder.header(name, value);
                 }
-                match &request.body {
-                    Some(body) => builder.header("Content-Type", "application/json").send(body.to_string()),
-                    None => builder.send_empty(),
+                match (&request.multipart, &request.body) {
+                    (Some(bytes), _) => builder.send(bytes.as_slice()),
+                    (None, Some(body)) => builder.header("Content-Type", "application/json").send(body.to_string()),
+                    (None, None) => builder.send_empty(),
                 }
             }
         };
@@ -235,6 +268,10 @@ pub mod testing {
         /// (method, url, body) of every request so far.
         pub fn calls(&self) -> Vec<(Method, String, Option<Value>)> {
             self.sent.lock().unwrap().iter().map(|r| (r.method, r.url.clone(), r.body.clone())).collect()
+        }
+
+        pub fn multipart(&self, index: usize) -> Option<Vec<u8>> {
+            self.sent.lock().unwrap()[index].multipart.as_ref().map(|bytes| bytes.to_vec())
         }
 
         pub fn header(&self, index: usize, name: &str) -> Option<String> {

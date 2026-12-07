@@ -157,7 +157,8 @@ fn polish_ticket_and_commit_forms_use_compact_controls(cx: &mut TestAppContext) 
     select(cx, handle, &desk, Selection::Ticket(TicketKey::parse("ABC-136").unwrap()));
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        assert_eq!(window.find("detail-ticket-status-chip").bounds().size.height, px(15.));
+        assert_eq!(window.find("detail-ticket-status-pill").bounds().size.height, px(15.));
+        assert_eq!(window.find("detail-ticket-status-chip").bounds().size.height, px(24.));
         assert_eq!(window.find("detail-comment-submit").bounds().size.height, px(24.));
         window.within("detail-comment-input").find_by_label("Add a comment");
     })

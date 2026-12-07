@@ -274,12 +274,12 @@ fn start_command_carries_the_review_label_and_does_not_focus() {
     let fake = FakeHerdr::default();
     let agent = AgentSpec { name: "agent".into(), argv: vec!["agent-bin".into(), "--safe".into()], oneshot: vec![], view_limit: Default::default() };
     let item = item();
-    let main = Path::new("/scratch/demo");
+    let roots = || herdr::RepositoryWorktrees { main: Path::new("/scratch/demo"), trees: &[] };
     let worktree = item.worktree_path().unwrap();
-    let tab = herdr::start_review(&fake, &agent, main, Some(&item), worktree, "r1", "review task").unwrap();
+    let tab = herdr::start_review(&fake, &agent, roots(), Some(&item), worktree, "r1", "review task").unwrap();
     assert_eq!(tab.address, "t-tab");
     assert!(tab.label_error.is_none());
-    let detached = herdr::start_review(&fake, &agent, main, Some(&item), Path::new("/state/review/demo/bbbbbbb"), "r2", "review task").unwrap();
+    let detached = herdr::start_review(&fake, &agent, roots(), Some(&item), Path::new("/state/review/demo/bbbbbbb"), "r2", "review task").unwrap();
     assert_eq!(detached.address, "t-bg");
     assert!(detached.label_error.is_none());
     let seen = fake.seen.into_inner().unwrap();
@@ -323,8 +323,8 @@ fn a_failed_review_label_keeps_the_started_address_and_queue_slot_until_exit() {
         let index = review::next_to_start(&reviews).unwrap();
         review::apply_event(&mut reviews[index], Event::Starting, 5);
     }
-    let started =
-        herdr::start_review(&fake, &agent, Path::new("/scratch/demo"), Some(&item), item.worktree_path().unwrap(), &reviews[2].id, "review task").unwrap();
+    let roots = herdr::RepositoryWorktrees { main: Path::new("/scratch/demo"), trees: &[] };
+    let started = herdr::start_review(&fake, &agent, roots, Some(&item), item.worktree_path().unwrap(), &reviews[2].id, "review task").unwrap();
     assert_eq!(started.address, "t-tab");
     assert_eq!(started.label_error.unwrap().to_string(), "could not attach label (exit 1)");
     review::apply_event(&mut reviews[2], Event::TerminalAppeared(&started.address), 6);

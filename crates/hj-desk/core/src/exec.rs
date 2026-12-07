@@ -208,7 +208,10 @@ fn run_one<'step>(step: &'step Step, services: &Services, report: &mut Report, w
                 start.task.with_context(&tickets, &comments, &item, &start.context, required)
             };
             report.output = match &start.agent {
-                crate::action::StartAgent::Single(agent) => herdr::start(services.runner, agent, &main, &item, task)?,
+                StartAgent::Single(agent) => {
+                    let roots = herdr::RepositoryWorktrees { main: &main, trees: worktrees.at(services.runner, &start.repo)? };
+                    herdr::start(services.runner, agent, roots, &item, &mut herdr::SpaceChoice::default(), task)?
+                }
                 crate::action::StartAgent::Preset(preset) => start_preset(services.runner, preset, &item, task(), &mut report.warnings)?,
             };
         }
@@ -229,7 +232,7 @@ fn run_one<'step>(step: &'step Step, services: &Services, report: &mut Report, w
                         return Ok(());
                     }
                 }
-                TicketOp::Comment { key, body } => tickets.add_comment(key, body)?,
+                TicketOp::Comment { key, body, extras } => tickets.add_comment_draft(key, body, extras)?,
                 TicketOp::AssignToMe { key } => tickets.assign_to_me(key)?,
             }
             report.written_trackers.insert(source);
@@ -342,7 +345,8 @@ pub fn launch_review(runner: &dyn Runner, record: &mut review::Review, request: 
     record.folder = Some(folder.clone());
     review::apply_event(record, review::Event::Starting, time::now());
     record.save(request.state_dir)?;
-    let launched = herdr::start_review(runner, request.agent, &main.path, request.item, &folder, &record.id, &message)?;
+    let roots = herdr::RepositoryWorktrees { main: &main.path, trees: &trees };
+    let launched = herdr::start_review(runner, request.agent, roots, request.item, &folder, &record.id, &message)?;
     review::apply_event(record, review::Event::TerminalAppeared(&launched.address), time::now());
     let mut warning = launched.label_error.map(|error| format!("Could not label review terminal: {error:#}"));
     if let Err(error) = record.save(request.state_dir) {
@@ -406,8 +410,9 @@ impl PresetRole {
 fn start_auto(runner: &dyn Runner, work: &AutoWork, report: &mut Report) -> Result<()> {
     let mut started = 0;
     let mut failures = Vec::new();
+    let mut space = herdr::SpaceChoice::default();
     for launch in &work.launches {
-        let result = start_auto_launch(runner, work, launch, &mut report.warnings);
+        let result = start_auto_launch(runner, work, launch, &mut space, &mut report.warnings);
         match result {
             Ok(output) => {
                 report.output = output;
@@ -426,17 +431,32 @@ fn start_auto(runner: &dyn Runner, work: &AutoWork, report: &mut Report) -> Resu
     Ok(())
 }
 
-fn start_auto_launch(runner: &dyn Runner, work: &AutoWork, launch: &AutoWorkLaunch, warnings: &mut Vec<String>) -> Result<String> {
+fn start_auto_launch(
+    runner: &dyn Runner,
+    work: &AutoWork,
+    launch: &AutoWorkLaunch,
+    space: &mut herdr::SpaceChoice,
+    warnings: &mut Vec<String>,
+) -> Result<String> {
     let mut item = launch.item.clone();
-    if let Some(create) = &launch.create {
+    let trees = if let Some(create) = &launch.create {
         create.run_for_report(runner)?;
-        item.worktree = git::worktrees(runner, &work.repo)?.into_iter().find(|tree| tree.branch.as_deref() == Some(&item.branch));
+        let trees = git::worktrees(runner, &work.repo)?;
+        item.worktree = trees.iter().find(|tree| tree.branch.as_deref() == Some(&item.branch)).cloned();
+        trees
     } else {
         let live = runner.run(&git::git(&work.repo).args(["symbolic-ref", "--quiet", "HEAD"]))?.ok().context("The current branch is no longer available")?;
         ensure!(live.trim().strip_prefix("refs/heads/") == Some(item.branch.as_str()), "The current branch changed; reopen Start with Agent");
-    }
+        match &launch.agent {
+            StartAgent::Single(_) => git::worktrees(runner, &work.repo).unwrap_or_default(),
+            StartAgent::Preset(_) => Vec::new(),
+        }
+    };
     let output = match &launch.agent {
-        StartAgent::Single(agent) => herdr::start(runner, agent, &work.main, &item, || launch.prompt.clone()),
+        StartAgent::Single(agent) => {
+            let roots = herdr::RepositoryWorktrees { main: &work.main, trees: &trees };
+            herdr::start(runner, agent, roots, &item, space, || launch.prompt.clone())
+        }
         StartAgent::Preset(preset) => {
             start_preset_in(runner, preset, item.worktree_path().context("No Worktree for the team")?, Some(&item), &launch.prompt, warnings)
         }

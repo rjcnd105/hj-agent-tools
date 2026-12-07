@@ -17,7 +17,7 @@ use hj_desk_core::ticket::{Comment, GroupBy, Status, Ticket, TicketKey, TrackerS
 use hj_desk_core::undo;
 use hj_desk_core::workitem::{self, WorkItem};
 use hj_desk_providers::http::{Http, Ureq};
-use hj_desk_providers::time;
+use hj_desk_providers::{slack, time};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -39,9 +39,8 @@ pub struct Backend {
     pub forge_problems: BTreeMap<String, String>,
     /// What a Connect form checks a token against.
     pub http: Arc<dyn Http>,
-    /// The reader of each desk's deploy channels, by desk name. A desk is
-    /// absent, with the reason in `slack_problems`, when one of its deploy rules
-    /// is on and it has no token; absent from both when none of its rules is on.
+    /// One read-only Slack connection per Desk with a token, for Summary and deploy channels.
+    /// A missing token is a problem only for a Desk with an enabled deploy rule.
     pub slack: BTreeMap<String, Slack>,
     pub slack_problems: BTreeMap<String, String>,
     /// Where `automation::State` is kept. Only the deploy poll writes it.
@@ -61,7 +60,27 @@ pub struct Slack {
 impl Slack {
     /// The newest messages of a channel, oldest first.
     pub fn history(&self, channel: &str) -> Result<Vec<Message>> {
-        hj_desk_providers::slack::history(self.http.as_ref(), &self.token, channel, None)
+        slack::history(self.http.as_ref(), &self.token, channel, None)
+    }
+
+    pub fn is_bot(&self) -> bool {
+        self.token.starts_with("xoxb-")
+    }
+
+    pub fn identity(&self) -> Result<slack::Identity> {
+        slack::identity(self.http.as_ref(), &self.token)
+    }
+
+    pub fn recent_mentions(&self, me: &slack::Identity, since: i64, limit: usize) -> Result<slack::SummaryBatch> {
+        let mut batch = slack::recent_mentions(self.http.as_ref(), &self.token, &me.user_id, since, limit)?;
+        for message in batch.messages.iter_mut().filter(|message| message.url.is_empty()) {
+            message.url = slack::permalink(&me.url, &message.channel_id, &message.ts);
+        }
+        Ok(batch)
+    }
+
+    pub fn recent_dms(&self, me: &slack::Identity, since: i64, limit: usize, cursor: &slack::DmCursor) -> Result<slack::DmPage> {
+        slack::recent_dms(self.http.as_ref(), &self.token, &me.user_id, &me.url, since, limit, cursor)
     }
 }
 
@@ -97,11 +116,13 @@ impl Backend {
         let http: Arc<dyn Http> = Arc::new(Ureq::new());
         let mut slack = BTreeMap::new();
         let mut slack_problems = BTreeMap::new();
-        // The keychain is asked only for a desk with a rule that needs the answer.
-        for desk in config.desks.iter().filter(|desk| desk.projects.iter().any(|project| project.deploys.iter().any(|rule| rule.enabled))) {
+        for desk in &config.desks {
             match hj_desk_providers::desk_secret(runner.as_ref(), hj_desk_providers::SLACK_TOKEN, &desk.name) {
                 Ok(token) => drop(slack.insert(desk.name.clone(), Slack { http: http.clone(), token })),
-                Err(err) => drop(slack_problems.insert(desk.name.clone(), err.to_string())),
+                Err(err) if desk.projects.iter().any(|project| project.deploys.iter().any(|rule| rule.enabled)) => {
+                    slack_problems.insert(desk.name.clone(), err.to_string());
+                }
+                Err(_) => {}
             }
         }
         let use_wt = runner.run(&Cmd::new("wt").arg("--version")).is_ok_and(|out| out.code == 0);
@@ -1187,7 +1208,7 @@ pub enum Row {
     Worktree { repo: String, tree: Worktree },
     Stash { repo: String, stash: Stash },
     Tag { repo: String, tag: Tag },
-    Remote { repo: String, name: String, url: Option<String> },
+    Remote { repo: String, name: String, url: Option<String>, count: usize },
     Problem { repo: Option<String>, message: String },
 }
 
@@ -1300,19 +1321,38 @@ impl Row {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct UiState {
     pub collapsed: BTreeSet<String>,
     pub collapsed_repos: BTreeSet<String>,
     expanded_remotes: BTreeSet<(String, String)>,
     pub filter: String,
     pub work_filter: String,
+    pub work_visible_only: bool,
     pub hidden: BTreeMap<String, BTreeSet<String>>,
     pub solo: Option<(String, String)>,
     pub selected: Option<Selection>,
     pub pr_closed_expanded: bool,
     /// A pending scroll request, consumed by the next rebuilt list that contains the ref.
     pub reveal: Option<(String, String)>,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            collapsed: BTreeSet::new(),
+            collapsed_repos: BTreeSet::new(),
+            expanded_remotes: BTreeSet::new(),
+            filter: String::new(),
+            work_filter: String::new(),
+            work_visible_only: true,
+            hidden: BTreeMap::new(),
+            solo: None,
+            selected: None,
+            pr_closed_expanded: false,
+            reveal: None,
+        }
+    }
 }
 
 impl UiState {
@@ -1474,8 +1514,62 @@ pub fn pull_request_rows(snapshot: &Snapshot, ui: &UiState, shows: impl Fn(&str)
     list
 }
 
+#[cfg(test)]
 pub fn rows(snapshot: &Snapshot, ui: &UiState) -> Vec<Row> {
     rows_in(snapshot, ui, |_| true)
+}
+
+#[cfg(test)]
+fn rows_in(snapshot: &Snapshot, ui: &UiState, shows: impl Fn(&str) -> bool) -> Vec<Row> {
+    rows_with_branches(snapshot, ui, shows, |repo| {
+        let items = snapshot.items.iter().enumerate().filter_map(|(ix, item)| (item.repo == repo.id).then_some(ix)).collect();
+        std::borrow::Cow::Owned(BranchGroups::new(repo, 0..repo.branches.len(), items))
+    })
+}
+
+/// Indices into `RepoData.branches`, in Snapshot order within each group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchGroups {
+    locals: Vec<usize>,
+    remotes: BTreeMap<String, RemoteBranches>,
+    pub items: Vec<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RemoteBranches {
+    configured: Option<usize>,
+    indices: Vec<usize>,
+}
+
+impl BranchGroups {
+    pub fn new(repo: &RepoData, indices: impl IntoIterator<Item = usize>, items: Vec<usize>) -> Self {
+        let mut locals = Vec::new();
+        let mut remotes: BTreeMap<_, _> =
+            repo.remotes.iter().enumerate().map(|(ix, remote)| (remote.name.clone(), RemoteBranches { configured: Some(ix), indices: Vec::new() })).collect();
+        for ix in indices {
+            match &repo.branches[ix].kind {
+                RefKind::Local => locals.push(ix),
+                RefKind::Remote { remote } => {
+                    if let Some(group) = remotes.get_mut(remote) {
+                        group.indices.push(ix);
+                    } else {
+                        remotes.insert(remote.clone(), RemoteBranches { configured: None, indices: vec![ix] });
+                    }
+                }
+            }
+        }
+        Self { locals, remotes, items }
+    }
+
+    pub fn indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.locals.iter().chain(self.remotes.values().flat_map(|group| &group.indices)).copied()
+    }
+}
+
+/// A remote-only ref without activity belongs under Remote, not in a second
+/// Work Item row. Real Work Items remain visible even if their tip is off-page.
+pub fn active_work_item(item: &WorkItem) -> bool {
+    item.worktree.is_some() || !item.prs.is_empty() || !item.agents.is_empty() || !item.servers.is_empty()
 }
 
 struct WorkFilter(Vec<String>);
@@ -1538,8 +1632,13 @@ pub fn terminal_activity_changes_work_filter(ui: &UiState, item: &WorkItem, prev
         && filter.matches_terminal(&item.branch, previous) != filter.matches_terminal(&item.branch, current)
 }
 
-/// The rows of the repositories `shows` accepts by id, such as those of the active project tab.
-pub fn rows_in(snapshot: &Snapshot, ui: &UiState, shows: impl Fn(&str) -> bool) -> Vec<Row> {
+/// The rows of the repositories `shows` accepts by id, visiting only the indexed branch groups.
+pub fn rows_with_branches<'a>(
+    snapshot: &Snapshot,
+    ui: &UiState,
+    shows: impl Fn(&str) -> bool,
+    branches: impl Fn(&RepoData) -> std::borrow::Cow<'a, BranchGroups>,
+) -> Vec<Row> {
     let mut rows = Vec::new();
     let filter = WorkFilter::new(&ui.filter);
     let names = WorkFilter::new(&ui.work_filter);
@@ -1560,7 +1659,8 @@ pub fn rows_in(snapshot: &Snapshot, ui: &UiState, shows: impl Fn(&str) -> bool) 
         if !searching && ui.collapsed_repos.contains(id) {
             continue;
         }
-        for item in snapshot.items.iter().filter(|item| &item.repo == id) {
+        let groups = branches(repo);
+        for item in groups.items.iter().map(|&ix| &snapshot.items[ix]) {
             let branch = &item.branch;
             if ui.is_hidden(id, branch)
                 || (!ui.shows(id, branch) && !item.remote.as_ref().is_some_and(|remote| ui.shows(id, &remote.name)))
@@ -1595,17 +1695,16 @@ pub fn rows_in(snapshot: &Snapshot, ui: &UiState, shows: impl Fn(&str) -> bool) 
             id,
             SectionKind::Local,
             ui,
-            repo.branches
+            groups
+                .locals
                 .iter()
+                .map(|&ix| &repo.branches[ix])
                 .filter(|branch| {
-                    branch.kind == RefKind::Local
-                        && ui.shows(id, &branch.name)
-                        && names.matches(&[&branch.name])
-                        && (repo_matches || filter.matches(&[&branch.name, &branch.subject]))
+                    ui.shows(id, &branch.name) && names.matches(&[&branch.name]) && (repo_matches || filter.matches(&[&branch.name, &branch.subject]))
                 })
                 .map(|branch| Row::Branch { repo: id.clone(), branch: branch.clone() }),
         );
-        remote_section(&mut rows, repo, ui, &filter, &names, repo_matches);
+        remote_section(&mut rows, repo, &groups, ui, &filter, &names, repo_matches);
         section(
             &mut rows,
             id,
@@ -1651,36 +1750,43 @@ pub fn rows_in(snapshot: &Snapshot, ui: &UiState, shows: impl Fn(&str) -> bool) 
     rows
 }
 
-fn remote_section(rows: &mut Vec<Row>, repo: &RepoData, ui: &UiState, filter: &WorkFilter, names: &WorkFilter, repo_matches: bool) {
+fn remote_section(rows: &mut Vec<Row>, repo: &RepoData, groups: &BranchGroups, ui: &UiState, filter: &WorkFilter, names: &WorkFilter, repo_matches: bool) {
     let id = &repo.id;
     let searching = ui.work_branches_filtered();
-    let mut remotes: BTreeMap<&str, (Option<&str>, Vec<&Branch>)> =
-        repo.remotes.iter().map(|remote| (remote.name.as_str(), (Some(remote.url.as_str()), Vec::new()))).collect();
-    // Remote-tracking refs can remain without a configured remote. Show their
-    // group, but only configured remotes get the remote-management menu.
-    for branch in &repo.branches {
-        if let RefKind::Remote { remote } = &branch.kind {
-            remotes.entry(remote).or_default().1.push(branch);
-        }
-    }
-    remotes.retain(|name, (url, branches)| {
+    let section_expanded = searching || !ui.collapsed.contains(&SectionKind::Remote.key(id));
+    let no_manual_hiding = !ui.hidden.contains_key(id) && ui.solo_in(id).is_none();
+    let mut total = 0;
+    let mut any_group = false;
+    let header = rows.len();
+    for (name, group) in &groups.remotes {
+        let url = group.configured.map(|ix| repo.remotes[ix].url.as_str());
         let group_matches = repo_matches || filter.matches(&[name, url.unwrap_or_default()]);
-        branches.retain(|branch| {
-            ui.shows(id, &branch.name) && names.matches(&[&branch.name]) && (group_matches || filter.matches(&[&branch.name, &branch.subject]))
-        });
-        (!searching && group_matches) || !branches.is_empty()
-    });
-    if remotes.is_empty() {
-        return;
-    }
-    rows.push(Row::Section { repo: id.clone(), kind: SectionKind::Remote, count: remotes.len() });
-    if searching || !ui.collapsed.contains(&SectionKind::Remote.key(id)) {
-        for (name, (url, branches)) in remotes {
-            rows.push(Row::Remote { repo: id.clone(), name: name.to_owned(), url: url.map(str::to_owned) });
-            if searching || ui.remote_expanded(id, name) {
-                rows.extend(branches.into_iter().map(|branch| Row::Branch { repo: id.clone(), branch: branch.clone() }));
+        let expanded = section_expanded && (searching || ui.remote_expanded(id, name));
+        let row = rows.len();
+        let count = if !expanded && !searching && group_matches && no_manual_hiding {
+            // A collapsed, unfiltered group needs only its already indexed length.
+            group.indices.len()
+        } else {
+            let matching = group.indices.iter().map(|&ix| &repo.branches[ix]).filter(|branch| {
+                ui.shows(id, &branch.name) && names.matches(&[&branch.name]) && (group_matches || filter.matches(&[&branch.name, &branch.subject]))
+            });
+            if expanded {
+                rows.extend(matching.map(|branch| Row::Branch { repo: id.clone(), branch: branch.clone() }));
+                rows.len() - row
+            } else {
+                matching.count()
+            }
+        };
+        if count != 0 || (!searching && group_matches) {
+            total += count;
+            any_group = true;
+            if section_expanded {
+                rows.insert(row, Row::Remote { repo: id.clone(), name: name.clone(), url: url.map(str::to_owned), count });
             }
         }
+    }
+    if any_group {
+        rows.insert(header, Row::Section { repo: id.clone(), kind: SectionKind::Remote, count: total });
     }
 }
 
@@ -1700,14 +1806,11 @@ fn section(rows: &mut Vec<Row>, repo: &str, kind: SectionKind, ui: &UiState, chi
     rows[header] = Row::Section { repo: repo.to_owned(), kind, count };
 }
 
+pub fn branch_target(repo: &str, branch: &Branch) -> Target {
+    Target::Branch { repo: repo.to_owned(), name: branch.name.clone(), kind: branch.kind.clone(), upstream: branch.upstream.clone(), sha: branch.sha.clone() }
+}
+
 pub fn target(row: &Row, snapshot: &Snapshot) -> Option<Target> {
-    let branch_target = |repo: &str, branch: &Branch| Target::Branch {
-        repo: repo.to_owned(),
-        name: branch.name.clone(),
-        kind: branch.kind.clone(),
-        upstream: branch.upstream.clone(),
-        sha: branch.sha.clone(),
-    };
     Some(match row {
         Row::Repo { repo } => Target::Repo { repo: repo.clone() },
         Row::Item { repo, branch } => {
@@ -1725,7 +1828,7 @@ pub fn target(row: &Row, snapshot: &Snapshot) -> Option<Target> {
         Row::ItemPr { repo, pr, .. } => Target::PullRequest { repo: repo.clone(), pr: pr.clone() },
         Row::ItemAgent { terminal, .. } => Target::Agent { terminal: terminal.clone() },
         Row::ItemServer { terminal, .. } => Target::Server { terminal: terminal.clone() },
-        Row::Remote { repo, name, url } => Target::Remote { repo: repo.clone(), name: name.clone(), url: url.clone()? },
+        Row::Remote { repo, name, url, .. } => Target::Remote { repo: repo.clone(), name: name.clone(), url: url.clone()? },
         Row::Section { .. } | Row::Problem { .. } => return None,
     })
 }
@@ -1737,6 +1840,12 @@ pub struct DragRef {
     pub reference: RefTarget,
 }
 
+impl DragRef {
+    pub fn for_branch(repo: &str, branch: &Branch) -> Self {
+        Self { repo: repo.to_owned(), reference: RefTarget::Branch { name: branch.name.clone(), kind: branch.kind.clone() } }
+    }
+}
+
 pub fn drag(row: &Row, snapshot: &Snapshot) -> Option<DragRef> {
     let (repo, branch) = match row {
         Row::Branch { repo, branch } => (repo, branch),
@@ -1746,7 +1855,7 @@ pub fn drag(row: &Row, snapshot: &Snapshot) -> Option<DragRef> {
         }
         _ => return None,
     };
-    Some(DragRef { repo: repo.clone(), reference: RefTarget::Branch { name: branch.name.clone(), kind: branch.kind.clone() } })
+    Some(DragRef::for_branch(repo, branch))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2007,6 +2116,20 @@ mod tests {
         assert_eq!(shop_cache.ticket_views[&shop.views[1].id].fetched_at, 2);
         assert_eq!(load_cache(dir, &config, pay).unwrap().data.herdr_error.as_deref(), Some("latest"));
         assert!(!queue.lock().unwrap().running);
+    }
+
+    #[test]
+    fn saved_slack_token_connects_a_desk_without_deploy_rules() {
+        let (_, fixture) = demo::build().unwrap();
+        let config = Config { desks: vec![Desk { name: "inbox".into(), ..Desk::default() }], ..Config::default() };
+        let token = "xoxp-test";
+        let secret = hj_desk_providers::scoped(hj_desk_providers::SLACK_TOKEN, "inbox");
+        hj_desk_providers::secret::store(fixture.runner.as_ref(), &secret, token).unwrap();
+
+        let connected = Backend::connect(&config, fixture.runner.clone(), fixture.config_path.clone());
+
+        assert!(connected.slack.contains_key("inbox"));
+        assert!(connected.slack_problems.is_empty());
     }
 
     #[test]

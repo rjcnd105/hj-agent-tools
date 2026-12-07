@@ -194,7 +194,12 @@ impl DemoRunner {
 
     #[cfg(test)]
     pub fn add_herdr_space(&self, id: &str, folder: PathBuf) {
-        self.spaces.lock().unwrap().push(herdr::Space { id: id.into(), folder: Some(folder), machine: None, active: false, tabs: vec![] });
+        self.spaces.lock().unwrap().push(herdr::Space { id: id.into(), name: None, folder: Some(folder), machine: None, active: false, tabs: vec![] });
+    }
+
+    #[cfg(test)]
+    pub fn clear_herdr_spaces(&self) {
+        self.spaces.lock().unwrap().clear();
     }
 
     #[cfg(test)]
@@ -466,7 +471,8 @@ impl Runner for DemoRunner {
                     let mut spaces = self.spaces.lock().unwrap();
                     let id = format!("demo-space-{}", spaces.len() + 1);
                     let shell = herdr::Tab { id: format!("{id}-shell"), active: true, terminals: vec![] };
-                    spaces.push(herdr::Space { id: id.clone(), folder: Some(folder.into()), machine: None, active: false, tabs: vec![shell] });
+                    let name = args["name"].as_str().map(str::to_owned);
+                    spaces.push(herdr::Space { id: id.clone(), name, folder: Some(folder.into()), machine: None, active: false, tabs: vec![shell] });
                     return Ok(Output { code: 0, stdout: json!({"space": id}).to_string(), stderr: String::new() });
                 }
                 "tab.new" if args.starts_with('{') => {
@@ -549,12 +555,12 @@ impl Runner for DemoRunner {
 
 /// The demo's network. Its deploy channel's messages are the Slack answer in
 /// `slack.json` in the sandbox, none when the file is absent; every read is
-/// noted in `slack.log`. Besides a channel history it answers only the
-/// sign-in checks of a Connect form, and accepts every token but `wrong`.
+/// noted in `slack.log`. Summary and Connect use their own canned answers.
 struct DemoHttp(PathBuf);
 
 pub const SLACK_ANSWER: &str = "slack.json";
 pub const SLACK_LOG: &str = "slack.log";
+pub(crate) const SLACK_SUMMARY_TOKEN: &str = "xoxp-demo-summary";
 
 /// `Basic` and `Bearer` values of the token `wrong`, with any email before it.
 fn refused(request: &Request) -> bool {
@@ -567,7 +573,40 @@ impl Http for DemoHttp {
     fn send(&self, request: &Request) -> Result<Value> {
         let url = request.url.as_str();
         if url == "https://slack.com/api/auth.test" {
-            return Ok(if refused(request) { json!({ "ok": false, "error": "invalid_auth" }) } else { json!({ "ok": true, "user": "demo", "team": "Demo" }) });
+            return Ok(if refused(request) {
+                json!({ "ok": false, "error": "invalid_auth" })
+            } else {
+                json!({ "ok": true, "user_id": "UDEMO", "user": "demo", "team": "Demo", "url": "https://example.slack.com/" })
+            });
+        }
+        let slack_fixture = request.headers.iter().any(|(key, value)| key == "Authorization" && value.strip_prefix("Bearer ") == Some(SLACK_SUMMARY_TOKEN));
+        if url.starts_with("https://slack.com/api/search.messages?") {
+            return Ok(if slack_fixture {
+                let at = hj_desk_providers::time::now() - 480;
+                json!({"ok":true,"messages":{"matches":[{
+                    "ts":format!("{at}.000001"),"channel":{"id":"CDEMOFEED","name":"release-coordination-and-checkout-updates"},
+                    "user":"UDEMO2","username":"Release coordinator",
+                    "text":"<@UDEMO> could you check the staging checklist before the next release window?"
+                }]}})
+            } else {
+                json!({"ok":true,"messages":{"matches":[]}})
+            });
+        }
+        if url.starts_with("https://slack.com/api/conversations.list?") {
+            return Ok(if slack_fixture {
+                json!({"ok":true,"channels":[{"id":"DDEMOFEED","is_im":true,"user":"UDEMO2"}]})
+            } else {
+                json!({"ok":true,"channels":[]})
+            });
+        }
+        if url.starts_with("https://slack.com/api/conversations.history?channel=DDEMOFEED&") && slack_fixture {
+            let at = hj_desk_providers::time::now() - 720;
+            return Ok(json!({"ok":true,"messages":[{
+                "ts":format!("{at}.000002"),"user":"UDEMO2","text":"The staging smoke test passed. I have two follow-up notes for tomorrow."
+            }]}));
+        }
+        if url == "https://slack.com/api/users.info?user=UDEMO2" && slack_fixture {
+            return Ok(json!({"ok":true,"user":{"profile":{"display_name":"Release coordinator"}}}));
         }
         if url.ends_with("/rest/api/3/myself") || url == "https://api.bitbucket.org/2.0/user" {
             if refused(request) {
@@ -678,6 +717,7 @@ fn build_in(state: Option<&PersistentState>, inbox_fixture: bool, batch_fixture:
     // Keep an ADR 0002 space in the fixture to exercise existing layouts.
     let spaces = Mutex::new(vec![herdr::Space {
         id: "demo-mail".into(),
+        name: None,
         folder: Some(mail_tree),
         machine: None,
         active: true,
@@ -979,7 +1019,7 @@ fn backend(config: &Config, fakes: Arc<Fakes>) -> Backend {
         .desks
         .iter()
         .filter(|desk| desk.projects.iter().any(|project| project.deploys.iter().any(|rule| rule.enabled)))
-        .map(|desk| (desk.name.clone(), Slack { http: fakes.http.clone(), token: "demo".into() }))
+        .map(|desk| (desk.name.clone(), Slack { http: fakes.http.clone(), token: if cfg!(test) { "demo" } else { SLACK_SUMMARY_TOKEN }.into() }))
         .collect();
     let mut forges = BTreeMap::new();
     let mut forge_refs = BTreeMap::new();

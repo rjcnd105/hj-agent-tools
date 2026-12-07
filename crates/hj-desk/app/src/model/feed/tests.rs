@@ -32,7 +32,7 @@ impl Http for Probe {
         self.peak.fetch_max(busy, Relaxed);
         std::thread::sleep(std::time::Duration::from_millis(4));
         self.busy.fetch_sub(1, Relaxed);
-        if request.url.ends_with("/comment?orderBy=-created&maxResults=3") {
+        if request.url.ends_with("/comment?orderBy=-created&maxResults=3&expand=renderedBody") {
             assert_eq!(request.method, Method::Get);
             let comments = if request.url.contains("/issue/IN-1/") {
                 vec![json!({"id":"one","author":{"displayName":"QA"},"created":time::iso_utc(NOW - 1),"body":"Old site comment"})]
@@ -52,6 +52,14 @@ impl Http for Probe {
         }
         assert_eq!(request.method, Method::Post);
         let body = request.body.as_ref().unwrap();
+        if request.url.ends_with("/search/jql") {
+            assert!(body["jql"].as_str().unwrap().contains("assignee = currentUser()"));
+            return Ok(json!({"issues":[]}));
+        }
+        if body["query"].as_str().unwrap().starts_with("query SummaryIssues") {
+            assert_eq!(body["variables"]["filter"]["assignee"], json!({"isMe":{"eq":true}}));
+            return Ok(json!({"data":{"issues":{"nodes":[]}}}));
+        }
         assert!(body["query"].as_str().unwrap().starts_with("query RecentComments"));
         Ok(json!({"data":{"comments":{"nodes":[]}}}))
     }
@@ -69,6 +77,493 @@ fn view_ticket(id: u32) -> Ticket {
     Ticket { updated: time::iso_utc(NOW - i64::from(id)), comment_count: 1, ..fixture::ticket(&format!("IN-{id}"), "Title", "할 일", None) }
 }
 
+#[derive(Default)]
+struct SlackProbe {
+    calls: Mutex<Vec<String>>,
+    mention_scope_missing: AtomicBool,
+    left_group_dm: AtomicBool,
+}
+
+impl Http for SlackProbe {
+    fn send(&self, request: &Request) -> Result<Value> {
+        assert_eq!(request.method, Method::Get);
+        assert!(request.body.is_none());
+        let method = request.url.strip_prefix("https://slack.com/api/").unwrap().split('?').next().unwrap();
+        self.calls.lock().unwrap().push(method.to_owned());
+        Ok(match method {
+            "auth.test" => json!({"ok":true,"user_id":"U1","url":"https://example.slack.com/","team":"Fixture"}),
+            "search.messages" if self.mention_scope_missing.load(Relaxed) => json!({"ok":false,"error":"missing_scope"}),
+            "search.messages" => json!({"ok":true,"messages":{"matches":[
+                {"ts":format!("{}.000001",NOW-10),"channel":{"id":"C1","name":"inbox"},"user":"U2","text":"Mention <@U1>"},
+                {"ts":format!("{}.000002",NOW-15),"channel":{"id":"D1","is_im":true},"user":"U2","text":"Same message through search"},
+                {"ts":format!("{}.000001",NOW-86_401),"channel":{"id":"C1","name":"inbox"},"text":"Outside one day"}
+            ]}}),
+            "conversations.list" if self.left_group_dm.load(Relaxed) => json!({"ok":true,"channels":[]}),
+            "conversations.list" => json!({"ok":true,"channels":[{"id":"D1","is_mpim":true}]}),
+            "conversations.history" => {
+                assert!(request.url.contains(&format!("oldest={}", NOW - 86_400)));
+                json!({"ok":true,"messages":[{"user":"U2","text":"A private message","ts":format!("{}.000002",NOW-15)}]})
+            }
+            "users.info" => json!({"ok":true,"user":{"real_name":"Test sender"}}),
+            _ => panic!("Unexpected method {method}"),
+        })
+    }
+}
+
+#[test]
+fn slack_is_scoped_cooled_down_rule_filtered_and_not_saved_to_disk() {
+    let (mut config, mut backend) = demo::build().unwrap();
+    let slack = Arc::new(SlackProbe::default());
+    backend.slack.insert(demo::PAY.into(), Slack { http: slack.clone(), token: "xoxp-fixture".into() });
+    config.summary.days = 1;
+    let snapshot = Snapshot::default();
+    let tickets = BTreeMap::<TrackerSource, Vec<Ticket>>::new();
+    let run = |config: &Config, refresh: &FeedRefresh, now, desk: &str| {
+        let only = FeedOrigin::Slack(desk.into());
+        load_feed(config, &backend, FeedRequest { active_desk: desk, tickets: &tickets, snapshot: &snapshot, previous: refresh, only: Some(&only), now })
+    };
+    let first = run(&config, &FeedRefresh::default(), NOW, demo::PAY);
+    let kinds: Vec<_> = first.items.iter().map(|item| &item.kind).collect();
+    assert_eq!(kinds, [&FeedKind::SlackMention, &FeedKind::SlackDm]);
+    assert_eq!(first.items[0].excerpt, "Mention @you");
+    assert_eq!(first.items[1].url, format!("https://example.slack.com/archives/D1/p{}000002", NOW - 15));
+    assert!(first.items.iter().all(|item| item.desk == demo::PAY));
+    let methods = || std::mem::take(&mut *slack.calls.lock().unwrap());
+    assert_eq!(methods(), ["auth.test", "search.messages", "conversations.list", "conversations.history", "users.info"]);
+
+    let quiet = load_feed(
+        &config,
+        &backend,
+        FeedRequest { active_desk: demo::PAY, tickets: &tickets, snapshot: &snapshot, previous: &first, only: None, now: NOW + 1 },
+    );
+    assert_eq!(quiet.items, first.items);
+    assert!(methods().is_empty());
+
+    let mut live = Snapshot::default();
+    first.apply(&mut live);
+    let mut cold = Snapshot::default();
+    copy_for_desk(&live, &mut cold, &config, config.desk(demo::PAY).unwrap());
+    assert!(cold.feed.is_empty());
+    assert!(cold.feed_connections.values().all(|connection| *connection != FeedConnection::Slack));
+    assert!(FeedRefresh::restore_after_connect(&config, &backend, [FeedRefresh::cached_snapshot(&live)], NOW).items.is_empty());
+
+    config.summary.include_slack_dms = false;
+    let mentions = run(&config, &first, NOW, demo::PAY);
+    assert_eq!(mentions.items.len(), 2, "a DM mention remains visible with DMs disabled");
+    assert!(mentions.items.iter().all(|item| item.kind == FeedKind::SlackMention));
+    assert_eq!(methods(), ["auth.test", "search.messages"]);
+    config.summary.include_slack_mentions = false;
+    let off = run(&config, &mentions, NOW, demo::PAY);
+    assert!(off.items.is_empty());
+    assert!(methods().is_empty());
+}
+
+#[test]
+fn slack_dm_refresh_removes_cards_for_a_departed_group_after_a_complete_listing() {
+    let (mut config, mut backend) = demo::build().unwrap();
+    config.summary.days = 1;
+    config.summary.include_slack_mentions = false;
+    let slack = Arc::new(SlackProbe::default());
+    backend.slack.insert(demo::PAY.into(), Slack { http: slack.clone(), token: "xoxp-fixture".into() });
+    let target = FeedOrigin::Slack(demo::PAY.into());
+    let run = |previous: &FeedRefresh| {
+        load_feed(
+            &config,
+            &backend,
+            FeedRequest { active_desk: demo::PAY, tickets: &BTreeMap::new(), snapshot: &Snapshot::default(), previous, only: Some(&target), now: NOW },
+        )
+    };
+
+    let first = run(&FeedRefresh::default());
+    assert_eq!(first.items.len(), 1);
+    assert_eq!(first.items[0].title, "Group DM");
+    slack.calls.lock().unwrap().clear();
+    slack.left_group_dm.store(true, Relaxed);
+    assert!(run(&first).items.is_empty(), "the former group's message is still within lookback, but no longer accessible");
+    assert_eq!(*slack.calls.lock().unwrap(), ["auth.test", "conversations.list"]);
+}
+
+#[test]
+fn slack_dm_refresh_rotates_within_and_across_pages_without_dropping_skipped_cards() {
+    #[derive(Default)]
+    struct Inbox {
+        stage: AtomicUsize,
+        calls: Mutex<Vec<String>>,
+    }
+    impl Http for Inbox {
+        fn send(&self, request: &Request) -> Result<Value> {
+            assert_eq!(request.method, Method::Get);
+            assert!(request.body.is_none());
+            let api = request.url.strip_prefix("https://slack.com/api/").unwrap();
+            self.calls.lock().unwrap().push(api.into());
+            let (method, params) = api.split_once('?').unwrap_or((api, ""));
+            let channel = |id| json!({"id":format!("D{id}"),"is_im":true});
+            let stage = self.stage.load(Relaxed);
+            Ok(match method {
+                "auth.test" => {
+                    let user = if stage < 6 { "U1" } else { "U9" };
+                    json!({"ok":true,"user_id":user,"url":"https://example.slack.com/"})
+                }
+                "conversations.list" if params.ends_with("&cursor=page%2B2%3D") => match stage {
+                    2 => json!({"ok":true,"channels":[channel(10)]}),
+                    5 => json!({"ok":true,"channels":[]}),
+                    8 => json!({"ok":false,"error":"invalid_cursor"}),
+                    _ => panic!("Unexpected next page at refresh {stage}"),
+                },
+                "conversations.list" if stage == 9 => {
+                    assert!(!params.contains("cursor="));
+                    json!({"ok":true,"channels":[]})
+                }
+                "conversations.list" => {
+                    assert_eq!(params, "types=im,mpim&exclude_archived=true&limit=20");
+                    json!({"ok":true,"channels":(0..10).map(channel).collect::<Vec<_>>(),"response_metadata":{"next_cursor":"page+2="}})
+                }
+                "conversations.history" => {
+                    let id = params.strip_prefix("channel=D").unwrap().split('&').next().unwrap().parse::<i64>().unwrap();
+                    let messages = if id >= 9 || (id == 0 && stage < 3) {
+                        vec![json!({"user":"U2","text":format!("Message {id}"),"ts":format!("{}.000001", NOW - 20 + id)})]
+                    } else {
+                        Vec::new()
+                    };
+                    json!({"ok":true,"messages":messages})
+                }
+                "users.info" => json!({"ok":true,"user":{"real_name":"Test sender"}}),
+                _ => panic!("Unexpected Slack method {method}"),
+            })
+        }
+    }
+    let (mut config, mut backend) = demo::build().unwrap();
+    config.summary.include_slack_mentions = false;
+    let mock = Arc::new(Inbox::default());
+    backend.slack.insert(demo::PAY.into(), Slack { http: mock.clone(), token: "xoxp-fixture".into() });
+    let target = FeedOrigin::Slack(demo::PAY.into());
+    let mut previous = FeedRefresh::default();
+    for (stage, (expected, history_calls)) in [
+        (&["Message 0"][..], 8),
+        (&["Message 9", "Message 0"][..], 2),
+        (&["Message 10", "Message 9", "Message 0"][..], 1),
+        (&["Message 10", "Message 9"][..], 8),
+        (&["Message 10", "Message 9"][..], 2),
+        (&["Message 9"][..], 0), // Remove only D10 after the complete sweep.
+        (&[][..], 8),            // Account changed.
+        (&["Message 9"][..], 2),
+        (&["Message 9"][..], 0), // Invalid cursor is not evidence of removal.
+        (&[][..], 0),            // A fresh, complete listing is.
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        mock.stage.store(stage, Relaxed);
+        previous = load_feed(
+            &config,
+            &backend,
+            FeedRequest {
+                active_desk: demo::PAY,
+                tickets: &BTreeMap::new(),
+                snapshot: &Snapshot::default(),
+                previous: &previous,
+                only: Some(&target),
+                now: NOW + stage as i64,
+            },
+        );
+        let excerpts: Vec<_> = previous.items.iter().map(|item| item.excerpt.as_str()).collect();
+        assert_eq!(excerpts, expected, "refresh {stage}");
+        let calls = std::mem::take(&mut *mock.calls.lock().unwrap());
+        assert_eq!(calls.iter().filter(|url| url.starts_with("conversations.list?")).count(), 1);
+        assert_eq!(calls.iter().filter(|url| url.starts_with("conversations.history?")).count(), history_calls);
+    }
+}
+
+#[test]
+fn slack_scope_warning_preserves_dms_and_other_summary_sources() {
+    let (mut config, mut backend) = demo::build().unwrap();
+    let slack = Arc::new(SlackProbe::default());
+    slack.mention_scope_missing.store(true, Relaxed);
+    backend.slack.insert(demo::PAY.into(), Slack { http: slack, token: "xoxp-fixture".into() });
+    backend.slack.get_mut(demo::SHOP).unwrap().token = "xoxb-fixture".into();
+    config.summary.days = 1;
+    let probe = Arc::new(Probe::default());
+    config.desk_mut(demo::PAY).unwrap().projects.clear();
+    let source = jira(&probe, demo::PAY, &mut config, &mut backend);
+    let tickets = BTreeMap::from([(source, vec![view_ticket(1)])]);
+    let result = load_feed(
+        &config,
+        &backend,
+        FeedRequest { active_desk: demo::PAY, tickets: &tickets, snapshot: &Snapshot::default(), previous: &FeedRefresh::default(), only: None, now: NOW },
+    );
+    assert!(result.slack_problem(demo::PAY).unwrap().contains("search:read"));
+    assert!(result.slack_problem(demo::SHOP).unwrap().contains("xoxp-"));
+    assert!(result.items.iter().any(|item| item.kind == FeedKind::SlackDm));
+    assert!(result.items.iter().any(|item| item.kind == FeedKind::TicketComment));
+}
+
+#[test]
+fn manual_summary_discovers_assignments_and_uses_fresh_ticket_data() {
+    #[derive(Default)]
+    struct AssignmentProbe(AtomicUsize);
+    impl Http for AssignmentProbe {
+        fn send(&self, request: &Request) -> Result<Value> {
+            let stage = self.0.load(Relaxed);
+            let at = time::iso_utc(NOW + stage as i64);
+            if request.url.ends_with("/search/jql") {
+                let row = |key: &str, title: &str, status: &str, total| {
+                    json!({"key":key,"fields":{
+                        "summary":title,"updated":at,"status":{"name":status,"statusCategory":{"key":"new"}},"comment":{"total":total}
+                    }})
+                };
+                let mut rows = vec![row("SYN-1", "Discovered title", "Open", stage)];
+                if stage > 0 {
+                    let status = if stage == 1 { "Open" } else { "Review" };
+                    rows.push(row("SYN-2", "Newly discovered", status, stage));
+                }
+                return Ok(json!({"issues":rows}));
+            }
+            assert_eq!(request.method, Method::Get);
+            if stage == 0 {
+                return Ok(json!({"comments":[]}));
+            }
+            let number = if request.url.contains("/SYN-1/") { 1 } else { 2 };
+            Ok(json!({"comments":[{"id":stage.to_string(),"created":at,"body":format!("Fresh comment {number}")}]}))
+        }
+    }
+
+    let (mut config, mut backend) = demo::build().unwrap();
+    config.repos.clear();
+    config.desks = vec![Desk {
+        name: "fixture".into(),
+        trackers: vec![DeskTracker::new("jira", Tracker::jira("https://tracker.example.test", "fixture@example.test"))],
+        projects: vec![hj_desk_core::config::Project { key: "SYN".into(), tracker: "jira".into(), ..Default::default() }],
+        ..Desk::default()
+    }];
+    let probe = Arc::new(AssignmentProbe::default());
+    backend.trackers.connect_tracker(
+        "fixture",
+        "jira",
+        Ok(Arc::new(Jira::new(probe.clone(), "https://tracker.example.test", "fixture@example.test", "fake", None))),
+    );
+    let source = TrackerSource::new("fixture", "jira");
+    let stale = Ticket { updated: time::iso_utc(NOW), ..fixture::ticket("SYN-1", "Stale View title", "Open", None) };
+    let tickets = BTreeMap::from([(source, vec![stale])]);
+    let manual = ManualFeedScope::Desk("fixture".into());
+    let run = |previous: &FeedRefresh, stage: usize| {
+        probe.0.store(stage, Relaxed);
+        load_feed_coalesced(
+            &config,
+            &backend,
+            FeedRequest { active_desk: "fixture", tickets: &tickets, snapshot: &Snapshot::default(), previous, only: None, now: NOW + stage as i64 },
+            false,
+            &BTreeSet::new(),
+            Some(&manual),
+        )
+    };
+    let before = run(&FeedRefresh::default(), 0);
+    let discovered = run(&before, 1);
+    assert!(discovered.items.iter().any(|item| item.excerpt == "Fresh comment 2" && item.title == "Newly discovered"));
+    assert!(discovered.items.iter().any(|item| item.excerpt == "Fresh comment 1" && item.title == "Discovered title"));
+    let transitioned = run(&discovered, 2);
+    assert!(transitioned.items.iter().any(|item| {
+        matches!(&item.target, FeedTarget::Ticket { key, .. } if key.as_str() == "SYN-2")
+            && matches!(&item.kind, FeedKind::TicketStatus { status, .. } if status == "Review")
+    }));
+}
+
+// Model server-side selection before paging, then check which tickets actually spend comment reads.
+struct ScopedDiscoveryProbe {
+    population: Vec<String>, // Newest first: OTHER is assigned only, WATCH is watched, JQL matches only the extra rule.
+    discoveries: AtomicUsize,
+    comment_keys: Mutex<Vec<String>>,
+}
+
+impl ScopedDiscoveryProbe {
+    fn by_recency(&self) -> impl Iterator<Item = (&str, String)> {
+        self.population.iter().enumerate().map(|(i, key)| (key.as_str(), time::iso_utc(NOW - 1 - i as i64)))
+    }
+}
+
+impl Http for ScopedDiscoveryProbe {
+    fn send(&self, request: &Request) -> Result<Value> {
+        let at = time::iso_utc(NOW - 1);
+        if request.method == Method::Get {
+            let key = request.url.split("/issue/").nth(1).unwrap().split('/').next().unwrap();
+            self.comment_keys.lock().unwrap().push(key.into());
+            return Ok(json!({"comments":[{"id":"fresh","created":at,"body":"Recent comment"}]}));
+        }
+        let body = request.body.as_ref().unwrap();
+        if request.url.ends_with("/search/jql") {
+            let jql = body["jql"].as_str().unwrap();
+            self.discoveries.fetch_add(1, Relaxed);
+            let scoped = jql.contains("assignee = currentUser() AND project in (\"SYN\", \"ZED\")");
+            let issues: Vec<_> = self
+                .by_recency()
+                .filter(|&(key, _)| match key {
+                    "WATCH-1" => jql.contains("watcher = currentUser()"),
+                    "JQL-1" => jql.contains("(project = JQL)"),
+                    _ => !scoped || key.starts_with("SYN-") || key.starts_with("ZED-"),
+                })
+                .take(body["maxResults"].as_u64().unwrap() as usize)
+                .map(|(key, updated)| {
+                    json!({"key":key,"fields":{
+                        "summary":key,"updated":updated,"status":{"name":"Open","statusCategory":{"key":"new"}},"comment":{"total":1}
+                    }})
+                })
+                .collect();
+            return Ok(json!({"issues":issues,"nextPageToken":"do-not-follow"}));
+        }
+        let filter = &body["variables"]["filter"];
+        let limit = body["variables"]["first"].as_u64().unwrap() as usize;
+        if body["query"].as_str().unwrap().starts_with("query SummaryIssues") {
+            self.discoveries.fetch_add(1, Relaxed);
+            let rules = filter["or"].as_array().map_or_else(|| std::slice::from_ref(filter), Vec::as_slice);
+            let issues: Vec<_> = self
+                .by_recency()
+                .filter(|&(key, _)| {
+                    let (team, _) = key.split_once('-').unwrap();
+                    rules.iter().any(|rule| {
+                        (team == "WATCH" && rule["subscribers"]["some"]["isMe"]["eq"] == true)
+                            || (!matches!(team, "WATCH" | "JQL")
+                                && rule["assignee"]["isMe"]["eq"] == true
+                                && rule["team"]["key"]["in"].as_array().is_none_or(|teams| teams.iter().any(|value| value == team)))
+                    })
+                })
+                .take(limit)
+                .map(|(key, updated)| {
+                    json!({"identifier":key,"title":key,"url":"https://linear.app/fixture","updatedAt":updated,
+                        "priority":0,"priorityLabel":"None","state":{"name":"Open","type":"unstarted"}
+                    })
+                })
+                .collect();
+            return Ok(json!({"data":{"issues":{"nodes":issues,"pageInfo":{"hasNextPage":true,"endCursor":"do-not-follow"}}}}));
+        }
+        assert!(body["query"].as_str().unwrap().starts_with("query RecentComments"));
+        let issue = &filter["issue"];
+        let clauses = issue["or"].as_array().map_or_else(|| std::slice::from_ref(issue), Vec::as_slice);
+        let comments: Vec<_> = self
+            .population
+            .iter()
+            .filter(|key| {
+                let (team, number) = key.split_once('-').unwrap();
+                clauses.iter().any(|clause| {
+                    clause["team"]["key"]["in"].as_array().is_some_and(|teams| teams.iter().any(|value| value == team))
+                        || (clause["team"]["key"]["eq"] == team
+                            && clause["number"]["in"].as_array().unwrap().iter().any(|n| n == number.parse::<u64>().unwrap()))
+                })
+            })
+            .take(limit)
+            .map(|key| {
+                self.comment_keys.lock().unwrap().push(key.clone());
+                json!({"id":key,"body":"Recent comment","createdAt":at,"updatedAt":at,
+                "issue":{"identifier":key,"title":key,"url":"https://linear.app/fixture"}})
+            })
+            .collect();
+        Ok(json!({"data":{"comments":{"nodes":comments}}}))
+    }
+}
+
+fn summary_discovery_project_scope(tracker: Tracker, outsiders: usize, watches: bool, extra: bool, expected: &[&str]) {
+    let (mut config, mut backend) = demo::build().unwrap();
+    let id = "tracker";
+    let source = TrackerSource::new("fixture", id);
+    config.repos.clear();
+    config.summary.include_assigned_tickets = true;
+    config.summary.include_watched_tickets = watches;
+    config.summary.extra_jql = extra.then(|| "project = JQL".into());
+    config.desks = vec![Desk {
+        name: source.desk.clone(),
+        trackers: vec![DeskTracker::new(id, tracker.clone())],
+        projects: ["ZED", "SYN"].into_iter().map(|key| hj_desk_core::config::Project { key: key.into(), tracker: id.into(), ..Default::default() }).collect(),
+        ..Desk::default()
+    }];
+    let probe = Arc::new(ScopedDiscoveryProbe {
+        population: (1..=outsiders).map(|n| format!("OTHER-{n}")).chain(["WATCH-1", "JQL-1", "SYN-1", "ZED-1"].map(str::to_owned)).collect(),
+        discoveries: AtomicUsize::new(0),
+        comment_keys: Mutex::new(Vec::new()),
+    });
+    let provider: Arc<dyn hj_desk_core::ticket::TicketProvider> = match tracker {
+        Tracker::Jira { .. } => Arc::new(Jira::new(probe.clone(), "https://tracker.example.test", "fixture@example.test", "fake", None)),
+        Tracker::Linear { .. } => Arc::new(Linear::new(probe.clone(), "fake")),
+    };
+    backend.trackers.connect_tracker(&source.desk, id, Ok(provider));
+    let mut result = load_feed_coalesced(
+        &config,
+        &backend,
+        FeedRequest {
+            active_desk: &source.desk,
+            tickets: &BTreeMap::<TrackerSource, Vec<Ticket>>::new(),
+            snapshot: &Snapshot::default(),
+            previous: &FeedRefresh::default(),
+            only: None,
+            now: NOW,
+        },
+        false,
+        &BTreeSet::new(),
+        Some(&ManualFeedScope::Desk(source.desk.clone())),
+    );
+    assert_eq!(probe.discoveries.load(Relaxed), 1);
+    let discovered: BTreeSet<_> = result.discovered[&source].tickets.iter().map(|ticket| ticket.key.as_str()).collect();
+    let comments: BTreeSet<_> = result
+        .items
+        .iter()
+        .filter_map(|item| match &item.target {
+            FeedTarget::Ticket { key, .. } if item.kind == FeedKind::TicketComment => Some(key.as_str()),
+            _ => None,
+        })
+        .collect();
+    let reads = probe.comment_keys.lock().unwrap();
+    let requested: BTreeSet<_> = reads.iter().map(String::as_str).collect();
+    let expected: BTreeSet<_> = expected.iter().copied().collect();
+    assert_eq!(discovered, expected, "discovery must filter assignment matches before applying the page limit");
+    assert_eq!(comments, expected);
+    assert_eq!(requested, expected, "outside assignments must not spend the comment budget");
+    assert_eq!(reads.len(), expected.len());
+
+    result.retain_connections(&config, &backend);
+    assert!(result.discovered.contains_key(&source), "same project scope keeps the discovery batch");
+    config.desks[0].projects.retain(|project| project.key == "SYN");
+    result.retain_connections(&config, &backend);
+    assert!(!result.discovered.contains_key(&source), "a narrower project scope invalidates the cached batch");
+}
+
+#[test]
+fn jira_summary_scopes_assignments_before_the_page_limit() {
+    summary_discovery_project_scope(
+        Tracker::jira("https://tracker.example.test", "fixture@example.test"),
+        RECENT_TICKET_LIMIT,
+        false,
+        false,
+        &["SYN-1", "ZED-1"],
+    );
+}
+
+#[test]
+fn linear_summary_scopes_assignments_before_the_page_limit() {
+    summary_discovery_project_scope(Tracker::Linear { workspace: "fixture".into() }, RECENT_TICKET_LIMIT, false, false, &["SYN-1", "ZED-1"]);
+}
+
+#[test]
+fn jira_summary_allows_outside_watches_and_jql_but_not_outside_assignments() {
+    let tracker = Tracker::jira("https://tracker.example.test", "fixture@example.test");
+    summary_discovery_project_scope(tracker.clone(), 1, true, true, &["JQL-1", "SYN-1", "WATCH-1", "ZED-1"]);
+    summary_discovery_project_scope(tracker, 1, false, true, &["JQL-1", "SYN-1", "ZED-1"]);
+}
+
+#[test]
+fn linear_summary_allows_outside_subscriptions_but_not_outside_assignments() {
+    summary_discovery_project_scope(Tracker::Linear { workspace: "fixture".into() }, 1, true, false, &["SYN-1", "WATCH-1", "ZED-1"]);
+}
+
+#[test]
+fn ticket_scope_prefers_discovery_at_equal_time_but_does_not_replace_newer_views() {
+    let config = Config::default();
+    let source = TrackerSource::new("fixture", "jira");
+    let view = Ticket { updated: time::iso_utc(NOW), comment_count: 2, ..fixture::ticket("SYN-1", "View", "Open", None) };
+    let tickets = BTreeMap::from([(source.clone(), vec![view.clone()])]);
+    for (at, count, wanted) in [(NOW, 1, "Discovered"), (NOW + 1, 0, "Discovered"), (NOW - 1, 3, "View")] {
+        let discovered = [Ticket { updated: time::iso_utc(at), comment_count: count, title: "Discovered".into(), ..view.clone() }];
+        let (_, index) = ticket_scope(&config, &tickets, &source, &discovered);
+        assert_eq!(index[&view.key].ticket.title, wanted);
+    }
+}
+
 #[test]
 fn manual_summary_reads_watched_status_changes_even_with_same_time_comments() {
     #[derive(Default)]
@@ -83,14 +578,19 @@ fn manual_summary_reads_watched_status_changes_even_with_same_time_comments() {
             let at = time::iso_utc(NOW + stage as i64);
             if request.url.ends_with("/rest/api/3/search/jql") {
                 assert_eq!(request.method, Method::Post);
-                assert_eq!(request.body.as_ref().unwrap()["jql"], "watcher = currentUser() AND updated >= -14d ORDER BY updated DESC");
+                let query = request.body.as_ref().unwrap()["jql"].as_str().unwrap();
+                assert!(matches!(
+                    query,
+                    "(watcher = currentUser()) AND updated >= -14d ORDER BY updated DESC"
+                        | "(assignee = currentUser()) AND updated >= -14d ORDER BY updated DESC"
+                ));
                 self.searches.fetch_add(1, Relaxed);
                 let status = if stage == 0 { "Open" } else { "In progress" };
                 return Ok(json!({"issues":[{"key":"WATCH-17", "fields": {"summary":"Watched issue", "updated":at,
                     "status":{"name":status,"statusCategory":{"key":"indeterminate"}}, "comment":{"total":1}}}]}));
             }
             assert_eq!(request.method, Method::Get);
-            assert!(request.url.ends_with("/WATCH-17/comment?orderBy=-created&maxResults=3"));
+            assert!(request.url.ends_with("/WATCH-17/comment?orderBy=-created&maxResults=3&expand=renderedBody"));
             self.comments.fetch_add(1, Relaxed);
             Ok(json!({"comments":[{"id":stage.to_string(), "created":at, "body":"Same-time comment"}]}))
         }
@@ -170,14 +670,14 @@ fn repeated_manual_all_with_watches_leaves_room_and_rotates_through_each_read_ki
                 return Ok(json!({"issues":[{"key":"WATCH-17", "fields":{"summary":"Watched issue", "updated":at,
                     "status":{"name":"Open","statusCategory":{"key":"new"}}, "comment":{"total":1}}}]}));
             }
-            if request.url.ends_with("/comment?orderBy=-created&maxResults=3") {
+            if request.url.ends_with("/comment?orderBy=-created&maxResults=3&expand=renderedBody") {
                 return Ok(json!({"comments":[{"id":"watch-note","created":at,"body":"Jira watch note"}]}));
             }
             if request.url.ends_with("/pullrequests/activity?pagelen=30") {
                 return Ok(json!({"values":[{"comment":{"id":9,"created_on":at,"pull_request":{"id":1},"content":{"raw":"Forge note"}}}]}));
             }
             let query = request.body.as_ref().unwrap()["query"].as_str().unwrap();
-            if query.starts_with("query WatchedIssues") {
+            if query.starts_with("query SummaryIssues") {
                 return Ok(json!({"data":{"issues":{"nodes":[{"identifier":"LIN-5","title":"Watched Linear issue","url":"https://linear.app/acme/issue/LIN-5",
                     "updatedAt":at,"priority":0,"priorityLabel":"None","state":{"name":"Open","type":"unstarted"}}]}}}));
             }
@@ -269,14 +769,15 @@ fn feed_reads_active_desk_first_and_skips_settled_fingerprints_within_the_global
     let first = run(&FeedRefresh::default(), None);
     let calls = std::mem::take(&mut *probe.calls.lock().unwrap());
     assert_eq!(calls.len(), 24);
-    assert_eq!(calls.iter().filter(|url| url.contains("//active.example.test")).count(), 8);
-    assert_eq!(calls.iter().filter(|url| url.contains("//first.example.test")).count(), 8);
-    assert_eq!(calls.iter().filter(|url| url.contains("//next.example.test")).count(), 7);
-    assert!(calls.iter().all(|url| !url.contains("//last.example.test")));
-    assert_eq!(calls.iter().collect::<BTreeSet<_>>().len(), 24);
+    assert_eq!(calls.iter().filter(|url| url.contains("//active.example.test")).count(), 9);
+    assert_eq!(calls.iter().filter(|url| url.contains("//first.example.test")).count(), 9);
+    assert_eq!(calls.iter().filter(|url| url.contains("//next.example.test")).count(), 3);
+    assert_eq!(calls.iter().filter(|url| url.contains("//last.example.test")).count(), 1, "only discovery fits for the last Desk");
+    let jira_calls: Vec<_> = calls.iter().filter(|url| !url.contains("//api.linear.app/")).collect();
+    assert_eq!(jira_calls.iter().collect::<BTreeSet<_>>().len(), jira_calls.len());
     assert!((2..=4).contains(&probe.peak.load(Relaxed)));
     let second = run(&first, None);
-    assert_eq!(probe.calls.lock().unwrap().len(), 15, "still-unread candidates, at most 8 for last");
+    assert_eq!(probe.calls.lock().unwrap().len(), 20, "still-unread candidates, at most 8 for last");
     probe.calls.lock().unwrap().clear();
     let third = run(&second, None);
     assert_eq!(probe.calls.lock().unwrap().len(), 2, "last Desk's remaining candidates");
@@ -287,8 +788,8 @@ fn feed_reads_active_desk_first_and_skips_settled_fingerprints_within_the_global
     let linear = FeedOrigin::Tracker(TrackerSource::new("active", "linear"));
     run(&settled, Some(&linear));
     let calls = std::mem::take(&mut *probe.calls.lock().unwrap());
-    assert_eq!(calls.len(), 1, "post-write refresh is scoped to one origin");
-    assert!(calls[0].contains("linear"));
+    assert_eq!(calls.len(), 2, "only discovery and comments on the touched Linear origin");
+    assert!(calls.iter().all(|url| url.contains("//api.linear.app/")));
     load_feed_coalesced(
         &config,
         &backend,
@@ -298,7 +799,7 @@ fn feed_reads_active_desk_first_and_skips_settled_fingerprints_within_the_global
         Some(&ManualFeedScope::Desk("active".into())),
     );
     let calls = probe.calls.lock().unwrap();
-    assert_eq!(calls.len(), 9, "eight active Jira candidates plus one read on the active Linear tracker");
+    assert_eq!(calls.len(), 11, "discover on both trackers, then read eight Jira tickets and one Linear comment batch");
     assert!(calls.iter().all(|url| url.contains("//active.example.test") || url.contains("//api.linear.app/")));
 }
 
@@ -510,6 +1011,9 @@ fn large_settled_jira_scope_borrows_views_and_makes_no_reads() {
     assert_eq!(index.len(), 10_000);
     assert!(tickets[&source].iter().all(|ticket| std::ptr::eq(index[&ticket.key].ticket, ticket)));
     let first = run(&FeedRefresh::default());
+    let calls = std::mem::take(&mut *probe.calls.lock().unwrap());
+    assert_eq!(calls.len(), 1, "only bounded assignee discovery, no per-ticket reads");
+    assert!(calls[0].ends_with("/search/jql"));
     let settled = run(&first);
     assert_eq!(settled.items, first.items);
     assert_eq!(settled.items.len(), FEED_PER_DESK_CAP);

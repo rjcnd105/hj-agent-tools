@@ -41,6 +41,25 @@ fn tickets(config: &Config, backend: &Backend) -> model::TicketView {
 }
 
 #[gpui_kit::test]
+fn saved_zoom_is_applied_before_the_first_frame(cx: &mut TestAppContext) {
+    let (config, backend) = demo::build().unwrap();
+    let state_dir = backend.state_dir.clone();
+    hj_desk_core::store::save(&state_dir, ZOOM_STATE, ZOOM_STATE_VERSION, &-2_i8).unwrap();
+    let (handle, desk) = open_with(cx, config, backend, Duration::from_secs(60));
+    // Do not run the executor. The fixture's connector remains pending even if the first frame runs effects.
+    cx.update_window(handle, |_, window, cx| {
+        assert!(desk.read(cx).session.is_none());
+        assert_eq!(desk.read(cx).zoom_level, -2);
+        assert_eq!(window.rem_size(), zoom_rem(-2));
+        assert_eq!(cx.theme().font_size, zoom_rem(-2));
+        assert_eq!(cx.theme().notification.margins.bottom, FOOTER_H.to_pixels(zoom_rem(-2)) + px(8.));
+        window.render_frame(cx);
+        assert_eq!(window.rem_size(), zoom_rem(-2));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn cached_work_and_tickets_render_before_connecting(cx: &mut TestAppContext) {
     let (mut config, backend) = demo::build().unwrap();
     let mut snapshot = model::load(&config, &backend, Prs::Fetch);

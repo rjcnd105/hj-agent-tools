@@ -2,12 +2,12 @@
 //! graph only remembers what it has loaded and which tip still needs scrolling.
 
 use super::{
-    CHIP_H, DeskButtonLabel, HjDesk, PANE_HEADER_H, ROW_FONT, ROW_META_FONT, UI_FONT, dropdown_trigger, repo_mark, repo_mark_color_at, repo_mark_dot,
-    tabular_numbers,
+    CHIP_H, DeskButtonLabel, HEADER_CONTROL_H, HjDesk, PANE_HEADER_H, ROW_FONT, ROW_META_FONT, UI_FONT, dropdown_trigger, repo_mark, repo_mark_color_at,
+    repo_mark_dot, tabular_numbers,
 };
 use crate::model::{self, DragRef, Selection, SelectionKind as Kind, Snapshot};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _, ThemeStyled as _,
+    ActiveTheme as _, Disableable as _, FocusableExt as _, Icon, Selectable as _, Sizable as _, StyledExt as _, ThemeStyled as _,
     button::{Button, ButtonGroup, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -49,6 +49,7 @@ const DEFAULT_RECENT_LOCALS: usize = 20;
 const DEFAULT_RECENT_REMOTES: usize = 15;
 const ROW: f32 = 21.;
 const COLUMN_GAP: f32 = 8.;
+const REF_CELL_INSET: f32 = 5.;
 const LANE_STEP: f32 = 9.;
 const MAX_RENDERED_LANES: usize = 12;
 const LANE_PADDING: f32 = 4.;
@@ -92,19 +93,19 @@ impl Column {
         match self {
             Self::Lanes => (GRAPH_MIN_WIDTH, 240.),
             Self::Refs => (72., 320.),
-            Self::Author => (64., 220.),
-            Self::Date => (48., 140.),
-            Self::Commit => (48., 96.),
+            Self::Author => (44., 220.),
+            Self::Date => (40., 140.),
+            Self::Commit => (40., 96.),
         }
     }
 
     fn default_width(self) -> f32 {
         match self {
             Self::Lanes => DEFAULT_LANES_WIDTH,
-            Self::Refs => 120.,
-            Self::Author => 72.,
-            Self::Date => 64.,
-            Self::Commit => 56.,
+            Self::Refs => 140.,
+            Self::Author => 60.,
+            Self::Date => 52.,
+            Self::Commit => 46.,
         }
     }
 }
@@ -327,7 +328,7 @@ impl GraphAuthors {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum GraphScope {
+pub(super) enum GraphScope {
     #[default]
     Recent,
     Current,
@@ -363,6 +364,8 @@ struct History {
     task: Option<Task<()>>,
     stale: bool,
     rows: Vec<Entry>,
+    /// Branch decorations on the installed pages (including the overflow tooltip).
+    branch_refs: Option<Arc<BTreeSet<String>>>,
     drafts: DraftRows,
     selection: Option<CommitSelection>,
     refs: Option<Vec<RefEntry>>,
@@ -406,6 +409,7 @@ struct DraftHead {
 
 #[derive(Default)]
 struct DraftRows {
+    source: std::sync::Weak<Snapshot>,
     heads: Vec<DraftHead>,
     // (display index, commit index, worktree index), ordered by display index.
     placed: Vec<(usize, usize, usize)>,
@@ -427,19 +431,29 @@ impl DraftRows {
         Some((&self.heads[head], commit))
     }
 
-    fn sync(&mut self, snapshot: &Snapshot, repo: &str, rows: &[Entry], scroll: &UniformListScrollHandle) {
-        let head_count = snapshot.repos.iter().find(|data| data.id == repo).map_or(0, |data| data.drafts.len());
-        let mut heads = Vec::with_capacity(head_count);
-        if head_count != 0
-            && let Some(env) = snapshot.repo_env(repo)
-        {
-            for tree in &env.worktrees {
-                if snapshot.draft(repo, &tree.path).is_some() {
-                    heads.push(DraftHead { name: tree.branch.as_ref().unwrap_or(&tree.sha).clone(), sha: tree.sha.clone(), path: tree.path.clone() });
-                }
+    fn sync(&mut self, snapshot: &Arc<Snapshot>, repo: &str, rows: &[Entry], scroll: &UniformListScrollHandle) {
+        // Holding a weak pointer also prevents in-place Arc::make_mut from keeping the same identity.
+        let changed = if std::ptr::eq(self.source.as_ptr(), Arc::as_ptr(snapshot)) {
+            false
+        } else {
+            self.source = Arc::downgrade(snapshot);
+            let mut heads = Vec::new();
+            if let Some(data) = snapshot.repos.iter().find(|data| data.id == repo).filter(|data| !data.drafts.is_empty())
+                && let Some(env) = snapshot.repo_env(repo)
+            {
+                heads.reserve(data.drafts.len());
+                heads.extend(env.worktrees.iter().filter(|tree| data.drafts.contains_key(&tree.path)).map(|tree| DraftHead {
+                    name: tree.branch.as_ref().unwrap_or(&tree.sha).clone(),
+                    sha: tree.sha.clone(),
+                    path: tree.path.clone(),
+                }));
             }
-        }
-        let changed = heads != self.heads;
+            let changed = heads != self.heads;
+            if changed {
+                self.heads = heads;
+            }
+            changed
+        };
         if !changed && self.indexed == rows.len() {
             return;
         }
@@ -449,7 +463,6 @@ impl DraftRows {
         let before = self.list_index(anchor);
         let was_loaded = self.indexed != 0;
         if changed || self.indexed > rows.len() {
-            self.heads = heads;
             self.placed.clear();
             self.indexed = 0;
         }
@@ -597,7 +610,29 @@ impl GraphPane {
         self.refs_scroll = UniformListScrollHandle::new();
     }
 
-    fn activate(&mut self, repo: &RepoEnv, data: Option<&model::RepoData>) {
+    pub(super) fn scope(&self) -> GraphScope {
+        self.scope
+    }
+
+    pub(super) fn work_refs(&self, desk: &str, env: &RepoEnv) -> Option<&Arc<BTreeSet<String>>> {
+        if self.desk.as_deref() != Some(desk) {
+            return None;
+        }
+        self.work_history(env)?.branch_refs.as_ref()
+    }
+
+    pub(super) fn work_roots(&self, desk: &str, env: &RepoEnv) -> Option<&git::GraphRoots> {
+        (self.desk.as_deref() == Some(desk)).then(|| self.work_history(env).map(|history| &history.roots)).flatten()
+    }
+
+    fn work_history(&self, env: &RepoEnv) -> Option<&History> {
+        self.history
+            .iter()
+            .chain(self.parked.iter().map(|(history, _)| history))
+            .find(|history| history.repo == env.id && history.path == env.path && history.scope == self.scope)
+    }
+
+    fn activate(&mut self, repo: &RepoEnv, data: Option<&model::RepoData>, roots: Option<&git::GraphRoots>) {
         let matches = |history: &History| history.repo == repo.id && history.path == repo.path && history.scope == self.scope;
         if self.history.as_ref().is_some_and(matches) {
             return;
@@ -614,11 +649,12 @@ impl GraphPane {
                 repo: repo.id.clone(),
                 path: repo.path.clone(),
                 scope: self.scope,
-                roots: graph_roots(data, repo, self.scope),
+                roots: roots.cloned().unwrap_or_else(|| graph_roots(data, repo, self.scope)),
                 authors: GraphAuthors::default(),
                 task: None,
                 stale: false,
                 rows: Vec::new(),
+                branch_refs: None,
                 drafts: DraftRows::default(),
                 selection: None,
                 refs: None,
@@ -672,7 +708,12 @@ impl GraphPane {
                 && old.branches.iter().map(|b| &b.upstream).ne(new.branches.iter().map(|b| &b.upstream))
             {
                 // Update the still-visible page while a new walk is pending.
-                install_commit_refs(&mut history.rows, &new.branches, id);
+                let refs = install_commit_refs(&mut history.rows, &new.branches, id);
+                if let Some(old) = &mut history.branch_refs
+                    && old.as_ref() != &refs
+                {
+                    *old = Arc::new(refs);
+                }
             }
             if refs_changed || head_changed || history.roots != roots {
                 history.roots = roots;
@@ -692,7 +733,7 @@ impl History {
     }
 }
 
-fn graph_roots(data: Option<&model::RepoData>, env: &RepoEnv, scope: GraphScope) -> git::GraphRoots {
+pub(super) fn graph_roots(data: Option<&model::RepoData>, env: &RepoEnv, scope: GraphScope) -> git::GraphRoots {
     let branches = data.map_or(&[][..], |data| data.branches.as_slice());
     let mut revisions = BTreeSet::new();
     let mut detached = BTreeSet::new();
@@ -860,23 +901,30 @@ impl HjDesk {
 
     pub(super) fn sync_graph(&mut self, cx: &mut Context<Self>) {
         let desk = self.desk().map(|desk| desk.name.as_str());
-        if desk != self.graph.desk.as_deref() {
+        let desk_changed = desk != self.graph.desk.as_deref();
+        if desk_changed {
             let desk = desk.map(str::to_owned);
             self.graph.switch_desk(desk.as_deref());
         }
         let Some(repo) = self.graph_repo() else {
-            self.graph.history = None;
+            let had_history = self.graph.history.take().is_some();
             self.graph.author_picker = None;
+            if had_history || desk_changed {
+                self.refresh_work_for_graph(cx);
+            }
             return;
         };
         if self.graph.history.as_ref().is_none_or(|history| history.repo != repo.id || history.path != repo.path || history.scope != self.graph.scope) {
             let id = repo.id.clone();
             let repo = self.snapshot.repo_env(&id).expect("active Repository is in the Snapshot");
             let data = self.snapshot.repos.iter().find(|data| data.id == id);
-            self.graph.activate(repo, data);
+            let roots = self.work.graph_roots(&id, self.graph.scope);
+            self.graph.activate(repo, data, roots);
             if self.graph.author_picker.as_ref().is_some_and(|picker| picker.repo != id) {
                 self.graph.author_picker = None;
             }
+            // Activating a repo can change scope or evict an inactive History.
+            self.refresh_work_for_graph(cx);
         }
         let history = self.graph.history.as_mut().unwrap();
         if history
@@ -990,7 +1038,16 @@ impl HjDesk {
                 match page {
                     Ok(mut page) => {
                         let branches = this.snapshot.repos.iter().find(|repo| repo.id == history.repo).map_or(&[][..], |repo| repo.branches.as_slice());
-                        install_commit_refs(&mut page.rows, branches, &history.repo);
+                        let refs = install_commit_refs(&mut page.rows, branches, &history.repo);
+                        if first_page {
+                            if history.branch_refs.as_deref() != Some(&refs) {
+                                history.branch_refs = Some(Arc::new(refs));
+                            }
+                        } else if let Some(prior) = &mut history.branch_refs
+                            && refs.iter().any(|name| !prior.contains(name))
+                        {
+                            Arc::make_mut(prior).extend(refs);
+                        }
                         let authors = &mut history.authors;
                         // A new unfiltered walk replaces its counts. Filtered
                         // pages never double-count or discard the known choices.
@@ -1030,6 +1087,9 @@ impl HjDesk {
                         history.more = false;
                         history.error = Some(format!("{err:#}"));
                     }
+                }
+                if scope == this.graph.scope {
+                    this.refresh_work_for_graph(cx);
                 }
                 if active {
                     cx.notify();
@@ -1255,6 +1315,7 @@ impl HjDesk {
         dropdown_trigger("graph-repository")
             .ghost()
             .small()
+            .h(HEADER_CONTROL_H)
             .min_w_0()
             .max_w(px(144.))
             .flex_shrink_1()
@@ -1270,32 +1331,47 @@ impl HjDesk {
             .into_any_element()
     }
 
-    pub(super) fn render_graph(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_graph(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let history = self.graph.history.as_ref();
-        let tabs = ButtonGroup::new("graph-tabs")
-            .small()
-            .outline()
-            .child(
-                Button::new("graph-show-history")
-                    .accessibility_id("graph-show-history")
-                    .desk_label("Graph")
-                    .selected(!self.graph.refs_mode && !self.changes.active),
-            )
-            .child(Button::new("graph-show-refs").accessibility_id("graph-show-refs").desk_label("Refs").selected(self.graph.refs_mode && !self.changes.active))
-            .child(Button::new("graph-show-changes").accessibility_id("graph-show-changes").desk_label("Changes").selected(self.changes.active))
-            .on_click(cx.listener(|this, indices: &Vec<usize>, window, cx| {
-                if indices.contains(&2) {
-                    this.show_changes(window, cx);
-                    return;
-                }
-                this.close_changes(window, cx);
-                this.graph.refs_mode = indices.contains(&1);
-                if this.graph.refs_mode {
-                    this.graph.author_picker = None;
-                }
-                this.graph.focus.focus(window, cx);
-                cx.notify();
-            }));
+        let track = cx.theme().tokens.tab_bar_segmented;
+        let modes = [
+            ("graph-show-history", "Graph", !self.graph.refs_mode && !self.changes.active),
+            ("graph-show-refs", "Refs", self.graph.refs_mode && !self.changes.active),
+            ("graph-show-changes", "Changes", self.changes.active),
+        ];
+        let tabs = ButtonGroup::new("graph-modes").gap_0p5().children(modes.into_iter().enumerate().map(|(index, (id, label, selected))| {
+            let focus = window.use_keyed_state(("graph-mode-focus", index), cx, |_, cx| cx.focus_handle()).read(cx).clone();
+            let theme = cx.theme();
+            Button::new(id)
+                .accessibility_id(id)
+                .desk_label(label)
+                .xsmall()
+                .h(HEADER_CONTROL_H - gpui_kit::rems(2. / super::BASE_REM))
+                .px_1p5()
+                .rounded_sm()
+                .ghost()
+                .selected(selected)
+                .when(selected, |button| button.bg(theme.tokens.background))
+                .track_focus(&focus)
+                .focus_ring(false)
+                // Reserve the stroke inside the pill; focus never changes its layout.
+                .border_2()
+                .border_color(if focus.is_focused(window) { theme.ring } else { theme.transparent })
+                // Keyboard/AX activation calls the button directly; it does not bubble to the group callback.
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if index == 2 {
+                        this.show_changes(window, cx);
+                        return;
+                    }
+                    this.close_changes(window, cx);
+                    this.graph.refs_mode = index == 1;
+                    if this.graph.refs_mode {
+                        this.graph.author_picker = None;
+                    }
+                    this.graph.focus.focus(window, cx);
+                    cx.notify();
+                }))
+        }));
         let header = h_flex()
             .id("graph-header")
             .test_support()
@@ -1305,7 +1381,7 @@ impl HjDesk {
             .px_3()
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(tabs)
+            .child(h_flex().id("graph-tabs").test_support().h(HEADER_CONTROL_H).flex_none().px_0p5().rounded_sm().bg(track).child(tabs))
             .when_some(history, |header, h| header.child(self.render_graph_repository(&h.repo, cx)))
             .child(div().flex_1())
             .when_some(history.filter(|_| !self.graph.refs_mode && !self.changes.active), |header, h| {
@@ -1313,6 +1389,7 @@ impl HjDesk {
                 let scope = self.graph.scope;
                 let control = dropdown_trigger("graph-scope")
                     .small()
+                    .h(HEADER_CONTROL_H)
                     .ghost()
                     .dropdown_caret(true)
                     .accessibility_label(format!("Graph scope: {}", scope.label()))
@@ -2456,36 +2533,37 @@ fn commit_row(
         .child(
             h_flex()
                 .id("graph-row-cells")
+                .relative()
                 .group("graph-row")
                 .w_full()
                 .min_w_0()
                 .h_full()
                 .gap(px(COLUMN_GAP))
                 .child(
+                    // Bridge the Graph lane band across the column gap flush into the `|` ref accent bar.
                     div()
-                        .id("graph-lanes-cell")
+                        .id("graph-lane-band")
                         .test_support()
-                        .relative()
-                        .w(px(lane_width))
-                        .h(px(row_h))
-                        .flex_none()
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .id("graph-lane-band")
-                                .absolute()
-                                .top(px(2.))
-                                .bottom(px(2.))
-                                .left(node_x)
-                                .right_0()
-                                .bg(color.opacity(if selected { 0.5 } else { 0.12 }))
-                                .when(!selected, |band| band.group_hover("graph-row", |style| style.bg(color.opacity(0.3)))),
-                        )
-                        .child(lane_canvas(entry, (capacity, scale), colors, head, filtered, cx.theme().muted_foreground, move |cx| {
-                            cx.has_active_drag()
-                                && compare_preview(&node_owner, cx).is_some_and(|preview| preview.read(cx).target.as_deref() == Some(node_id.as_str()))
-                        })),
+                        .absolute()
+                        .top(px(2.))
+                        .bottom(px(2.))
+                        .left(node_x)
+                        .w((px(lane_width + COLUMN_GAP) - node_x).max(px(0.)))
+                        .bg(color.opacity(if selected { 0.5 } else { 0.12 }))
+                        .when(!selected, |band| band.group_hover("graph-row", |style| style.bg(color.opacity(0.3)))),
                 )
+                .child(div().id("graph-lanes-cell").test_support().relative().w(px(lane_width)).h(px(row_h)).flex_none().overflow_hidden().child(lane_canvas(
+                    entry,
+                    (capacity, scale),
+                    colors,
+                    head,
+                    filtered,
+                    cx.theme().muted_foreground,
+                    move |cx| {
+                        cx.has_active_drag()
+                            && compare_preview(&node_owner, cx).is_some_and(|preview| preview.read(cx).target.as_deref() == Some(node_id.as_str()))
+                    },
+                )))
                 .child(
                     h_flex()
                         .id("graph-refs-cell")
@@ -2494,8 +2572,8 @@ fn commit_row(
                         .w(px(refs_width))
                         .flex_none()
                         .h_full()
-                        .pl_1()
-                        .gap_1()
+                        .pl(px(REF_CELL_INSET))
+                        .gap(px(2.))
                         .overflow_hidden()
                         .when(first.is_some() || hint.is_some(), |cell| {
                             cell.child(
@@ -2505,7 +2583,7 @@ fn commit_row(
                                     .absolute()
                                     .top((px(row_h) - CHIP_H.to_pixels(px(super::BASE_REM * scale))) / 2.)
                                     .left_0()
-                                    .w(px(2.))
+                                    .w(px(1.5))
                                     .h(CHIP_H)
                                     .bg(color)
                                     .when(first.is_none() && !selected, |bar| bar.invisible().group_hover("graph-row", |style| style.visible())),
@@ -2527,7 +2605,7 @@ fn commit_row(
                                     .truncate()
                                     .text_overflow(gpui_kit::TextOverflow::TruncateMiddle("…".into()))
                                     .text_size(ROW_META_FONT)
-                                    .text_color(cx.theme().muted_foreground)
+                                    .text_color(cx.theme().foreground.opacity(0.88))
                                     .rounded(cx.theme().radius)
                                     .bg(color.opacity(0.12))
                                     .when(!selected, |chip| chip.invisible().group_hover("graph-row", |style| style.visible()))
@@ -2715,7 +2793,8 @@ fn graph_ref_name(raw: &str) -> Option<&str> {
         .or_else(|| raw.strip_prefix("refs/remotes/").filter(|name| name.split_once('/').is_some_and(|(_, branch)| branch != "HEAD")))
 }
 
-fn install_commit_refs(rows: &mut [Entry], branches: &[git::Branch], repo: &str) {
+fn install_commit_refs(rows: &mut [Entry], branches: &[git::Branch], repo: &str) -> BTreeSet<String> {
+    let mut branch_refs = BTreeSet::new();
     let by_name: HashMap<_, _> = branches.iter().map(|b| ((b.name.as_str(), b.kind == RefKind::Local), b)).collect();
     let upstreams: HashSet<_> = branches.iter().filter(|b| b.kind == RefKind::Local).filter_map(|b| Some((b.sha.as_str(), b.upstream.as_deref()?))).collect();
     for row in rows {
@@ -2748,6 +2827,7 @@ fn install_commit_refs(rows: &mut [Entry], branches: &[git::Branch], repo: &str)
             let (icon, visible, target) = if raw.starts_with("tag: ") {
                 (IconName::Tag, name, Target::Tag { repo: repo.to_owned(), name: name.to_owned() })
             } else {
+                branch_refs.insert(raw.to_owned());
                 let (icon, visible, kind) = if raw.starts_with("refs/heads/") {
                     (IconName::Laptop, name, RefKind::Local)
                 } else {
@@ -2763,6 +2843,9 @@ fn install_commit_refs(rows: &mut [Entry], branches: &[git::Branch], repo: &str)
                 }
                 _ => None,
             };
+            if let Some(upstream) = tracking {
+                branch_refs.insert(format!("refs/remotes/{upstream}"));
+            }
             CommitChip::Ref {
                 id: format!("graph-ref-{name}").into(),
                 label: tracking.map_or_else(|| SharedString::from(name), |upstream| format!("{name} · {upstream}").into()),
@@ -2776,7 +2859,10 @@ fn install_commit_refs(rows: &mut [Entry], branches: &[git::Branch], repo: &str)
         let more = first.and_then(|first| {
             let mut names = String::new();
             let mut count = 0;
-            for (_, name) in visible().filter(|(raw, _)| *raw != first.0) {
+            for (raw, name) in visible().filter(|(raw, _)| *raw != first.0) {
+                if raw.starts_with("refs/heads/") || raw.starts_with("refs/remotes/") {
+                    branch_refs.insert(raw.to_owned());
+                }
                 if count != 0 {
                     names.push_str(", ");
                 }
@@ -2787,6 +2873,7 @@ fn install_commit_refs(rows: &mut [Entry], branches: &[git::Branch], repo: &str)
         });
         row.refs = CommitRefs { head, chip, more };
     }
+    branch_refs
 }
 
 fn commit_chip(chip: &CommitChip, owner: &WeakEntity<HjDesk>, color: Hsla, refs_width: f32, scale: f32, cx: &App) -> AnyElement {
@@ -2826,12 +2913,11 @@ fn commit_chip(chip: &CommitChip, owner: &WeakEntity<HjDesk>, color: Hsla, refs_
         .block_mouse_except_scroll()
         .min_w_0()
         .h(CHIP_H)
-        .max_w(px(refs_width - 4.))
+        .max_w(px(refs_width - REF_CELL_INSET))
         .gap(px(2.))
-        .px_1()
+        .px(px(3.))
         .rounded(cx.theme().radius)
         .bg(color.opacity(if *head { 0.42 } else { 0.25 }))
-        .when(icon == REMOTE_ICON, |chip| chip.text_color(cx.theme().muted_foreground))
         .text_size(ROW_META_FONT)
         .cursor_pointer()
         .when(*head, |chip| chip.child(ref_icon(IconName::Check).with_size(px(10. * scale))))
@@ -3120,6 +3206,49 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn remote_graph_chip_label_paints_with_theme_foreground(cx: &mut TestAppContext) {
+        use gpui_kit::component::{Theme, ThemeMode};
+
+        struct RemoteChip(CommitChip);
+
+        impl gpui_kit::Render for RemoteChip {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                // GPUI paints the inherited underline in the same color as the glyphs.
+                div().text_color(cx.theme().foreground).underline().child(commit_chip(&self.0, &WeakEntity::new_invalid(), lane_colors(cx)[0], 120., 1., cx))
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        let handle = cx.add_window(|_, _| {
+            RemoteChip(CommitChip::Ref {
+                id: "graph-ref-origin/dev".into(),
+                label: "origin/dev".into(),
+                visible: "dev".into(),
+                icon: REMOTE_ICON,
+                head: false,
+                tracking: false,
+                target: Arc::new(Target::Branch {
+                    repo: "shop".into(),
+                    name: "origin/dev".into(),
+                    kind: RefKind::Remote { remote: "origin".into() },
+                    upstream: None,
+                    sha: "0123456789".into(),
+                }),
+            })
+        });
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            cx.update_window(handle.into(), |_, window, cx| {
+                Theme::change(mode, None, cx);
+                window.render_frame(cx);
+                let underlines = window.painted_underlines();
+                assert_eq!(underlines.len(), 1, "the single remote label should paint: {mode:?}");
+                assert_eq!(underlines[0].color, cx.theme().foreground, "remote label color in {mode:?}");
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
     fn work_is_below_tickets_and_reveals_its_branch_in_the_center_graph(cx: &mut TestAppContext) {
         let (handle, desk) = crate::tests::open_demo(cx);
         crate::tests::wait_for_first_snapshot(cx, &desk);
@@ -3134,8 +3263,8 @@ mod tests {
             assert!(work.top() >= tickets.bottom());
             assert!(graph.left() >= work.right());
             let graph_header = window.find("graph-header").bounds();
-            assert_eq!(graph_header.size.height, px(28.));
-            assert_eq!(window.find("graph-show-history").bounds().left() - graph_header.left(), px(12.));
+            assert_eq!(graph_header.size.height, px(32.));
+            assert_eq!(window.find("graph-tabs").bounds().left() - graph_header.left(), px(12.));
             assert_eq!(window.find("graph-column-lanes").bounds().left() - graph.left(), px(12.));
             let paging = SharedString::from(format!("graph-ref-{PAGING}"));
             let chip = window.find(paging.clone());
@@ -3213,7 +3342,7 @@ mod tests {
             window.drag(gpui_kit::point(x, work.top()), gpui_kit::point(x, work.bottom() - px(20.)), cx);
             let collapsed = window.find("work-pane").bounds();
             let header = window.find("work-header").bounds();
-            assert_eq!(collapsed.size.height, px(26.));
+            assert_eq!(collapsed.size.height, px(32.));
             assert_eq!(header, collapsed);
         })
         .unwrap();
@@ -3782,9 +3911,9 @@ mod tests {
             window.render_frame(cx);
             let width = window.find("graph-column-refs").bounds().size.width;
             assert_eq!(width, px(136.));
-            assert_eq!(window.find("graph-author-heading").bounds().size.width, px(72.));
+            assert_eq!(window.find("graph-author-heading").bounds().size.width, px(60.));
             window.double_click(Column::Refs.handle().0, cx);
-            assert_eq!(window.find("graph-column-refs").bounds().size.width, px(120.));
+            assert_eq!(window.find("graph-column-refs").bounds().size.width, px(140.));
         })
         .unwrap();
     }
@@ -3825,14 +3954,14 @@ mod tests {
             }
             let chip = SharedString::from(format!("graph-ref-{PAGING}"));
             let narrow_chip = window.find(chip.clone()).bounds().size.width;
-            assert_eq!(check(window, "graph-column-refs", "graph-refs-cell"), px(72.));
+            assert_eq!(check(window, "graph-column-refs", "graph-refs-cell"), px(92.));
             drag_column(window, cx, Column::Refs, -150.);
             assert_eq!(check(window, "graph-column-refs", "graph-refs-cell"), px(72.));
             drag_column(window, cx, Column::Refs, 400.);
             assert_eq!(check(window, "graph-column-refs", "graph-refs-cell"), px(320.));
             assert!(window.find(chip).bounds().size.width > narrow_chip);
             window.double_click(Column::Refs.handle().0, cx);
-            assert_eq!(check(window, "graph-column-refs", "graph-refs-cell"), px(120.));
+            assert_eq!(check(window, "graph-column-refs", "graph-refs-cell"), px(140.));
             window.right_click("graph-column-header", cx);
         })
         .unwrap();
@@ -3843,9 +3972,9 @@ mod tests {
             let reset = menu.find_by_label("Reset column widths");
             assert_ne!(reset.disabled(), Some(true));
             menu.click(reset.path().last().unwrap().clone(), cx);
-            assert_eq!(window.find("graph-author-heading").bounds().size.width, px(72.));
-            assert_eq!(window.find("graph-column-date").bounds().size.width, px(64.));
-            assert_eq!(window.find("graph-column-commit").bounds().size.width, px(56.));
+            assert_eq!(window.find("graph-author-heading").bounds().size.width, px(60.));
+            assert_eq!(window.find("graph-column-date").bounds().size.width, px(52.));
+            assert_eq!(window.find("graph-column-commit").bounds().size.width, px(46.));
         })
         .unwrap();
         cx.run_until_parked();
@@ -4006,8 +4135,15 @@ mod tests {
             let other_id = SharedString::from(format!("graph-commit-{other_sha}"));
             // Select another commit so HEAD is unselected yet still visibly highlighted.
             window.click(other_id.clone(), cx);
-            assert!(window.within(head_id).try_find("graph-head-accent").is_some(), "checked-out HEAD row must render its subtle head accent");
+            assert!(window.within(head_id.clone()).try_find("graph-head-accent").is_some(), "checked-out HEAD row must render its subtle head accent");
             assert!(window.within(other_id).try_find("graph-head-accent").is_none(), "non-HEAD row must not render head accent");
+            let row = window.within(head_id);
+            let band = row.find("graph-lane-band").bounds();
+            let accent = row.find("graph-ref-accent").bounds();
+            let chip = row.find("graph-ref-main").bounds();
+            assert_eq!(band.right(), accent.left(), "Graph lane band must meet the ref accent bar with zero gap");
+            assert_eq!(accent.size.width, px(1.5), "the accent should occupy three physical pixels at 2×");
+            assert_eq!(chip.left() - accent.right(), px(3.5), "the branch chip should have a small gap after the accent");
         })
         .unwrap();
     }

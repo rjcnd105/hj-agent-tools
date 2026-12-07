@@ -46,7 +46,7 @@ const MAX_CACHED_IMAGES: usize = 32;
 gpui_kit::actions!(ticket_viewer, [PreviousImage, NextImage]);
 gpui_kit::assets::icon_assets!(BodyIcons, [Image, Paperclip]);
 
-fn attachment_icon(name: gpui_kit::assets::IconName) -> Icon {
+pub(super) fn attachment_icon(name: gpui_kit::assets::IconName) -> Icon {
     let svg = BodyIcons.load(name.path().as_ref()).expect("embedded attachment icon").expect("icon listed in BodyIcons");
     Icon::new(name).data(&svg).size(px(12.))
 }
@@ -226,9 +226,7 @@ impl Document {
     pub(super) fn draw(&self, id: &'static str, body: &TicketBody, empty: Option<&str>, cx: &App) -> AnyElement {
         let surface = v_flex().id(id).test_support().w_full().min_w_0().gap_2().text_size(UI_FONT).line_height(px(READING_LINE));
         if let Some(empty) = empty.filter(|_| body.is_empty()) {
-            return surface
-                .child(text_block(("ticket-body-block", 0usize), vec![Span::Text { text: empty.to_owned() }], false, &self.owner))
-                .into_any_element();
+            return surface.child(text_block(("ticket-body-block", 0usize), [Span::Text { text: empty.to_owned() }], false, &self.owner)).into_any_element();
         }
         // The wrapper gives assistive technology a stable comment body target;
         // the individual paragraphs are still exposed in document order.
@@ -242,7 +240,7 @@ impl Document {
         let id = id.into();
         let theme = cx.theme();
         match block {
-            Block::Paragraph { spans } | Block::Heading { spans, .. } => text_block(id, spans.clone(), matches!(block, Block::Heading { .. }), &self.owner),
+            Block::Paragraph { spans } | Block::Heading { spans, .. } => text_block(id, spans, matches!(block, Block::Heading { .. }), &self.owner),
             Block::List { start, items } => v_flex()
                 .id(id)
                 .min_w_0()
@@ -308,7 +306,7 @@ impl Document {
                                 .px_2()
                                 .py_1()
                                 .when(column > 0, |element| element.border_l_1().border_color(theme.border))
-                                .child(text_block(("table-cell", column), cell.clone(), *header && row == 0, &self.owner))
+                                .child(text_block(("table-cell", column), cell, *header && row == 0, &self.owner))
                         }))
                 }))
                 .into_any_element(),
@@ -401,9 +399,11 @@ impl Document {
     }
 }
 
-fn text_block(id: impl Into<ElementId>, spans: Vec<Span>, heading: bool, owner: &WeakEntity<HjDesk>) -> AnyElement {
+fn text_block(id: impl Into<ElementId>, spans: impl AsRef<[Span]>, heading: bool, owner: &WeakEntity<HjDesk>) -> AnyElement {
     let id = id.into();
-    if let [Span::Text { text }] = spans.as_slice() {
+    let spans = spans.as_ref();
+    if let [Span::Text { text }] = spans {
+        let text = SharedString::from(text.as_str());
         return div()
             .id(id.clone())
             .test_support()
@@ -412,7 +412,7 @@ fn text_block(id: impl Into<ElementId>, spans: Vec<Span>, heading: bool, owner: 
             .min_w_0()
             .whitespace_normal()
             .when(heading, |row| row.font_semibold())
-            .child(SelectableText::new((id, "text"), text.clone()))
+            .child(SelectableText::new((id, "text"), text))
             .into_any_element();
     }
     let owner = owner.clone();
@@ -422,7 +422,7 @@ fn text_block(id: impl Into<ElementId>, spans: Vec<Span>, heading: bool, owner: 
         .min_w_0()
         .whitespace_normal()
         .when(heading, |row| row.font_semibold())
-        .child(RichLine { id: (id, "rich").into(), spans, heading, owner })
+        .child(RichLine { id: (id, "rich").into(), spans: spans.to_vec(), heading, owner })
         .into_any_element()
 }
 
@@ -441,7 +441,15 @@ impl gpui_kit::RenderOnce for RichLine {
         if self.heading {
             base.weight = FontWeight::SEMIBOLD;
         }
-        let mut rich = Runs { text: String::new(), runs: Vec::new(), links: Vec::new(), mono: cx.theme().mono_font_family.clone(), accent: cx.theme().link };
+        let theme = cx.theme();
+        let mut rich = Runs {
+            text: String::new(),
+            runs: Vec::new(),
+            links: Vec::new(),
+            mono: theme.mono_font_family.clone(),
+            accent: theme.link,
+            mention_fill: theme.info.opacity(0.12),
+        };
         rich.push(&self.spans, TextRun { font: base, color: style.color, ..Default::default() });
         let text: SharedString = rich.text.into();
         let styled = StyledText::new(text.clone()).with_runs(rich.runs);
@@ -587,6 +595,7 @@ struct Runs {
     links: Vec<(Range<usize>, String)>,
     mono: SharedString,
     accent: gpui_kit::Hsla,
+    mention_fill: gpui_kit::Hsla,
 }
 
 impl Runs {
@@ -619,7 +628,7 @@ impl Runs {
                     continue;
                 }
                 Span::Mention { text } => {
-                    style.color = self.accent;
+                    style.background_color = Some(self.mention_fill);
                     text
                 }
                 Span::Text { text } => text,
@@ -931,5 +940,50 @@ impl HjDesk {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{TestAppContext, test::TestWindowExt as _};
+
+    #[gpui_kit::test]
+    fn jira_mention_highlight_preserves_drag_copy(cx: &mut TestAppContext) {
+        struct Comment(FocusHandle);
+        impl gpui_kit::Render for Comment {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().track_focus(&self.0).w(px(320.)).text_color(cx.theme().foreground).child(text_block(
+                    "mention-test-line",
+                    vec![Span::Text { text: "Ask ".into() }, Span::Mention { text: "@알림봇(alert-bot)".into() }, Span::Text { text: " to verify.".into() }],
+                    false,
+                    &WeakEntity::new_invalid(),
+                ))
+            }
+        }
+        let (handle, comment) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |_, cx| cx.new(|cx| Comment(cx.focus_handle()))).unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| {
+            let focus = comment.read(cx).0.clone();
+            focus.focus(window, cx);
+            window.render_frame(cx);
+            let bounds = window.find("mention-test-line").bounds();
+            let scale = window.scale_factor();
+            let tint: gpui_kit::Background = cx.theme().info.opacity(0.12).into();
+            assert!(
+                window.painted_quads().iter().any(|quad| {
+                    quad.background == tint && bounds.scale(scale).contains(&quad.bounds.center()) && quad.bounds.size.width < bounds.scale(scale).size.width
+                }),
+                "the mention needs its own inline tint"
+            );
+            window.drag(Point::new(bounds.left(), bounds.center().y), Point::new(bounds.right() - px(1.), bounds.center().y), cx);
+            let expected = "Ask @알림봇(alert-bot) to verify.";
+            assert_eq!(TextSelection::selected_text(window, cx), expected);
+            window.press(if cfg!(target_os = "macos") { "cmd-c" } else { "ctrl-c" }, cx);
+            assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some(expected));
+        })
+        .unwrap();
     }
 }

@@ -4,12 +4,21 @@
 use crate::http::{Http, Method, Refused, Request, basic_auth, query};
 use crate::ticket_body::JiraDocument;
 use crate::time::epoch_seconds;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use hj_desk_core::config::SummaryRules;
 use hj_desk_core::feed::{RECENT_TICKET_LIMIT, RecentTicketScope, TicketCommentEntry};
-use hj_desk_core::ticket::{ATTACHMENT_LIMIT, Attachment, Comment, Status, StatusCategory, Ticket, TicketKey, TicketProvider, Transition};
+use hj_desk_core::ticket::{
+    ATTACHMENT_LIMIT, Attachment, COMMENT_ATTACHMENT_COUNT, Comment, CommentExtras, MentionUser, Status, StatusCategory, Ticket, TicketKey, TicketProvider,
+    Transition, comment_attachment,
+};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::BTreeSet,
+    fs::File,
+    io::Read,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 pub const DEFAULT_SPRINT_FIELD: &str = "customfield_10020";
 /// Maximum number of already-selected issues inspected for recent comments.
@@ -17,6 +26,7 @@ pub const RECENT_ISSUE_LIMIT: usize = 8;
 /// The most tickets one search returns, so a broad query cannot stall the desk.
 const SEARCH_CAP: usize = 300;
 const PAGE: usize = 100;
+const MENTION_LIMIT: usize = 10;
 
 pub struct Jira {
     http: Arc<dyn Http>,
@@ -141,15 +151,27 @@ impl TicketProvider for Jira {
         Ok(parse_comments(&rows, &mut document))
     }
 
-    fn recent_summary_tickets(&self, rules: &SummaryRules, since: i64) -> Result<Vec<Ticket>> {
-        let watcher = "watcher = currentUser()";
-        let filter = match (rules.include_watched_tickets, rules.extra_jql()) {
-            (true, Some(extra)) => format!("({watcher} OR ({extra}))"),
-            (true, None) => watcher.into(),
-            (false, Some(extra)) => format!("({extra})"),
-            (false, None) => return Ok(Vec::new()),
-        };
-        let jql = format!("{filter} AND updated >= -{}d ORDER BY updated DESC", rules.days());
+    fn recent_summary_tickets(&self, rules: &SummaryRules, assigned_projects: &[String], since: i64) -> Result<Vec<Ticket>> {
+        let mut clauses = Vec::new();
+        if rules.include_assigned_tickets {
+            let assigned = "assignee = currentUser()";
+            clauses.push(if assigned_projects.is_empty() {
+                assigned.to_owned()
+            } else {
+                let projects = assigned_projects.iter().map(|project| json!(project).to_string()).collect::<Vec<_>>().join(", ");
+                format!("({assigned} AND project in ({projects}))")
+            });
+        }
+        if rules.include_watched_tickets {
+            clauses.push("watcher = currentUser()".to_owned());
+        }
+        if let Some(extra) = rules.extra_jql() {
+            clauses.push(format!("({extra})"));
+        }
+        if clauses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let jql = format!("({}) AND updated >= -{}d ORDER BY updated DESC", clauses.join(" OR "), rules.days());
         let body = json!({"jql": jql, "fields": self.fields(false), "maxResults": RECENT_TICKET_LIMIT});
         // This POST is read-only search. Do not follow nextPageToken.
         let page = self.http.send(&self.request(Method::Post, "/rest/api/3/search/jql").json(body))?;
@@ -164,7 +186,7 @@ impl TicketProvider for Jira {
         }
         let mut entries = Vec::new();
         for ticket in scope.candidates.iter().take(RECENT_ISSUE_LIMIT) {
-            let path = format!("/rest/api/2/issue/{}/comment?orderBy=-created&maxResults=3", ticket.key);
+            let path = format!("/rest/api/2/issue/{}/comment?orderBy=-created&maxResults=3&expand=renderedBody", ticket.key);
             let page = self.http.send(&self.request(Method::Get, &path))?;
             let rows = page["comments"].as_array().map(Vec::as_slice).unwrap_or_default();
             let mut document = JiraDocument::new(&self.host, &ticket.url, &[]);
@@ -200,9 +222,83 @@ impl TicketProvider for Jira {
         self.http.get_bytes(&self.request(Method::Get, &path), ATTACHMENT_LIMIT)
     }
 
+    fn mention_candidates(&self, key: &TicketKey, input: &str) -> Result<Vec<MentionUser>> {
+        let params = format!("query={}&maxResults={MENTION_LIMIT}", query(input));
+        let path = format!("/rest/api/3/user/assignable/search?issueKey={key}&{params}");
+        match self.http.send(&self.request(Method::Get, &path)) {
+            Ok(value) => {
+                let users = mention_users(&value)?;
+                if !users.is_empty() {
+                    return Ok(users);
+                }
+            }
+            Err(err) if err.downcast_ref::<Refused>().is_some_and(|refused| refused.status == 404) => {}
+            Err(err) => return Err(err),
+        }
+        let path = format!("/rest/api/3/user/search?{params}");
+        mention_users(&self.http.send(&self.request(Method::Get, &path))?)
+    }
+
+    fn supports_comment_attachments(&self) -> bool {
+        true
+    }
+
     fn add_comment(&self, key: &TicketKey, body: &str) -> Result<()> {
         let path = format!("/rest/api/2/issue/{key}/comment");
         self.http.send(&self.request(Method::Post, &path).json(json!({ "body": body }))).map(drop)
+    }
+
+    fn add_comment_with_attachments(&self, key: &TicketKey, body: &str, paths: &[PathBuf]) -> Result<()> {
+        if paths.is_empty() {
+            return self.add_comment(key, body);
+        }
+        ensure!(paths.len() <= COMMENT_ATTACHMENT_COUNT, "Too many attachments");
+        let mut names = BTreeSet::new();
+        let files = paths
+            .iter()
+            .map(|path| {
+                let file = comment_attachment(path)?;
+                // Wiki references cannot quote these delimiters reliably. Compare
+                // the resulting upload names before making any remote writes.
+                let name: String = file.name.chars().map(|c| if wiki_filename_char(c) { c } else { '_' }).collect();
+                ensure!(names.insert(name.to_lowercase()), "Attachments must have distinct filenames: {name}");
+                Ok((file, name))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        names.clear();
+        let mut body = body.trim_end().to_owned();
+        let endpoint = format!("/rest/api/3/issue/{key}/attachments");
+        for (path, (file, name)) in paths.iter().zip(files) {
+            let source = File::open(path).with_context(|| format!("Could not open {}", file.name))?;
+            ensure!(source.metadata()?.is_file(), "{} is not a regular file", file.name);
+            let mut bytes = Vec::new();
+            source.take(ATTACHMENT_LIMIT + 1).read_to_end(&mut bytes).with_context(|| format!("Could not read {}", file.name))?;
+            ensure!(bytes.len() as u64 <= ATTACHMENT_LIMIT, "{} exceeds the 20 MiB attachment limit", file.name);
+            let request = self.request(Method::Post, &endpoint).header("X-Atlassian-Token", "no-check").multipart_file(&name, &file.mime, bytes)?;
+            let uploaded = self.http.send(&request).with_context(|| format!("Could not upload {}", file.name))?;
+            let name = uploaded
+                .get(0)
+                .and_then(|item| item["filename"].as_str())
+                .filter(|name| !name.is_empty() && name.chars().all(wiki_filename_char))
+                .context("Jira did not return a usable attachment filename")?;
+            ensure!(names.insert(name.to_lowercase()), "Jira returned the same filename for more than one attachment: {name}");
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            use std::fmt::Write as _;
+            if file.mime.starts_with("image/") {
+                write!(&mut body, "!{name}|thumbnail!").expect("writing to a String cannot fail");
+            } else {
+                write!(&mut body, "[^{name}]").expect("writing to a String cannot fail");
+            }
+        }
+        self.add_comment(key, &body)
+    }
+
+    fn add_comment_draft(&self, key: &TicketKey, body: &str, extras: &CommentExtras) -> Result<()> {
+        ensure!(extras.mentions.iter().all(|mention| mention_account_id(&mention.account_id)), "Invalid Jira mention account ID");
+        let body = extras.render_mentions(body, |mention| format!("[~accountid:{}]", mention.account_id))?;
+        self.add_comment_with_attachments(key, &body, &extras.attachments)
     }
 
     fn transitions(&self, key: &TicketKey) -> Result<Vec<Transition>> {
@@ -232,6 +328,31 @@ impl TicketProvider for Jira {
             Err(err) => Err(err),
         }
     }
+}
+
+fn mention_account_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b":_-".contains(&byte))
+}
+
+fn mention_users(value: &Value) -> Result<Vec<MentionUser>> {
+    Ok(value
+        .as_array()
+        .context("Jira user search did not return a list")?
+        .iter()
+        .filter_map(|user| {
+            let account_id = user["accountId"].as_str().filter(|id| mention_account_id(id))?;
+            let display_name = user["displayName"].as_str()?.trim();
+            if display_name.is_empty() || user["active"] == false {
+                return None;
+            }
+            Some(MentionUser { account_id: account_id.into(), display_name: display_name.into(), email: user["emailAddress"].as_str().map(str::to_owned) })
+        })
+        .take(MENTION_LIMIT)
+        .collect())
+}
+
+fn wiki_filename_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-')
 }
 
 fn category(key: &str) -> StatusCategory {
@@ -404,22 +525,37 @@ mod tests {
     }
 
     #[test]
-    fn summary_discovery_combines_watched_and_extra_jql_in_one_bounded_read() {
-        let fake = Arc::new(Fake::new([search_page(&["ABC-149"; RECENT_TICKET_LIMIT + 1], Some("do-not-follow"))]));
-        let jira = jira(&fake);
-        assert!(jira.recent_summary_tickets(&SummaryRules::default(), 0).unwrap().is_empty());
+    fn summary_discovery_combines_enabled_ticket_rules_in_one_bounded_read() {
+        let disabled = SummaryRules { include_assigned_tickets: false, ..SummaryRules::default() };
+        let fake = Arc::new(Fake::default());
+        assert!(jira(&fake).recent_summary_tickets(&disabled, &[], 0).unwrap().is_empty());
         assert!(fake.calls().is_empty());
-        let rules = SummaryRules { include_watched_tickets: true, days: 7, extra_jql: Some(" project = ABC ".into()), ..SummaryRules::default() };
-        let rows = jira.recent_summary_tickets(&rules, 0).unwrap();
-        assert_eq!(rows.len(), RECENT_TICKET_LIMIT);
-        assert_eq!(rows[0].key.as_str(), "ABC-149");
-        let calls = fake.calls();
-        assert_eq!(calls.len(), 1);
-        assert_eq!((calls[0].0, calls[0].1.as_str()), (Method::Post, "https://acme.atlassian.net/rest/api/3/search/jql"));
-        let body = calls[0].2.as_ref().unwrap();
-        assert_eq!(body["jql"], "(watcher = currentUser() OR (project = ABC)) AND updated >= -7d ORDER BY updated DESC");
-        assert_eq!(body["maxResults"], RECENT_TICKET_LIMIT);
-        assert!(body.get("nextPageToken").is_none());
+        for (include_assigned_tickets, include_watched_tickets, extra, keys, filter) in [
+            (true, false, None, &[][..], "(assignee = currentUser())"),
+            (false, true, None, &["SYN"], "(watcher = currentUser())"),
+            (true, false, None, &["SYN"], r#"((assignee = currentUser() AND project in ("SYN")))"#),
+            (
+                true,
+                true,
+                Some(" project = JQL "),
+                &["SYN", "ZED"],
+                r#"((assignee = currentUser() AND project in ("SYN", "ZED")) OR watcher = currentUser() OR (project = JQL))"#,
+            ),
+        ] {
+            let fake = Arc::new(Fake::new([search_page(&["SYN-1"; RECENT_TICKET_LIMIT + 1], Some("do-not-follow"))]));
+            let rules = SummaryRules { include_assigned_tickets, include_watched_tickets, days: 7, extra_jql: extra.map(str::to_owned), ..disabled.clone() };
+            let projects: Vec<_> = keys.iter().copied().map(str::to_owned).collect();
+            let rows = jira(&fake).recent_summary_tickets(&rules, &projects, 0).unwrap();
+            assert_eq!(rows.len(), RECENT_TICKET_LIMIT);
+            assert_eq!(rows[0].key.as_str(), "SYN-1");
+            let calls = fake.calls();
+            assert_eq!(calls.len(), 1);
+            assert_eq!((calls[0].0, calls[0].1.as_str()), (Method::Post, "https://acme.atlassian.net/rest/api/3/search/jql"));
+            let body = calls[0].2.as_ref().unwrap();
+            assert_eq!(body["jql"], format!("{filter} AND updated >= -7d ORDER BY updated DESC"));
+            assert_eq!(body["maxResults"], RECENT_TICKET_LIMIT);
+            assert!(body.get("nextPageToken").is_none());
+        }
     }
 
     #[test]
@@ -432,7 +568,9 @@ mod tests {
             .collect();
         let scope = RecentTicketScope { projects: vec![], candidates, ..Default::default() };
         let response = json!({"total": 99, "comments": [
-            {"id":"new", "created":"1970-01-01T00:00:12Z", "author":{"displayName":"Kim"}, "body":"hello"},
+            {"id":"new", "created":"1970-01-01T00:00:12Z", "author":{"displayName":"Fixture Author"},
+                "body":"[~accountid:opaque-id] {code}verify{code} !capture.png|thumbnail!",
+                "renderedBody":"<p><a class='user-hover' data-account-id='opaque-id'>@알림봇(alert-bot)</a> <strong>verify</strong></p><p><img alt='capture.png'></p>"},
             {"id":"edge", "created":"1970-01-01T00:00:10Z", "body":"boundary"},
             {"id":"old", "created":"1970-01-01T00:00:09Z", "body":"old"},
             {"id":"extra", "created":"1970-01-01T00:00:15Z", "body":"extra"}
@@ -443,11 +581,17 @@ mod tests {
         assert!(entries.iter().all(|e| e.at == 12 && e.comment.id == "new"));
         assert_eq!(entries[0].ticket_title, "Summary of A-1");
         assert_eq!(entries[0].ticket_url, format!("{HOST}/browse/A-1"));
+        let body = &entries[0].comment.body;
+        assert_eq!(body.plain_text(), "@알림봇(alert-bot) verify\n\n[Attachment: capture.png]");
+        assert!(matches!(body.blocks.first(), Some(hj_desk_core::ticket::BodyBlock::Paragraph { spans }) if matches!(
+            spans.as_slice(),
+            [hj_desk_core::ticket::BodySpan::Mention { .. }, _, hj_desk_core::ticket::BodySpan::Strong { .. }]
+        )));
         let calls = fake.calls();
         assert_eq!(calls.len(), RECENT_ISSUE_LIMIT);
         for (i, (method, url, body)) in calls.iter().enumerate() {
             assert_eq!(*method, Method::Get);
-            assert_eq!(*url, format!("{HOST}/rest/api/2/issue/A-{}/comment?orderBy=-created&maxResults=3", i + 1));
+            assert_eq!(*url, format!("{HOST}/rest/api/2/issue/A-{}/comment?orderBy=-created&maxResults=3&expand=renderedBody", i + 1));
             assert!(body.is_none());
         }
         let empty = Arc::new(Fake::default());
@@ -660,6 +804,164 @@ mod tests {
                 "https://acme.atlassian.net/rest/api/2/issue/A-1/comment?startAt=2&maxResults=100&expand=renderedBody"
             ]
         );
+    }
+
+    #[test]
+    fn mention_search_is_issue_scoped_and_falls_back_on_empty_or_missing() {
+        use hj_desk_core::ticket::MentionUser;
+        for first in [Ok(json!([])), crate::http::parse_response("assignable search", 404, "")] {
+            let fake =
+                Arc::new(Fake::of([first, Ok(json!([{"accountId":"tenant:42", "displayName":"Demo Reviewer", "emailAddress":"demo@example.invalid"} ]))]));
+            let users = jira(&fake).mention_candidates(&key("A-1"), "demo+qa").unwrap();
+            assert_eq!(
+                users,
+                [MentionUser { account_id: "tenant:42".into(), display_name: "Demo Reviewer".into(), email: Some("demo@example.invalid".into()) }]
+            );
+            let calls = fake.calls();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].0, Method::Get);
+            assert!(calls[0].1.ends_with("/rest/api/3/user/assignable/search?issueKey=A-1&query=demo%2Bqa&maxResults=10"));
+            assert_eq!(calls[1].0, Method::Get);
+            assert!(calls[1].1.ends_with("/rest/api/3/user/search?query=demo%2Bqa&maxResults=10"));
+        }
+    }
+
+    #[test]
+    fn mention_search_caps_results_and_does_not_fall_back_on_permission_errors() {
+        let users: Vec<_> = (0..16).map(|n| json!({"accountId": format!("demo-{n}"), "displayName": format!("Demo {n}")})).collect();
+        let fake = Arc::new(Fake::new([json!(users)]));
+        let users = jira(&fake).mention_candidates(&key("A-1"), "").unwrap();
+        assert_eq!(users.len(), 10);
+        assert!(users.iter().all(|user| user.email.is_none()));
+        assert_eq!(fake.calls().len(), 1);
+        assert!(fake.calls()[0].1.ends_with("issueKey=A-1&query=&maxResults=10"));
+
+        let fake = Arc::new(Fake::of([crate::http::parse_response("assignable search", 403, "forbidden")]));
+        assert!(jira(&fake).mention_candidates(&key("A-1"), "demo").is_err());
+        assert_eq!(fake.calls().len(), 1);
+    }
+
+    #[test]
+    fn comment_draft_renders_only_the_selected_mention() {
+        use hj_desk_core::ticket::{CommentExtras, CommentMention};
+        let fake = Arc::new(Fake::new([Value::Null]));
+        let label = "@Demo Reviewer";
+        let prefix = "✅ @Demo Reviewer / ";
+        let body = format!("{prefix}{label} !");
+        let extras = CommentExtras {
+            mentions: vec![CommentMention {
+                range: prefix.len()..prefix.len() + label.len(),
+                display_name: "Demo Reviewer".into(),
+                account_id: "tenant:42".into(),
+            }],
+            ..CommentExtras::default()
+        };
+        jira(&fake).add_comment_draft(&key("A-1"), &body, &extras).unwrap();
+        assert_eq!(fake.calls()[0].2, Some(json!({"body":"✅ @Demo Reviewer / [~accountid:tenant:42] !"})));
+    }
+
+    fn with_comment_files(test: impl FnOnce(&[std::path::PathBuf])) {
+        struct Dir(std::path::PathBuf);
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("hj-desk-upload-{}-{id}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let root = Dir(root);
+        let paths = [root.0.join("demo image.png"), root.0.join("demo video.webm")];
+        for path in &paths {
+            std::fs::write(path, b"\x00\xff\r\nexample").unwrap();
+        }
+        test(&paths);
+    }
+
+    #[test]
+    fn comment_uploads_multipart_files_before_posting_references() {
+        with_comment_files(|paths| {
+            let fake = Arc::new(Fake::new([json!([{"filename":"demo image.png"}]), json!([{"filename":"renamed.webm"}]), Value::Null]));
+            jira(&fake).add_comment_with_attachments(&key("A-1"), "", paths).unwrap();
+            let calls = fake.calls();
+            assert_eq!(calls.len(), 3);
+            for (ix, (name, mime)) in [("demo image.png", "image/png"), ("demo video.webm", "video/webm")].into_iter().enumerate() {
+                assert_eq!(calls[ix].0, Method::Post);
+                assert!(calls[ix].1.ends_with("/rest/api/3/issue/A-1/attachments"));
+                assert_eq!(fake.header(ix, "X-Atlassian-Token").as_deref(), Some("no-check"));
+                let content_type = fake.header(ix, "Content-Type").unwrap();
+                let boundary = content_type.strip_prefix("multipart/form-data; boundary=").unwrap();
+                let mut expected =
+                    format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: {mime}\r\n\r\n").into_bytes();
+                expected.extend_from_slice(b"\x00\xff\r\nexample");
+                expected.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+                assert_eq!(fake.multipart(ix).unwrap(), expected);
+            }
+            assert!(calls[2].1.ends_with("/rest/api/2/issue/A-1/comment"));
+            assert_eq!(calls[2].2, Some(json!({"body":"!demo image.png|thumbnail!\n[^renamed.webm]"})));
+        });
+    }
+
+    #[test]
+    fn unsupported_comment_attachments_never_reach_jira() {
+        with_comment_files(|paths| {
+            for name in ["notes.txt", "archive.zip"] {
+                let unsupported = paths[0].with_file_name(name);
+                std::fs::write(&unsupported, b"unsupported file").unwrap();
+                for draft in [vec![unsupported.clone()], vec![paths[0].clone(), unsupported]] {
+                    let fake = Arc::new(Fake::default());
+                    let result = jira(&fake).add_comment_with_attachments(&key("A-1"), "Draft", &draft);
+                    assert!(fake.calls().is_empty(), "all selected formats must be validated before any upload");
+                    assert!(result.unwrap_err().to_string().contains("Unsupported attachment type"));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn colliding_comment_attachment_names_never_reach_jira() {
+        with_comment_files(|paths| {
+            let nested = paths[0].with_file_name("nested");
+            std::fs::create_dir(&nested).unwrap();
+            let same_name = nested.join(paths[0].file_name().unwrap());
+            let sanitized = paths[0].with_file_name("demo_image.png");
+            let punctuation = nested.join("demo?image.png");
+            for path in [&same_name, &sanitized, &punctuation] {
+                std::fs::write(path, b"fixture bytes").unwrap();
+            }
+            for pair in [[paths[0].clone(), same_name], [sanitized, punctuation]] {
+                let fake = Arc::new(Fake::default());
+                let result = jira(&fake).add_comment_with_attachments(&key("A-1"), "Draft", &pair);
+                assert!(fake.calls().is_empty(), "all wiki filenames must be distinct before any upload");
+                assert!(result.unwrap_err().to_string().contains("distinct filenames"));
+            }
+        });
+    }
+
+    #[test]
+    fn repeated_server_filename_never_reaches_comment_post() {
+        with_comment_files(|paths| {
+            let fake = Arc::new(Fake::new([json!([{"filename":"duplicate.png"}]), json!([{"filename":"duplicate.png"}]), Value::Null]));
+            assert!(jira(&fake).add_comment_with_attachments(&key("A-1"), "Draft", paths).is_err());
+            assert_eq!(fake.calls().len(), 2);
+            assert!(fake.calls().iter().all(|(_, url, _)| url.ends_with("/attachments")));
+        });
+    }
+
+    #[test]
+    fn failed_or_oversized_upload_never_posts_the_comment() {
+        with_comment_files(|paths| {
+            let fake = Arc::new(Fake::of([Ok(json!([{"filename":"demo image.png"}])), crate::http::parse_response("upload", 413, "too large")]));
+            assert!(jira(&fake).add_comment_with_attachments(&key("A-1"), "Draft", paths).is_err());
+            assert_eq!(fake.calls().len(), 2);
+            assert!(fake.calls().iter().all(|(_, url, _)| url.ends_with("/attachments")));
+
+            std::fs::OpenOptions::new().write(true).open(&paths[1]).unwrap().set_len(ATTACHMENT_LIMIT + 1).unwrap();
+            let fake = Arc::new(Fake::default());
+            assert!(jira(&fake).add_comment_with_attachments(&key("A-1"), "Draft", paths).is_err());
+            assert!(fake.calls().is_empty(), "a bad local file is caught before any upload");
+        });
     }
 
     #[test]

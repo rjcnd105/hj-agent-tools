@@ -10,6 +10,8 @@ use url::Url;
 
 const MAX_DEPTH: usize = 64;
 const LINEAR_UPLOADS: &str = "uploads.linear.app";
+const WIKI_ACCOUNT_MENTION: &str = "[~accountid:";
+const UNKNOWN_MENTION: &str = "@user";
 
 fn link(raw: &str, base: Option<&Url>) -> Option<Url> {
     let mut url = Url::parse(raw).ok().or_else(|| base?.join(raw).ok())?;
@@ -204,6 +206,41 @@ fn markdown_parts(node: &Node, refs: &BTreeMap<&str, &str>, depth: usize) -> Vec
     vec![part]
 }
 
+fn wiki_text(raw: &str) -> Vec<Block> {
+    let mut blocks = TicketBody::from(raw).blocks;
+    if !raw.contains(WIKI_ACCOUNT_MENTION) {
+        return blocks;
+    }
+    for block in &mut blocks {
+        let Block::Paragraph { spans } = block else { continue };
+        let [Span::Text { text }] = spans.as_slice() else { continue };
+        let mut parts = Vec::new();
+        let mut segment_start = 0;
+        let mut plain_start = 0;
+        for segment in text.split_inclusive(']') {
+            let segment_end = segment_start + segment.len();
+            let mention = segment.strip_suffix(']').and_then(|s| s.rsplit_once(WIKI_ACCOUNT_MENTION));
+            if let Some((before, _)) = mention.filter(|(_, id)| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_:".contains(&b))) {
+                let mention_start = segment_start + before.len();
+                if plain_start < mention_start {
+                    parts.push(Span::Text { text: text[plain_start..mention_start].to_owned() });
+                }
+                // Wiki contains an account identifier but no human-readable display name.
+                parts.push(Span::Mention { text: UNKNOWN_MENTION.into() });
+                plain_start = segment_end;
+            }
+            segment_start = segment_end;
+        }
+        if !parts.is_empty() {
+            if plain_start < text.len() {
+                parts.push(Span::Text { text: text[plain_start..].to_owned() });
+            }
+            *spans = parts;
+        }
+    }
+    blocks
+}
+
 pub(super) struct JiraDocument<'a> {
     base: Option<Url>,
     files: &'a [Attachment],
@@ -276,13 +313,13 @@ impl<'a> JiraDocument<'a> {
                 cursor = open + 1;
                 continue;
             }
-            blocks.extend(TicketBody::from(&raw[text_start..open]).blocks);
+            blocks.extend(wiki_text(&raw[text_start..open]));
             let file = self.file(None, None, Some(name)).unwrap_or_else(|| fallback_file(name.to_owned(), link(self.issue_url, None)));
             blocks.push(Block::Image { file });
             text_start = close + 1;
             cursor = text_start;
         }
-        blocks.extend(TicketBody::from(&raw[text_start..]).blocks);
+        blocks.extend(wiki_text(&raw[text_start..]));
         blocks
     }
 
@@ -315,6 +352,21 @@ impl<'a> JiraDocument<'a> {
         let attrs = attrs.borrow();
         let attr = |key: &str| attrs.iter().find(|a| a.name.local.as_ref() == key).map(|a| a.value.as_ref());
         let tag = name.local.as_ref();
+        if matches!(tag, "a" | "span")
+            && (attr("data-mention-id").is_some()
+                || attr("class").is_some_and(|class| class.split_ascii_whitespace().any(|name| matches!(name, "user-hover" | "mention"))))
+        {
+            let text = html_text(node, depth);
+            let label = text.trim();
+            let account = attr("data-mention-id").or_else(|| attr("data-account-id"));
+            let label_is_id = account.is_some_and(|id| label.trim_start_matches('@') == id);
+            let text = if label.is_empty() || label_is_id || (label.starts_with(WIKI_ACCOUNT_MENTION) && label.ends_with(']')) {
+                UNKNOWN_MENTION.into()
+            } else {
+                text
+            };
+            return vec![Part::Span(Span::Mention { text })];
+        }
         let part = match tag {
             "script" | "style" | "iframe" | "svg" | "template" => return Vec::new(),
             "p" | "div" | "section" => return collect_blocks(self.html_children(node, depth)).into_iter().map(Part::Block).collect(),
@@ -351,11 +403,7 @@ impl<'a> JiraDocument<'a> {
             "a" => {
                 let raw = attr("href").unwrap_or_default();
                 let children = self.html_children(node, depth);
-                if attr("data-mention-id").is_some()
-                    || attr("class").is_some_and(|class| class.split_ascii_whitespace().any(|name| matches!(name, "user-hover" | "mention")))
-                {
-                    Part::Span(Span::Mention { text: html_text(node, depth) })
-                } else if children.iter().any(|part| matches!(part, Part::Block(Block::Image { .. } | Block::Attachment { .. }))) {
+                if children.iter().any(|part| matches!(part, Part::Block(Block::Image { .. } | Block::Attachment { .. }))) {
                     return children;
                 } else if let Some(file) = self.file(None, Some(raw), None) {
                     Part::Block(Block::Attachment { file })
@@ -432,5 +480,41 @@ fn html_text(node: &Handle, depth: usize) -> String {
         NodeData::Text { contents } => contents.borrow().to_string(),
         NodeData::Element { name, .. } if name.local.as_ref() == "br" => "\n".into(),
         _ => node.children.borrow().iter().map(|child| html_text(child, depth + 1)).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jira_mentions_keep_rendered_names_and_hide_opaque_wiki_ids() {
+        let mut jira = JiraDocument::new("https://acme.atlassian.net", "https://acme.atlassian.net/browse/A-1", &[]);
+        let html = Some("<p>Ask <a class='user-hover'>@검토봇</a> and <span data-mention-id='opaque-id'>@알림봇(alert-bot)</span> today.</p>");
+        let body = jira.body(html, "");
+        let Block::Paragraph { spans } = &body.blocks[0] else { panic!("expected a comment paragraph") };
+        let names: Vec<_> = spans
+            .iter()
+            .filter_map(|span| match span {
+                Span::Mention { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, ["@검토봇", "@알림봇(alert-bot)"]);
+        assert_eq!(body.plain_text(), "Ask @검토봇 and @알림봇(alert-bot) today.");
+        let body = jira.body(None, "Ask [~accountid:opaque-id] about !capture.png|thumbnail! and [~accountid:123:a-b].");
+        assert_eq!(body.plain_text(), "Ask @user about \n\n[Attachment: capture.png]\n\n and @user.");
+    }
+
+    #[test]
+    fn jira_wiki_mentions_split_only_at_valid_mentions() {
+        let plain = format!("검토 [~accountid:] [~accountid:invalid id] {} ", "]".repeat(10_000));
+        let raw = format!("{plain}[~accountid:123:a-b]");
+        let mut jira = JiraDocument::new("https://example.test", "https://example.test/browse/A-1", &[]);
+        let body = jira.body(None, &raw);
+        let [Block::Paragraph { spans }] = body.blocks.as_slice() else { panic!("expected one paragraph") };
+        assert_eq!(spans.len(), 2, "plain text must not be split at ordinary closing brackets");
+        assert!(matches!(&spans[..], [Span::Text { text }, Span::Mention { text: mention }] if text == &plain && mention == "@user"));
+        assert_eq!(body.plain_text(), format!("{plain}@user"));
     }
 }

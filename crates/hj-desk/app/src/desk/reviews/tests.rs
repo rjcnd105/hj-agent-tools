@@ -95,7 +95,12 @@ fn history_reads_the_result_when_the_owner_opens_a_panel(cx: &mut TestAppContext
     assert_eq!(reads.load(Ordering::Relaxed), 0, "startup and listing must not read bodies");
     fs::write(result_file(dir.path(), "saved-11"), "Verdict: ok\n\nBody read on open").unwrap();
     frame(cx, handle, |window, cx| window.click("review-row-saved-11", cx));
-    frame(cx, handle, |window, _| assert!(window.find("diff-review-result").label().unwrap().contains("Body read on open")));
+    frame(cx, handle, |window, _| {
+        assert!(window.find("diff-review-result").label().unwrap().contains("Body read on open"));
+        let panel = window.find("diff-review-panel").bounds();
+        let header = window.find("diff-review-header").bounds();
+        assert_eq!(header.top(), panel.top(), "the review panel leaves its top edge to the split handle");
+    });
     fs::write(result_file(dir.path(), "saved-11"), "Verdict: ok\n\nShould not be read on render").unwrap();
     frame(cx, handle, |window, _| assert!(window.find("diff-review-result").label().unwrap().contains("Body read on open")));
     assert_eq!(reads.load(Ordering::Relaxed), 1, "re-rendering an open panel must not reread the file");

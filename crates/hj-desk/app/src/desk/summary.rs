@@ -57,6 +57,7 @@ enum Kind {
     All,
     Tickets,
     Prs,
+    Slack,
 }
 
 #[derive(Default)]
@@ -230,6 +231,7 @@ impl HjDesk {
                         Kind::All => true,
                         Kind::Tickets => matches!(item.target, FeedTarget::Ticket { .. }),
                         Kind::Prs => matches!(item.target, FeedTarget::PullRequest { .. }),
+                        Kind::Slack => matches!(item.target, FeedTarget::Slack { .. }),
                     }
             })
             .take(cap)
@@ -267,6 +269,7 @@ impl HjDesk {
         config.desks.iter().any(|desk| {
             (self.summary.scope == Scope::All || self.summary.desk.as_deref() == Some(desk.name.as_str()))
                 && (!desk.trackers.is_empty()
+                    || self.session.as_ref().is_some_and(|session| session.backend.slack.contains_key(&desk.name))
                     || config.repos.iter().any(|repo| {
                         repo.in_desk(desk)
                             && (repo.forge.is_some() || self.session.as_ref().is_some_and(|session| session.backend.forge_refs.contains_key(&repo.id)))
@@ -283,6 +286,13 @@ impl HjDesk {
             !self.summary.feed.problems.is_empty()
         } else {
             self.desk().zip(self.presentation_config()).is_some_and(|(desk, config)| self.summary.feed.has_problem_in(config, desk))
+        }
+    }
+
+    fn summary_slack_note(&self) -> Option<&str> {
+        match self.summary.scope {
+            Scope::All => self.presentation_config()?.desks.iter().find_map(|desk| self.summary.feed.slack_problem(&desk.name)),
+            Scope::This => self.summary.feed.slack_problem(&self.desk()?.name),
         }
     }
 
@@ -348,12 +358,13 @@ impl HjDesk {
         let Some(item) = self.summary.rows.get(ix).and_then(|&ix| self.summary.feed.items.get(ix)).cloned() else { return };
         self.summary_select(ix, cx);
         self.summary.seen_ids.insert(item.id.clone());
-        if browser && !item.url.is_empty() {
+        let slack = matches!(item.target, FeedTarget::Slack { .. });
+        if (browser || slack) && !item.url.is_empty() {
             cx.open_url(&item.url);
         }
         self.jump_to_feed_item(item, window, cx);
         if window.bounds().size.width < px(DOCK_WIDTH) {
-            if pointer_single {
+            if pointer_single && !slack {
                 // Leave the native hit target mounted long enough for a second click.
                 self.summary.dismiss = Some(cx.spawn_in(window, async move |weak, cx| {
                     cx.background_executor().timer(Duration::from_millis(500)).await;
@@ -393,6 +404,7 @@ impl HjDesk {
                     }
                 }
             }
+            FeedTarget::Slack { .. } => {}
         }
         cx.notify();
     }

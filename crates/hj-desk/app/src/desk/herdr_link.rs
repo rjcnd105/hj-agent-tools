@@ -475,7 +475,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn two_work_items_open_tabs_in_one_existing_repository_space_without_focusing_it(cx: &mut TestAppContext) {
+    fn two_work_items_reuse_the_live_repository_space_without_focusing_it(cx: &mut TestAppContext) {
         let (handle, desk) = open_demo_with_refs_visible(cx);
         wait_for_first_snapshot(cx, &desk);
         configure_only_pi(cx, handle, &desk);
@@ -497,7 +497,7 @@ mod tests {
         for (command, branch) in layout_writes.iter().zip([MAIL, PAGING]) {
             assert_eq!(command.args[1], "tab.new");
             let args: serde_json::Value = serde_json::from_str(&command.args[2]).unwrap();
-            assert_eq!(args["space"], "demo-repo");
+            assert_eq!(args["space"], "demo-mail", "the live Worktree beats the empty space with a matching folder");
             assert_eq!(args["name"], branch);
             assert_eq!(args["focus"], false);
             let folder = Path::new(args["folder"].as_str().unwrap());
@@ -507,10 +507,10 @@ mod tests {
                 assert!(folder.join("src/paging.ts").is_file());
             }
         }
-        for (tab, branch, ticket) in [(1, MAIL, "ABC-136"), (2, PAGING, "ABC-140")] {
+        for (tab, branch, ticket) in [(2, MAIL, "ABC-136"), (3, PAGING, "ABC-140")] {
             assert!(commands.contains(&hj_desk_core::run::Cmd::new("hc").args([
                 "label",
-                &format!("demo-repo-tab-{tab}-agent"),
+                &format!("demo-mail-tab-{tab}-agent"),
                 &format!("hj-desk.branch={branch}"),
                 &format!("hj-desk.tickets={ticket}"),
             ])));
@@ -518,7 +518,7 @@ mod tests {
         assert!(!commands[before..].iter().any(|cmd| *cmd == herdr::raise_cmd()));
         click_work_menu(cx, handle, MAIL, "Open in Herdr");
         let commands = runner.commands();
-        assert!(commands.contains(&hj_desk_core::run::Cmd::new("herdr-app").args(["do", "tab.select", "--id", "demo-repo-tab-1"])));
+        assert!(commands.contains(&hj_desk_core::run::Cmd::new("herdr-app").args(["do", "tab.select", "--id", "demo-mail-tab-2"])));
         assert!(commands.contains(&herdr::raise_cmd()));
     }
 
@@ -529,6 +529,7 @@ mod tests {
         configure_only_pi(cx, handle, &desk);
         let runner = demo_runner(cx, &desk);
         let main = cx.read(|cx| desk.read(cx).session.as_ref().unwrap().config.repo("shop").unwrap().path.clone());
+        runner.clear_herdr_spaces();
         click_work_menu(cx, handle, PAGING, "Start in Herdr");
         let commands = runner.commands();
         let writes: Vec<_> = commands.iter().filter(|cmd| cmd.program == "herdr-app" && cmd.args[0] == "do").collect();
@@ -536,7 +537,7 @@ mod tests {
         let space: serde_json::Value = serde_json::from_str(&writes[0].args[2]).unwrap();
         assert_eq!(space, json!({"name":"shop","folder":main,"focus":false}));
         let args: serde_json::Value = serde_json::from_str(&writes[1].args[2]).unwrap();
-        assert_eq!(args["space"], "demo-space-2");
+        assert_eq!(args["space"], "demo-space-1");
         assert!(Path::new(args["folder"].as_str().unwrap()).join("src/paging.ts").is_file());
         assert_eq!(args["argv"], json!(["pi"]));
         assert_eq!(args["focus"], false);
@@ -545,8 +546,8 @@ mod tests {
         assert!(packet.contains("/pull-requests/7"));
         cx.read(|cx| {
             let desk = desk.read(cx);
-            let space = desk.snapshot.herdr_spaces.iter().find(|space| space.id == "demo-space-2").unwrap();
-            assert_eq!(space.tabs.iter().map(|tab| tab.id.as_str()).collect::<Vec<_>>(), ["demo-space-2-shell", "demo-space-2-tab-2"]);
+            let space = desk.snapshot.herdr_spaces.iter().find(|space| space.id == "demo-space-1").unwrap();
+            assert_eq!(space.tabs.iter().map(|tab| tab.id.as_str()).collect::<Vec<_>>(), ["demo-space-1-shell", "demo-space-1-tab-2"]);
         });
     }
 

@@ -156,18 +156,26 @@ impl TicketProvider for Linear {
             .collect())
     }
 
-    fn recent_summary_tickets(&self, rules: &SummaryRules, since: i64) -> Result<Vec<Ticket>> {
-        if !rules.include_watched_tickets {
-            return Ok(Vec::new());
-        }
+    fn recent_summary_tickets(&self, rules: &SummaryRules, assigned_projects: &[String], since: i64) -> Result<Vec<Ticket>> {
+        let assigned = || {
+            let mut filter = json!({"assignee":{"isMe":{"eq":true}}});
+            if !assigned_projects.is_empty() {
+                filter["team"] = json!({"key":{"in":assigned_projects}});
+            }
+            filter
+        };
+        let subscribed = || json!({"subscribers":{"some":{"isMe":{"eq":true}}}});
+        let mut filter = match (rules.include_assigned_tickets, rules.include_watched_tickets) {
+            (true, true) => json!({"or":[assigned(), subscribed()]}),
+            (true, false) => assigned(),
+            (false, true) => subscribed(),
+            (false, false) => return Ok(Vec::new()),
+        };
+        filter["updatedAt"] = json!({"gte":iso_utc(since)});
         let query = format!(
-            "query WatchedIssues($filter: IssueFilter!, $first: Int!) {{ issues(filter: $filter, first: $first, orderBy: updatedAt) {{ nodes {{ {ISSUE_FIELDS} }} }} }}"
+            "query SummaryIssues($filter: IssueFilter!, $first: Int!) {{ issues(filter: $filter, first: $first, orderBy: updatedAt) {{ nodes {{ {ISSUE_FIELDS} }} }} }}"
         );
-        let rows: Vec<Issue> = self.request(
-            &query,
-            json!({"first": RECENT_TICKET_LIMIT, "filter": {"updatedAt": {"gte": iso_utc(since)}, "subscribers": {"some": {"isMe": {"eq": true}}}}}),
-            "/issues/nodes",
-        )?;
+        let rows: Vec<Issue> = self.request(&query, json!({"first": RECENT_TICKET_LIMIT, "filter": filter}), "/issues/nodes")?;
         let tickets = rows.into_iter().take(RECENT_TICKET_LIMIT).map(Ticket::try_from).collect::<Result<Vec<_>>>()?;
         Ok(tickets.into_iter().filter(|ticket| epoch_seconds(&ticket.updated).is_some_and(|at| at >= since)).collect())
     }
@@ -410,6 +418,29 @@ mod tests {
     use hj_desk_core::ticket::{GroupBy, group};
 
     #[test]
+    fn summary_discovery_includes_assigned_issues_with_optional_subscriptions() {
+        let assigned = json!({"assignee":{"isMe":{"eq":true}}});
+        let scoped = json!({"assignee":{"isMe":{"eq":true}}, "team":{"key":{"in":["SYN", "ZED"]}}});
+        let subscribed = json!({"subscribers":{"some":{"isMe":{"eq":true}}}});
+        for (include_watched_tickets, projects, mut expected) in [
+            (false, Vec::new(), assigned),
+            (false, vec!["SYN".into(), "ZED".into()], scoped.clone()),
+            (true, vec!["SYN".into(), "ZED".into()], json!({"or":[scoped, subscribed]})),
+        ] {
+            let row = issue("SYN-1", "Open", "unstarted", Value::Null);
+            let fake = Arc::new(Fake::new([json!({"data":{"issues":page(json!([row]), Some("do-not-follow"))}})]));
+            let linear = Linear::new(fake.clone(), "token");
+            let rules = SummaryRules { include_assigned_tickets: true, include_watched_tickets, ..SummaryRules::default() };
+            assert_eq!(linear.recent_summary_tickets(&rules, &projects, 0).unwrap().len(), 1);
+            let calls = fake.calls();
+            assert_eq!(calls.len(), 1);
+            let variables = &calls[0].2.as_ref().unwrap()["variables"];
+            expected["updatedAt"] = json!({"gte":iso_utc(0)});
+            assert_eq!(variables, &json!({"first":RECENT_TICKET_LIMIT,"filter":expected}));
+        }
+    }
+
+    #[test]
     fn summary_discovery_uses_the_viewer_subscriber_filter_without_widening_on_failure() {
         let row = issue("XYZ-12", "In Progress", "started", Value::Null);
         let mut watched = vec![row; RECENT_TICKET_LIMIT];
@@ -423,10 +454,12 @@ mod tests {
             json!({"errors": [{"message": "subscriptions unavailable"}]}),
         ]));
         let linear = Linear::new(fake.clone(), "token");
-        assert!(linear.recent_summary_tickets(&SummaryRules { extra_jql: Some("project = ABC".into()), ..SummaryRules::default() }, 0).unwrap().is_empty());
+        let rules = SummaryRules { include_assigned_tickets: false, extra_jql: Some("project = ABC".into()), ..SummaryRules::default() };
+        let projects = ["SYN".into()];
+        assert!(linear.recent_summary_tickets(&rules, &projects, 0).unwrap().is_empty());
         assert!(fake.calls().is_empty(), "Jira JQL is never sent to Linear");
-        let rules = SummaryRules { include_watched_tickets: true, ..SummaryRules::default() };
-        let rows = linear.recent_summary_tickets(&rules, 0).unwrap();
+        let rules = SummaryRules { include_watched_tickets: true, ..rules };
+        let rows = linear.recent_summary_tickets(&rules, &projects, 0).unwrap();
         assert_eq!(rows.len(), RECENT_TICKET_LIMIT);
         let scope = RecentTicketScope { only_candidates: true, ..Default::default() };
         assert!(linear.recent_comments(&scope, 0, 30).unwrap().is_empty());
@@ -435,13 +468,13 @@ mod tests {
         let comments = linear.recent_comments(&scope, 0, 30).unwrap();
         assert_eq!(comments.len(), 1);
         assert_eq!((comments[0].key.as_str(), comments[0].comment.id.as_str()), ("XYZ-12", "watched-comment"));
-        assert!(linear.recent_summary_tickets(&rules, 0).is_err());
+        assert!(linear.recent_summary_tickets(&rules, &projects, 0).is_err());
         let calls = fake.calls();
         assert_eq!(calls.len(), 3);
         let body = calls[0].2.as_ref().unwrap();
         assert_eq!(body["variables"]["first"], RECENT_TICKET_LIMIT);
         assert_eq!(body["variables"]["filter"], json!({"updatedAt":{"gte":iso_utc(0)},"subscribers":{"some":{"isMe":{"eq":true}}}}));
-        assert!(body["query"].as_str().unwrap().starts_with("query WatchedIssues"));
+        assert!(body["query"].as_str().unwrap().starts_with("query SummaryIssues"));
         assert_eq!(
             calls[1].2.as_ref().unwrap()["variables"]["filter"]["issue"],
             json!({"or":[

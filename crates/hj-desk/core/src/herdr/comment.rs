@@ -358,6 +358,7 @@ pub fn prepare_comment_excerpt_context(item: &crate::feed::FeedItem) -> Prepared
     let subject = match &item.target {
         FeedTarget::Ticket { key, .. } => format!("Ticket {}", line(key.as_str(), 128)),
         FeedTarget::PullRequest { repo, pr_id, .. } => format!("Repository: {}\nPR #{pr_id}", line(repo, 256)),
+        FeedTarget::Slack { .. } => return PreparedCommentContext { prefix: format!("{LOCAL_ONLY}Slack messages are not shared with Herdr."), target: None },
     };
     let location = item.location.as_deref().map_or_else(String::new, |path| format!("Location: {}\n", line(path, 512)));
     let prefix = format!(

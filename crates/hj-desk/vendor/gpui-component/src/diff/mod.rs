@@ -229,6 +229,7 @@ struct Annotations {
 pub struct Diff {
     state: Entity<DiffState>,
     style: StyleRefinement,
+    bordered: bool,
     line_number: bool,
     syntax_highlight: bool,
     header_visible: bool,
@@ -267,6 +268,7 @@ impl Diff {
         Self {
             state: state.clone(),
             style: StyleRefinement::default(),
+            bordered: true,
             line_number: true,
             syntax_highlight: true,
             header_visible: true,
@@ -291,6 +293,12 @@ impl Diff {
             on_text_click: None,
             text_cursor: None,
         }
+    }
+    /// Draws an outer frame. Default is true; disable it when the host owns
+    /// the surrounding separators.
+    pub fn bordered(mut self, bordered: bool) -> Self {
+        self.bordered = bordered;
+        self
     }
     /// Shows the original and modified line-number lanes. Default is true.
     pub fn line_number(mut self, value: bool) -> Self {
@@ -717,7 +725,7 @@ fn render_diff(
         .map(|file| {
             let next_header = state.header_rows().get(file + 1).copied();
             let slide = pinned_slide(next_header, state.pinned_bar_height(), &scrollbar);
-            let placement = HeaderPlacement::resolve(state, code.files[file].path());
+            let placement = HeaderPlacement::resolve(state, code.files[file].path(), false);
             // The bar must be opaque over the rows it covers, with whatever
             // background the application gave the Diff itself.
             let background = props
@@ -948,8 +956,9 @@ fn render_diff(
         .bg(cx.theme().background)
         .text_color(cx.theme().foreground)
         .text_sm()
-        .border_1()
-        .border_color(cx.theme().border)
+        .when(props.bordered, |this| {
+            this.border_1().border_color(cx.theme().border)
+        })
         .child(body)
         .refine_style(&props.style)
         .into_any_element()
@@ -1371,7 +1380,15 @@ fn render_file_header(
             .children(file_annotations(file, code, window, cx))
             .into_any_element();
     }
-    let placement = HeaderPlacement::resolve(code.state.read(cx), code.files[file].path());
+    let state = code.state.read(cx);
+    // Adjacent headers already share the preceding header's bottom divider.
+    let separator_above = state
+        .header_rows()
+        .get(file)
+        .and_then(|row| row.checked_sub(1))
+        .and_then(|previous| state.rows().get(previous))
+        .is_some_and(|row| !matches!(row, DisplayRow::File(_)));
+    let placement = HeaderPlacement::resolve(state, code.files[file].path(), separator_above);
     // Only the row is observed; the pinned copy shares its id and would
     // make the header ambiguous to test queries.
     file_header_bar(file, code, placement, window, cx)
@@ -1389,14 +1406,16 @@ struct HeaderPlacement {
     pin: Pixels,
     viewport: Pixels,
     collapsed: bool,
+    separator_above: bool,
 }
 
 impl HeaderPlacement {
-    fn resolve(state: &DiffState, path: &str) -> Self {
+    fn resolve(state: &DiffState, path: &str, separator_above: bool) -> Self {
         Self {
             pin: -state.horizontal_scroll().offset().x,
             viewport: state.viewport().width,
             collapsed: state.is_file_collapsed(path),
+            separator_above,
         }
     }
 }
@@ -1553,7 +1572,7 @@ fn file_header_bar(
                 this.w_full()
             }
         })
-        .when(file > 0, |this| this.border_t_1())
+        .when(placement.separator_above, |this| this.border_t_1())
         .border_b_1()
         .border_color(border)
         .child(
@@ -1604,7 +1623,7 @@ fn file_annotations(
         .unwrap_or_default();
     // No placement: file cards already sit inside the pinned header bar,
     // which takes the viewport's width and cancels the offset itself.
-    annotation_elements(&ixs, code, None, window, cx)
+    annotation_elements(&ixs, code, None, !code.header_visible, window, cx)
 }
 
 /// Summarizes a file without source rows: binary, metadata-only or empty.
@@ -2288,7 +2307,14 @@ fn line_annotations(
         .get(&position)
         .cloned()
         .unwrap_or_default();
-    annotation_elements(&ixs, code, CardPlacement::resolve(code, cx), window, cx)
+    annotation_elements(
+        &ixs,
+        code,
+        CardPlacement::resolve(code, cx),
+        true,
+        window,
+        cx,
+    )
 }
 
 /// Keeps a line's annotation cards in the viewport, as [`HeaderPlacement`]
@@ -2321,6 +2347,7 @@ fn annotation_elements(
     ixs: &[usize],
     code: &CodePresentation,
     placement: Option<CardPlacement>,
+    bottom_border: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> Vec<AnyElement> {
@@ -2328,7 +2355,8 @@ fn annotation_elements(
         return Vec::new();
     };
     ixs.iter()
-        .map(|ix| {
+        .enumerate()
+        .map(|(index, ix)| {
             let annotation = &code.annotations.items[*ix];
             div()
                 .id(annotation.id.clone())
@@ -2339,7 +2367,10 @@ fn annotation_elements(
                 .px_3()
                 .py_3()
                 .border_t_1()
-                .border_b_1()
+                // The next card or the enclosing header paints the shared edge.
+                .when(bottom_border && index + 1 == ixs.len(), |this| {
+                    this.border_b_1()
+                })
                 .border_color(cx.theme().border)
                 .bg(cx.theme().muted.opacity(0.18))
                 .child(render(annotation, window, cx))

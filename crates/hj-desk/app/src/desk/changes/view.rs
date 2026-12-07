@@ -76,7 +76,7 @@ impl HjDesk {
         .inset_0();
         let body = if show_files && !narrow {
             h_resizable("changes-split")
-                .child(resizable_panel().size(px(240.)).size_range(px(200.)..px(360.)).child(self.render_change_files(cx)))
+                .child(resizable_panel().size(px(240.)).size_range(px(200.)..px(360.)).child(self.render_change_files(false, cx)))
                 .child(resizable_panel().child(content))
                 .into_any_element()
         } else {
@@ -85,7 +85,7 @@ impl HjDesk {
                 .size_full()
                 .child(content)
                 .when(show_files && self.changes.file_overlay, |body| {
-                    body.child(div().absolute().top_0().bottom_0().left_0().w(px(240.)).shadow_lg().occlude().child(self.render_change_files(cx)))
+                    body.child(div().absolute().top_0().bottom_0().left_0().w(px(240.)).shadow_lg().occlude().child(self.render_change_files(true, cx)))
                 })
                 .into_any_element()
         };
@@ -181,6 +181,7 @@ impl HjDesk {
             .overflow_hidden()
             .flex_wrap()
             .px_3()
+            .py_1()
             .gap_1()
             .border_b_1()
             .border_color(border)
@@ -332,7 +333,7 @@ impl HjDesk {
             .into_any_element()
     }
 
-    fn render_change_files(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_change_files(&self, overlay: bool, cx: &mut Context<Self>) -> AnyElement {
         let Some(current) = &self.changes.current else { return div().into_any_element() };
         let list = current.list.clone();
         let selected = current.selected;
@@ -418,8 +419,7 @@ impl HjDesk {
             .min_h_0()
             .min_w_0()
             .bg(background)
-            .border_r_1()
-            .border_color(border)
+            .when(overlay, |drawer| drawer.border_r_1().border_color(border))
             .child(rows)
             .into_any_element()
     }
@@ -451,6 +451,7 @@ impl HjDesk {
             .child(
                 Diff::new(diff)
                     .size_full()
+                    .bordered(false)
                     .syntax_highlight(false)
                     .annotations(annotations)
                     .render_annotation(move |annotation, _, cx| changes_note(&note_owner, annotation.path(), cx))

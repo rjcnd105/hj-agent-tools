@@ -264,7 +264,7 @@ fn pull_requests_are_below_work_and_restore_height_and_collapse_per_desk(cx: &mu
         assert_ne!(window.find("pull-requests-pane").bounds().size.height, resized);
         window.click("pull-requests-collapse", cx);
         window.render_frame(cx);
-        assert_eq!(window.find("pull-requests-pane").bounds().size.height, px(26.));
+        assert_eq!(window.find("pull-requests-pane").bounds().size.height, px(32.));
         switch(window, cx, "Shop");
     });
     cx.run_until_parked();
@@ -274,8 +274,25 @@ fn pull_requests_are_below_work_and_restore_height_and_collapse_per_desk(cx: &mu
     });
     cx.run_until_parked();
     frame(cx, handle, |window, _| {
-        assert_eq!(window.find("pull-requests-pane").bounds().size.height, px(26.));
+        assert_eq!(window.find("pull-requests-pane").bounds().size.height, px(32.));
         assert_eq!(window.find("pull-requests-collapse").label(), Some("Expand Pull requests"));
+    });
+}
+
+#[gpui_kit::test]
+fn tickets_at_minimum_height_leave_the_boundary_to_the_splitter(cx: &mut TestAppContext) {
+    let (handle, desk) = open_demo(cx);
+    wait_for_first_snapshot(cx, &desk);
+    frame(cx, handle, |window, cx| {
+        let tickets = window.find("tickets-pane").bounds();
+        window.find("tickets-header-rule");
+        let split = point(tickets.center().x, tickets.bottom());
+        window.drag(split, point(split.x, tickets.top() + px(5.)), cx);
+    });
+    cx.run_until_parked();
+    frame(cx, handle, |window, _| {
+        assert_eq!(window.find("tickets-pane").bounds(), window.find("tickets-header").bounds());
+        assert!(window.try_find("tickets-header-rule").is_none(), "the Tickets/Work splitter already paints here");
     });
 }
 

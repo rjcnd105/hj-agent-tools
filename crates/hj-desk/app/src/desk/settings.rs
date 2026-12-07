@@ -2480,7 +2480,13 @@ impl SettingsView<'_> {
                                 .child(muted(label, cx))
                                 .child(FocusReveal { focus: Some(input.read(cx).focus_handle(cx)), ..self.reveal(&id, control) })
                         }))
-                        .child(muted(service.needs(), cx))
+                        .child(if service == Service::Slack {
+                            let hint = "Use a User Token (xoxp-) for Summary mentions and DMs. A Bot Token (xoxb-) can read deploy channels it can access.";
+                            let id = target.element_id("-hint");
+                            muted(hint, cx).id(id.clone()).accessibility_id(id).test_support().role(Role::Label).aria_label(hint).into_any_element()
+                        } else {
+                            muted(service.needs(), cx).into_any_element()
+                        })
                         .child(
                             h_flex()
                                 .gap_2()
@@ -4372,6 +4378,13 @@ mod tests {
             window.render_frame(cx);
             assert!(window.try_find(FIELD).is_none());
             assert!(window.try_find("settings-connect-slack-open").is_some());
+            reveal_setting(window, cx, "settings-connect-slack-open");
+            window.click("settings-connect-slack-open", cx);
+            window.render_frame(cx);
+            let hint = window.find("settings-connect-slack-hint");
+            let hint = hint.label().unwrap();
+            assert!(hint.contains("User Token (xoxp-) for Summary mentions and DMs"));
+            assert!(hint.contains("Bot Token (xoxb-)"));
             window.click("settings-nav-automation", cx);
             window.render_frame(cx);
             assert_eq!(window.find(FIELD).value(), Some("60"));

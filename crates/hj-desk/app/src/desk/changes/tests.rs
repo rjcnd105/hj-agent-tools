@@ -4,7 +4,9 @@ use crate::{
     tests::{open_demo, wait_for_first_snapshot},
 };
 use gpui_kit::{
-    AnyWindowHandle, ScrollDelta, TestAppContext, point, px, size,
+    AnyWindowHandle, ScrollDelta, TestAppContext,
+    component::ActiveTheme as _,
+    point, px, size,
     test::{ElementSnapshot, TestWindowExt as _},
 };
 use hj_desk_core::run::Runner as _;
@@ -313,6 +315,28 @@ fn escape_returns_to_history_with_its_selection(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn embedded_diff_leaves_its_edges_to_the_surrounding_separators(cx: &mut TestAppContext) {
+    let (handle, _, _, _) = demo(cx);
+    show_mail(cx, handle);
+    frame(cx, handle, |window, cx| {
+        let view = window.find("diff-view").bounds();
+        let files = window.find("diff-files").bounds();
+        assert_eq!(window.find("diff-body").bounds(), view, "the diff must fill its viewport without a frame on any edge");
+        assert_eq!(window.find("diff-file-README.md").bounds().right(), files.right(), "the docked file list must not inset its rows for a border");
+        let scale = window.scale_factor();
+        assert!(
+            window.painted_quads().iter().any(|quad| {
+                quad.background == cx.theme().border.into()
+                    && quad.bounds.left() == view.left().scale(scale)
+                    && quad.bounds.size.width == px(1.).scale(scale)
+                    && quad.bounds.size.height == view.size.height.scale(scale)
+            }),
+            "the file/diff split must still paint its own one-pixel divider"
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn file_list_hides_under_600_px_and_the_toggle_shows_it(cx: &mut TestAppContext) {
     let (handle, _, _, _) = demo(cx);
     show_mail(cx, handle);
@@ -334,7 +358,7 @@ fn file_list_hides_under_600_px_and_the_toggle_shows_it(cx: &mut TestAppContext)
         let row = window.find("diff-file-README.md").bounds();
         assert_eq!(panel.size.width, px(240.));
         assert_eq!(row.left(), panel.left());
-        assert!(row.right() >= panel.right() - px(1.), "the selected row must span the file list, apart from its border");
+        assert_eq!(row.right(), panel.right() - px(1.), "the floating drawer leaves space for its edge");
     });
 }
 

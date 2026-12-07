@@ -9,13 +9,13 @@ use super::{
 };
 use crate::model::{self, Backend, DragRef, Row, Selection, SelectionKind, Snapshot, TicketDetail, UiState, WorkDetail};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, Size, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, Size, StyledExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
-    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    input::{InlineToken, Input, InputEvent, InputState, Textarea, TextareaState},
     list::ListItem,
-    menu::{ContextMenuExt as _, DropdownMenu as _},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
     resizable::{resizable_panel, v_resizable},
     scroll::Scrollbar,
     spinner::Spinner,
@@ -24,22 +24,28 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, AvailableSpace, Bounds, Context, Display, Div, Element, ElementId, Entity, FlexDirection, FocusHandle, GlobalElementId,
-    InspectorElementId, InteractiveElement as _, IntoElement, KeyBinding, LayoutId, Length, ListAlignment, ListOffset, ListState, ParentElement as _, Pixels,
-    Render, Role, ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement, Style, Styled, Subscription, Task, TestSupportExt as _,
-    UniformListScrollHandle, WeakEntity, Window, div, list, point, prelude::FluentBuilder as _, px, relative, size, uniform_list,
+    AnyElement, App, AppContext as _, AvailableSpace, Bounds, Context, Display, Div, Element, ElementId, Entity, FlexDirection, FocusHandle, Focusable as _,
+    GlobalElementId, InspectorElementId, InteractiveElement as _, IntoElement, KeyBinding, LayoutId, Length, ListAlignment, ListOffset, ListState,
+    ParentElement as _, PathPromptOptions, Pixels, Render, Role, ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement, Style, Styled,
+    Subscription, Task, TestSupportExt as _, UniformListScrollHandle, WeakEntity, Window, deferred, div, list, point, prelude::FluentBuilder as _, px,
+    relative, size, uniform_list,
 };
 use hj_desk_core::{
     action::{self, Answers, RefTarget, Target, ViewOp},
     forge::{PrComment, PrState, PullRequest, ReviewState},
     git::{self, Change, Commit, FileStatus},
-    ticket::{Attachment, Comment, StatusCategory, Ticket, TicketBody, TicketKey, TrackerSource, Transition},
+    ticket::{
+        Attachment, COMMENT_ATTACHMENT_COUNT, Comment, CommentExtras, CommentMention, MentionUser, StatusCategory, Ticket, TicketBody, TicketKey,
+        TrackerSource, Transition, comment_attachment,
+    },
 };
 use hj_desk_providers::time;
 use std::{
     collections::{BTreeSet, VecDeque},
+    ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 mod agent;
@@ -51,6 +57,7 @@ const FILE_ROW_HEIGHT: Pixels = px(24.);
 const DETAIL_FLIGHT_LIMIT: usize = 2;
 const DETAIL_CACHE_LIMIT: usize = 24;
 const COMMENT: &str = "ticket.comment";
+const MENTION_DEBOUNCE: Duration = Duration::from_millis(200);
 const PR_COMMENT_UNAVAILABLE: &str = "The selected pull request comment is unavailable";
 const PR_COMMENT_RETRY: &str = "Could not load the selected pull request comment. Click the Summary card to retry.";
 pub(super) const COMMIT: &str = "changes.commit";
@@ -58,9 +65,17 @@ const GENERATE: &str = "changes.generate-message";
 const NO_MESSAGE: &str = "Enter a commit summary";
 const NO_STAGED: &str = "Stage at least one file";
 
-gpui_kit::actions!(desk_detail, [Up, Down, Home, End, Toggle, Open]);
+gpui_kit::actions!(desk_detail, [Up, Down, Home, End, Toggle, Open, MentionPrevious, MentionNext, MentionPick, MentionDismiss]);
 
 pub(super) fn init(cx: &mut App) {
+    let mention_context = Some("DeskCommentMention > Input");
+    cx.bind_keys([
+        KeyBinding::new("up", MentionPrevious, mention_context),
+        KeyBinding::new("down", MentionNext, mention_context),
+        KeyBinding::new("enter", MentionPick, mention_context),
+        KeyBinding::new("tab", MentionPick, mention_context),
+        KeyBinding::new("escape", MentionDismiss, mention_context),
+    ]);
     cx.bind_keys([KeyBinding::new("home", Home, Some("DeskTicketDetail")), KeyBinding::new("end", End, Some("DeskTicketDetail"))]);
     for context in ["DeskFiles", "DeskCommits"] {
         cx.bind_keys([
@@ -77,6 +92,7 @@ pub(super) fn init(cx: &mut App) {
 pub(super) struct DetailPane {
     pub(super) focus: FocusHandle,
     commit_focus: FocusHandle,
+    ticket_status_focus: FocusHandle,
     // The displayed selection owns every element and action in the pane until the next content is ready.
     selection: Option<Selection>,
     wanted: Option<Selection>,
@@ -89,6 +105,8 @@ pub(super) struct DetailPane {
     content: Option<Result<Content, String>>,
     comment: Option<Entity<TextareaState>>,
     comment_subscription: Option<Subscription>,
+    comment_observation: Option<Subscription>,
+    comment_draft: CommentComposer,
     pr_description: Option<Entity<TextareaState>>,
     agent: agent::AgentPane,
     thread_scroll: ListState,
@@ -107,6 +125,82 @@ pub(super) struct DetailPane {
     expanded_files: Option<Result<Vec<git::CommitFile>, String>>,
     commit_file_task: Option<Task<()>>,
     commit_scroll: UniformListScrollHandle,
+}
+
+#[derive(Default)]
+struct CommentComposer {
+    search: Option<MentionSearch>,
+    lookup: Option<Task<()>>,
+    attachments: Vec<QueuedCommentFile>,
+    picker: Option<Task<()>>,
+    attachment_error: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct MentionQuery {
+    range: Range<usize>,
+    text: String,
+}
+
+impl MentionQuery {
+    fn in_input(input: &TextareaState) -> Option<Self> {
+        if !input.selected_range().is_empty() {
+            return None;
+        }
+        let cursor = input.cursor();
+        // Chosen users are atomic input tokens: an edit removes or moves the
+        // identity with its text, including undo and duplicate display names.
+        if input.tokens().iter().any(|token| (token.range().start..=token.range().end).contains(&cursor)) {
+            return None;
+        }
+        // Look only at the word touching the caret. Never copy the entire draft
+        // per keystroke or put an arbitrarily long word in a request URL.
+        const MAX_QUERY_BYTES: usize = 128;
+        let text = input.text();
+        let mut left = text.char_indices_at(cursor);
+        let mut start = cursor;
+        while let Some((offset, ch)) = left.prev() {
+            if ch.is_whitespace() {
+                break;
+            }
+            if cursor - offset > MAX_QUERY_BYTES {
+                return None;
+            }
+            start = offset;
+        }
+        let word = text.slice(start..cursor).to_string();
+        let query = word.strip_prefix('@')?;
+        if query.contains('@') {
+            return None;
+        }
+        let mut end = cursor;
+        for ch in text.chars_at(cursor).take_while(|ch| !ch.is_whitespace()) {
+            end += ch.len_utf8();
+            if end - start > MAX_QUERY_BYTES {
+                return None;
+            }
+        }
+        Some(Self { range: start..end, text: query.to_owned() })
+    }
+}
+
+struct MentionSearch {
+    query: MentionQuery,
+    users: Vec<MentionUser>,
+    active: usize,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct QueuedCommentFile {
+    path: PathBuf,
+    file: Attachment,
+}
+
+impl CommentComposer {
+    fn dismiss_mentions(&mut self) {
+        self.lookup = None;
+        self.search = None;
+    }
 }
 
 struct DetailFlight {
@@ -136,6 +230,7 @@ impl DetailPane {
         Self {
             focus: cx.focus_handle(),
             commit_focus: cx.focus_handle(),
+            ticket_status_focus: cx.focus_handle(),
             selection: None,
             wanted: None,
             revision: 0,
@@ -147,6 +242,8 @@ impl DetailPane {
             content: None,
             comment: None,
             comment_subscription: None,
+            comment_observation: None,
+            comment_draft: CommentComposer::default(),
             pr_description: None,
             agent: agent::AgentPane::default(),
             thread_scroll: ListState::new(0, ListAlignment::Top, px(120.)),
@@ -174,6 +271,8 @@ impl DetailPane {
         self.content = None;
         self.comment = None;
         self.comment_subscription = None;
+        self.comment_observation = None;
+        self.comment_draft = CommentComposer::default();
         self.pr_description = None;
         self.agent = agent::AgentPane::default();
         self.thread_scroll.reset(0);
@@ -915,8 +1014,19 @@ impl HjDesk {
             let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 6).placeholder("Add a comment"));
             self.detail.comment_subscription = Some(cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { secondary: true, .. } => this.submit_comment(window, cx),
-                InputEvent::Change => cx.notify(),
+                InputEvent::Change => this.lookup_comment_mentions(window, cx),
+                InputEvent::Blur => {
+                    this.detail.comment_draft.dismiss_mentions();
+                    cx.notify();
+                }
                 _ => {}
+            }));
+            self.detail.comment_observation = Some(cx.observe_in(&input, window, |this, input, _, cx| {
+                let draft = &mut this.detail.comment_draft;
+                if draft.search.as_ref().is_some_and(|search| MentionQuery::in_input(input.read(cx)).as_ref() != Some(&search.query)) {
+                    draft.dismiss_mentions();
+                    cx.notify();
+                }
             }));
             self.detail.comment = Some(input);
         }
@@ -1226,21 +1336,159 @@ impl HjDesk {
         Some((cached.ticket, cached.comments))
     }
 
-    fn submit_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(target), Some(input)) = (self.ticket_target(), self.detail.comment.clone()) else {
-            return;
-        };
-        let text = input.read(cx).value();
-        if text.trim().is_empty() || self.menus.is_running(&target, COMMENT) {
+    fn lookup_comment_mentions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.notify();
+        let state = self.detail.comment.as_ref().map(|input| input.read(cx));
+        let query = state.and_then(MentionQuery::in_input);
+        if self.detail.comment_draft.search.as_ref().is_some_and(|search| Some(&search.query) == query.as_ref()) {
             return;
         }
-        let submitted = text.clone();
+        self.detail.comment_draft.dismiss_mentions();
+        let (Some(query), Some(Ok(Content::Ticket(view))), Some(session)) = (query, &self.detail.content, &self.session) else { return };
+        if self.detail.selection != self.ui.selected || !state.is_some_and(|state| state.focus_handle(cx).is_focused(window)) {
+            return;
+        }
+        let backend = session.backend.clone();
+        let connection = backend.clone();
+        let requested = query.text.clone();
+        let key = view.ticket.key.clone();
+        let source = view.ticket.source.clone();
+        let revision = self.detail.revision;
+        self.detail.comment_draft.search = Some(MentionSearch { query, users: Vec::new(), active: 0 });
+        self.detail.comment_draft.lookup = Some(cx.spawn_in(window, async move |desk, cx| {
+            cx.background_executor().timer(MENTION_DEBOUNCE).await;
+            let users = cx.background_spawn(async move { backend.trackers.for_ticket(&key, source.as_ref())?.mention_candidates(&key, &requested) }).await;
+            let _ = desk.update_in(cx, |desk, window, cx| {
+                let current = desk.detail.comment.as_ref().map(|input| input.read(cx));
+                if desk.detail.revision != revision
+                    || desk.detail.selection != desk.ui.selected
+                    || !desk.session.as_ref().is_some_and(|session| Arc::ptr_eq(&session.backend, &connection))
+                    || !current.is_some_and(|input| input.focus_handle(cx).is_focused(window))
+                {
+                    return;
+                }
+                let draft = &mut desk.detail.comment_draft;
+                draft.lookup = None;
+                if let Some(search) = draft.search.as_mut()
+                    && Some(&search.query) == current.and_then(MentionQuery::in_input).as_ref()
+                {
+                    search.users = users.unwrap_or_default();
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn move_comment_mention(&mut self, next: bool, cx: &mut Context<Self>) {
+        if let Some(search) = self.detail.comment_draft.search.as_mut().filter(|search| !search.users.is_empty()) {
+            let step = if next { 1 } else { search.users.len() - 1 };
+            search.active = (search.active + step) % search.users.len();
+            cx.notify();
+        }
+    }
+
+    fn pick_comment_mention(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.detail.comment.clone() else { return };
+        let Some(search) = self.detail.comment_draft.search.as_ref() else { return };
+        if self.detail.selection != self.ui.selected || MentionQuery::in_input(input.read(cx)).as_ref() != Some(&search.query) {
+            self.detail.comment_draft.dismiss_mentions();
+            cx.notify();
+            return;
+        }
+        let Some(user) = search.users.get(index.unwrap_or(search.active)) else { return };
+        let token = InlineToken::new(user.account_id.clone(), format!("@{}", user.display_name));
+        let range = search.query.range.clone();
+        self.detail.comment_draft.dismiss_mentions();
+        let result = input.update(cx, |input, cx| {
+            input.replace_range_with_token(range, token, window, cx)?;
+            input.insert(" ", window, cx);
+            input.focus_handle(cx).focus(window, cx);
+            Ok::<_, gpui_kit::component::input::InlineTokenError>(())
+        });
+        if result.is_err() {
+            self.action_error("Could not insert the selected mention", window, cx);
+        }
+        cx.notify();
+    }
+
+    fn choose_comment_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(target), Some(input)) = (self.ticket_target(), self.detail.comment.clone()) else { return };
+        let draft = &mut self.detail.comment_draft;
+        if self.detail.selection != self.ui.selected || draft.picker.is_some() || self.menus.is_running(&target, COMMENT) {
+            return;
+        }
+        let existing: BTreeSet<_> = draft.attachments.iter().map(|file| file.path.clone()).collect();
+        let response = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Attach image or video".into()) });
+        draft.attachment_error = None;
+        draft.picker = Some(cx.spawn_in(window, async move |desk, cx| {
+            let (files, error) = match response.await {
+                Ok(Ok(Some(paths))) => cx.background_spawn(async move { inspect_comment_files(paths, existing) }).await,
+                Ok(Err(error)) => (Vec::new(), Some(error.to_string())),
+                _ => (Vec::new(), None),
+            };
+            let _ = desk.update_in(cx, |desk, _, cx| {
+                if desk.detail.comment.as_ref() != Some(&input) {
+                    return;
+                }
+                let draft = &mut desk.detail.comment_draft;
+                draft.picker = None;
+                if desk.detail.selection == desk.ui.selected {
+                    draft.attachments.extend(files);
+                    draft.attachment_error = error;
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn submit_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(target), Some(input)) = (self.ticket_target(), self.detail.comment.clone()) else { return };
+        let draft = &mut self.detail.comment_draft;
+        let submitted = input.read(cx).content();
+        if self.detail.selection != self.ui.selected
+            || draft.picker.is_some()
+            || self.menus.is_running(&target, COMMENT)
+            || (submitted.text().trim().is_empty() && draft.attachments.is_empty())
+        {
+            return;
+        }
+        let extras = CommentExtras {
+            mentions: submitted
+                .tokens()
+                .iter()
+                .map(|span| CommentMention {
+                    range: span.range(),
+                    display_name: span.token().text().strip_prefix('@').expect("the composer inserts only mention tokens").to_owned(),
+                    account_id: span.token().id().to_string(),
+                })
+                .collect(),
+            attachments: draft.attachments.iter().map(|file| file.path.clone()).collect(),
+        };
+        let mut answers = Answers::from([("body".into(), submitted.text().to_string())]);
+        if extras != CommentExtras::default() {
+            match serde_json::to_string(&extras) {
+                Ok(extras) => {
+                    answers.insert("comment-extras".into(), extras);
+                }
+                Err(error) => {
+                    self.action_error(error, window, cx);
+                    return;
+                }
+            }
+        }
+        draft.dismiss_mentions();
         let on_done: OnDone = Box::new(move |this, report, window, cx| {
-            if report.ok() && this.detail.comment.as_ref() == Some(&input) && input.read(cx).value() == submitted {
-                input.update(cx, |input, cx| input.set_value("", window, cx));
+            if report.ok() && this.detail.comment.as_ref() == Some(&input) {
+                this.detail.comment_draft.attachments.clear();
+                this.detail.comment_draft.attachment_error = None;
+                if input.read(cx).content() == submitted {
+                    input.update(cx, |input, cx| input.set_value("", window, cx));
+                }
+                cx.notify();
             }
         });
-        self.invoke_with(target, COMMENT, Answers::from([("body".into(), text.to_string())]), Some(on_done), window, cx);
+        self.invoke_with(target, COMMENT, answers, Some(on_done), window, cx);
     }
 
     fn commit_input(&mut self, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -2322,18 +2570,19 @@ impl HjDesk {
             }))
     }
 
-    fn render_ticket(&self, ticket: &Arc<TicketView>, cx: &Context<Self>) -> AnyElement {
+    fn render_ticket(&self, view: &Arc<TicketView>, cx: &Context<Self>) -> AnyElement {
         let scroll = &self.detail.thread_scroll;
         let owner = cx.entity().downgrade();
         let document = body::Document::new(owner.clone(), &self.detail.images);
-        let running = self.menus.is_running(&ticket.target(), COMMENT);
-        let ticket = ticket.clone();
+        let running = self.menus.is_running(&view.target(), COMMENT);
+        let ticket = view.clone();
         let now = self.snapshot_time();
         let viewport = document.clone();
         let highlighted = self.detail.highlighted_comment_id.clone();
+        let status_focus = self.detail.ticket_status_focus.clone();
         let thread = list(scroll.clone(), move |ix, _, cx| {
             if ix == 0 {
-                return Self::render_ticket_summary(&ticket, &owner, &document, cx);
+                return Self::render_ticket_summary(&ticket, &owner, &document, &status_focus, cx);
             }
             #[cfg(test)]
             ticket.built_comments.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2377,46 +2626,246 @@ impl HjDesk {
                     .child(thread)
                     .child(Scrollbar::vertical(scroll)),
             )
-            .when_some(self.detail.comment.as_ref(), |pane, input| {
-                let empty = input.read(cx).value().trim().is_empty();
-                pane.child(
-                    v_flex()
-                        .flex_none()
-                        .p_3()
-                        .gap_2()
-                        .border_t_1()
-                        .border_color(cx.theme().border)
-                        .child(
-                            div()
-                                .id("detail-comment-input")
-                                .test_support()
-                                .child(Textarea::new(input).accessibility_id("detail-comment-input").small().text_size(UI_FONT).aria_label("Add a comment")),
-                        )
-                        .child(
-                            h_flex().justify_end().child(
-                                Button::new("detail-comment-submit")
-                                    .accessibility_id("detail-comment-submit")
-                                    .small()
-                                    .primary()
-                                    .label("Comment")
-                                    .disabled(empty)
-                                    .loading(running)
-                                    .when(empty, |button| button.tooltip("Enter a comment"))
-                                    .on_click(cx.listener(|this, _, window, cx| this.submit_comment(window, cx))),
-                            ),
-                        ),
-                )
-            })
+            .when_some(self.detail.comment.as_ref(), |pane, input| pane.child(self.render_comment_composer(input, &view.ticket, running, cx)))
             .into_any_element()
     }
 
-    fn render_ticket_summary(view: &TicketView, owner: &WeakEntity<Self>, document: &body::Document, cx: &App) -> AnyElement {
-        let ticket = &view.ticket;
-        let tag = match ticket.status.category {
+    fn render_comment_composer(&self, input: &Entity<TextareaState>, ticket: &Ticket, running: bool, cx: &Context<Self>) -> impl IntoElement {
+        let draft = &self.detail.comment_draft;
+        let state = input.read(cx);
+        let current = self.detail.selection == self.ui.selected;
+        let empty = draft.attachments.is_empty() && state.text().chars().all(char::is_whitespace);
+        let can_attach = self.session.as_ref().is_some_and(|session| {
+            session
+                .backend
+                .trackers
+                .for_ticket(&ticket.key, ticket.source.as_ref())
+                .is_ok_and(|tracker| !tracker.is_read_only() && tracker.supports_comment_attachments())
+        });
+        let search =
+            draft.search.as_ref().filter(|search| current && !search.users.is_empty() && MentionQuery::in_input(state).as_ref() == Some(&search.query));
+        v_flex()
+            .flex_none()
+            .p_3()
+            .gap_2()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .id("detail-comment-input")
+                    .test_support()
+                    .relative()
+                    .when_some(search, |input, search| {
+                        input
+                            .key_context("DeskCommentMention")
+                            .on_action(cx.listener(|desk, _: &MentionPrevious, _, cx| desk.move_comment_mention(false, cx)))
+                            .on_action(cx.listener(|desk, _: &MentionNext, _, cx| desk.move_comment_mention(true, cx)))
+                            .on_action(cx.listener(|desk, _: &MentionPick, window, cx| desk.pick_comment_mention(None, window, cx)))
+                            .on_action(cx.listener(|desk, _: &MentionDismiss, _, cx| {
+                                desk.detail.comment_draft.dismiss_mentions();
+                                cx.notify();
+                            }))
+                            .child(deferred(self.render_comment_mentions(search, cx)))
+                    })
+                    .child(Textarea::new(input).accessibility_id("detail-comment-input").small().text_size(UI_FONT).aria_label("Add a comment")),
+            )
+            .when(!draft.attachments.is_empty(), |composer| {
+                composer.child(h_flex().id("detail-comment-attachments").test_support().gap_1().flex_wrap().children(draft.attachments.iter().enumerate().map(
+                    |(ix, queued)| {
+                        let remove = format!("Remove {}", queued.file.name);
+                        let action = format!("detail-comment-attachment-remove-{ix}");
+                        let name = queued.file.name.clone();
+                        h_flex()
+                            .gap_1()
+                            .pl_2()
+                            .min_w_0()
+                            .max_w_full()
+                            .rounded(cx.theme().radius)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(div().min_w_0().truncate().text_size(ROW_META_FONT).child(name))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(ROW_META_FONT)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(comment_file_size(queued.file.size.unwrap_or_default())),
+                            )
+                            .child(
+                                Button::new(action.clone())
+                                    .accessibility_id(action)
+                                    .accessibility_label(remove.clone())
+                                    .tooltip(remove)
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .disabled(running || draft.picker.is_some())
+                                    .on_click(cx.listener(move |desk, _, _, cx| {
+                                        let draft = &mut desk.detail.comment_draft;
+                                        if ix < draft.attachments.len() {
+                                            draft.attachments.remove(ix);
+                                        }
+                                        draft.attachment_error = None;
+                                        cx.notify();
+                                    })),
+                            )
+                    },
+                )))
+            })
+            .when_some(draft.attachment_error.clone(), |composer, error| {
+                composer.child(reading_text("detail-comment-attachment-error", error).text_size(ROW_META_FONT).text_color(cx.theme().danger))
+            })
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_1()
+                    .when(can_attach, |footer| {
+                        footer.child(
+                            Button::new("detail-comment-attach")
+                                .accessibility_id("detail-comment-attach")
+                                .accessibility_label("Attach image or video")
+                                .small()
+                                .ghost()
+                                .icon(body::attachment_icon(gpui_kit::assets::IconName::Paperclip))
+                                .tooltip("Attach image or video")
+                                .disabled(!current || running || draft.picker.is_some() || draft.attachments.len() >= COMMENT_ATTACHMENT_COUNT)
+                                .on_click(cx.listener(|desk, _, window, cx| desk.choose_comment_attachments(window, cx))),
+                        )
+                    })
+                    .child(
+                        Button::new("detail-comment-submit")
+                            .accessibility_id("detail-comment-submit")
+                            .small()
+                            .primary()
+                            .label("Comment")
+                            .disabled(empty || !current || draft.picker.is_some())
+                            .loading(running)
+                            .when(empty, |button| button.tooltip(if can_attach { "Enter a comment or attach a file" } else { "Enter a comment" }))
+                            .on_click(cx.listener(|this, _, window, cx| this.submit_comment(window, cx))),
+                    ),
+            )
+    }
+
+    fn render_comment_mentions(&self, search: &MentionSearch, cx: &Context<Self>) -> impl IntoElement {
+        v_flex()
+            .id("detail-comment-mentions")
+            .test_support()
+            .absolute()
+            .bottom_full()
+            .mb_1()
+            .left_0()
+            .w(px(280.))
+            .max_w_full()
+            .p_1()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().popover)
+            .shadow_md()
+            .role(Role::ListBox)
+            .aria_label("Mention suggestions")
+            .children(search.users.iter().enumerate().map(|(ix, user)| {
+                let id = format!("detail-comment-mention-{ix}");
+                let name = user.display_name.clone();
+                let label = user.email.as_ref().map_or_else(|| name.clone(), |email| format!("{name}, {email}"));
+                let selected = ix == search.active;
+                h_flex()
+                    .id(id.clone())
+                    .test_support()
+                    .accessibility_id(id)
+                    .aria_label(label)
+                    .role(Role::ListBoxOption)
+                    .aria_selected(selected)
+                    .h_6()
+                    .px_2()
+                    .gap_2()
+                    .min_w_0()
+                    .rounded(cx.theme().radius)
+                    .cursor_pointer()
+                    .when(selected, |row| row.bg(cx.theme().accent))
+                    .hover(|row| row.bg(cx.theme().accent))
+                    .child(div().min_w_0().truncate().text_size(UI_FONT).child(name))
+                    .when_some(user.email.clone(), |row, email| {
+                        row.child(div().min_w_0().truncate().text_size(ROW_META_FONT).text_color(cx.theme().muted_foreground).child(email))
+                    })
+                    .on_click(cx.listener(move |desk, _, window, cx| desk.pick_comment_mention(Some(ix), window, cx)))
+            }))
+    }
+
+    fn render_ticket_status(view: &Arc<TicketView>, owner: &WeakEntity<Self>, focus: &FocusHandle, can_change: bool) -> AnyElement {
+        let status = &view.ticket.status;
+        let tag = match status.category {
             StatusCategory::Todo => Tag::secondary(),
             StatusCategory::InProgress => Tag::info(),
             StatusCategory::Done => Tag::success(),
         };
+        let pill = div().id("detail-ticket-status-pill").test_support().child(
+            compact_tag(tag)
+                .gap_0p5()
+                .child(reading_text("detail-ticket-status", status.name.clone()))
+                .when(can_change, |tag| tag.child(Icon::new(IconName::ChevronDown).with_size(Size::Size(px(9.))))),
+        );
+        if !can_change {
+            return div().id("detail-ticket-status-chip").test_support().child(pill).into_any_element();
+        }
+
+        let view = view.clone();
+        let owner = owner.clone();
+        let menu_focus = focus.clone();
+        Button::new("detail-ticket-status-chip")
+            .ghost()
+            .small()
+            .compact()
+            .track_focus(focus)
+            .accessibility_label(format!("Status: {}, change status", status.name))
+            .px_0()
+            .cursor_pointer()
+            .child(pill)
+            // Advertise AX Click; the dropdown handles the synthetic mouse press.
+            .on_click(|_, _, _| {})
+            .dropdown_menu(move |menu, _, _| {
+                let menu = menu
+                    .accessibility_label("Change ticket status")
+                    .action_context(menu_focus.clone())
+                    .scrollable(true)
+                    .item(PopupMenuItem::new(view.ticket.status.name.clone()).checked(true).disabled(true));
+                let target = Arc::new(view.target());
+                view.transitions.iter().fold(menu, |menu, transition| {
+                    let action = format!("ticket.transition:{}", transition.id);
+                    let owner = owner.clone();
+                    let target = target.clone();
+                    let name: SharedString = transition.to.name.clone().into();
+                    let category = transition.to.category;
+                    menu.item(
+                        PopupMenuItem::element({
+                            let name = name.clone();
+                            move |_, cx| {
+                                let theme = cx.theme();
+                                let color = match category {
+                                    StatusCategory::Todo => theme.muted_foreground,
+                                    StatusCategory::InProgress => theme.info,
+                                    StatusCategory::Done => theme.success,
+                                };
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_2()
+                                    .child(div().min_w_0().truncate().child(name.clone()))
+                                    .child(div().size_1p5().flex_none().rounded_full().bg(color))
+                            }
+                        })
+                        .accessibility_label(name)
+                        .on_click(move |_, window, cx| {
+                            let _ = owner.update(cx, |this, cx| this.invoke((*target).clone(), &action, window, cx));
+                        }),
+                    )
+                })
+            })
+            .into_any_element()
+    }
+
+    fn render_ticket_summary(view: &Arc<TicketView>, owner: &WeakEntity<Self>, document: &body::Document, status_focus: &FocusHandle, cx: &App) -> AnyElement {
+        let ticket = &view.ticket;
         let description = document.draw("detail-ticket-description", &ticket.description, Some("No description"), cx);
         let meta = [Some(ticket.kind.as_str()), ticket.priority.as_deref(), ticket.assignee.as_deref(), ticket.sprint.as_deref()]
             .into_iter()
@@ -2430,6 +2879,11 @@ impl HjDesk {
         // Ticket document or replacing its comment thread and scroll state.
         let desk = owner.upgrade();
         let desk = desk.as_ref().map(|desk| desk.read(cx));
+        // Saved details can expose workflows before the Tracker that owns this ticket can accept writes.
+        let can_change_status = !view.transitions.is_empty()
+            && desk
+                .and_then(|desk| desk.session.as_ref())
+                .is_some_and(|session| session.backend.trackers.for_ticket(&ticket.key, ticket.source.as_ref()).is_ok_and(|tracker| !tracker.is_read_only()));
         let configured = desk.and_then(HjDesk::desk);
         let mut links = desk.and_then(|desk| desk.ticket_work_items(&ticket.key)).into_iter().flatten().peekable();
         v_flex()
@@ -2441,25 +2895,17 @@ impl HjDesk {
                 v_flex()
                     .gap_2()
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("detail-ticket-status-chip")
-                                    .test_support()
-                                    .child(compact_tag(tag).child(reading_text("detail-ticket-status", ticket.status.name.clone()))),
-                            )
-                            .child(
-                                Button::new("detail-ticket-open")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::ExternalLink)
-                                    .accessibility_label("Open in browser")
-                                    .tooltip("Open in browser")
-                                    .on_click(move |_, window, cx| {
-                                        let _ = url_owner.update(cx, |this, cx| this.invoke(url_target.clone(), "ticket.open", window, cx));
-                                    }),
-                            ),
+                        h_flex().gap_2().child(Self::render_ticket_status(view, owner, status_focus, can_change_status)).child(
+                            Button::new("detail-ticket-open")
+                                .ghost()
+                                .small()
+                                .icon(IconName::ExternalLink)
+                                .accessibility_label("Open in browser")
+                                .tooltip("Open in browser")
+                                .on_click(move |_, window, cx| {
+                                    let _ = url_owner.update(cx, |this, cx| this.invoke(url_target.clone(), "ticket.open", window, cx));
+                                }),
+                        ),
                     )
                     .child(reading_text("detail-ticket-title", ticket.title.clone()).text_size(UI_FONT).font_semibold())
                     .when(!meta.is_empty(), |header| {
@@ -2878,6 +3324,40 @@ fn reading_text(id: impl Into<ElementId>, text: impl Into<SharedString>) -> impl
     div().id(id.clone()).test_support().role(Role::Label).aria_label(text.clone()).child(gpui_kit::base::SelectableText::new((id, "selectable"), text))
 }
 
+fn inspect_comment_files(paths: Vec<PathBuf>, mut existing: BTreeSet<PathBuf>) -> (Vec<QueuedCommentFile>, Option<String>) {
+    let mut files = Vec::new();
+    let mut error = None;
+    for path in paths {
+        if existing.contains(&path) {
+            continue;
+        }
+        if existing.len() >= COMMENT_ATTACHMENT_COUNT {
+            error = Some(format!("Up to {COMMENT_ATTACHMENT_COUNT} attachments per comment"));
+            break;
+        }
+        match comment_attachment(&path) {
+            Ok(file) => {
+                existing.insert(path.clone());
+                files.push(QueuedCommentFile { path, file });
+            }
+            Err(err) => {
+                error.get_or_insert_with(|| err.to_string());
+            }
+        }
+    }
+    (files, error)
+}
+
+fn comment_file_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / 1048576.)
+    } else if bytes >= 1024 {
+        format!("{} KB", bytes.div_ceil(1024))
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn comment_row(id: String, highlighted: bool, cx: &App) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
     let theme = cx.theme();
     v_flex()
@@ -3015,6 +3495,167 @@ mod tests {
             assert!(window.try_find("detail-actions").is_none());
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn ticket_status_chip_opens_available_transitions_and_changes_status(cx: &mut TestAppContext) {
+        let (handle, desk) = super::super::tickets::open_work_start_fixture(cx);
+        select(cx, handle, &desk, ticket("ABC-1"));
+        let (current, transitions) = cx.read(|cx| {
+            let Target::Ticket { ticket, transitions } = desk.read(cx).ticket_target().unwrap() else { unreachable!() };
+            (ticket.status.name, transitions)
+        });
+        let destination = transitions.iter().find(|transition| transition.to.name == "완료").unwrap();
+        let frame = |cx: &mut TestAppContext, run: &mut dyn FnMut(&mut Window, &mut App)| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                run(window, cx);
+            })
+            .unwrap();
+        };
+        frame(cx, &mut |window, cx| {
+            let chip = window.find("detail-ticket-status-chip");
+            assert_eq!(window.find("detail-ticket-status").label(), Some(current.as_str()));
+            window.click("detail-ticket-status-chip", cx);
+            assert!(window.try_find("popup-menu").is_some(), "clicking a changeable status must open the menu");
+            assert_eq!(chip.role(), Some(Role::Button));
+            assert_eq!(chip.label(), Some(format!("Status: {current}, change status").as_str()));
+            assert!(window.find("popup-menu").bounds().top() >= chip.bounds().bottom());
+            let menu = window.within("popup-menu");
+            let active = menu.find_by_label(&current);
+            assert_eq!(active.checked(), Some(true));
+            assert_eq!(active.disabled(), Some(true));
+            assert_eq!(menu.find_all_by_role(Role::MenuItem).len(), transitions.len() + 1);
+            for transition in &transitions {
+                assert_ne!(menu.find_by_label(&transition.to.name).disabled(), Some(true));
+            }
+            window.press("escape", cx);
+        });
+        // PopupMenu emits DismissEvent; DropdownMenu clears its menu after this App update.
+        frame(cx, &mut |window, cx| {
+            assert!(window.try_find("popup-menu").is_none());
+            assert!(desk.read(cx).menus.last_request.is_none());
+            assert!(desk.read(cx).detail.ticket_status_focus.is_focused(window));
+            window.press("space", cx);
+            assert!(window.try_find("popup-menu").is_some());
+            window.press("escape", cx);
+        });
+        frame(cx, &mut |window, cx| {
+            assert!(desk.read(cx).detail.ticket_status_focus.is_focused(window));
+            window.press("enter", cx);
+            let mut menu = window.within("popup-menu");
+            let item = menu.find_by_label(&destination.to.name).path().last().unwrap().clone();
+            menu.click(item, cx);
+            assert_eq!(desk.read(cx).menus.last_request.as_ref().unwrap().id, format!("ticket.transition:{}", destination.id));
+        });
+        cx.run_until_parked();
+        frame(cx, &mut |window, _| {
+            assert_eq!(window.find("detail-ticket-status").label(), Some(destination.to.name.as_str()));
+            assert!(window.try_find("popup-menu").is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn ticket_status_chip_is_static_when_workflow_offers_no_transition(cx: &mut TestAppContext) {
+        let (handle, desk) = open(cx);
+        desk.update(cx, |desk, _| {
+            Arc::make_mut(&mut desk.snapshot).statuses.insert("ABC".into(), Vec::new());
+        });
+        select(cx, handle, &desk, ticket("ABC-136"));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("detail-ticket-status").label(), Some("진행 중"));
+            assert_ne!(window.find("detail-ticket-status-chip").role(), Some(Role::Button));
+            window.click("detail-ticket-status-chip", cx);
+            assert!(window.try_find("popup-menu").is_none());
+            assert!(!desk.read(cx).detail.ticket_status_focus.is_focused(window));
+        })
+        .unwrap();
+    }
+
+    fn assert_static_ticket_status(window: &mut Window, desk: &Entity<HjDesk>, status: &str, cx: &mut App) {
+        assert_eq!(window.find("detail-ticket-status").label(), Some(status));
+        window.click("detail-ticket-status-chip", cx);
+        assert!(window.try_find("popup-menu").is_none(), "a Tracker that cannot accept writes must not expose transition choices");
+        assert_ne!(window.find("detail-ticket-status-chip").role(), Some(Role::Button));
+        assert!(desk.read(cx).menus.last_request.is_none());
+    }
+
+    #[gpui_kit::test]
+    fn ticket_status_chip_is_static_until_the_saved_tickets_tracker_connects(cx: &mut TestAppContext) {
+        use std::time::Duration;
+
+        let (config, backend) = crate::demo::build().unwrap();
+        let key = TicketKey::parse("ABC-136").unwrap();
+        let source = TrackerSource::new(SHOP, "jira");
+        let mut detail = model::load_ticket_detail(&backend, &key, Some(&source)).unwrap();
+        detail.ticket.source = None;
+        detail.ticket.description = "Saved status with a nonempty workflow".into();
+        let mut snapshot = model::load(&config, &backend, model::Prs::Fetch);
+        let connection = model::TicketConnection::from_source(&config, source.clone()).unwrap();
+        assert!(snapshot.remember_ticket_detail(connection, detail));
+        model::save_cache(&backend.state_dir, &config, config.desk(SHOP).unwrap(), &snapshot, None).unwrap();
+        let delay = Duration::from_secs(10);
+        let (handle, desk) = super::super::cache_tests::open_with(cx, config, backend, delay);
+        cx.run_until_parked();
+        select(cx, handle, &desk, Selection::TicketRow { key, source });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let this = desk.read(cx);
+            assert!(this.session.is_none());
+            assert!(matches!(this.ticket_target(), Some(Target::Ticket { transitions, .. }) if !transitions.is_empty()));
+            window.within("detail-ticket-description").find_by_label("Saved status with a nonempty workflow");
+            assert_static_ticket_status(window, &desk, "진행 중", cx);
+        })
+        .unwrap();
+
+        cx.executor().advance_clock(delay);
+        wait_for_first_snapshot(cx, &desk);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("detail-ticket-status-chip").role(), Some(Role::Button));
+            window.click("detail-ticket-status-chip", cx);
+            window.within("popup-menu").find_by_label("완료");
+            assert!(desk.read(cx).menus.last_request.is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn ticket_status_chip_is_static_for_a_read_only_source_with_transitions(cx: &mut TestAppContext) {
+        use hj_desk_core::{
+            fixture,
+            ticket::{ReadOnlyTicketProvider, TicketProvider},
+        };
+
+        let (config, mut backend) = crate::demo::build().unwrap();
+        let archived = fixture::ticket("ABC-136", "Archived ticket from a separate Tracker", "할 일", None);
+        let key = archived.key.clone();
+        let archive = Arc::new(fixture::Tickets::new(vec![archived]));
+        let provider = Arc::new(ReadOnlyTicketProvider::new(archive.clone(), "Shop/archive"));
+        let reconnect = backend.reconnect.clone();
+        backend.reconnect = Arc::new(move |config| {
+            let mut backend = reconnect(config);
+            backend.trackers.connect_tracker(SHOP, "archive", Ok(provider.clone()));
+            backend
+        });
+        let (handle, desk) = super::super::cache_tests::open_with(cx, config, backend, std::time::Duration::ZERO);
+        wait_for_first_snapshot(cx, &desk);
+        let source = TrackerSource::new(SHOP, "archive");
+        select(cx, handle, &desk, Selection::TicketRow { key: key.clone(), source: source.clone() });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let this = desk.read(cx);
+            let trackers = &this.session.as_ref().unwrap().backend.trackers;
+            assert!(!trackers.for_ticket(&key, None).unwrap().is_read_only(), "default project route is writable");
+            let Some(Target::Ticket { ticket, transitions }) = this.ticket_target() else { panic!("archive ticket loaded") };
+            assert_eq!(ticket.source, Some(source));
+            assert!(!transitions.is_empty(), "the read-only provider forwards available transitions");
+            assert_static_ticket_status(window, &desk, "할 일", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(archive.ticket(&key).unwrap().status.name, "할 일");
     }
 
     #[gpui_kit::test]
@@ -3208,6 +3849,156 @@ mod tests {
             let Some(Ok(Content::Ticket(ticket))) = &state.detail.content else { panic!("ticket should reload") };
             assert!(ticket.comments.iter().any(|comment| comment.body.plain_text() == "Ship this after the QA pass."));
         });
+    }
+
+    #[gpui_kit::test]
+    fn comment_mentions_follow_the_caret_and_submit_only_selected_users(cx: &mut TestAppContext) {
+        let (handle, desk) = open(cx);
+        select(cx, handle, &desk, ticket("ABC-136"));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let input = desk.read(cx).detail.comment.as_ref().unwrap().clone();
+            window.click(("input", input.entity_id()), cx);
+            window.input("@", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(MENTION_DEBOUNCE);
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let popup = window.find("detail-comment-mentions").bounds();
+            assert!(popup.bottom() <= window.find("detail-comment-input").bounds().top());
+            assert_eq!(window.find("detail-comment-mention-0").label(), Some("Demo Reviewer"));
+            window.press("up", cx);
+            window.press("down", cx);
+            window.press("down", cx);
+            window.press("tab", cx);
+            let input = desk.read(cx).detail.comment.as_ref().unwrap().read(cx);
+            assert_eq!(input.value(), "@Demo QA ");
+            assert_eq!(input.tokens()[0].token().id().as_str(), "demo-qa");
+            window.press("backspace", cx);
+            window.press("backspace", cx);
+            assert!(desk.read(cx).detail.comment.as_ref().unwrap().read(cx).tokens().is_empty());
+            window.input("For @Build", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(MENTION_DEBOUNCE);
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("detail-comment-mention-0").label(), Some("Build Maintainer"));
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("detail-comment-mentions").is_none());
+            window.input("x", cx);
+            window.press("backspace", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(MENTION_DEBOUNCE);
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("detail-comment-mention-0", cx);
+            let input = desk.read(cx).detail.comment.as_ref().unwrap().read(cx);
+            assert_eq!(input.value(), "For @Build Maintainer ");
+            window.press("cmd-enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let state = desk.read(cx);
+            let request = state.menus.last_request.as_ref().unwrap();
+            let answers = request.answers.as_ref().unwrap();
+            let extras: CommentExtras = serde_json::from_str(&answers["comment-extras"]).unwrap();
+            assert_eq!(extras.mentions, [CommentMention { range: 4..21, display_name: "Build Maintainer".into(), account_id: "demo-build".into() }]);
+            let input = state.detail.comment.as_ref().unwrap().read(cx);
+            assert!(input.value().is_empty() && input.tokens().is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn comment_picker_queues_removes_and_submits_attachment_without_text(cx: &mut TestAppContext) {
+        let (handle, desk) = open(cx);
+        select(cx, handle, &desk, ticket("ABC-136"));
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("demo.png");
+        let video = dir.path().join("demo.webm");
+        for path in [&image, &video] {
+            std::fs::write(path, b"test attachment").unwrap();
+        }
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("detail-comment-attach", cx);
+        })
+        .unwrap();
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.files && !options.directories && options.multiple);
+            Some(vec![image, video.clone()])
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("detail-comment-attachments");
+            window.click("detail-comment-attachment-remove-0", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("detail-comment-attachment-remove-1").is_none());
+            window.click("detail-comment-submit", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let state = desk.read(cx);
+            assert!(state.detail.comment_draft.attachments.is_empty());
+            let request = state.menus.last_request.as_ref().unwrap();
+            let answers = request.answers.as_ref().unwrap();
+            assert_eq!(answers["body"], "");
+            let extras: CommentExtras = serde_json::from_str(&answers["comment-extras"]).unwrap();
+            assert_eq!(extras.attachments, [video]);
+            let Some(Ok(Content::Ticket(ticket))) = &state.detail.content else { panic!("ticket should reload") };
+            assert!(ticket.comments.iter().any(|comment| comment.body.plain_text() == "[Attachment: demo.webm]"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn unsupported_comment_attachments_never_become_chips(cx: &mut TestAppContext) {
+        let (handle, desk) = open(cx);
+        select(cx, handle, &desk, ticket("ABC-136"));
+        let dir = tempfile::tempdir().unwrap();
+        let [text, archive, video] = ["notes.txt", "archive.zip", "supported.WEBM"].map(|name| dir.path().join(name));
+        for path in [&text, &archive, &video] {
+            std::fs::write(path, b"fixture bytes").unwrap();
+        }
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("detail-comment-attach", cx);
+        })
+        .unwrap();
+        cx.simulate_path_prompt_response(|_| Some(vec![text.clone()]));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("detail-comment-attachments").is_none());
+            assert!(window.find("detail-comment-attachment-error").label().is_some_and(|label| label.contains("Unsupported attachment type")));
+            window.click("detail-comment-submit", cx);
+            assert!(desk.read(cx).menus.last_request.is_none());
+            window.click("detail-comment-attach", cx);
+        })
+        .unwrap();
+        cx.simulate_path_prompt_response(|_| Some(vec![video.clone(), text, archive]));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("detail-comment-attachment-remove-0").label(), Some("Remove supported.WEBM"));
+            assert!(window.try_find("detail-comment-attachment-remove-1").is_none());
+            assert!(window.find("detail-comment-attachment-error").label().is_some_and(|label| label.contains("Unsupported attachment type")));
+            assert_eq!(desk.read(cx).detail.comment_draft.attachments[0].path, video);
+            assert!(desk.read(cx).menus.last_request.is_none());
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

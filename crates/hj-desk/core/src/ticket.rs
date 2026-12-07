@@ -3,10 +3,12 @@
 
 use crate::config::SummaryRules;
 use crate::feed::{RecentTicketScope, TicketCommentEntry};
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// A ticket key such as `ABC-134`.
@@ -296,6 +298,69 @@ pub struct Transition {
     pub to: Status,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MentionUser {
+    pub account_id: String,
+    pub display_name: String,
+    pub email: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentMention {
+    /// Half-open UTF-8 byte range of the chosen mention in the draft body.
+    pub range: Range<usize>,
+    pub display_name: String,
+    pub account_id: String,
+}
+
+/// Structured extras for the inline composer; the generic comment form sends plain text.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentExtras {
+    pub mentions: Vec<CommentMention>,
+    pub attachments: Vec<PathBuf>,
+}
+
+impl CommentExtras {
+    pub fn render_mentions(&self, body: &str, render: impl Fn(&CommentMention) -> String) -> Result<String> {
+        let mut last = 0;
+        let mut rendered = String::new();
+        for mention in &self.mentions {
+            let range = &mention.range;
+            ensure!(
+                range.start >= last && body.get(range.clone()).is_some_and(|text| text.strip_prefix('@') == Some(mention.display_name.as_str())),
+                "Invalid comment mention span"
+            );
+            rendered.push_str(&body[last..range.start]);
+            rendered.push_str(&render(mention));
+            last = range.end;
+        }
+        rendered.push_str(&body[last..]);
+        Ok(rendered)
+    }
+}
+
+pub const COMMENT_ATTACHMENT_COUNT: usize = 8;
+
+/// Validate the selected image/video suffix and size without reading file contents.
+/// A Tracker must enforce the byte limit again when it reads the opened file.
+pub fn comment_attachment(path: &Path) -> Result<Attachment> {
+    let name = path.file_name().and_then(|name| name.to_str()).context("Use an attachment with a UTF-8 filename")?;
+    let mime = match path.extension().and_then(|extension| extension.to_str()).unwrap_or_default().to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        _ => return Err(anyhow!("Unsupported attachment type: {name}. Choose a PNG, JPEG, GIF, WebP, MP4, MOV, or WebM file.")),
+    };
+    let metadata = path.metadata().with_context(|| format!("Could not read {name}"))?;
+    ensure!(metadata.is_file(), "{name} is not a regular file");
+    ensure!(metadata.len() <= ATTACHMENT_LIMIT, "{name} exceeds the 20 MiB attachment limit");
+    Ok(Attachment { id: None, name: name.into(), mime: mime.into(), size: Some(metadata.len()), browser_url: None })
+}
+
 pub trait TicketProvider: Send + Sync {
     /// Short id used in settings, such as `jira`.
     fn id(&self) -> &str;
@@ -313,8 +378,9 @@ pub trait TicketProvider: Send + Sync {
     fn ticket(&self, key: &TicketKey) -> Result<Ticket>;
     /// Comments in thread order (oldest first).
     fn comments(&self, key: &TicketKey) -> Result<Vec<Comment>>;
-    /// Extra Summary candidates the normal Desk views did not supply. At most one bounded, read-only query.
-    fn recent_summary_tickets(&self, _rules: &SummaryRules, _since: i64) -> Result<Vec<Ticket>> {
+    /// Extra Summary candidates from at most one bounded, read-only query.
+    /// Restrict only the assignment rule to `assigned_projects` (empty means all) before applying the query limit.
+    fn recent_summary_tickets(&self, _rules: &SummaryRules, _assigned_projects: &[String], _since: i64) -> Result<Vec<Ticket>> {
         Ok(Vec::new())
     }
     /// Recent comments from a bounded, read-only Summary request.
@@ -329,7 +395,20 @@ pub trait TicketProvider: Send + Sync {
     fn attachment(&self, _file: &Attachment) -> Result<Vec<u8>> {
         Err(anyhow!("This Tracker does not provide attachment bytes"))
     }
+    fn mention_candidates(&self, _key: &TicketKey, _query: &str) -> Result<Vec<MentionUser>> {
+        Ok(Vec::new())
+    }
+    fn supports_comment_attachments(&self) -> bool {
+        false
+    }
     fn add_comment(&self, key: &TicketKey, body: &str) -> Result<()>;
+    fn add_comment_with_attachments(&self, key: &TicketKey, body: &str, attachments: &[PathBuf]) -> Result<()> {
+        ensure!(attachments.is_empty(), "This Tracker does not support comment attachments");
+        self.add_comment(key, body)
+    }
+    fn add_comment_draft(&self, key: &TicketKey, body: &str, extras: &CommentExtras) -> Result<()> {
+        self.add_comment_with_attachments(key, body, &extras.attachments)
+    }
     fn transitions(&self, key: &TicketKey) -> Result<Vec<Transition>>;
     fn transition(&self, key: &TicketKey, transition_id: &str) -> Result<()>;
     fn assign_to_me(&self, key: &TicketKey) -> Result<()>;
@@ -386,8 +465,8 @@ impl TicketProvider for ReadOnlyTicketProvider {
     fn comments(&self, key: &TicketKey) -> Result<Vec<Comment>> {
         self.inner.comments(key)
     }
-    fn recent_summary_tickets(&self, rules: &SummaryRules, since: i64) -> Result<Vec<Ticket>> {
-        self.inner.recent_summary_tickets(rules, since)
+    fn recent_summary_tickets(&self, rules: &SummaryRules, assigned_projects: &[String], since: i64) -> Result<Vec<Ticket>> {
+        self.inner.recent_summary_tickets(rules, assigned_projects, since)
     }
     fn recent_comments(&self, scope: &RecentTicketScope, since: i64, limit: usize) -> Result<Vec<TicketCommentEntry>> {
         self.inner.recent_comments(scope, since, limit)
@@ -404,7 +483,13 @@ impl TicketProvider for ReadOnlyTicketProvider {
     fn statuses(&self, project: &str) -> Result<Vec<Status>> {
         self.inner.statuses(project)
     }
+    fn mention_candidates(&self, key: &TicketKey, query: &str) -> Result<Vec<MentionUser>> {
+        self.inner.mention_candidates(key, query)
+    }
     fn add_comment(&self, _: &TicketKey, _: &str) -> Result<()> {
+        self.refuse("add a comment")
+    }
+    fn add_comment_with_attachments(&self, _: &TicketKey, _: &str, _: &[PathBuf]) -> Result<()> {
         self.refuse("add a comment")
     }
     fn transition(&self, _: &TicketKey, _: &str) -> Result<()> {
@@ -642,8 +727,9 @@ mod tests {
             fn attachment(&self, file: &Attachment) -> Result<Vec<u8>> {
                 Ok(self.called("attachment", file.name.as_bytes().to_vec()))
             }
-            fn recent_summary_tickets(&self, rules: &SummaryRules, since: i64) -> Result<Vec<Ticket>> {
+            fn recent_summary_tickets(&self, rules: &SummaryRules, assigned_projects: &[String], since: i64) -> Result<Vec<Ticket>> {
                 assert!(rules.include_watched_tickets);
+                assert_eq!(assigned_projects, ["ABC"]);
                 assert_eq!(since, 120);
                 Ok(self.called("recent_summary_tickets", vec![]))
             }
@@ -657,6 +743,10 @@ mod tests {
             }
             fn statuses(&self, _: &str) -> Result<Vec<Status>> {
                 Ok(self.called("statuses", vec![self.status()]))
+            }
+            fn mention_candidates(&self, _: &TicketKey, query: &str) -> Result<Vec<MentionUser>> {
+                assert_eq!(query, "Demo");
+                Ok(self.called("mention_candidates", vec![MentionUser { account_id: "demo-1".into(), display_name: "Demo Reviewer".into(), email: None }]))
             }
             fn add_comment(&self, _: &TicketKey, _: &str) -> Result<()> {
                 self.called("add_comment", Ok(()))
@@ -680,6 +770,10 @@ mod tests {
         assert!(read_only.is_read_only());
         for (error, verb) in [
             (read_only.add_comment(&key, "note").unwrap_err(), "add a comment"),
+            (
+                read_only.add_comment_draft(&key, "note", &CommentExtras { attachments: vec!["demo.png".into()], ..Default::default() }).unwrap_err(),
+                "add a comment",
+            ),
             (read_only.transition(&key, "1").unwrap_err(), "change Ticket status"),
             (read_only.transition_to(&key, "Done").unwrap_err(), "change Ticket status"),
             (read_only.assign_to_me(&key).unwrap_err(), "assign a Ticket"),
@@ -698,9 +792,10 @@ mod tests {
         let file = Attachment { id: Some("01".into()), name: "pixel.png".into(), mime: "image/png".into(), size: None, browser_url: None };
         assert_eq!(read_only.attachment(&file).unwrap(), b"pixel.png");
         let rules = SummaryRules { include_watched_tickets: true, ..SummaryRules::default() };
-        assert!(read_only.recent_summary_tickets(&rules, 120).unwrap().is_empty());
         let scope = RecentTicketScope { projects: vec!["ABC".into()], ..Default::default() };
+        assert!(read_only.recent_summary_tickets(&rules, &scope.projects, 120).unwrap().is_empty());
         assert!(read_only.recent_comments(&scope, 120, 3).unwrap().is_empty());
+        assert_eq!(read_only.mention_candidates(&key, "Demo").unwrap()[0].account_id, "demo-1");
         assert_eq!(read_only.transitions(&key).unwrap()[0].id, "1");
         assert_eq!(read_only.statuses("ABC").unwrap(), [inner.status()]);
         assert_eq!(
@@ -716,6 +811,7 @@ mod tests {
                 "attachment",
                 "recent_summary_tickets",
                 "recent_comments",
+                "mention_candidates",
                 "transitions",
                 "statuses",
             ]

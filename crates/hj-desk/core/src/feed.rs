@@ -42,6 +42,8 @@ pub enum FeedKind {
     PrReview { state: ReviewState },
     PrBuild { state: BuildState },
     PrState { state: PrState },
+    SlackMention,
+    SlackDm,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +62,9 @@ pub enum FeedTarget {
         source_branch: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         comment_id: Option<String>,
+    },
+    Slack {
+        channel_id: String,
     },
 }
 
@@ -117,6 +122,8 @@ impl SummaryRules {
             FeedKind::PrReview { .. } => self.include_prs && self.pr_reviews,
             FeedKind::PrState { .. } => self.include_prs && self.pr_state_changes,
             FeedKind::PrBuild { state } => self.include_prs && self.pr_build_failures && *state == BuildState::Failed,
+            FeedKind::SlackMention => self.include_slack_mentions,
+            FeedKind::SlackDm => self.include_slack_dms,
         }
     }
 
@@ -272,7 +279,7 @@ pub fn order(a: &FeedItem, b: &FeedItem) -> Ordering {
         match kind {
             FeedKind::PrBuild { state: BuildState::Failed } => 0,
             FeedKind::PrReview { state: ReviewState::ChangesRequested } => 1,
-            FeedKind::TicketComment | FeedKind::PrComment { .. } => 2,
+            FeedKind::TicketComment | FeedKind::PrComment { .. } | FeedKind::SlackMention | FeedKind::SlackDm => 2,
             FeedKind::PrReview { .. } => 3,
             FeedKind::PrState { .. } => 4,
             FeedKind::TicketStatus { .. } => 5,

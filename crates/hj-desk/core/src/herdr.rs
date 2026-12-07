@@ -13,11 +13,13 @@ pub use views::{VIEW_LABEL, ViewTask, start_view_agent, view_agent_cmd};
 
 pub use events::{Event, events, events_cmd, parse_event};
 
+use crate::git::Worktree;
 use crate::run::{Cmd, Output, Runner};
 use crate::workitem::WorkItem;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// One live terminal as `hc ls --json` reports it.
@@ -178,6 +180,8 @@ fn terminal_text(screen: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Space {
     pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
     pub folder: Option<PathBuf>,
     #[serde(default)]
     pub machine: Option<String>,
@@ -202,11 +206,72 @@ pub struct TabTerminal {
 }
 
 impl Space {
-    fn by_folder<'a>(spaces: &'a [Self], folder: &Path) -> Option<&'a Self> {
-        let mut matches = spaces.iter().filter(|space| space.machine.as_deref().is_none_or(str::is_empty) && space.folder.as_deref() == Some(folder));
-        let first = matches.next()?;
-        if first.active { Some(first) } else { matches.find(|space| space.active).or(Some(first)) }
+    fn is_local(&self) -> bool {
+        self.machine.as_deref().is_none_or(str::is_empty)
     }
+
+    fn terminal_addresses(&self) -> impl Iterator<Item = &str> {
+        self.tabs.iter().flat_map(|tab| &tab.terminals).map(|pane| pane.terminal.as_str())
+    }
+
+    fn for_repository<'a>(spaces: &'a [Self], cwds: &HashMap<String, PathBuf>, repo: &str, main: &Path, roots: &[&Path]) -> Option<&'a Self> {
+        spaces
+            .iter()
+            .filter(|space| space.is_local())
+            .filter_map(|space| {
+                let mut inside = false;
+                let mut outside = false;
+                for cwd in space.terminal_addresses().filter_map(|address| cwds.get(address)) {
+                    if roots.iter().any(|root| cwd.starts_with(root)) {
+                        inside = true;
+                    } else {
+                        outside = true;
+                    }
+                }
+                // A name ranks live matches but is never evidence of ownership.
+                let key = if inside {
+                    let named = space.name.as_deref().is_some_and(|name| name == repo || main.file_name().is_some_and(|folder| folder == name));
+                    (0, outside, !named, !space.active)
+                } else if !outside && space.folder.as_deref() == Some(main) {
+                    (1, false, false, !space.active)
+                } else {
+                    return None;
+                };
+                Some((space, key))
+            })
+            .min_by_key(|(_, key)| *key)
+            .map(|(space, _)| space)
+    }
+}
+
+fn live_space_cwds(runner: &dyn Runner, spaces: &[Space]) -> HashMap<String, PathBuf> {
+    let mut attached: HashSet<_> = spaces.iter().filter(|space| space.is_local()).flat_map(Space::terminal_addresses).collect();
+    if attached.is_empty() {
+        return HashMap::new();
+    }
+    terminals(runner)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|terminal| terminal.state == "live" && attached.remove(terminal.address.as_str()))
+        .filter_map(|terminal| {
+            let cwd = foreground_cwd(runner, &terminal.address).or(terminal.cwd)?;
+            Some((terminal.address, cwd))
+        })
+        .collect()
+}
+
+fn foreground_cwd(runner: &dyn Runner, address: &str) -> Option<PathBuf> {
+    #[derive(Deserialize)]
+    struct Info {
+        foreground: Option<Foreground>,
+    }
+    #[derive(Deserialize)]
+    struct Foreground {
+        cwd: Option<PathBuf>,
+    }
+    // `hc ls --json` has the launch cwd. `get` also sees a cd in a live shell.
+    let output = runner.run(&Cmd::new("hc").args(["get", "--json", "--", address])).ok()?.ok().ok()?;
+    serde_json::from_str::<Info>(&output).ok()?.foreground?.cwd
 }
 
 pub(crate) const BRANCH_LABEL: &str = "hj-desk.branch";
@@ -229,9 +294,42 @@ pub fn no_window(out: &Output) -> bool {
     out.code == 2 && out.stderr.starts_with("herdr-app: no Herdr window")
 }
 
+/// The main checkout and current Git worktree listing of one Repository.
+pub struct RepositoryWorktrees<'a> {
+    pub main: &'a Path,
+    pub trees: &'a [Worktree],
+}
+
+/// One Repository's launch destination for a single user action. Reuse it in a
+/// Parallel batch, including a lookup failure, rather than polling the panes again.
+#[derive(Default)]
+pub(crate) struct SpaceChoice(Option<Result<LaunchDestination>>);
+
+enum LaunchDestination {
+    Background,
+    Tab(String),
+}
+
+impl SpaceChoice {
+    fn resolve(&mut self, runner: &dyn Runner, repo: RepositoryWorktrees<'_>, item: &WorkItem, folder: &Path) -> Result<Option<&str>> {
+        match self.0.get_or_insert_with(|| resolve_space(runner, repo, item, folder)) {
+            Ok(LaunchDestination::Tab(space)) => Ok(Some(space)),
+            Ok(LaunchDestination::Background) => Ok(None),
+            Err(error) => Err(anyhow::anyhow!("{error:#}")),
+        }
+    }
+}
+
 /// The caller holds the repository's action lane while resolving or creating its space.
-pub(crate) fn start(runner: &dyn Runner, agent: &AgentSpec, main: &Path, item: &WorkItem, task: impl FnOnce() -> String) -> Result<String> {
-    match start_labelled(runner, agent, main, item, None, task)? {
+pub(crate) fn start(
+    runner: &dyn Runner,
+    agent: &AgentSpec,
+    repo: RepositoryWorktrees<'_>,
+    item: &WorkItem,
+    choice: &mut SpaceChoice,
+    task: impl FnOnce() -> String,
+) -> Result<String> {
+    match start_labelled(runner, agent, repo, item, choice, None, task)? {
         AgentLaunch::Background(output) => Ok(output),
         AgentLaunch::Tab { output, started } => match started.label_error {
             None => Ok(output),
@@ -253,18 +351,39 @@ enum AgentLaunch {
     Tab { output: String, started: StartedReview },
 }
 
-fn start_labelled(
-    runner: &dyn Runner,
-    agent: &AgentSpec,
-    main: &Path,
-    item: &WorkItem,
-    extra_label: Option<(&str, &str)>,
-    task: impl FnOnce() -> String,
-) -> Result<AgentLaunch> {
+fn resolve_space(runner: &dyn Runner, repo: RepositoryWorktrees<'_>, item: &WorkItem, folder: &Path) -> Result<LaunchDestination> {
     #[derive(Deserialize)]
     struct CreatedSpace {
         space: String,
     }
+    // A missing window allows the labels-only fallback. A malformed listing does not.
+    let listing = runner.run(&list_spaces_cmd())?;
+    if no_window(&listing) {
+        return Ok(LaunchDestination::Background);
+    }
+    let spaces = parse_spaces(&listing.ok()?)?;
+    let cwds = live_space_cwds(runner, &spaces);
+    let roots: Vec<_> = [repo.main, folder].into_iter().chain(repo.trees.iter().filter(|tree| !tree.prunable).map(|tree| tree.path.as_path())).collect();
+    let space = match Space::for_repository(&spaces, &cwds, &item.repo, repo.main, &roots) {
+        Some(space) => space.id.clone(),
+        None => {
+            let cmd = Cmd::new("herdr-app").args(["do", "space.new"]).arg(json!({ "name": item.repo, "folder": repo.main, "focus": false }).to_string());
+            let output = runner.run(&cmd)?.ok()?;
+            serde_json::from_str::<CreatedSpace>(&output).context("Herdr did not return the new Repository space ID")?.space
+        }
+    };
+    Ok(LaunchDestination::Tab(space))
+}
+
+fn start_labelled(
+    runner: &dyn Runner,
+    agent: &AgentSpec,
+    repo: RepositoryWorktrees<'_>,
+    item: &WorkItem,
+    choice: &mut SpaceChoice,
+    extra_label: Option<(&str, &str)>,
+    task: impl FnOnce() -> String,
+) -> Result<AgentLaunch> {
     #[derive(Deserialize)]
     struct CreatedTab {
         terminal: String,
@@ -273,24 +392,21 @@ fn start_labelled(
     let keys = item.tickets.iter().map(|key| key.as_str()).collect::<Vec<_>>();
     let ticket_label = keys.join(",");
     let labels: Vec<_> = [(BRANCH_LABEL, item.branch.as_str()), (TICKETS_LABEL, ticket_label.as_str())].into_iter().chain(extra_label).collect();
-    // A missing window allows the labels-only fallback. A malformed listing does not.
-    let listing = runner.run(&list_spaces_cmd())?;
-    if no_window(&listing) {
+    let Some(space) = choice.resolve(runner, repo, item, folder)? else {
         return Ok(AgentLaunch::Background(runner.run(&run_agent_cmd(agent, folder, &task(), &labels))?.ok()?));
-    }
-    let spaces = parse_spaces(&listing.ok()?)?;
-    let space = match Space::by_folder(&spaces, main) {
-        Some(space) => space.id.clone(),
-        None => {
-            let cmd = Cmd::new("herdr-app").args(["do", "space.new"]).arg(json!({ "name": item.repo, "folder": main, "focus": false }).to_string());
-            let output = runner.run(&cmd)?.ok()?;
-            serde_json::from_str::<CreatedSpace>(&output).context("Herdr did not return the new Repository space ID")?.space
-        }
     };
+    let task = task();
+    let argv = agent_argv(agent, &task);
+    if let Some(shell) = runner.herdr_shell().and_then(|shell| shell_agent_argv(shell, &argv, &task)) {
+        let cmd = hc_run_cmd(folder, true, [("herdr.space", space)].into_iter().chain(labels)).args(shell);
+        let output = runner.run(&cmd)?.ok()?;
+        let terminal: Background = serde_json::from_str(&output).context("Herdr did not return the terminal address")?;
+        return Ok(AgentLaunch::Tab { output, started: StartedReview { address: terminal.address, label_error: None } });
+    }
     let name = if keys.len() > 1 { keys.join(", ") } else { item.branch.clone() };
     let cmd = Cmd::new("herdr-app")
         .args(["do", "tab.new"])
-        .arg(json!({ "name": name, "space": space, "folder": folder, "argv": agent.argv, "task": task(), "focus": false }).to_string());
+        .arg(json!({ "name": name, "space": space, "folder": folder, "argv": argv, "task": task, "focus": false }).to_string());
     let output = runner.run(&cmd)?.ok()?;
     let created: CreatedTab = serde_json::from_str(&output).context("Herdr did not return the new tab's terminal ID")?;
     // tab.new has no labels argument. Keep Start Work's established argv and
@@ -300,6 +416,11 @@ fn start_labelled(
     let cmd = label.arg(&created.terminal).args(labels.into_iter().map(|(key, value)| format!("{key}={value}")));
     let label_error = runner.run(&cmd).and_then(Output::ok).err();
     Ok(AgentLaunch::Tab { output, started: StartedReview { address: created.terminal, label_error } })
+}
+
+#[derive(Deserialize)]
+struct Background {
+    address: String,
 }
 
 /// The terminal exists even if adding its labels failed. Keep its queue slot and
@@ -312,14 +433,18 @@ pub struct StartedReview {
 
 /// Start a review without raising Herdr. Reuse the Repository space for the
 /// Work Item's own Worktree; a detached review Worktree gets a background terminal.
-pub fn start_review(runner: &dyn Runner, agent: &AgentSpec, main: &Path, item: Option<&WorkItem>, cwd: &Path, id: &str, packet: &str) -> Result<StartedReview> {
-    #[derive(Deserialize)]
-    struct Background {
-        address: String,
-    }
+pub fn start_review(
+    runner: &dyn Runner,
+    agent: &AgentSpec,
+    repo: RepositoryWorktrees<'_>,
+    item: Option<&WorkItem>,
+    cwd: &Path,
+    id: &str,
+    packet: &str,
+) -> Result<StartedReview> {
     let launch = match item {
         Some(item) if item.worktree_path().map(PathBuf::as_path) == Some(cwd) => {
-            start_labelled(runner, agent, main, item, Some((REVIEW_LABEL, id)), || packet.to_owned())?
+            start_labelled(runner, agent, repo, item, &mut SpaceChoice::default(), Some((REVIEW_LABEL, id)), || packet.to_owned())?
         }
         _ => {
             let mut labels = vec![(REVIEW_LABEL, id)];
@@ -388,18 +513,102 @@ pub enum ViewAgentLimit {
     Claude,
 }
 
-/// Starts an agent in `cwd` through herdr-core and returns at once. Labels tie
-/// the terminal back to what it works on, so the desk can show it there.
-pub fn run_agent_cmd(spec: &AgentSpec, cwd: &Path, task: &str, labels: &[(&str, &str)]) -> Cmd {
-    let mut cmd = Cmd::new("hc").args(["run", "--bg", "--json", "--no-parent", "--cwd"]).arg(cwd.to_string_lossy());
+fn basename(program: &str) -> Option<&str> {
+    Path::new(program).file_name()?.to_str()
+}
+
+fn codex_exec(args: &[String]) -> bool {
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "-c"
+            | "--config"
+            | "-C"
+            | "--cd"
+            | "-m"
+            | "--model"
+            | "-p"
+            | "--profile"
+            | "-s"
+            | "--sandbox"
+            | "-a"
+            | "--ask-for-approval"
+            | "--enable"
+            | "--disable"
+            | "--add-dir"
+            | "--local-provider"
+            | "--remote"
+            | "--remote-auth-token-env"
+            | "--env"
+            | "-i"
+            | "--image" => {
+                args.next();
+            }
+            "--" => break,
+            "exec" | "e" => return true,
+            arg if !arg.starts_with('-') => break,
+            _ => {}
+        }
+    }
+    false
+}
+
+// Keep the prompt separate until the launch transport decides how to pass it.
+fn agent_argv(spec: &AgentSpec, task: &str) -> Vec<String> {
+    let mut argv = spec.argv.clone();
+    let Some((program, args)) = spec.argv.split_first() else { return argv };
+    match basename(program) {
+        Some("agy") if !task.is_empty() && !args.iter().any(|arg| matches!(arg.split('=').next(), Some("-i" | "--prompt-interactive" | "-p" | "--print"))) => {
+            argv.push("-i".into());
+        }
+        Some("codex") if !args.iter().any(|arg| arg == "--no-daemon") && !codex_exec(args) => argv.insert(1, "--no-daemon".into()),
+        _ => {}
+    }
+    argv
+}
+
+fn fish_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+fn posix_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+fn shell_agent_argv(mut shell: Vec<String>, argv: &[String], task: &str) -> Option<Vec<String>> {
+    let program = basename(shell.first()?)?;
+    let args = argv.iter().map(String::as_str).chain((!task.is_empty()).then_some(task));
+    match program {
+        // fish runs its startup command inside the root interactive shell. When
+        // the Agent returns, the same shell can clear its status in Herdr.
+        "fish" => shell.extend(["-C".into(), args.map(fish_quote).collect::<Vec<_>>().join(" ")]),
+        "bash" | "zsh" => {
+            let command = args.map(posix_quote).collect::<Vec<_>>().join(" ");
+            let interactive = shell.iter().map(|arg| posix_quote(arg)).chain(["'-i'".into()]).collect::<Vec<_>>().join(" ");
+            shell.extend(["-i".into(), "-c".into(), format!("{command}; exec {interactive}")]);
+        }
+        _ => return None,
+    }
+    Some(shell)
+}
+
+fn hc_run_cmd<'a>(cwd: &Path, keep: bool, labels: impl IntoIterator<Item = (&'a str, &'a str)>) -> Cmd {
+    let mut cmd = Cmd::new("hc").args(["run", "--bg", "--json"]);
+    if keep {
+        cmd = cmd.arg("--keep");
+    }
+    cmd = cmd.args(["--no-parent", "--cwd"]).arg(cwd.to_string_lossy());
     for (key, value) in labels {
         cmd = cmd.arg("--label").arg(format!("{key}={value}"));
     }
-    cmd = cmd.arg("--").args(spec.argv.iter().cloned());
-    if !task.is_empty() {
-        cmd = cmd.arg(task);
-    }
-    cmd
+    cmd.arg("--")
+}
+
+/// Starts an agent in `cwd` through herdr-core and returns at once. Labels tie
+/// the terminal back to what it works on, so the desk can show it there.
+pub fn run_agent_cmd(spec: &AgentSpec, cwd: &Path, task: &str, labels: &[(&str, &str)]) -> Cmd {
+    let argv = agent_argv(spec, task);
+    hc_run_cmd(cwd, false, labels.iter().copied()).args(argv).args((!task.is_empty()).then_some(task))
 }
 
 /// Starts a dev server for a worktree as an hc terminal that advertises its URL
@@ -467,10 +676,12 @@ mod tests {
         let listing = r#"{"spaces":[{"id":"remote","folder":"/r/app","machine":"vps","active":true},{"id":"first","folder":"/r/app"},{"id":"active","folder":"/r/app","active":true},{"id":"legacy","folder":"/r/app/worktree"}]}"#;
         let mut spaces = parse_spaces(listing).unwrap();
         let folder = Path::new("/r/app");
-        assert_eq!(Space::by_folder(&spaces, folder).unwrap().id, "active");
+        let cwds = HashMap::new();
+        let find = |spaces: &[Space], main| Space::for_repository(spaces, &cwds, "repo", main, &[main]).map(|space| space.id.clone());
+        assert_eq!(find(&spaces, folder).as_deref(), Some("active"));
         spaces[2].active = false;
-        assert_eq!(Space::by_folder(&spaces, folder).unwrap().id, "first");
-        assert!(Space::by_folder(&spaces, Path::new("/r")).is_none());
+        assert_eq!(find(&spaces, folder).as_deref(), Some("first"));
+        assert!(find(&spaces, Path::new("/r")).is_none());
         assert!(parse_spaces("not a listing").is_err());
     }
 

@@ -62,6 +62,8 @@ fn activity<'a>(kind: &'a FeedKind, cx: &App) -> (AnyElement, &'a str) {
     use IconName as I;
     let (icon, color, label) = match kind {
         FeedKind::TicketComment | FeedKind::PrComment { .. } => (I::MessageSquare, theme.muted_foreground, "Comment"),
+        FeedKind::SlackMention => (I::MessageSquare, theme.muted_foreground, "Mention"),
+        FeedKind::SlackDm => (I::MessageSquare, theme.muted_foreground, "Direct message"),
         FeedKind::TicketStatus { status, category } => {
             let color = match category {
                 StatusCategory::Todo => theme.muted_foreground,
@@ -133,6 +135,7 @@ impl HjDesk {
         let pane = &self.summary;
         let theme = cx.theme();
         let load = pane.feed.items.is_empty() && self.summary_loading();
+        let warning = self.summary_slack_note().map(str::to_owned).or_else(|| self.summary_stale().then(|| "Some updates could not be refreshed".into()));
         let header = h_flex()
             .id("summary-header")
             .test_support()
@@ -155,16 +158,16 @@ impl HjDesk {
                         .on_click(cx.listener(move |desk, _, _, cx| desk.summary_set_scope(next, cx))),
                 )
             })
-            .when(self.summary_stale(), |header| {
+            .when_some(warning, |header, warning| {
                 header.child(
                     div()
                         .id("summary-stale")
                         .test_support()
                         .role(Role::Label)
-                        .aria_label("Some updates could not be refreshed")
+                        .aria_label(warning.clone())
                         .flex_none()
                         .child(glyph(IconName::TriangleAlert, 12.).text_color(theme.warning))
-                        .tooltip(|window, cx| Tooltip::new("Some updates could not be refreshed").build(window, cx)),
+                        .tooltip(move |window, cx| Tooltip::new(warning.clone()).build(window, cx)),
                 )
             })
             .child(div().flex_1().min_w_0())
@@ -218,20 +221,24 @@ impl HjDesk {
             );
         let filters =
             h_flex().id("summary-filters").test_support().h(PANE_SUBBAR_H).flex_none().px_2().gap_1().border_b_1().border_color(theme.border).children(
-                [("summary-kind-all", "All", Kind::All), ("summary-kind-tickets", "Tickets", Kind::Tickets), ("summary-kind-prs", "PRs", Kind::Prs)].map(
-                    |(id, label, kind)| {
-                        let active = pane.kind == kind;
-                        Button::new(id)
-                            .accessibility_id(id)
-                            .small()
-                            .h_5()
-                            .ghost()
-                            .when(active, |button| button.secondary())
-                            .toggled(active)
-                            .desk_label(label)
-                            .on_click(cx.listener(move |desk, _, _, cx| desk.summary_set_kind(kind, cx)))
-                    },
-                ),
+                [
+                    ("summary-kind-all", "All", Kind::All),
+                    ("summary-kind-tickets", "Tickets", Kind::Tickets),
+                    ("summary-kind-prs", "PRs", Kind::Prs),
+                    ("summary-kind-slack", "Slack", Kind::Slack),
+                ]
+                .map(|(id, label, kind)| {
+                    let active = pane.kind == kind;
+                    Button::new(id)
+                        .accessibility_id(id)
+                        .small()
+                        .h_5()
+                        .ghost()
+                        .when(active, |button| button.secondary())
+                        .toggled(active)
+                        .desk_label(label)
+                        .on_click(cx.listener(move |desk, _, _, cx| desk.summary_set_kind(kind, cx)))
+                }),
             );
         v_flex()
             .id("summary-pane")
@@ -245,9 +252,7 @@ impl HjDesk {
             .font_features(tabular_numbers())
             .bg(theme.background)
             .text_color(theme.foreground)
-            .border_l_1()
-            .border_color(theme.border)
-            .when(overlay, |root| root.shadow_lg().occlude())
+            .when(overlay, |root| root.border_l_1().border_color(theme.border).shadow_lg().occlude())
             .key_context("DeskSummary")
             .track_focus(&pane.focus)
             .on_action(cx.listener(|desk, _: &SummaryPrev, window, cx| desk.summary_step(-1, window, cx)))
@@ -312,30 +317,33 @@ impl HjDesk {
         }
         let (message, button) = if !self.summary_connected() {
             (
-                "Connect a Tracker or Forge to see recent updates.",
+                "Connect a Tracker, Forge, or Slack to see recent updates.".to_owned(),
                 empty_button("summary-empty-connect", "Connect").on_click(cx.listener(|desk, _, window, cx| {
                     if let Some(key) = desk.desk().map(|desk| desk.name.clone()) {
-                        desk.open_desk_connections(&key, ConnectionFocus::Tracker, window, cx);
+                        let focus = if desk.summary.kind == Kind::Slack { ConnectionFocus::Slack } else { ConnectionFocus::Tracker };
+                        desk.open_desk_connections(&key, focus, window, cx);
                     } else {
                         desk.open_settings(settings::Section::Connections, window, cx);
                     }
                 })),
             )
-        } else if !pane.feed.items.is_empty() {
+        } else if !pane.feed.items.is_empty() || pane.kind == Kind::Slack {
             (
-                "No updates match this filter.",
+                "No updates match this filter.".to_owned(),
                 empty_button("summary-empty-reset", "Show all updates").on_click(cx.listener(|desk, _, _, cx| desk.summary_reset(cx))),
             )
         } else {
+            let days = self.presentation_config().map_or_else(|| hj_desk_core::config::SummaryRules::default().days(), |config| config.summary.days());
+            let unit = if days == 1 { "day" } else { "days" };
             (
-                "No recent comments or pull request updates in the last 14 days.",
+                format!("No updates in the last {days} {unit}."),
                 empty_button("summary-empty-refresh", "Refresh").on_click(cx.listener(|desk, _, window, cx| desk.refresh_active_desk(window, cx))),
             )
         };
         state
             .id("summary-empty")
             .test_support()
-            .child(div().id("summary-empty-message").test_support().role(Role::Label).aria_label(message).child(message))
+            .child(div().id("summary-empty-message").test_support().role(Role::Label).aria_label(message.clone()).child(message))
             .child(button)
             .into_any_element()
     }
@@ -347,9 +355,11 @@ impl HjDesk {
         let selected = pane.cursor == Some(ix) || self.summary_item_active(item);
         let unseen = self.summary_item_unseen(item);
         let (marker, verdict) = activity(&item.kind, cx);
+        let slack = matches!(item.target, FeedTarget::Slack { .. });
         let (target, repo) = match &item.target {
             FeedTarget::Ticket { key, .. } => (key.as_str().to_owned(), None),
             FeedTarget::PullRequest { repo, pr_id, .. } => (format!("#{pr_id}"), Some(repo.as_str())),
+            FeedTarget::Slack { .. } => (item.title.clone(), None),
         };
         let show_desk = pane.scope == Scope::All && self.summary_has_multiple_desks();
         let mark = repo.and_then(|repo| {
@@ -370,10 +380,11 @@ impl HjDesk {
             .child(marker)
             .child(
                 div()
-                    .flex_none()
+                    .when(slack, |label| label.min_w_0().max_w(relative(0.66)).truncate())
+                    .when(!slack, |label| label.flex_none())
                     .font_semibold()
                     .text_color(theme.foreground)
-                    .when(repo.is_none(), |label| label.font_family(theme.mono_font_family.clone()))
+                    .when(repo.is_none() && !slack, |label| label.font_family(theme.mono_font_family.clone()))
                     .child(target.clone()),
             )
             .child(
@@ -382,12 +393,21 @@ impl HjDesk {
                     .min_w_0()
                     .gap_1()
                     .when(show_desk, |context| context.child(div().min_w_0().truncate().text_ellipsis_middle().child(item.desk.clone())))
+                    .when_some(item.location.as_ref().filter(|_| slack && !show_desk), |context, workspace| {
+                        context.child(div().min_w_0().truncate().child(workspace.clone()))
+                    })
                     .when_some(mark, |context, color| context.child(dot(color).id("repo-mark").test_support()))
                     .when_some(repo, |context, repo| context.child(div().min_w_0().truncate().text_ellipsis_middle().child(repo.to_owned()))),
             )
             .child(div().id("summary-age").flex_none().child(age.clone()).tooltip(move |window, cx| Tooltip::new(time::local_day_clock(at)).build(window, cx)))
             .when(unseen, |meta| meta.child(dot(theme.info).id("summary-unseen").test_support()));
-        let title = item.title.clone();
+        let title = if !slack {
+            item.title.clone()
+        } else if item.author.is_empty() {
+            verdict.to_owned()
+        } else {
+            format!("{} · {verdict}", item.author)
+        };
         let subject = div()
             .id("summary-subject")
             .h_4()
@@ -398,15 +418,16 @@ impl HjDesk {
             .child(title.clone())
             .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx));
         let excerpt = if item.excerpt.is_empty() { verdict } else { &item.excerpt };
-        let text = if item.author.is_empty() { excerpt.to_owned() } else { format!("{}  {excerpt}", item.author) };
+        let show_preview_author = !slack && !item.author.is_empty();
+        let text = if show_preview_author { format!("{}  {excerpt}", item.author) } else { excerpt.to_owned() };
         let preview = div().min_w_0().line_height(px(15.)).line_clamp(2).overflow_hidden().text_ellipsis().text_color(theme.muted_foreground).child(
-            StyledText::new(text).with_highlights((!item.author.is_empty()).then_some((
+            StyledText::new(text).with_highlights(show_preview_author.then_some((
                 0..item.author.len(),
                 HighlightStyle { color: Some(theme.foreground), font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() },
             ))),
         );
         let location = item.location.as_ref().filter(|_| matches!(item.kind, FeedKind::PrComment { inline: true }));
-        let mut label = format!("{target}, {}, {verdict}", item.title);
+        let mut label = if slack { format!("{target}, {verdict}") } else { format!("{target}, {}, {verdict}", item.title) };
         if show_desk {
             label.push_str(&format!(", {}", item.desk));
         }
@@ -495,22 +516,25 @@ impl HjDesk {
         let jump_id = id.clone();
         let open_owner = owner.clone();
         let open_id = id.clone();
-        let popup = popup
-            .item(PopupMenuItem::new("Jump to item").on_click(move |_, window, cx| {
+        let popup = if matches!(item.target, FeedTarget::Slack { .. }) {
+            popup
+        } else {
+            popup.item(PopupMenuItem::new("Jump to item").on_click(move |_, window, cx| {
                 let _ = jump_owner.update(cx, |desk, cx| {
                     if let Some(ix) = desk.summary_index(&jump_id) {
                         desk.summary_jump(ix, false, window, cx);
                     }
                 });
             }))
-            .item(PopupMenuItem::new("Open in browser").disabled(item.url.is_empty()).on_click(move |_, _, cx| {
-                if let Some(entity) = open_owner.upgrade() {
-                    let desk = entity.read(cx);
-                    if let Some(url) = desk.summary_index(&open_id).and_then(|ix| desk.summary_url(ix)).map(str::to_owned) {
-                        cx.open_url(&url);
-                    }
+        };
+        let popup = popup.item(PopupMenuItem::new("Open in browser").disabled(item.url.is_empty()).on_click(move |_, _, cx| {
+            if let Some(entity) = open_owner.upgrade() {
+                let desk = entity.read(cx);
+                if let Some(url) = desk.summary_index(&open_id).and_then(|ix| desk.summary_url(ix)).map(str::to_owned) {
+                    cx.open_url(&url);
                 }
-            }));
+            }
+        }));
         let popup = if matches!(item.kind, FeedKind::TicketComment | FeedKind::PrComment { .. }) {
             let comment = item.clone();
             popup.item(super::super::comment_herdr::menu_item(

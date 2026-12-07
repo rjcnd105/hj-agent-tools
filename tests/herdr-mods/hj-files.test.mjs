@@ -12,7 +12,7 @@ import { shownIn } from "../../herdr/lib/shown.js";
 const source = await readFile(new URL("../../herdr/hj-files/main.js", import.meta.url), "utf8");
 const cwd = "/repo";
 
-function harness({ read = async () => "const x = 1;\n" } = {}) {
+function harness({ read = async () => "const x = 1;\n", font = "monospace", platform = "macos" } = {}) {
   const byId = new Map(), jobs = [], editorEvents = [];
   let notifies = 0, stops = 0;
   const cx = {
@@ -66,8 +66,8 @@ function harness({ read = async () => "const x = 1;\n" } = {}) {
     home: () => "/home/tester",
     checking: () => false,
     theme: () => ({}),
-    settings: () => ({ font_family: "monospace", zoom: 1 }),
-    window: () => ({ platform: "macos", active: true }),
+    settings: () => ({ font_family: font, zoom: 1 }),
+    window: () => ({ platform, active: true }),
     shared: () => null,
     watchFolder: () => Object.assign(new Promise(() => {}), { cancel() {} }),
     openOverlay() {},
@@ -94,6 +94,32 @@ function harness({ read = async () => "const x = 1;\n" } = {}) {
     async settle() { while (jobs.length) await jobs.shift(); },
   };
 }
+
+test("Markdown previews avoid Geist Mono punctuation ligatures without changing copyable source", async () => {
+  const value = "### Web QA overlay\n\n  - **note** ~~example~~ …\n\n```js\nx => x ?? 0\n```\n";
+  for (const [platform, path, language, font] of [
+    ["macos", "README.md", "md", "Menlo"],
+    ["windows", "README.MD", "md", "Consolas"],
+    ["linux", "README.markdown", "markdown", "DejaVu Sans Mono"],
+  ]) {
+    const h = harness({ read: async () => value, font: "Geist Mono", platform });
+    h.files.show(path, h.cx);
+    await h.settle();
+    assert.equal(h.files.code.opts.font_family, font, path);
+    assert.equal(h.files.code.opts.language, language, path);
+    assert.equal(h.files.code.opts.readonly, true, path);
+    assert.equal(h.files.code.opts.value, value, path);
+  }
+});
+
+test("the configured font is retained outside Geist Mono Markdown previews", async () => {
+  for (const [path, font] of [["main.js", "Geist Mono"], ["README.md", "monospace"]]) {
+    const h = harness({ font });
+    h.files.show(path, h.cx);
+    await h.settle();
+    assert.equal(h.files.code.opts.font_family, font);
+  }
+});
 
 test("mouse back button returns from file preview to the file list", async () => {
   const h = harness();

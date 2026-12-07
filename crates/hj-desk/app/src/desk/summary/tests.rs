@@ -55,8 +55,55 @@ fn assert_docked(window: &Window, width: f32, centre_min: f32) -> Bounds<Pixels>
         "at {width}px: Left {left_w:?} (min 320px), Centre {centre_w:?} (min {centre_min}px), Detail {detail_w:?} (min 352px), Summary {summary_w:?} (min 256px)"
     );
     assert!(left.right() <= centre.left() && centre.right() <= detail.left() && detail.right() <= summary.left());
+    assert_eq!(window.find("summary-header").bounds().left(), summary.left(), "the docked Summary leaves its left edge to the splitter");
     assert_eq!(summary.right(), window.find("desk-panes").bounds().right());
     centre
+}
+
+#[gpui_kit::test]
+fn summary_slack_filter_shows_demo_mention_and_dm_and_applies_rules(cx: &mut TestAppContext) {
+    let (config, mut backend) = demo::build().unwrap();
+    let reconnect = backend.reconnect.clone();
+    backend.reconnect = Arc::new(move |config| {
+        let mut backend = reconnect(config);
+        backend.slack.get_mut(SHOP).unwrap().token = demo::SLACK_SUMMARY_TOKEN.into();
+        backend
+    });
+    let (handle, desk) = open_with(cx, config, backend, Duration::ZERO);
+    wait_for_first_snapshot(cx, &desk);
+    click(cx, handle, "summary-kind-slack");
+    let dm_url = frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("summary-kind-slack").label(), Some("Slack"));
+        assert_eq!(window.find("summary-kind-slack").checked(), Some(true));
+        let mention = window.find("summary-item-0");
+        let mention = mention.label().unwrap();
+        for piece in ["#release-coordination-and-checkout-updates", "Release coordinator", "Mention", "staging checklist"] {
+            assert!(mention.contains(piece), "{mention}");
+        }
+        let dm = window.find("summary-item-1");
+        let dm = dm.label().unwrap();
+        for piece in ["DM with Release coordinator", "Direct message", "staging smoke test"] {
+            assert!(dm.contains(piece), "{dm}");
+        }
+        assert!(window.try_find("summary-item-2").is_none());
+        assert!(desk.read(cx).summary_url(0).unwrap().starts_with("https://example.slack.com/archives/CDEMOFEED/p"));
+        let dm_url = desk.read(cx).summary_url(1).unwrap();
+        assert!(dm_url.starts_with("https://example.slack.com/archives/DDEMOFEED/p"));
+        dm_url.to_owned()
+    });
+    click(cx, handle, "summary-item-1");
+    assert_eq!(cx.opened_url().as_deref(), Some(dm_url.as_str()));
+    click(cx, handle, "summary-rules");
+    frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("summary-rule-slack-mentions").checked(), Some(true));
+        assert_eq!(window.find("summary-rule-slack-dms").checked(), Some(true));
+        window.click("summary-rule-slack-mentions", cx);
+    });
+    click(cx, handle, "summary-rules-save");
+    frame(cx, handle, |window, _| {
+        assert!(window.find("summary-item-0").label().unwrap().contains("Direct message"));
+        assert!(window.try_find("summary-item-1").is_none());
+    });
 }
 
 #[gpui_kit::test]
@@ -212,6 +259,7 @@ fn assert_overlay(window: &Window, behind: [Bounds<Pixels>; 3]) {
     assert_eq!(overlay.right(), region.right());
     assert_eq!(overlay.top(), region.top());
     assert_eq!(overlay.bottom(), region.bottom());
+    assert_eq!(window.find("summary-header").bounds().left(), overlay.left() + px(1.), "the floating Summary draws its own left border");
     assert!(overlay.left() < behind[2].right());
 }
 
@@ -266,6 +314,7 @@ fn target_label(item: &FeedItem) -> String {
     match &item.target {
         FeedTarget::Ticket { key, .. } => key.as_str().to_owned(),
         FeedTarget::PullRequest { pr_id, .. } => format!("#{pr_id}"),
+        FeedTarget::Slack { .. } => item.title.clone(),
     }
 }
 
@@ -870,6 +919,6 @@ fn empty_summary_distinguishes_unconnected_filtered_and_expired_history(cx: &mut
         assert!(window.try_find("summary-list").is_none());
         let message = window.find("summary-empty-message");
         assert!(message.visible());
-        assert_eq!(message.label(), Some("No recent comments or pull request updates in the last 14 days."));
+        assert_eq!(message.label(), Some("No updates in the last 14 days."));
     });
 }

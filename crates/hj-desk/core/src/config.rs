@@ -59,6 +59,10 @@ pub struct SummaryRules {
     pub include_assigned_tickets: bool,
     pub include_watched_tickets: bool,
     pub include_prs: bool,
+    #[serde(default = "default_true")]
+    pub include_slack_mentions: bool,
+    #[serde(default = "default_true")]
+    pub include_slack_dms: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extra_jql: Option<String>,
     pub ticket_comments: bool,
@@ -69,6 +73,10 @@ pub struct SummaryRules {
     pub pr_build_failures: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 impl Default for SummaryRules {
     fn default() -> Self {
         Self {
@@ -76,6 +84,8 @@ impl Default for SummaryRules {
             include_assigned_tickets: true,
             include_watched_tickets: false,
             include_prs: true,
+            include_slack_mentions: true,
+            include_slack_dms: true,
             extra_jql: None,
             ticket_comments: true,
             ticket_status_changes: true,
@@ -639,11 +649,6 @@ impl Config {
     pub fn repo(&self, id: &str) -> Option<&Repo> {
         self.repos.iter().find(|repo| repo.id == id)
     }
-
-    /// Repositories where a ticket of this project is worked on.
-    pub fn repos_for_project(&self, project: &str) -> Vec<&Repo> {
-        self.repos.iter().filter(|repo| repo.in_project(project)).collect()
-    }
 }
 
 impl Repo {
@@ -778,6 +783,10 @@ mod tests {
         assert_eq!(configured.summary.days(), 90);
         assert_eq!(SummaryRules { days: 0, ..SummaryRules::default() }.days(), 1);
         assert!(configured.summary.ticket_status_changes && configured.summary.include_assigned_tickets && configured.summary.include_prs);
+        assert!(configured.summary.include_slack_mentions && configured.summary.include_slack_dms);
+        let disabled: Config = serde_json::from_str(r#"{"summary":{"include_slack_mentions":false,"include_slack_dms":false}}"#).unwrap();
+        assert!(!disabled.summary.include_slack_mentions && !disabled.summary.include_slack_dms);
+        assert_eq!(serde_json::from_str::<Config>(&serde_json::to_string(&disabled).unwrap()).unwrap(), disabled);
         assert!(!configured.summary.ticket_comments);
         assert_eq!(configured.summary.extra_jql(), Some("project = ABC"));
         assert_eq!(serde_json::from_str::<Config>(&serde_json::to_string(&configured).unwrap()).unwrap(), configured);

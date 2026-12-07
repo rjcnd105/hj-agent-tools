@@ -5,11 +5,15 @@ use crate::config::SummaryRules;
 use crate::feed::{PrActivity, PrActivityKind, RecentTicketScope, TicketCommentEntry};
 use crate::forge::{Forge, MergeStrategy, NewPullRequest, PrComment, PrState, PullRequest, ReviewState};
 use crate::ticket::{
-    Attachment, BodyBlock as Block, BodySpan as Span, Comment, Status, StatusCategory, Ticket, TicketBody, TicketKey, TicketProvider, Transition,
+    Attachment, BodyBlock as Block, BodySpan as Span, COMMENT_ATTACHMENT_COUNT, Comment, MentionUser, Status, StatusCategory, Ticket, TicketBody, TicketKey,
+    TicketProvider, Transition, comment_attachment,
 };
 use crate::time;
-use anyhow::{Result, anyhow};
-use std::sync::{Arc, Mutex};
+use anyhow::{Result, anyhow, ensure};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 pub mod demo_keys {
     macro_rules! project {
@@ -280,13 +284,18 @@ impl TicketProvider for Tickets {
         self.with(key, |t| t.clone())
     }
 
-    fn recent_summary_tickets(&self, rules: &SummaryRules, since: i64) -> Result<Vec<Ticket>> {
-        Ok(self
-            .watched
-            .iter()
-            .filter(|ticket| rules.include_watched_tickets && time::epoch_seconds(&ticket.updated).is_some_and(|at| at >= since))
-            .cloned()
-            .collect())
+    fn recent_summary_tickets(&self, rules: &SummaryRules, assigned_projects: &[String], since: i64) -> Result<Vec<Ticket>> {
+        let tickets = self.tickets.lock().unwrap();
+        let assigned = tickets.iter().filter(|ticket| {
+            rules.include_assigned_tickets
+                && ticket.assignee.as_deref() == Some("me")
+                && (assigned_projects.is_empty() || assigned_projects.iter().any(|project| project == ticket.key.project()))
+        });
+        let watched = self.watched.iter().filter(|_| rules.include_watched_tickets);
+        let mut recent: Vec<_> =
+            assigned.chain(watched).filter_map(|ticket| time::epoch_seconds(&ticket.updated).filter(|at| *at >= since).map(|at| (at, ticket))).collect();
+        recent.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        Ok(recent.into_iter().take(crate::feed::RECENT_TICKET_LIMIT).map(|(_, ticket)| ticket.clone()).collect())
     }
 
     fn comments(&self, key: &TicketKey) -> Result<Vec<Comment>> {
@@ -327,7 +336,31 @@ impl TicketProvider for Tickets {
         }
     }
 
+    fn mention_candidates(&self, key: &TicketKey, query: &str) -> Result<Vec<MentionUser>> {
+        self.ticket(key)?;
+        let query = query.to_lowercase();
+        Ok([("demo-review", "Demo Reviewer"), ("demo-qa", "Demo QA"), ("demo-build", "Build Maintainer")]
+            .into_iter()
+            .filter(|(_, display_name)| display_name.to_lowercase().contains(&query))
+            .map(|(id, name)| MentionUser { account_id: id.into(), display_name: name.into(), email: None })
+            .collect())
+    }
+
+    fn supports_comment_attachments(&self) -> bool {
+        true
+    }
+
     fn add_comment(&self, key: &TicketKey, body: &str) -> Result<()> {
+        self.add_comment_with_attachments(key, body, &[])
+    }
+
+    fn add_comment_with_attachments(&self, key: &TicketKey, text: &str, attachments: &[PathBuf]) -> Result<()> {
+        ensure!(attachments.len() <= COMMENT_ATTACHMENT_COUNT, "Too many attachments");
+        let mut body = TicketBody::from(text);
+        // The demo records what was attached without keeping local file bytes in memory.
+        for path in attachments {
+            body.blocks.push(Block::Attachment { file: comment_attachment(path)? });
+        }
         let created = time::iso_utc(time::now());
         self.with(key, |ticket| {
             ticket.comment_count += 1;
@@ -335,7 +368,7 @@ impl TicketProvider for Tickets {
         })?;
         let mut comments = self.comments.lock().unwrap();
         let id = (comments.len() + 1).to_string();
-        comments.push((key.clone(), Comment { id, author: "me".into(), created, body: body.into() }));
+        comments.push((key.clone(), Comment { id, author: "me".into(), created, body }));
         Ok(())
     }
 
@@ -360,7 +393,10 @@ impl TicketProvider for Tickets {
     }
 
     fn assign_to_me(&self, key: &TicketKey) -> Result<()> {
-        self.with(key, |t| t.assignee = Some("me".into()))
+        self.with(key, |ticket| {
+            ticket.assignee = Some("me".into());
+            ticket.updated = time::iso_utc(time::now());
+        })
     }
 
     fn statuses(&self, project: &str) -> Result<Vec<Status>> {

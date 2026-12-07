@@ -15,7 +15,7 @@ use crate::herdr::{self, AgentSpec, Terminal};
 use crate::packet::{RepoContext, Task};
 use crate::review::{self, ScopeKey, Subject};
 use crate::run::Cmd;
-use crate::ticket::{Attachment, Comment, Status, Ticket, TicketKey, TrackerSource, Transition};
+use crate::ticket::{Attachment, COMMENT_ATTACHMENT_COUNT, Comment, CommentExtras, Status, Ticket, TicketKey, TrackerSource, Transition};
 use crate::undo;
 use crate::workitem::{WorkItem, branch_name_problem, terminal_home};
 use anyhow::{Result, anyhow, bail, ensure};
@@ -394,6 +394,7 @@ pub enum TicketOp {
     Comment {
         key: TicketKey,
         body: String,
+        extras: CommentExtras,
     },
     AssignToMe {
         key: TicketKey,
@@ -480,7 +481,7 @@ pub fn success_class(id: &str, steps: &[Step]) -> Option<SuccessClass> {
         | "copy.name" | "copy.path" | "copy.sha" | "copy.subject" | "copy.url" | "diff.open" | "diff.file" | "drop.compare" | "drop.rebase-interactive" | "file.blame" | "file.diff"
         | "file.discard-hunks" | "file.history" | "file.stage-hunks" | "file.unstage-hunks" | "herdr.open" | "open.default" | "open.editor"
         | "open.finder" | "open.herdr" | "open.url" | "pr.copy-link" | "remote.fetch" | "repo.fetch" | "ticket.copy-key" | "ticket.copy-link"
-        | "ticket.open" | "ticket.unavailable" | "tickets.copy-keys" | "view.hide" | "view.reveal" | "view.solo" | "view.pr" | "view.ticket"
+        | "ticket.open" | "ticket.unavailable" | "tickets.copy-keys" | "tickets.copy-links" | "view.hide" | "view.reveal" | "view.solo" | "view.pr" | "view.ticket"
         | "review.open" | "review.focus" => ReadOrOpen,
         _ => return None,
     };
@@ -570,6 +571,12 @@ fn short(sha: &str) -> &str {
 
 fn copy(textual: impl Into<String>) -> Step {
     Step::Run(Cmd::new("pbcopy").stdin(textual))
+}
+
+const NO_TICKET_LINKS: &str = "No links for the selected tickets";
+
+fn copyable_ticket_urls(tickets: &[Ticket]) -> impl Iterator<Item = &str> {
+    tickets.iter().map(|ticket| ticket.url.trim()).filter(|url| !url.is_empty())
 }
 
 fn attachment_url(file: &Attachment) -> Option<&str> {
@@ -685,17 +692,16 @@ fn ticket_binding(repo: &str, branch: &str) -> String {
     format!(":{}", serde_json::json!([repo, branch]))
 }
 
-fn start_in_herdr_items(menu: &mut Menu, env: &Env, binding: &str, detail: Option<&str>) {
+fn start_in_herdr_items(menu: &mut Menu, env: &Env) {
     if env.config.agents.is_empty() {
         menu.add("herdr.start", "Start in Herdr").disabled_if(Some("no agent command in settings"));
     }
     for agent in &env.config.agents {
-        let id = format!("herdr.start:{}{binding}", agent.name);
-        if env.config.agents.len() == 1 && detail.is_none() {
+        let id = format!("herdr.start:{}", agent.name);
+        if env.config.agents.len() == 1 {
             menu.add(id, "Start in Herdr");
         } else {
-            let label = detail.map_or_else(|| agent.name.clone(), |detail| format!("{} — {detail}", agent.name));
-            menu.add(id, label).under("Start in Herdr");
+            menu.add(id, agent.name.clone()).under("Start in Herdr");
         }
     }
 }
@@ -868,18 +874,11 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
                 m.add(format!("open.url:{}", pr.url), format!("Open {number} in browser"));
             }
             for item in &items {
-                let binding = ticket_binding(&item.repo, &item.branch);
-                start_in_herdr_items(&mut m, env, &binding, if items.len() == 1 { None } else { Some(&item.branch) });
                 if let Some(tree) = &item.worktree {
+                    let binding = ticket_binding(&item.repo, &item.branch);
                     open_in_herdr_item(&mut m, env, &binding, Some(&tree.path), None, &format!("Open {} in Herdr", item.branch));
                 } else {
                     m.add(format!("work.checkout:{}:{}", item.repo, item.branch), format!("Checkout {} in {}", item.branch, item.repo));
-                }
-            }
-            if items.is_empty() {
-                let repos = env.config.repos_for_project(ticket.key.project());
-                for repo in &repos {
-                    start_in_herdr_items(&mut m, env, &ticket_binding(&repo.id, ""), (repos.len() > 1).then_some(repo.id.as_str()));
                 }
             }
             if let [item] = items.as_slice() {
@@ -943,7 +942,9 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
                     m.add("tickets.status", "Move all to status…").disabled_if(Some("tick tickets of one project"));
                 }
             }
+            m.section("Open and copy");
             m.add("tickets.copy-keys", "Copy keys");
+            m.add("tickets.copy-links", "Copy links").disabled_if(copyable_ticket_urls(tickets).next().is_none().then_some(NO_TICKET_LINKS));
         }
         Target::Branch { repo, name, kind, upstream, .. } => {
             let Ok(repo_env) = env.repo(repo) else {
@@ -971,7 +972,7 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
                 }
             }
             branch_pr_item(&mut m, repo_env, name, kind, item, "");
-            start_in_herdr_items(&mut m, env, "", None);
+            start_in_herdr_items(&mut m, env);
             if folder.is_some() || item.is_some() {
                 open_in_herdr_item(&mut m, env, "", folder, None, "Open in Herdr");
             }
@@ -1146,7 +1147,7 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
                     branch_pr_item(&mut m, repo, branch, &RefKind::Local, item, "");
                 }
             }
-            start_in_herdr_items(&mut m, env, "", None);
+            start_in_herdr_items(&mut m, env);
             open_in_herdr_item(&mut m, env, "", Some(&tree.path), None, "Open in Herdr");
             folder_link_items(&mut m);
             if tree.branch.is_some() {
@@ -1784,50 +1785,23 @@ fn planned_work_item(repo: &RepoEnv, branch: &str, tickets: Vec<TicketKey>, tree
     }
 }
 
-fn start_in_herdr(target: &Target, env: &Env, param: &str) -> Result<Vec<Step>> {
-    let (agent_name, binding) = if matches!(target, Target::Ticket { .. }) {
-        let (name, binding) = param.split_once(":[").ok_or_else(|| anyhow!("choose a repository for this ticket"))?;
-        (name, Some(format!("[{binding}")))
-    } else {
-        (param, None)
-    };
+fn start_in_herdr(target: &Target, env: &Env, agent_name: &str) -> Result<Vec<Step>> {
     let agent = env.config.agents.iter().find(|agent| agent.name == agent_name).ok_or_else(|| anyhow!("no agent {agent_name:?}"))?;
-    let (repo, item, base, tickets) = match target {
+    let (repo, item, base) = match target {
         Target::Branch { repo, name, kind, .. } => {
             let repo = env.repo(repo)?;
             let branch = bare_branch(name, kind);
             let item = work_item_of(target, env).cloned().unwrap_or_else(|| planned_work_item(repo, branch, TicketKey::find_all(branch), None));
             let base = (item.local.is_none() && *kind != RefKind::Local).then_some(name.clone());
-            (repo, item, base, vec![])
+            (repo, item, base)
         }
         Target::Worktree { repo, tree } => {
             let repo = env.repo(repo)?;
             let branch = tree.branch.as_deref().unwrap_or(&tree.sha);
             let item = work_item_of(target, env).cloned().unwrap_or_else(|| planned_work_item(repo, branch, TicketKey::find_all(branch), Some(tree.clone())));
-            (repo, item, None, vec![])
+            (repo, item, None)
         }
-        Target::Ticket { ticket, .. } => {
-            let (repo, branch): (String, String) = serde_json::from_str(binding.as_deref().unwrap_or_default())?;
-            let repo = env.repo(&repo)?;
-            let (item, base) = if branch.is_empty() {
-                let keys = vec![ticket.key.clone()];
-                let branch = env.config.branch.name(&keys, &ticket.title);
-                if let Some(problem) = branch_name_problem(&branch) {
-                    bail!(problem);
-                }
-                (planned_work_item(repo, &branch, keys, None), Some(repo.base.clone()))
-            } else {
-                let item = env
-                    .items
-                    .iter()
-                    .find(|item| item.repo == repo.id && item.branch == branch && item.tickets.contains(&ticket.key))
-                    .ok_or_else(|| anyhow!("{branch} is no longer a Work Item for {}", ticket.key))?;
-                let base = item.remote.as_ref().filter(|_| item.local.is_none()).map(|branch| branch.name.clone());
-                (item.clone(), base)
-            };
-            (repo, item, base, vec![ticket.clone()])
-        }
-        _ => bail!("a branch, worktree or ticket is needed"),
+        _ => bail!("a branch or worktree is needed"),
     };
     let create = if item.is_detached() {
         None
@@ -1841,7 +1815,7 @@ fn start_in_herdr(target: &Target, env: &Env, param: &str) -> Result<Vec<Step>> 
         item,
         agent: StartAgent::Single(agent.clone()),
         context,
-        tickets,
+        tickets: vec![],
         comments: BTreeMap::new(),
         siblings: vec![],
         task: Task::default(),
@@ -1907,7 +1881,10 @@ pub fn dispatch_comment_herdr(
             match agent {
                 StartAgent::Single(spec) => {
                     let started = if let Some(item) = item.filter(|item| item.worktree_path().is_some()) {
-                        herdr::start(runner, spec, repository, item, || context.packet.clone()).map(|_| ())
+                        let trees = crate::git::worktrees(runner, repository).unwrap_or_default();
+                        let main = trees.iter().find(|tree| tree.is_main).map_or(repository, |tree| tree.path.as_path());
+                        let roots = herdr::RepositoryWorktrees { main, trees: &trees };
+                        herdr::start(runner, spec, roots, item, &mut herdr::SpaceChoice::default(), || context.packet.clone()).map(|_| ())
                     } else {
                         herdr::run_agent_cmd(spec, cwd, &context.packet, &[])
                             .display_as("start an Agent in Herdr")
@@ -2142,7 +2119,15 @@ pub fn plan(id: &str, target: &Target, answers: &Answers, env: &Env) -> Result<V
             "ticket.transition" => Ok(vec![ticket_step(ticket, TicketOp::Transition { key: ticket.key.clone(), id: param.to_owned() })]),
             "ticket.assign-me" => Ok(vec![ticket_step(ticket, TicketOp::AssignToMe { key: ticket.key.clone() })]),
             "ticket.comment" => {
-                Ok(vec![ticket_step(ticket, TicketOp::Comment { key: ticket.key.clone(), body: required(answers, "body", "a comment")?.to_owned() })])
+                let extras: CommentExtras = answers.get("comment-extras").map(|json| serde_json::from_str(json)).transpose()?.unwrap_or_default();
+                let raw = answers.get("body").map_or("", String::as_str);
+                if extras.attachments.is_empty() {
+                    required(answers, "body", "a comment")?;
+                }
+                anyhow::ensure!(extras.attachments.len() <= COMMENT_ATTACHMENT_COUNT, "Too many attachments");
+                // Keep original byte coordinates for structured mentions.
+                let body = if extras.mentions.is_empty() { raw.trim() } else { raw };
+                Ok(vec![ticket_step(ticket, TicketOp::Comment { key: ticket.key.clone(), body: body.to_owned(), extras })])
             }
             "work.start" => start_work(env, param, std::slice::from_ref(ticket), answers),
             _ => unknown(id),
@@ -2154,6 +2139,11 @@ pub fn plan(id: &str, target: &Target, answers: &Answers, env: &Env) -> Result<V
                 Ok(tickets.iter().map(|t| ticket_step(t, TicketOp::TransitionTo { key: t.key.clone(), status: status.to_owned() })).collect())
             }
             "tickets.copy-keys" => Ok(vec![copy(tickets.iter().map(|t| t.key.as_str()).collect::<Vec<_>>().join(", "))]),
+            "tickets.copy-links" => {
+                let links = copyable_ticket_urls(tickets).collect::<Vec<_>>();
+                anyhow::ensure!(!links.is_empty(), NO_TICKET_LINKS);
+                Ok(vec![copy(links.join(", "))])
+            }
             _ => unknown(id),
         },
         Target::Branch { repo, name: branch, kind, upstream, sha } => {

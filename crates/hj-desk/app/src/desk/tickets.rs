@@ -2,7 +2,7 @@ use super::{
     BULK_BAR_H, CHIP_H, ConnectionFocus, DeskButtonLabel, HjDesk, PANE_HEADER_H, PANE_SUBBAR_H, ROW_FONT, ROW_META_FONT, UI_FONT, chosen_desk, compact_tag,
     desk_tab, repo_mark, repo_mark_dot, tabular_numbers,
 };
-use crate::model::{Backend, Selection, Snapshot, TicketView};
+use crate::model::{Backend, Selection, Snapshot, TicketView, feed::FeedOrigin};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
@@ -16,9 +16,9 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    Anchor, AnyElement, App, AppContext as _, ClipboardItem, Context, ElementId, FocusHandle, InteractiveElement as _, IntoElement, KeyBinding, Modifiers,
-    ParentElement as _, Pixels, Point, Role, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _,
-    UniformListScrollHandle, WeakEntity, Window, div, point, prelude::FluentBuilder as _, px, relative, rems, uniform_list,
+    Anchor, AnyElement, App, AppContext as _, AssetSource as _, ClipboardItem, Context, ElementId, FocusHandle, InteractiveElement as _, IntoElement,
+    KeyBinding, Modifiers, ParentElement as _, Pixels, Point, Role, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
+    TestSupportExt as _, UniformListScrollHandle, WeakEntity, Window, div, point, prelude::FluentBuilder as _, px, relative, rems, uniform_list,
 };
 use hj_desk_core::action::Target;
 use hj_desk_core::config::{Config, Desk, Tracker, View};
@@ -34,6 +34,21 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
+
+gpui_kit::assets::icon_assets!(TicketIcons, [MessageCircle, RefreshCw]);
+
+thread_local! {
+    static COMMENT_ICON: Icon = {
+        let icon = gpui_kit::assets::IconName::MessageCircle;
+        let svg = TicketIcons.load(icon.path().as_ref()).expect("embedded ticket icon").expect("MessageCircle is listed in TicketIcons");
+        Icon::new(icon).data(&svg).xsmall()
+    };
+    static REFRESH_ICON: Icon = {
+        let icon = gpui_kit::assets::IconName::RefreshCw;
+        let svg = TicketIcons.load(icon.path().as_ref()).expect("embedded ticket icon").expect("RefreshCw is listed in TicketIcons");
+        Icon::new(icon).data(&svg).size(px(14.))
+    };
+}
 
 // Groups and tickets share the uniform list's item pitch.
 const ROW_HEIGHT: f32 = 24.;
@@ -427,6 +442,8 @@ pub(super) struct TicketsPane {
     #[cfg(test)]
     transition_loads: usize,
     #[cfg(test)]
+    selected_row_queries: Cell<usize>,
+    #[cfg(test)]
     searches: Vec<(String, String)>,
 }
 
@@ -452,6 +469,8 @@ impl TicketsPane {
             rebuilds: 0,
             #[cfg(test)]
             transition_loads: 0,
+            #[cfg(test)]
+            selected_row_queries: Cell::new(0),
             #[cfg(test)]
             searches: Vec::new(),
         }
@@ -557,6 +576,8 @@ impl TicketsPane {
     }
 
     fn selected_rows(&self) -> impl Iterator<Item = (usize, &Ticket)> {
+        #[cfg(test)]
+        self.selected_row_queries.set(self.selected_row_queries.get() + 1);
         let len = if self.tab.selected.is_empty() { 0 } else { self.rows.len() };
         (0..len).filter_map(|index| self.row_ticket(index).map(|ticket| (index, ticket))).filter(|(_, ticket)| self.tab.selected.contains(&ticket.key))
     }
@@ -839,7 +860,32 @@ impl HjDesk {
         self.pump_ticket_searches(window, cx);
     }
 
-    /// Only Views of the written Trackers become stale. Renew the shown View if affected.
+    fn ticket_view_connected(&self) -> bool {
+        self.session
+            .as_ref()
+            .zip(self.tickets.tab.query.as_ref())
+            .is_some_and(|(session, query)| session.backend.trackers.in_tracker(&query.key.desk, &query.tracker_id).is_ok())
+    }
+
+    fn ticket_view_busy(&self) -> bool {
+        self.tickets.tab.query.as_ref().is_some_and(|query| {
+            let views = &self.tickets.views;
+            let generation = views.generation(query);
+            views.queued.iter().any(|job| &job.query == query && job.generation == generation) || views.running.contains_key(&(query.key.clone(), generation))
+        })
+    }
+
+    fn refresh_tickets_now(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.ticket_view_connected() || self.ticket_view_busy() {
+            return;
+        }
+        let Some((desk, active)) = self.desk().zip(self.tickets.tab.query.as_ref()) else { return };
+        let sources = desk.trackers.iter().map(|tracker| TrackerSource::new(&desk.name, &tracker.id)).collect();
+        self.summary_request_origin(FeedOrigin::Tracker(TrackerSource::new(&desk.name, &active.tracker_id)));
+        self.invalidate_ticket_views(&sources, window, cx);
+    }
+
+    /// Only Views of the specified Trackers become stale. Renew the shown View if affected.
     pub(super) fn invalidate_ticket_views(&mut self, sources: &BTreeSet<TrackerSource>, window: &Window, cx: &mut Context<Self>) {
         if sources.is_empty() {
             return;
@@ -933,14 +979,13 @@ impl HjDesk {
                     self.tickets.tab.result = Some(data);
                     self.update_deploy_waiting();
                     self.rebuild_ticket_rows();
-                    cx.notify();
                 }
             } else if !searches.results.get(&key).is_some_and(|result| query.matches(&result.data)) {
                 searches.unavailable.insert(key);
-                if shown {
-                    cx.notify();
-                }
             }
+        }
+        if shown {
+            cx.notify();
         }
         self.pump_ticket_searches(window, cx);
     }
@@ -1363,6 +1408,38 @@ impl HjDesk {
                             .into_any_element(),
                     )
                 });
+                let count = ticket.comment_count;
+                let title = div().id("tickets-summary").test_support().flex_1().min_w_0().truncate().child(ticket.title.clone());
+                let title = if count == 0 {
+                    title.when(multi.is_none(), |title| title.min_w(rems(9.))).into_any_element()
+                } else {
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .when(multi.is_none(), |title| title.min_w(rems(9.)))
+                        .overflow_hidden()
+                        .gap_1()
+                        .child(title)
+                        .child(
+                            h_flex()
+                                .id("tickets-comment-count")
+                                .test_support()
+                                .flex_none()
+                                .gap(px(2.))
+                                .text_size(ROW_META_FONT)
+                                .text_color(theme.muted_foreground)
+                                .font_features(tabular_numbers())
+                                .child(COMMENT_ICON.with(Clone::clone))
+                                .child(count.to_string()),
+                        )
+                        .into_any_element()
+                };
+                let label = if count == 0 {
+                    format!("{key}: {}, {}{waiting_label}", ticket.title, ticket.status.name)
+                } else {
+                    let noun = if count == 1 { "comment" } else { "comments" };
+                    format!("{key}: {}, {count} {noun}, {}{waiting_label}", ticket.title, ticket.status.name)
+                };
                 let click_owner = desk.clone();
                 let menu_owner = desk.clone();
                 let id = SharedString::from(format!("tickets-row-{key}"));
@@ -1370,7 +1447,7 @@ impl HjDesk {
                     .accessibility_id(id)
                     .role(Role::ListItem)
                     .aria_selected(selected)
-                    .accessibility_label(format!("{key}: {}, {}{waiting_label}", ticket.title, ticket.status.name))
+                    .accessibility_label(label)
                     .h(gpui_kit::rems(ROW_HEIGHT / super::BASE_REM))
                     .py_0()
                     .px_2()
@@ -1391,16 +1468,7 @@ impl HjDesk {
                                     .text_color(theme.muted_foreground)
                                     .child(key.to_string()),
                             )
-                            .child(
-                                div()
-                                    .id("tickets-summary")
-                                    .test_support()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .when(multi.is_none(), |summary| summary.min_w(rems(9.)))
-                                    .truncate()
-                                    .child(ticket.title.clone()),
-                            )
+                            .child(title)
                             .children(links)
                             .children(status),
                     )
@@ -1418,7 +1486,14 @@ impl HjDesk {
                         let Some(ticket) = state.tickets.row_ticket(index).filter(|ticket| ticket.key == key) else {
                             return popup;
                         };
-                        let target = state.tickets.cached_target(ticket).unwrap_or_else(|| Target::Ticket { ticket: ticket.clone(), transitions: Vec::new() });
+                        let target = if state.tickets.tab.selected.len() > 1
+                            && state.tickets.tab.selected.contains(&key)
+                            && let Some(target @ Target::Tickets { .. }) = state.selected_ticket_target()
+                        {
+                            target
+                        } else {
+                            state.tickets.cached_target(ticket).unwrap_or_else(|| Target::Ticket { ticket: ticket.clone(), transitions: Vec::new() })
+                        };
                         HjDesk::build_ticket_actions_menu(popup, target, &menu_owner, window, cx)
                     })
                     .into_any_element()
@@ -1545,16 +1620,43 @@ impl HjDesk {
         })
     }
 
-    pub(super) fn render_tickets(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_tickets(&self, has_body: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let border = theme.border;
         let desk = self.desk();
         let views = desk.map_or(&[][..], |desk| desk.views.as_slice());
         let view = self.ticket_view();
         let group_by = view.map(|view| view.group_by);
-        let add = h_flex().flex_none().items_center().child(self.view_add_button(cx));
+        let connected = self.ticket_view_connected();
+        let refreshing = self.ticket_view_busy();
+        let refresh_tooltip = if connected {
+            "Refresh tickets"
+        } else if desk.is_some_and(|desk| !desk.trackers.is_empty()) && views.is_empty() {
+            "Add a View first"
+        } else {
+            "Connect a tracker in Settings first"
+        };
+        let actions = h_flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.))
+            .child(
+                Button::new("tickets-refresh")
+                    .accessibility_id("tickets-refresh")
+                    .accessibility_label(if refreshing { "Refreshing tickets" } else { "Refresh tickets" })
+                    .tooltip(refresh_tooltip)
+                    .small()
+                    .ghost()
+                    .size_6()
+                    .px_0()
+                    .icon(REFRESH_ICON.with(Clone::clone))
+                    .loading(refreshing)
+                    .disabled(refreshing || !connected)
+                    .on_click(cx.listener(|desk, _, window, cx| desk.refresh_tickets_now(window, cx))),
+            )
+            .child(self.view_add_button(cx));
         let header_content = if views.is_empty() {
-            h_flex().size_full().px_3().justify_between().child(div().font_semibold().text_size(UI_FONT).child("Tickets")).child(add).into_any_element()
+            h_flex().size_full().px_3().justify_between().child(div().font_semibold().text_size(UI_FONT).child("Tickets")).child(actions).into_any_element()
         } else {
             let tabs = TabBar::new("tickets-views")
                 .underline()
@@ -1565,7 +1667,7 @@ impl HjDesk {
                 .selected_index(views.iter().position(|view| Some(&view.id) == self.tickets.tab.active.as_ref()).unwrap_or(0))
                 .children(views.iter().map(|view| desk_tab(view.name.clone()).accessibility_id(format!("tickets-view-{}", view.id))))
                 .on_click(cx.listener(|this, index: &usize, window, cx| this.switch_ticket_view(*index, window, cx)));
-            h_flex().size_full().px_3().child(self.view_tab_menu(tabs, cx)).child(add).into_any_element()
+            h_flex().size_full().px_3().child(self.view_tab_menu(tabs, cx)).child(actions).into_any_element()
         };
         let groups = group_by.map(|group_by| {
             h_flex().id("tickets-groups").test_support().h(PANE_SUBBAR_H).flex_none().px_3().gap_1().children(GROUPS.map(|(group, id, label)| {
@@ -1808,7 +1910,9 @@ impl HjDesk {
                     .flex_none()
                     .child(header_content)
                     // Keep one full-width baseline without taking 1px out of the tab strip.
-                    .child(div().id("tickets-header-rule").test_support().absolute().left_0().right_0().bottom_0().h(px(1.)).bg(border)),
+                    .when(has_body, |header| {
+                        header.child(div().id("tickets-header-rule").test_support().absolute().left_0().right_0().bottom_0().h(px(1.)).bg(border))
+                    }),
             )
             .children(self.render_pending_view(cx))
             .children(groups)
@@ -1891,6 +1995,162 @@ mod tests {
         let (handle, desk) = open_demo(cx);
         wait_for_first_snapshot(cx, &desk);
         (handle, desk)
+    }
+
+    #[gpui_kit::test]
+    fn ticket_comment_count_only_appears_for_nonzero_rows(cx: &mut TestAppContext) {
+        let (handle, desk) = demo(cx);
+        frame(cx, handle, |window, cx| {
+            let ticket = desk.read(cx).tickets.all().iter().find(|ticket| ticket.key.as_str() == "ABC-136").unwrap();
+            assert_eq!(ticket.comment_count, 1);
+            let status = ticket.status.name.clone();
+            let id = "tickets-row-ABC-136";
+            let row = window.find(id);
+            assert!(row.label().unwrap().contains("1 comment"));
+            assert!(row.label().unwrap().ends_with(&status));
+            let scope = window.within(id);
+            let summary = scope.find("tickets-summary").bounds();
+            let badge = scope.find("tickets-comment-count").bounds();
+            assert!(summary.right() <= badge.left() && badge.right() <= row.bounds().right());
+            assert!(badge.top() >= row.bounds().top() && badge.bottom() <= row.bounds().bottom());
+            let empty = window.find("tickets-row-ABC-134");
+            assert!(!empty.label().unwrap().contains("comment"));
+            assert!(window.within("tickets-row-ABC-134").try_find("tickets-comment-count").is_none());
+        });
+    }
+
+    #[derive(Default)]
+    struct RefreshForge(std::sync::atomic::AtomicUsize);
+
+    impl hj_desk_providers::http::Http for RefreshForge {
+        fn send(&self, request: &hj_desk_providers::http::Request) -> anyhow::Result<serde_json::Value> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(if request.url.contains("?state=OPEN") {
+                serde_json::json!({"values":[{"id":1,"title":"Fixture pull request","state":"OPEN"}]})
+            } else {
+                serde_json::json!({"values":[]})
+            })
+        }
+    }
+
+    fn refresh_fixture(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<HjDesk>, Arc<RefreshForge>) {
+        use hj_desk_core::fixture::{self, WORKFLOW};
+        use hj_desk_providers::{bitbucket::Bitbucket, time};
+
+        let (mut config, mut backend) = crate::demo::build().unwrap();
+        let desk = config.desk_mut(SHOP).unwrap();
+        desk.projects = vec![hj_desk_core::config::Project { key: "SYN".into(), tracker: "jira".into(), ..Default::default() }];
+        desk.views[0].query = WORKFLOW[1].0.into();
+        desk.views[1].query = "No matches".into();
+        let repo = desk.repos[0].clone();
+        let updated = time::iso_utc(time::now() - 180);
+        let first = Ticket { updated: updated.clone(), ..fixture::ticket("SYN-1", "Visible ticket", WORKFLOW[1].0, None) };
+        let second = Ticket { assignee: None, updated, ..fixture::ticket("SYN-2", "Outside both Views", WORKFLOW[0].0, None) };
+        let board = Arc::new(fixture::Tickets::new(vec![first, second]));
+        let forge = Arc::new(RefreshForge::default());
+        let http = forge.clone();
+        let reconnect = backend.reconnect;
+        backend.reconnect = Arc::new(move |config| {
+            let mut backend = reconnect(config);
+            backend.trackers.connect_tracker(SHOP, "jira", Ok(board.clone()));
+            backend.forges.insert(repo.clone(), Box::new(Bitbucket::new(http.clone(), "fixture", "repo", "fixture@example.test", "fixture")));
+            backend
+        });
+        config.save(&backend.config_path).unwrap();
+        let (handle, desk) = super::super::cache_tests::open_with(cx, config, backend, Duration::ZERO);
+        wait_for_first_snapshot(cx, &desk);
+        (handle, desk, forge)
+    }
+
+    #[gpui_kit::test]
+    fn tickets_refresh_reloads_only_the_active_view_and_disables_while_loading(cx: &mut TestAppContext) {
+        use hj_desk_core::fixture::WORKFLOW;
+
+        let (handle, desk, forge) = refresh_fixture(cx);
+        let delay = Duration::from_secs(1);
+        let (runner, commands, forge_calls) = frame(cx, handle, |window, cx| {
+            window.find("tickets-row-SYN-1");
+            assert!(window.try_find("tickets-row-SYN-2").is_none());
+            desk.update(cx, |desk, _| {
+                desk.tickets.search_delay = delay;
+                desk.tickets.searches.clear();
+            });
+            let backend = &desk.read(cx).session.as_ref().unwrap().backend;
+            let tracker = backend.trackers.in_tracker(SHOP, "jira").unwrap();
+            tracker.transition(&TicketKey::parse("SYN-2").unwrap(), "1").unwrap();
+            let runner = backend.demo_runner.as_ref().unwrap().clone();
+            let commands = runner.commands().len();
+            let forge_calls = forge.0.load(std::sync::atomic::Ordering::Relaxed);
+            assert!(forge_calls > 0, "the connected Forge supplied pull requests during initial load");
+            let actions = window.within("tickets-header");
+            let button = actions.find("tickets-refresh");
+            assert_eq!(button.label(), Some("Refresh tickets"));
+            let add = actions.find("tickets-view-add").bounds();
+            assert_eq!(button.bounds().right() + px(4.), add.left());
+            window.click("tickets-refresh", cx);
+            window.render_frame(cx);
+            let button = window.find("tickets-refresh");
+            assert_eq!(button.label(), Some("Refreshing tickets"));
+            assert_eq!(button.disabled(), Some(true));
+            assert_eq!(window.find("tickets-view-add").bounds(), add);
+            window.click("tickets-refresh", cx);
+            (runner, commands, forge_calls)
+        });
+        cx.executor().advance_clock(delay);
+        cx.run_until_parked();
+        frame(cx, handle, |window, cx| {
+            window.find("tickets-row-SYN-2");
+            let button = window.find("tickets-refresh");
+            assert_eq!(button.label(), Some("Refresh tickets"));
+            assert_ne!(button.disabled(), Some(true));
+            let desk = desk.read(cx);
+            assert_eq!(desk.tickets.searches, [(SHOP.into(), WORKFLOW[1].0.into())]);
+            assert!(
+                desk.snapshot.feed.iter().any(|item| matches!(&item.target,
+                    hj_desk_core::feed::FeedTarget::Ticket { key, source, .. } if key.as_str() == "SYN-2" && source.desk == SHOP
+                )),
+                "Summary sees the new View ticket after the search settles"
+            );
+        });
+        assert_eq!(forge.0.load(std::sync::atomic::Ordering::Relaxed), forge_calls, "Tickets refresh cannot query the Forge");
+        assert!(runner.commands()[commands..].iter().all(|cmd| !matches!(cmd.program.as_str(), "git" | "hc" | "hc-team")));
+    }
+
+    #[gpui_kit::test]
+    fn summary_refresh_shows_new_assignments_and_updates_without_refreshing_views(cx: &mut TestAppContext) {
+        let (handle, desk, _) = refresh_fixture(cx);
+        frame(cx, handle, |window, cx| window.click("summary-scope", cx));
+        cx.run_until_parked();
+        let outside = "Comment on a newly assigned ticket";
+        let inside = "Comment on a cached ticket";
+        frame(cx, handle, |window, cx| {
+            assert_eq!(window.find("summary-scope").label(), Some("This Desk"));
+            desk.update(cx, |desk, _| desk.tickets.searches.clear());
+            let desk = desk.read(cx);
+            assert!(!desk.tickets.all().iter().any(|ticket| ticket.key.as_str() == "SYN-2"));
+            assert_eq!(desk.tickets.all().iter().find(|ticket| ticket.key.as_str() == "SYN-1").unwrap().comment_count, 0);
+            let tracker = desk.session.as_ref().unwrap().backend.trackers.in_tracker(SHOP, "jira").unwrap();
+            let key = TicketKey::parse("SYN-2").unwrap();
+            tracker.assign_to_me(&key).unwrap();
+            tracker.add_comment(&key, outside).unwrap();
+            tracker.add_comment(&TicketKey::parse("SYN-1").unwrap(), inside).unwrap();
+            window.click("summary-refresh", cx);
+        });
+        cx.run_until_parked();
+        frame(cx, handle, |window, cx| {
+            let desk = desk.read(cx);
+            for (key, text) in [("SYN-2", outside), ("SYN-1", inside)] {
+                assert!(desk.snapshot.feed.iter().any(|item| item.excerpt == text));
+                assert!((0..8).any(|ix| {
+                    window
+                        .try_find(format!("summary-item-{ix}"))
+                        .and_then(|item| item.label().map(str::to_owned))
+                        .is_some_and(|label| label.contains(key) && label.contains(text))
+                }));
+            }
+            assert!(desk.tickets.searches.is_empty());
+            assert!(window.try_find("tickets-row-SYN-2").is_none());
+        });
     }
 
     fn delayed_views(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<HjDesk>) {
@@ -2631,6 +2891,9 @@ mod tests {
         cx.run_until_parked();
         frame(cx, handle, |window, cx| desk.update(cx, |desk, cx| desk.switch_desk(PAY, window, cx)));
         frame(cx, handle, |window, cx| {
+            let refresh = window.find("tickets-refresh");
+            assert_eq!(refresh.label(), Some("Refresh tickets"));
+            assert_eq!(refresh.disabled(), Some(true));
             let connect = window.within("tickets-connect");
             assert_eq!(connect.find("tickets-connect-message").label(), Some("No tracker is connected to Pay"));
             let command = connect.find("tickets-connect-command").bounds();
@@ -2861,7 +3124,7 @@ mod tests {
         let (handle, _) = demo(cx);
         frame(cx, handle, |window, cx| {
             let header = window.find("tickets-header").bounds();
-            assert_eq!(header.size.height, px(28.));
+            assert_eq!(header.size.height, px(32.));
             let first = window.within("tickets-views").find_by_label("Mine").bounds();
             assert_eq!(first.left() - header.left(), px(12.));
             let rule = window.find("tickets-header-rule").bounds();
@@ -3167,13 +3430,88 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn right_click_supplies_real_transitions_and_reuses_the_read(cx: &mut TestAppContext) {
+    fn copying_multiple_tickets_uses_visible_order_from_every_menu(cx: &mut TestAppContext) {
         let (handle, desk) = demo(cx);
+        let runner = frame(cx, handle, |window, cx| {
+            assert!(window.find("tickets-row-ABC-134").bounds().top() < window.find("tickets-row-ABC-135").bounds().top());
+            window.click("tickets-row-ABC-135", cx);
+            window.click_with_modifiers("tickets-row-ABC-134", Modifiers { platform: true, ..Default::default() }, cx);
+            assert_eq!(window.find("tickets-bulk-count").label(), Some("2 selected"));
+            desk.read(cx).session.as_ref().unwrap().backend.demo_runner.as_ref().unwrap().clone()
+        });
+        let assert_copied = |before, expected| {
+            let commands = runner.commands();
+            let copies: Vec<_> = commands[before..].iter().filter(|cmd| cmd.program == "pbcopy").filter_map(|cmd| cmd.stdin.as_deref()).collect();
+            assert_eq!(copies, [expected]);
+        };
+
+        for route in ["tickets-row-ABC-134", "tickets-row-ABC-135", "tickets-bulk-actions", "enter", "cmd-k"] {
+            for (label, expected) in [
+                ("Copy keys", "ABC-134, ABC-135"),
+                ("Copy links", "https://example.atlassian.net/browse/ABC-134, https://example.atlassian.net/browse/ABC-135"),
+            ] {
+                let before = runner.commands().len();
+                frame(cx, handle, |window, cx| match route {
+                    "tickets-bulk-actions" => window.click(route, cx),
+                    "enter" => {
+                        let focus = desk.read(cx).tickets.focus.clone();
+                        focus.focus(window, cx);
+                        window.press(route, cx);
+                    }
+                    "cmd-k" => window.press(route, cx),
+                    _ => window.right_click(route, cx),
+                });
+                cx.run_until_parked();
+                if route == "cmd-k" {
+                    frame(cx, handle, |window, cx| window.input(label, cx));
+                    frame(cx, handle, |window, cx| {
+                        window.within("desk-palette").find_by_label(label);
+                        window.press("enter", cx);
+                    });
+                } else {
+                    frame(cx, handle, |window, cx| {
+                        let popup = window.within("popup-menu");
+                        assert!(popup.try_find_by_label("Copy key").is_none(), "{route} should act on the whole selection");
+                        popup.find_by_label("Move all to status…");
+                        click_menu(window, label, cx);
+                    });
+                }
+                cx.run_until_parked();
+                assert_copied(before, expected);
+            }
+        }
+
+        let before = runner.commands().len();
+        frame(cx, handle, |window, cx| window.right_click("tickets-row-ABC-136", cx));
+        cx.run_until_parked();
+        frame(cx, handle, |window, cx| {
+            let popup = window.within("popup-menu");
+            assert!(popup.try_find_by_label("Copy keys").is_none());
+            assert!(popup.try_find_by_label("Copy links").is_none());
+            popup.find_by_label("Copy link");
+            assert_eq!(window.find("tickets-bulk-count").label(), Some("2 selected"));
+            click_menu(window, "Copy key", cx);
+        });
+        cx.run_until_parked();
+        assert_copied(before, "ABC-136");
+    }
+
+    #[gpui_kit::test]
+    fn right_click_supplies_real_transitions_and_reuses_the_read(cx: &mut TestAppContext) {
+        const ROW: &str = "tickets-row-ABC-134";
+        let (handle, desk) = demo(cx);
+        frame(cx, handle, |window, cx| window.click(ROW, cx));
         for _ in 0..2 {
-            frame(cx, handle, |window, cx| window.right_click("tickets-row-ABC-134", cx));
+            let before = frame(cx, handle, |window, cx| {
+                assert_eq!(window.find("tickets-bulk-count").label(), Some("1 selected"));
+                let before = desk.read(cx).tickets.selected_row_queries.get();
+                window.right_click(ROW, cx);
+                before
+            });
             cx.run_until_parked();
             frame(cx, handle, |window, cx| {
                 window.within("popup-menu").find_by_label("Status");
+                assert_eq!(desk.read(cx).tickets.selected_row_queries.get(), before, "single-ticket right-click should use the clicked row index");
                 click_menu(window, "Start work in shop…", cx);
             });
             cx.run_until_parked();

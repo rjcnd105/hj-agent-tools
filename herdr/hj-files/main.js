@@ -37,6 +37,7 @@ function location() {
 }
 const key = () => JSON.stringify(location());
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
+const MARKDOWN_FONTS = { macos: "Menlo", windows: "Consolas", linux: "DejaVu Sans Mono" };
 
 async function directory(path, on, cap) {
   const windowsDirectory = async () => {
@@ -218,9 +219,13 @@ export default class Files extends View {
         if (text === null) { this.fileError = "This file is no longer available"; return; }
         if (text.includes("\0")) { this.fileError = "Binary file · no text preview"; return; }
         const t = theme(), ext = path.includes(".") ? path.split(".").pop() : "txt";
-        this.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: true,
+        const markdown = /^(md|markdown)$/i.test(ext), font = settings().font_family;
+        // EditorState can't disable ligatures. Change the font, not the selectable source.
+        const previewFont = markdown && font?.toLowerCase() === "geist mono"
+          ? MARKDOWN_FONTS[window()?.platform] ?? font : font;
+        this.code = EditorState.new({ language: markdown ? ext.toLowerCase() : LANG[ext] ?? ext, readonly: true,
           value: text.length > 400000 ? text.slice(0, 400000) + "\n… (file truncated)" : text,
-          font_family: settings().font_family, font_size: 12,
+          font_family: previewFont, font_size: 12,
           syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
       } catch { if (this.file === path && this.current(context)) this.fileError = "Cannot preview this file (binary, too large, or unreadable)"; }
       finally { cx.notify(); }

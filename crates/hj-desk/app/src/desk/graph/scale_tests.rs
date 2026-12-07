@@ -108,7 +108,12 @@ fn fill_scale_repo(runner: &dyn Runner, path: &Path) {
         }
     }
     commit("refs/heads/main", 595, "Merge parallel fixture changes", Some(519), &merge_tips);
+    input.push_str("reset refs/remotes/origin/first\nfrom :1\n\n");
     runner.run(&git::git(path).args(["fast-import", "--quiet"]).stdin(input)).unwrap().ok().unwrap();
+}
+
+fn work_has_branch(desk: &mut HjDesk, name: &str) -> bool {
+    desk.desk_work_rows().iter().any(|row| matches!(row, model::Row::Branch { repo, branch } if repo == "scale" && branch.name == name))
 }
 
 fn headings(window: &Window) -> [(Pixels, Pixels); 6] {
@@ -146,7 +151,10 @@ fn stress_graph_pages_on_request_and_repo_switches_keep_all_six_columns_still(cx
         .update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             let columns = headings(window);
-            desk.update(cx, |desk, cx| desk.choose_active_repository(crate::demo::SHOP, "scale", cx));
+            desk.update(cx, |desk, cx| {
+                desk.ui.set_remote_expanded("scale", "origin", true);
+                desk.choose_active_repository(crate::demo::SHOP, "scale", cx);
+            });
             window.render_frame(cx);
             assert_eq!(headings(window), columns, "a cold visit cannot move any header");
             assert_eq!(window.find("graph-commit-count").label(), Some("Loading…"));
@@ -174,6 +182,10 @@ fn stress_graph_pages_on_request_and_repo_switches_keep_all_six_columns_still(cx
             assert_eq!(lane_offset(1) - lane_offset(0), px(LANE_STEP));
         }
         state.graph.scroll.scroll_to_item(499, ScrollStrategy::Nearest);
+        desk.update(cx, |desk, _| {
+            assert!(work_has_branch(desk, "origin/recent-00"));
+            assert!(!work_has_branch(desk, "origin/first"), "old branch tip is not on the first page");
+        });
         window.render_frame(cx);
     })
     .unwrap();
@@ -193,11 +205,15 @@ fn stress_graph_pages_on_request_and_repo_switches_keep_all_six_columns_still(cx
         assert_eq!(window.find("graph-commit-count").label(), Some("550 commits"));
         assert!(window.try_find("graph-load-more").is_none());
         assert_eq!(log_count(&runner, &path), 1);
-        desk.update(cx, |desk, cx| desk.choose_active_repository(crate::demo::SHOP, "shop", cx));
+        desk.update(cx, |desk, cx| {
+            assert!(work_has_branch(desk, "origin/first"), "paging installs the old branch decoration");
+            desk.choose_active_repository(crate::demo::SHOP, "shop", cx);
+        });
         window.render_frame(cx);
         assert_eq!(headings(window), columns, "a warm switch cannot move any header");
         assert_ne!(window.find("graph-commit-count").label(), Some("Loading…"));
         assert!(!desk.read(cx).graph.history.as_ref().unwrap().rows.is_empty());
+        desk.update(cx, |desk, _| assert!(work_has_branch(desk, "origin/first"), "Work uses the parked History for the inactive Repository"));
     })
     .unwrap();
     cx.run_until_parked();
@@ -249,6 +265,7 @@ fn stress_graph_pages_on_request_and_repo_switches_keep_all_six_columns_still(cx
         window.render_frame(cx);
         assert_eq!(window.find("graph-scope").label(), Some("Graph scope: Current"));
         check(desk.read(cx), 500, true);
+        desk.update(cx, |desk, _| assert!(!work_has_branch(desk, "origin/recent-00"), "Current excludes the unmerged recent tip"));
         window.click("graph-load-more", cx);
     })
     .unwrap();
@@ -272,5 +289,22 @@ fn stress_graph_pages_on_request_and_repo_switches_keep_all_six_columns_still(cx
     .unwrap();
     cx.run_until_parked();
     cx.read(|cx| check(desk.read(cx), 596, false));
+    cx.update_window(handle, |_, _, cx| {
+        desk.update(cx, |desk, cx| {
+            assert!(work_has_branch(desk, "origin/recent-00"), "All includes the unmerged branch after paging");
+            desk.change_graph_authors("scale", Some(("other@example.test", true)), cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, _, cx| {
+        desk.update(cx, |desk, _| {
+            check(desk, 0, false);
+            assert!(!work_has_branch(desk, "origin/recent-00"));
+            assert!(!work_has_branch(desk, "origin/first"));
+            assert!(work_has_branch(desk, "main"), "keep the checked-out branch even when no author matches");
+        });
+    })
+    .unwrap();
     assert_eq!(log_count(&runner, &shop), shop_walks, "only the changed repository was invalidated");
 }

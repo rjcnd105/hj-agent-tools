@@ -2,13 +2,17 @@
 //! and env (which only wraps git) run; hc, herdr-app, open, pbcopy and wt are
 //! recorded instead.
 
-use hj_desk_core::action::{Answers, BranchScope, Env, FieldKind, RefTarget, RepoEnv, Step, SuccessClass, Target, Tracking, menu, plan, success_class};
+use hj_desk_core::action::{
+    Answers, AutoWorkInput, BranchScope, CommentHerdrDestination, Env, FieldKind, RefTarget, RepoEnv, StartAgent, Step, SuccessClass, Target, Tracking,
+    dispatch_comment_herdr, menu, plan, plan_auto_work, success_class,
+};
+use hj_desk_core::auto_work::{ExecutionChoice, WorkMode};
 use hj_desk_core::config::{Config, Desk, Project, Repo, ServerSpec};
 use hj_desk_core::exec::{self, Report, Services};
 use hj_desk_core::fixture;
 use hj_desk_core::forge::{Forge, ForgeRef, PrState};
 use hj_desk_core::git::{self, Change, RefKind};
-use hj_desk_core::herdr::Terminal;
+use hj_desk_core::herdr::{self, Terminal};
 use hj_desk_core::run::{Cmd, Output, Runner, System};
 use hj_desk_core::ticket::{ReadOnlyTicketProvider, Status, StatusCategory, TicketKey, TicketProvider, Trackers};
 use hj_desk_core::undo;
@@ -24,6 +28,7 @@ struct Recording {
     worktree_reads: Mutex<BTreeMap<PathBuf, usize>>,
     preset_launch: Option<Output>,
     preset_label_failure: Option<String>,
+    herdr_window: Option<(serde_json::Value, serde_json::Value)>,
 }
 
 impl Runner for Recording {
@@ -48,6 +53,18 @@ impl Runner for Recording {
             && self.preset_label_failure.as_ref() == Some(address)
         {
             return Ok(Output { code: 3, stdout: String::new(), stderr: "terminal no longer exists".into() });
+        }
+        if let Some((spaces, terminals)) = &self.herdr_window {
+            let stdout = match cmd.argv().as_slice() {
+                ["herdr-app", "ls"] => Some(spaces.to_string()),
+                ["hc", "ls", "--json"] => Some(terminals.to_string()),
+                ["herdr-app", "do", "space.new", ..] => Some(r#"{"space":"new-space"}"#.to_owned()),
+                ["herdr-app", "do", "tab.new", ..] => Some(r#"{"terminal":"t-start"}"#.to_owned()),
+                _ => None,
+            };
+            if let Some(stdout) = stdout {
+                return Ok(Output { code: 0, stdout, stderr: String::new() });
+            }
         }
         if *cmd == hj_desk_core::herdr::list_spaces_cmd() {
             return Ok(Output { code: 2, stdout: String::new(), stderr: "herdr-app: no Herdr window (fixture)".into() });
@@ -294,6 +311,148 @@ fn ticked_tickets_become_one_branch_with_worktree_server_and_agent() {
     assert!(report.done.len() >= 6);
 }
 
+fn herdr_sibling_worktrees(panes: usize) -> (TestDesk, WorkItem) {
+    let mut desk = TestDesk::new();
+    desk.git("git worktree add -qb side ../side && mkdir ../side/src && git worktree add -q ../checkout dev");
+    let side = desk.root.join("side/src");
+    let addresses: Vec<_> = (0..panes).map(|i| format!("t-side-{i}")).collect();
+    let mut terminals = vec![serde_json::json!({ "address": "t-other", "state": "live", "cwd": desk.root.join("unrelated") })];
+    terminals.extend(addresses.iter().map(|address| serde_json::json!({ "address": address, "state": "live", "cwd": side })));
+    let tab = addresses.iter().map(|address| serde_json::json!({ "terminal": address })).collect::<Vec<_>>();
+    desk.runner.herdr_window = Some((
+        serde_json::json!({ "spaces": [
+            { "id": "stale-folder", "folder": desk.repo, "tabs": [{ "id": "stale-tab", "terminals": [{ "terminal": "t-other" }] }] },
+            { "id": "sibling-worktree", "folder": desk.repo, "name": "app", "tabs": [{ "id": "side-tab", "terminals": tab }] },
+        ] }),
+        serde_json::json!({ "terminals": terminals }),
+    ));
+    let checkout = git::worktrees(&System, &desk.repo).unwrap().into_iter().find(|tree| tree.branch.as_deref() == Some("dev")).unwrap();
+    let item = WorkItem {
+        repo: "app".into(),
+        branch: "dev".into(),
+        tickets: vec![TicketKey::parse("ABC-136").unwrap()],
+        local: None,
+        remote: None,
+        worktree: Some(checkout),
+        prs: vec![],
+        agents: vec![],
+        servers: vec![],
+    };
+    (desk, item)
+}
+
+fn assert_reuses_sibling_space(desk: &TestDesk, cwd: &Path) {
+    let seen = desk.runner.seen.lock().unwrap();
+    let tab = seen.iter().find(|cmd| cmd.argv().starts_with(&["herdr-app", "do", "tab.new"])).unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&tab.args[2]).unwrap();
+    assert_eq!(payload["space"], "sibling-worktree");
+    assert_eq!(payload["folder"], cwd.to_str().unwrap());
+    assert!(!seen.iter().any(|cmd| cmd.argv().starts_with(&["herdr-app", "do", "space.new"])));
+}
+
+#[test]
+fn start_in_herdr_accepts_live_cwd_in_a_sibling_worktree_of_the_repository() {
+    let (desk, _) = herdr_sibling_worktrees(1);
+    desk.ok(&desk.branch("main"), "herdr.start:claude", &[]);
+    assert_reuses_sibling_space(&desk, &desk.repo);
+}
+
+#[test]
+fn comment_herdr_dispatch_reuses_the_repository_space_from_a_sibling_worktree() {
+    let (desk, item) = herdr_sibling_worktrees(1);
+    let key = &item.tickets[0];
+    let ticket = desk.tickets.ticket(key).unwrap();
+    let comments = desk.tickets.comments(key).unwrap();
+    let context = herdr::ticket_comment_context(&ticket, &comments, 0, "Explain the selected comment");
+    let agent = StartAgent::Single(desk.config.agents[0].clone());
+    dispatch_comment_herdr(&desk.runner, CommentHerdrDestination::New { agent: &agent, repository: &desk.repo, item: Some(&item) }, &context).unwrap();
+    assert_reuses_sibling_space(&desk, item.worktree_path().unwrap());
+}
+
+#[test]
+fn review_launch_reuses_the_repository_space_from_a_sibling_worktree() {
+    use hj_desk_core::{
+        diff::Scope,
+        packet::RepoContext,
+        review::{Review, Revision, ScopeKey, Subject},
+    };
+    let (desk, item) = herdr_sibling_worktrees(1);
+    let folder = item.worktree_path().unwrap();
+    std::fs::write(folder.join("a.txt"), "draft change\n").unwrap();
+    let mut review = Review::queued(
+        "linked-review".into(),
+        Subject { repo: item.repo.clone(), scope: ScopeKey::Draft(folder.clone()) },
+        Revision { base_sha: None, head_sha: None, draft_digest: None },
+        "Review draft".into(),
+        "claude".into(),
+        0,
+    );
+    exec::launch_review(
+        &desk.runner,
+        &mut review,
+        exec::ReviewLaunch {
+            root: &desk.repo,
+            state_dir: &desk.root.join("state"),
+            scope: &Scope::Draft { dir: folder.clone() },
+            fetch: None,
+            agent: &desk.config.agents[0],
+            item: Some(&item),
+            tickets: &[],
+            context: &RepoContext { forge: None, trackers: vec![] },
+            commit_after_review: false,
+        },
+    )
+    .unwrap();
+    assert_reuses_sibling_space(&desk, folder);
+}
+
+#[test]
+fn parallel_start_in_herdr_probes_each_existing_pane_once_per_batch() {
+    let (desk, _) = herdr_sibling_worktrees(100);
+    let repos = desk.repos();
+    let env = Env { config: &desk.config, repos: &repos, terminals: &[], herdr_spaces: &[], items: &[], statuses: &desk.statuses, use_wt: false };
+    let tickets: Vec<_> = ["ABC-134", "ABC-135", "ABC-136"].iter().map(|key| desk.tickets.ticket(&TicketKey::parse(key).unwrap()).unwrap()).collect();
+    let work = plan_auto_work(
+        &env,
+        &tickets,
+        &AutoWorkInput {
+            desk: desk.config.desks[0].name.clone(),
+            repo: "app".into(),
+            mode: WorkMode::Parallel,
+            base: "main".into(),
+            head: None,
+            available_presets: vec![],
+            manual: Some(ExecutionChoice::SingleAgent("claude".into())),
+            edited_prompts: vec![],
+        },
+    )
+    .unwrap();
+    let report = exec::run(&[Step::StartAuto(Box::new(work))], &Services { runner: &desk.runner, tickets: &Trackers::default(), forges: &desk.forges });
+    assert_eq!(report.failed, None);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let seen = desk.runner.seen.lock().unwrap();
+    let probes = seen
+        .iter()
+        .filter_map(|cmd| match cmd.argv().as_slice() {
+            ["hc", "get", "--json", "--", _] => cmd.args.last().map(String::as_str),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(probes.len(), 101, "100 sibling panes and one stale-folder pane, regardless of launch count");
+    let unique: std::collections::BTreeSet<_> = probes.into_iter().collect();
+    assert_eq!(unique.len(), 101);
+    for list in [herdr::list_spaces_cmd(), herdr::list_terminals_cmd()] {
+        assert_eq!(seen.iter().filter(|cmd| **cmd == list).count(), 1);
+    }
+    assert!(!seen.iter().any(|cmd| cmd.argv().starts_with(&["herdr-app", "do", "space.new"])));
+    let tabs = seen.iter().filter(|cmd| cmd.argv().starts_with(&["herdr-app", "do", "tab.new"])).collect::<Vec<_>>();
+    assert_eq!(tabs.len(), 3);
+    for tab in tabs {
+        let payload: serde_json::Value = serde_json::from_str(&tab.args[2]).unwrap();
+        assert_eq!(payload["space"], "sibling-worktree");
+    }
+}
+
 #[test]
 fn start_work_rejects_an_oversized_multibyte_task_before_side_effects() {
     let desk = TestDesk::new();
@@ -331,6 +490,37 @@ fn tickets_of_two_projects_on_one_branch_each_move_to_their_own_status() {
     desk.ok(&target, "work.start:app", &[("worktree", "false"), ("server", "false")]);
     assert_eq!((desk.status_of("ABC-134"), desk.status_of("PAY-21")), ("진행 중".to_owned(), "QA".to_owned()));
     assert!(!desk.tickets.transition_to(&TicketKey::parse("PAY-21").unwrap(), "dev 반영").unwrap(), "PAY has no such status");
+}
+
+#[test]
+fn bulk_ticket_copy_preserves_target_order_and_skips_missing_links() {
+    let desk = TestDesk::new();
+    let repos = desk.repos();
+    let env =
+        Env { config: &desk.config, repos: &repos, terminals: &desk.terminals, herdr_spaces: &[], items: &desk.items, statuses: &desk.statuses, use_wt: false };
+    let first = fixture::ticket("KEY-2", "First visible", "할 일", None);
+    let mut missing = fixture::ticket("KEY-3", "No link", "할 일", None);
+    missing.url.clear();
+    let second = fixture::ticket("KEY-1", "Next visible", "할 일", None);
+    let target = Target::Tickets { tickets: vec![first, missing.clone(), second] };
+    let menu_items = menu(&target, &env);
+    for (id, label, copied) in [
+        ("tickets.copy-keys", "Copy keys", "KEY-2, KEY-3, KEY-1"),
+        ("tickets.copy-links", "Copy links", "https://example.atlassian.net/browse/KEY-2, https://example.atlassian.net/browse/KEY-1"),
+    ] {
+        assert!(menu_items.iter().any(|item| item.id == id && item.label == label && item.disabled.is_none()), "{label} must be available");
+        let steps = plan(id, &target, &Answers::new(), &env).unwrap();
+        assert_eq!(success_class(id, &steps), Some(SuccessClass::ReadOrOpen));
+        desk.ok(&target, id, &[]);
+        assert_eq!(desk.runner.seen.lock().unwrap().last(), Some(&Cmd::new("pbcopy").stdin(copied)));
+    }
+
+    let mut blank = fixture::ticket("KEY-4", "Blank link", "할 일", None);
+    blank.url = "  ".into();
+    let unavailable = Target::Tickets { tickets: vec![missing, blank] };
+    let links = menu(&unavailable, &env).into_iter().find(|item| item.id == "tickets.copy-links").unwrap();
+    assert!(links.disabled.is_some());
+    assert!(plan("tickets.copy-links", &unavailable, &Answers::new(), &env).is_err());
 }
 
 #[test]
@@ -1470,6 +1660,44 @@ fn a_ticket_menu_opens_with_agent_and_workspace() {
 }
 
 #[test]
+fn start_in_herdr_is_available_on_branches_and_worktrees_but_not_tickets() {
+    let fixture = WorkspaceMenu::new();
+    let env = fixture.env();
+    let tree = fixture.repos[0].worktrees.iter().find(|tree| !tree.is_main).unwrap().clone();
+    for target in [fixture.desk.branch(WORKSPACE_BRANCH), Target::Worktree { repo: "app".into(), tree }] {
+        let start = menu(&target, &env).into_iter().find(|item| item.id == "herdr.start:claude").expect("Start in Herdr");
+        assert_eq!(start.label, "Start in Herdr");
+        assert!(start.disabled.is_none());
+        assert!(matches!(plan(&start.id, &target, &Answers::new(), &env).unwrap().as_slice(), [Step::StartInHerdr(_)]));
+    }
+
+    let ticket = fixture.ticket();
+    let unlinked = Env { items: &[], ..fixture.env() };
+    let linked_items = menu(&ticket, &env);
+    let unlinked_items = menu(&ticket, &unlinked);
+    assert!(linked_items.iter().any(|item| item.id == "agent.focus:t42"));
+    assert!(linked_items.iter().any(|item| item.id.starts_with("herdr.open:")));
+    let ticket_menus = [("linked", &linked_items), ("unlinked", &unlinked_items)];
+    for (state, items) in ticket_menus {
+        assert!(items.iter().any(|item| item.id == "work.start:app"), "{state} Ticket retains Start work");
+    }
+    let unexpected: Vec<_> = ticket_menus
+        .into_iter()
+        .filter(|(_, items)| {
+            items
+                .iter()
+                .any(|item| item.id.split(':').next() == Some("herdr.start") || item.label == "Start in Herdr" || item.submenu == Some("Start in Herdr"))
+        })
+        .map(|(state, _)| state)
+        .collect();
+    assert!(unexpected.is_empty(), "Start in Herdr was offered for {unexpected:?} Tickets");
+    for (branch, env) in [(WORKSPACE_BRANCH, &env), ("", &unlinked)] {
+        let old_action = format!("herdr.start:claude:{}", serde_json::json!(["app", branch]));
+        assert!(plan(&old_action, &ticket, &Answers::new(), env).is_err(), "obsolete Ticket action {old_action}");
+    }
+}
+
+#[test]
 fn a_ticket_with_one_work_item_offers_and_plans_its_workspace_items() {
     let mut fixture = WorkspaceMenu::new();
     let target = fixture.ticket();
@@ -1545,8 +1773,7 @@ fn the_new_order_keeps_every_item() {
         (desk.branch("origin/dev"), format!("{branch} {against_head} branch.delete-remote")),
         (
             fixture.ticket(),
-            "agent.focus herdr.start herdr.open ticket.assign-me ticket.comment ticket.copy-key ticket.copy-link ticket.open ticket.transition work.start"
-                .into(),
+            "agent.focus herdr.open ticket.assign-me ticket.comment ticket.copy-key ticket.copy-link ticket.open ticket.transition work.start".into(),
         ),
         (
             Target::Worktree { repo: "app".into(), tree },
