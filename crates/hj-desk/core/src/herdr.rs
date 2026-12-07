@@ -26,6 +26,8 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Terminal {
     pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
     /// The program hc runs, such as `claude-code`, `pi`, `fish`, `sh` or `sleep`. Shells and
     /// servers have one too, so it does not tell an agent apart: [`Terminal::is_agent`] does.
     #[serde(default)]
@@ -48,6 +50,10 @@ pub struct Terminal {
 }
 
 impl Terminal {
+    pub fn parent_address(&self) -> Option<&str> {
+        self.parent.as_deref().map(str::trim).filter(|parent| !parent.is_empty())
+    }
+
     /// An agent reports a status to hc. A shell, a server or another plain program reports none.
     pub fn is_agent(&self) -> bool {
         self.status.is_some()
@@ -628,6 +634,30 @@ pub fn run_server_cmd(argv: &[String], cwd: &Path, url: &str, branch: &str) -> C
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_parent_is_preserved_from_the_listing() {
+        let terminals = parse_terminals(
+            r#"{"terminals":[{"address":"t1","parent":"  root  "},{"address":"t2"},{"address":"t3","parent":null},{"address":"t4","parent":" \t "}]}"#,
+        )
+        .unwrap();
+        assert_eq!(std::array::from_fn(|index| terminals[index].parent_address()), [Some("root"), None, None, None]);
+        let serialized = serde_json::to_value(&terminals).unwrap();
+        assert_eq!([0, 1, 2, 3].map(|index| serialized[index].get("parent").and_then(serde_json::Value::as_str)), [Some("  root  "), None, None, Some(" \t ")]);
+    }
+
+    #[test]
+    fn terminal_parent_is_preserved_in_herdr_events() {
+        use events::{Event, parse_event};
+
+        let initial = r#"{"terminals":[{"address":"t1","parent":"t2","state":"live","status":{"state":"idle"}}]}"#;
+        let Some(Event::Initial(terminals)) = parse_event(initial).unwrap() else { panic!("expected initial terminals") };
+        assert_eq!(terminals[0].parent_address(), Some("t2"));
+
+        let created = r#"{"method":"event","params":{"type":"created","terminal":"t3","data":{"address":"t3","parent":"t2","state":"live"}}}"#;
+        let Some(Event::Created(terminal)) = parse_event(created).unwrap() else { panic!("expected a created terminal") };
+        assert_eq!(terminal.parent_address(), Some("t2"));
+    }
 
     #[test]
     fn terminal_tail_retains_content_and_order_after_removing_box_chrome() {

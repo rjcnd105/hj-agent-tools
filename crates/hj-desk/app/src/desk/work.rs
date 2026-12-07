@@ -1008,18 +1008,6 @@ impl WorkRow {
                     .children(divergence(branch, cx));
                 (body, branch.name.clone())
             }
-            Row::Worktree { tree, .. } => {
-                item = item.pl(px(REF_X));
-                let folder = worktree_folder(tree).into_owned();
-                let body = h_flex()
-                    .w_full()
-                    .gap(px(GAP))
-                    .child(div().child(folder.clone()).min_w_0().truncate().text_ellipsis_middle())
-                    .child(ref_label(tree.branch.as_deref().unwrap_or("Detached HEAD").to_owned()).text_color(cx.theme().muted_foreground))
-                    .when(tree.locked, |body| body.child(chip(Tag::warning().outline(), "locked")))
-                    .when(tree.prunable, |body| body.child(chip(Tag::warning().outline(), "prunable")));
-                (body, folder)
-            }
             Row::Stash { stash, .. } => {
                 item = item.pl(px(REF_X));
                 let body = h_flex()
@@ -1585,18 +1573,8 @@ mod tests {
         work_frame(cx, handle, |window, cx| {
             desk.update(cx, |desk, cx| {
                 Arc::make_mut(&mut desk.session.as_mut().unwrap().config).desk_mut(SHOP).unwrap().repos.push("pay".into());
-                let env = Arc::make_mut(&mut desk.snapshot).envs.iter_mut().find(|env| env.id == "shop").unwrap();
-                env.worktrees.push(Worktree {
-                    path: "/tmp/s144-quiet-checkout".into(),
-                    sha: "1".repeat(40),
-                    branch: Some("archive/quiet".into()),
-                    is_main: false,
-                    locked: false,
-                    prunable: false,
-                });
                 desk.ui.collapsed_repos.insert("shop".into());
                 desk.ui.collapsed.insert(SectionKind::Remote.key("shop"));
-                desk.ui.collapsed.insert(SectionKind::Worktrees.key("shop"));
                 desk.set_work_visible_only(false, cx);
                 desk.rebuild(window, cx);
             });
@@ -1610,20 +1588,13 @@ mod tests {
             window.find("work-repo-shop-shop");
             window.find("work-remote-branch-shop-origin/dev");
             assert!(window.try_find("work-repo-pay-pay").is_none());
-            window.press("cmd-a", cx);
-            window.input("quiet-CHECKOUT", cx);
-        });
-        work_frame(cx, handle, |window, cx| {
-            window.find("work-worktree-shop-/tmp/s144-quiet-checkout");
             window.press("escape", cx);
         });
         work_frame(cx, handle, |window, cx| {
             window.find("work-repo-pay-pay");
-            assert!(window.try_find("work-worktree-shop-/tmp/s144-quiet-checkout").is_none());
             let ui = &desk.read(cx).ui;
             assert!(ui.collapsed_repos.contains("shop"));
             assert!(ui.collapsed.contains(&SectionKind::Remote.key("shop")));
-            assert!(ui.collapsed.contains(&SectionKind::Worktrees.key("shop")));
             assert!(!ui.remote_expanded("shop", "origin"));
         });
     }
@@ -1824,9 +1795,10 @@ mod tests {
         let paging = SharedString::from(format!("work-item-shop-{PAGING}"));
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            for id in ["desk-root", "tickets-pane", "work-pane", "detail-pane", "desk-filter", "desk-refresh", "desk-status"] {
+            for id in ["desk-root", "tickets-pane", "work-pane", "desk-filter", "desk-refresh", "desk-status"] {
                 window.find(id);
             }
+            assert!(window.try_find("detail-pane").is_none());
             window.find(mail.clone());
             window.press("cmd-f", cx);
             window.input("ABC-140 paging", cx);
@@ -1837,6 +1809,7 @@ mod tests {
             window.render_frame(cx);
             assert!(window.try_find(mail).is_none());
             window.click(paging, cx);
+            assert!(window.find("detail-pane").visible());
             window.find(SharedString::from(format!("work-local-shop-{PAGING}")));
             window.click("work-section-shop-Local", cx);
         })

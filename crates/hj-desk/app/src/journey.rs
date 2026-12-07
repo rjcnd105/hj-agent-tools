@@ -150,8 +150,8 @@ fn journey_restores_detail_for_each_desk(cx: &mut TestAppContext) {
 
     switch_desk(cx, handle, PAY);
     frame(cx, handle, |window, cx| {
-        assert_eq!(window.find("detail-title").label(), Some("Detail"));
-        assert!(window.try_find("detail-actions").is_none());
+        assert!(window.try_find("detail-pane").is_none(), "a Desk without a remembered selection does not open Detail");
+        assert!(window.find("graph-pane").visible());
         window.click("tickets-row-PAY-22", cx);
     });
     cx.run_until_parked();

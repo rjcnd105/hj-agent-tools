@@ -630,6 +630,49 @@ fn folder_items(menu: &mut Menu, env: &Env, dir: &Path) {
     menu.add("copy.path", "Copy path");
 }
 
+fn ticket_parent_agents<'a>(agents: impl Iterator<Item = &'a Terminal> + Clone, all_terminals: &'a [Terminal]) -> Vec<&'a Terminal> {
+    let live_agents = agents.filter(|agent| agent.state == "live");
+    if !live_agents.clone().any(|agent| agent.parent_address().is_some()) {
+        // A Ticket usually links only a few direct agents. Deduplicate without a second allocation.
+        let mut roots: Vec<&Terminal> = Vec::new();
+        for agent in live_agents {
+            if !roots.iter().any(|root| root.address == agent.address) {
+                roots.push(agent);
+            }
+        }
+        return roots;
+    }
+
+    // A lost terminal can have no agent status. It is still unavailable, not a shell.
+    let by_address: HashMap<_, _> =
+        all_terminals.iter().filter(|terminal| terminal.state == "live").map(|terminal| (terminal.address.as_str(), terminal)).collect();
+    let mut resolved = HashMap::new();
+    let mut path = Vec::new();
+    let mut yielded = HashSet::new();
+    live_agents
+        .filter_map(|mut agent| {
+            let root = loop {
+                let Some(address) = agent.parent_address() else { break Some(agent) };
+                if let Some(&root) = resolved.get(address) {
+                    break root;
+                }
+                let Some(&parent) = by_address.get(address) else { break None };
+                if !parent.is_agent() {
+                    break Some(agent);
+                }
+                // Until this path is resolved, revisiting this address means there is a cycle.
+                resolved.insert(address, None);
+                path.push(address);
+                agent = parent;
+            };
+            for address in path.drain(..) {
+                resolved.insert(address, root);
+            }
+            root.filter(|agent| yielded.insert(agent.address.as_str()))
+        })
+        .collect()
+}
+
 fn focus_agent_items(menu: &mut Menu, agents: &[&Terminal]) {
     for agent in agents {
         let status = agent.status.as_deref().unwrap_or("live");
@@ -864,7 +907,7 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
         Target::Ticket { ticket, transitions } => {
             let items: Vec<&WorkItem> = env.items.iter().filter(|item| item.tickets.contains(&ticket.key)).collect();
             m.section("Agent & Workspace");
-            let agents: Vec<_> = items.iter().flat_map(|item| &item.agents).collect();
+            let agents = ticket_parent_agents(items.iter().flat_map(|item| &item.agents), env.terminals);
             focus_agent_items(&mut m, &agents);
             let linked = ticket_navigation_prs(&ticket.key, env);
             for (repo, pr) in &linked {
@@ -1760,15 +1803,16 @@ pub fn worktree_dir(repo: &RepoEnv, branch: &str) -> PathBuf {
 /// The dev server for one worktree, on the next free port.
 pub fn server_step(env: &Env, repo: &RepoEnv, dir: &Path, branch: &str) -> Result<Step> {
     let in_use: Vec<&str> = env.terminals.iter().flat_map(Terminal::urls).collect();
-    server_command(repo, dir, branch, &in_use).map(|(cmd, _)| Step::Run(cmd))
+    server_command(repo, dir, branch, &in_use, &mut HashSet::new()).map(Step::Run)
 }
 
-fn server_command(repo: &RepoEnv, dir: &Path, branch: &str, in_use: &[&str]) -> Result<(Cmd, String)> {
+fn server_command(repo: &RepoEnv, dir: &Path, branch: &str, in_use: &[&str], reserved_ports: &mut HashSet<u16>) -> Result<Cmd> {
     let spec = repo.server.as_ref().ok_or_else(|| anyhow!("no dev server is set for {}", repo.id))?;
-    let port = spec.free_port(in_use);
+    let port = spec.free_port(in_use, reserved_ports).ok_or_else(|| anyhow!("no dev server port is available for {} at or above {}", repo.id, spec.port))?;
+    reserved_ports.insert(port);
     let argv: Vec<String> = spec.argv.iter().map(|part| spec.fill(part, port, branch)).collect();
     let url = spec.fill(&spec.url, port, branch);
-    Ok((herdr::run_server_cmd(&argv, dir, &url, branch), url))
+    Ok(herdr::run_server_cmd(&argv, dir, &url, branch))
 }
 
 fn planned_work_item(repo: &RepoEnv, branch: &str, tickets: Vec<TicketKey>, tree: Option<Worktree>) -> WorkItem {
@@ -2683,11 +2727,9 @@ fn start_work(env: &Env, repo: &str, tickets: &[Ticket], answers: &Answers) -> R
     // The folder exists only after the steps above ran, and worktrunk chooses
     // it, so what runs inside it names the branch and leaves the path open.
     let occupied: Vec<_> = env.terminals.iter().flat_map(Terminal::urls).collect();
-    let mut planned_urls = Vec::<String>::new();
+    let mut reserved_ports = HashSet::new();
     for choice in choices.iter().filter(|choice| choice.server) {
-        let in_use = occupied.iter().copied().chain(planned_urls.iter().map(String::as_str)).collect::<Vec<_>>();
-        let (cmd, url) = server_command(choice.repo, Path::new(WORKTREE), branch, &in_use)?;
-        planned_urls.push(url);
+        let cmd = server_command(choice.repo, Path::new(WORKTREE), branch, &occupied, &mut reserved_ports)?;
         steps.push(Step::InWorktree { repo: choice.repo.path.clone(), branch: branch.to_owned(), cmd });
     }
     if let Some(spec) = agent

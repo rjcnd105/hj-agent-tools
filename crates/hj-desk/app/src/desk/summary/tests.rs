@@ -217,8 +217,7 @@ fn summary_rules_save_and_refresh_watched_status_without_disabled_events(cx: &mu
 fn default_width_docks_summary_without_hiding_the_graph_author(cx: &mut TestAppContext) {
     let (handle, desk) = open_demo(cx);
     wait_for_first_snapshot(cx, &desk);
-    frame(cx, handle, |_, _| {});
-    cx.run_until_parked(); // Graph history starts on its first frame.
+    click(cx, handle, "tickets-row-ABC-135");
     let docked = frame(cx, handle, |window, _| {
         let centre = assert_docked(window, 1440., 416.);
         let cells = window.find_all("graph-author-cell");
@@ -246,9 +245,70 @@ fn wide_window_opens_all_four_columns_by_default(cx: &mut TestAppContext) {
     let (handle, desk) = open_demo(cx);
     cx.simulate_window_resize(handle, size(px(1920.), px(1080.)));
     wait_for_first_snapshot(cx, &desk);
+    click(cx, handle, "tickets-row-ABC-135");
     frame(cx, handle, |window, _| {
         assert_docked(window, 1920., 800.);
     });
+}
+
+#[gpui_kit::test]
+fn detail_visibility_hands_its_width_to_graph_and_restores_the_split(cx: &mut TestAppContext) {
+    let (handle, desk) = open_demo(cx);
+    cx.simulate_window_resize(handle, size(px(1600.), px(900.)));
+    wait_for_first_snapshot(cx, &desk);
+    for docked in [true, false] {
+        frame(cx, handle, |window, cx| {
+            assert!(window.try_find("detail-pane").is_none());
+            assert_eq!(window.try_find("summary-pane").is_some(), docked);
+            window.click("tickets-row-ABC-135", cx);
+        });
+        let (left, graph, detail, summary) = frame(cx, handle, |window, cx| {
+            let old = window.find("detail-pane").bounds();
+            let from = gpui_kit::point(old.left(), old.center().y);
+            window.drag(from, gpui_kit::point(from.x - px(20.), from.y), cx);
+            let [left, graph, detail] = panes(window);
+            assert!(detail.size.width > old.size.width, "the Detail width actually changed before closing");
+            let header = window.find("detail-header").bounds();
+            let close = window.find("detail-close").bounds();
+            assert_eq!(header.size.height, px(32.));
+            assert_eq!(close.size, size(px(24.), px(24.)));
+            assert_eq!(header.right() - close.right(), px(12.));
+            (left, graph, detail, window.try_find("summary-pane").map(|pane| pane.bounds()))
+        });
+        click(cx, handle, "detail-close");
+        frame(cx, handle, |window, _| {
+            assert!(window.try_find("detail-pane").is_none());
+            assert_eq!(window.find("desk-left-column").bounds(), left);
+            let expanded = window.find("graph-pane").bounds();
+            assert_eq!(expanded.left(), graph.left());
+            assert_eq!(expanded.right(), detail.right());
+            assert_eq!(window.try_find("summary-pane").map(|pane| pane.bounds()), summary);
+            let scale = window.scale_factor();
+            let seam = expanded.right().scale(scale);
+            let lines = window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| {
+                    (quad.bounds.left() - seam).as_f32().abs() <= 2. * scale
+                        && quad.bounds.size.width <= px(2.).scale(scale)
+                        && quad.bounds.size.height >= expanded.size.height.scale(scale) - px(1.).scale(scale)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(lines.len(), usize::from(docked), "no extra line at the Graph edge: {lines:?}");
+            if let Some(summary) = summary {
+                assert_eq!(expanded.right(), summary.left());
+                assert_eq!(lines[0].bounds.size.width, px(1.).scale(scale));
+            } else {
+                assert_eq!(expanded.right(), window.find("desk-panes").bounds().right());
+            }
+        });
+        click(cx, handle, "tickets-row-ABC-135");
+        frame(cx, handle, |window, _| assert_eq!(panes(window), [left, graph, detail]));
+        click(cx, handle, "detail-close");
+        if docked {
+            click(cx, handle, "summary-close");
+        }
+    }
 }
 
 fn assert_overlay(window: &Window, behind: [Bounds<Pixels>; 3]) {
@@ -268,6 +328,15 @@ fn narrow_summary_overlays_the_panes_and_closes_on_escape_or_card_click(cx: &mut
     let (handle, desk) = open_demo(cx);
     cx.simulate_window_resize(handle, size(px(1280.), px(800.)));
     wait_for_first_snapshot(cx, &desk);
+    click(cx, handle, "titlebar-summary");
+    frame(cx, handle, |window, cx| {
+        assert!(window.find("summary-pane").visible());
+        window.press("escape", cx);
+        assert!(window.try_find("detail-pane").is_none());
+        assert!(window.try_find("summary-pane").is_none());
+        assert!(desk.read(cx).graph.focus.is_focused(window), "do not restore focus to a hidden Detail");
+    });
+    click(cx, handle, "tickets-row-ABC-135");
     let behind = frame(cx, handle, |window, cx| {
         assert_eq!(window.viewport_size(), size(px(1280.), px(800.)));
         assert!(window.try_find("summary-pane").is_none());

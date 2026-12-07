@@ -81,6 +81,7 @@ fn offered() -> BTreeSet<String> {
     }];
     let terminal = Terminal {
         address: "t1".into(),
+        parent: None,
         agent: Some("claude-code".into()),
         cwd: Some("/w/x".into()),
         state: "live".into(),

@@ -251,7 +251,9 @@ fn pull_requests_are_below_work_and_restore_height_and_collapse_per_desk(cx: &mu
     frame(cx, handle, |window, cx| {
         let work = window.find("work-pane").bounds();
         let pulls = window.find("pull-requests-pane").bounds();
-        assert_eq!(work.bottom(), pulls.top());
+        let trees = window.find("worktrees-pane").bounds();
+        assert_eq!(work.bottom(), trees.top());
+        assert_eq!(trees.bottom(), pulls.top());
         let x = pulls.center().x;
         window.drag(point(x, pulls.top()), point(x, pulls.top() - px(48.)), cx);
         window.render_frame(cx);
@@ -277,6 +279,68 @@ fn pull_requests_are_below_work_and_restore_height_and_collapse_per_desk(cx: &mu
         assert_eq!(window.find("pull-requests-pane").bounds().size.height, px(32.));
         assert_eq!(window.find("pull-requests-collapse").label(), Some("Expand Pull requests"));
     });
+}
+
+#[gpui_kit::test]
+fn worktrees_disclosure_resizes_and_restores_each_desks_height_and_focus(cx: &mut TestAppContext) {
+    let (handle, desk) = open_demo(cx);
+    wait_for_first_snapshot(cx, &desk);
+    let mut resized = px(0.);
+    frame(cx, handle, |window, cx| {
+        let pane = window.find("worktrees-pane");
+        assert_eq!(pane.role(), Some(gpui_kit::Role::Group));
+        assert_eq!(pane.bounds().size.height, px(32.));
+        let toggle = window.find("worktrees-collapse");
+        assert_eq!(toggle.role(), Some(gpui_kit::Role::Button));
+        assert_eq!(toggle.label(), Some("Expand Worktrees"));
+        assert_eq!(toggle.expanded(), Some(false));
+        window.find("worktrees-header");
+        assert_eq!(window.find("worktrees-count").label(), Some("3"));
+        assert!(window.try_find("worktrees-list").is_none());
+        let pr_height = window.find("pull-requests-pane").bounds().size.height;
+        window.click("worktrees-collapse", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("worktrees-collapse").expanded(), Some(true));
+        assert_eq!(window.find("pull-requests-pane").bounds().size.height, pr_height);
+        let trees = window.find("worktrees-pane").bounds();
+        assert_eq!(trees.size.height, px(152.));
+        let split = point(trees.center().x, trees.top());
+        window.drag(split, point(split.x, split.y - px(32.)), cx);
+        window.render_frame(cx);
+        resized = window.find("worktrees-pane").bounds().size.height;
+        assert!(resized > px(152.));
+        desk.read(cx).worktrees.collapse_focus.clone().focus(window, cx);
+        window.press("tab", cx);
+        assert_eq!(window.find("worktrees-list").focused(), Some(true));
+        let trees = window.find("worktrees-pane").bounds();
+        let split = point(trees.center().x, trees.top());
+        window.drag(split, point(split.x, trees.bottom() - px(10.)), cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("worktrees-pane").bounds().size.height, px(32.));
+        let toggle = window.find("worktrees-collapse");
+        assert_eq!(toggle.expanded(), Some(false));
+        assert_eq!(toggle.focused(), Some(true));
+        assert!(window.try_find("worktrees-list").is_none());
+        switch(window, cx, "Pay");
+    });
+    cx.run_until_parked();
+    frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("worktrees-collapse").expanded(), Some(false));
+        window.click("worktrees-collapse", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("worktrees-pane").bounds().size.height, px(152.));
+        switch(window, cx, "Shop");
+    });
+    cx.run_until_parked();
+    frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("worktrees-collapse").expanded(), Some(false));
+        window.click("worktrees-collapse", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("worktrees-pane").bounds().size.height, resized);
+        switch(window, cx, "Pay");
+    });
+    cx.run_until_parked();
+    frame(cx, handle, |window, _| assert_eq!(window.find("worktrees-collapse").expanded(), Some(true)));
 }
 
 #[gpui_kit::test]

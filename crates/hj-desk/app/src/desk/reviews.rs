@@ -380,6 +380,7 @@ impl HjDesk {
         let root = session.config.repo(&record.subject.repo).map(|repo| repo.path.clone());
         let others: Vec<_> =
             self.reviews.entries.values().filter(|entry| entry.record.subject.repo == record.subject.repo).map(|entry| entry.record.clone()).collect();
+        let git = self.standalone_git_action();
         let previous = self.reviews.persist.take();
         let owned = id.to_string();
         let task = cx.spawn_in(window, async move |desk, cx| {
@@ -389,8 +390,9 @@ impl HjDesk {
             let result: anyhow::Result<()> = cx
                 .background_spawn(async move {
                     if let Some(root) = root {
+                        let runner = git.as_ref().map_or(session.backend.runner.as_ref(), |git| git as &dyn hj_desk_core::run::Runner);
                         for command in review::remove_worktree_cmds(&root, &dir, &record, &others) {
-                            session.backend.runner.run(&command)?.ok()?;
+                            runner.run_action(&command)?.ok()?;
                         }
                     }
                     match fs::remove_dir_all(review::record_dir(&dir, &record.id)?) {

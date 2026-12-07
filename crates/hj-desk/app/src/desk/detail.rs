@@ -44,11 +44,12 @@ use std::{
     collections::{BTreeSet, VecDeque},
     ops::Range,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
     time::Duration,
 };
 
 mod agent;
+mod parent;
 #[cfg(test)]
 mod polish_tests;
 
@@ -90,6 +91,7 @@ pub(super) fn init(cx: &mut App) {
 }
 
 pub(super) struct DetailPane {
+    pub(super) pane_focus: FocusHandle,
     pub(super) focus: FocusHandle,
     commit_focus: FocusHandle,
     ticket_status_focus: FocusHandle,
@@ -114,6 +116,7 @@ pub(super) struct DetailPane {
     highlighted_comment_id: Option<String>,
     pr_comment_task: Option<Task<()>>,
     pub(super) images: body::Images,
+    parent: parent::ParentPane,
     commit_box: Option<CommitBox>,
     worktree_status_task: Option<Task<()>>,
     files: Arc<[FileRow]>,
@@ -228,6 +231,7 @@ impl RefScope {
 impl DetailPane {
     pub(super) fn new(cx: &mut Context<HjDesk>) -> Self {
         Self {
+            pane_focus: cx.focus_handle(),
             focus: cx.focus_handle(),
             commit_focus: cx.focus_handle(),
             ticket_status_focus: cx.focus_handle(),
@@ -251,6 +255,7 @@ impl DetailPane {
             highlighted_comment_id: None,
             pr_comment_task: None,
             images: body::Images::default(),
+            parent: parent::ParentPane::new(cx),
             commit_box: None,
             worktree_status_task: None,
             files: Arc::from([]),
@@ -278,6 +283,7 @@ impl DetailPane {
         self.thread_scroll.reset(0);
         self.pr_comment_task = None;
         self.images.clear(window);
+        self.parent.selection_changed();
         self.commit_box = None;
         self.worktree_status_task = None;
         self.files = Arc::from([]);
@@ -291,8 +297,12 @@ impl DetailPane {
         self.commit_scroll = UniformListScrollHandle::new();
     }
 
-    pub(super) fn switch_desk(&mut self, window: &mut Window) {
-        self.invalidate_source();
+    pub(super) fn switch_desk(&mut self, window: &mut Window, cx: &mut App) {
+        self.invalidate_source(window, cx);
+        self.clear_selection(window);
+    }
+
+    pub(super) fn clear_selection(&mut self, window: &mut Window) {
         self.wanted = None;
         self.requested_generation = None;
         self.pending = false;
@@ -300,8 +310,18 @@ impl DetailPane {
         self.change_selection(None, window);
     }
 
-    pub(super) fn invalidate_source(&mut self) {
+    pub(super) fn invalidate_source(&mut self, window: &mut Window, cx: &mut App) {
         self.invalidate_where(|_| true);
+        self.invalidate_parent_source(window, cx);
+    }
+
+    pub(super) fn invalidate_parent_source(&mut self, window: &mut Window, cx: &mut App) {
+        if self.parent.invalidate() {
+            self.images.clear(window);
+            if self.pane_focus.contains_focused(window, cx) {
+                self.focus.focus(window, cx);
+            }
+        }
     }
 
     fn invalidate_where(&mut self, mut changed: impl FnMut(&Selection) -> bool) {
@@ -454,6 +474,8 @@ impl Content {
 
 struct TicketView {
     ticket: Ticket,
+    // Only a live child read can authorize navigation to its parent.
+    parent_origin: Option<(model::TicketConnection, Weak<Backend>)>,
     transitions: Vec<Transition>,
     comments: Vec<TicketComment>,
     images: Arc<[Attachment]>,
@@ -469,6 +491,12 @@ struct TicketComment {
     created_at: Option<i64>,
 }
 
+impl From<Comment> for TicketComment {
+    fn from(comment: Comment) -> Self {
+        Self { id: comment.id, author: comment.author.into(), body: comment.body, created_at: time::epoch_seconds(&comment.created), created: comment.created }
+    }
+}
+
 impl TicketView {
     fn new(detail: TicketDetail, snapshot: &Snapshot) -> Self {
         let TicketDetail { ticket, mut transitions, comments } = detail;
@@ -479,18 +507,10 @@ impl TicketView {
             transition.to.name != ticket.status.name && workflow.is_none_or(|statuses| statuses.iter().any(|status| status.name == transition.to.name))
         });
         let images = body::collect_images(std::iter::once(&ticket.description).chain(comments.iter().map(|comment| &comment.body))).into();
-        let comments = comments
-            .into_iter()
-            .map(|comment| TicketComment {
-                id: comment.id,
-                author: comment.author.into(),
-                body: comment.body,
-                created_at: time::epoch_seconds(&comment.created),
-                created: comment.created,
-            })
-            .collect();
+        let comments = comments.into_iter().map(TicketComment::from).collect();
         Self {
             ticket,
+            parent_origin: None,
             transitions,
             comments,
             images,
@@ -611,12 +631,22 @@ impl PrView {
     }
 }
 
-fn load_detail(backend: &Backend, snapshot: &Snapshot, ui: &UiState, selection: &Selection) -> anyhow::Result<Content> {
+fn load_detail(
+    backend: &Arc<Backend>,
+    snapshot: &Snapshot,
+    ui: &UiState,
+    selection: &Selection,
+    connection: Option<model::TicketConnection>,
+) -> anyhow::Result<Content> {
     use SelectionKind as Kind;
     let Selection::InRepo { repo, kind, name } = selection else {
         let (key, source) = selection.ticket_ref().expect("a ticket selection");
         let ticket = model::load_ticket_detail(backend, key, source)?;
-        return Ok(Content::Ticket(Arc::new(TicketView::new(ticket, snapshot))));
+        let mut view = TicketView::new(ticket, snapshot);
+        if view.ticket.parent.is_some() {
+            view.parent_origin = connection.map(|connection| (connection, Arc::downgrade(backend)));
+        }
+        return Ok(Content::Ticket(Arc::new(view)));
     };
     if *kind == Kind::Agent {
         return Ok(Content::Agent(agent::load(backend, snapshot, name)));
@@ -631,10 +661,7 @@ fn load_detail(backend: &Backend, snapshot: &Snapshot, ui: &UiState, selection: 
     let branch = match kind {
         Kind::Local | Kind::Item => work_detail_ref(snapshot, selection).map(|(_, branch)| branch),
         Kind::RemoteBranch => Some(name.as_str()),
-        Kind::Worktree => snapshot
-            .repo_env(repo)
-            .and_then(|env| env.worktrees.iter().find(|tree| tree.path == Path::new(name)))
-            .map(|tree| tree.branch.as_deref().unwrap_or(&tree.sha)),
+        Kind::Worktree => snapshot.worktree(repo, Path::new(name)).map(|tree| tree.branch.as_deref().unwrap_or(&tree.sha)),
         _ => None,
     };
     let mut commit_message = None;
@@ -1005,9 +1032,15 @@ impl HjDesk {
         }
     }
 
-    fn sync_ticket_view(&mut self, ticket: &TicketView, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_ticket_images(&mut self, images: &Arc<[Attachment]>, window: &mut Window) {
         if let Some((connection, session)) = self.detail.selection.as_ref().and_then(|selection| self.ticket_connection(selection)).zip(self.session.as_ref()) {
-            self.detail.images.sync(connection, ticket.images.clone(), &session.backend, window);
+            self.detail.images.sync(connection, images.clone(), &session.backend, window);
+        }
+    }
+
+    fn sync_ticket_view(&mut self, ticket: &TicketView, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.parent_view_open() {
+            self.sync_ticket_images(&ticket.images, window);
         }
         self.sync_thread(ticket.len(), ticket.comments.iter().map(|comment| comment.id.as_str()));
         if self.detail.comment.is_none() {
@@ -1133,15 +1166,16 @@ impl HjDesk {
 
     pub(super) fn ensure_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.detail.wanted != self.ui.selected {
+            self.leave_parent_for_selection(window, cx);
+            if self.ui.selected.is_none() {
+                self.detail.clear_selection(window);
+                cx.notify();
+                return;
+            }
             self.detail.wanted.clone_from(&self.ui.selected);
             self.detail.requested_generation = None;
             self.detail.pending = false;
             self.detail.clear_comment_target();
-            if self.ui.selected.is_none() {
-                self.detail.change_selection(None, window);
-                cx.notify();
-                return;
-            }
             cx.notify();
         }
         let Some(selection) = self.ui.selected.clone() else { return };
@@ -1176,12 +1210,13 @@ impl HjDesk {
         let key = selection.clone();
         let flight_key = key.clone();
         let connection = self.ticket_connection(&key);
+        let read_connection = connection.clone();
         let save_ticket = connection.is_some();
         self.detail.pending = false;
         let task = cx.spawn_in(window, async move |desk, cx| {
             let (loaded, cached_ticket) = cx
                 .background_spawn(async move {
-                    let loaded = load_detail(&backend, &snapshot, &ui, &selection).map_err(|err| format!("{err:#}"));
+                    let loaded = load_detail(&backend, &snapshot, &ui, &selection, read_connection).map_err(|err| format!("{err:#}"));
                     // Project a fetched thread for persistence once, off the UI thread.
                     let cached_ticket = match &loaded {
                         Ok(Content::Ticket(view)) if save_ticket => {
@@ -1443,6 +1478,9 @@ impl HjDesk {
     }
 
     fn submit_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.parent_view_open() {
+            return;
+        }
         let (Some(target), Some(input)) = (self.ticket_target(), self.detail.comment.clone()) else { return };
         let draft = &mut self.detail.comment_draft;
         let submitted = input.read(cx).content();
@@ -2052,6 +2090,9 @@ impl Render for CommitDrag {
 
 impl HjDesk {
     pub(super) fn render_detail(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(parent) = self.render_parent(cx) {
+            return parent;
+        }
         let selection = self.detail.selection.as_ref();
         let cherry_pick = self.graph_commit_action();
         let multiple = cherry_pick.as_ref().map(|(_, count, _)| *count);
@@ -2100,6 +2141,7 @@ impl HjDesk {
                     let name = agent::display_title(terminal, address).to_owned();
                     (name, terminal.cloned().map(|terminal| Target::Agent { terminal }))
                 }
+                Some(Selection::InRepo { kind: SelectionKind::Worktree, name, .. }) => (name.clone(), self.selected_worktree_target()),
                 Some(Selection::InRepo { name, .. }) => (
                     name.clone(),
                     self.work.selected_row().filter(|row| row.selection().as_ref() == selection).and_then(|row| model::target(row, &self.snapshot)),
@@ -2164,18 +2206,20 @@ impl HjDesk {
                         )
                     })
                     .child(div().flex_1())
-            })
-            .when(loading, |header| {
-                header.child(
-                    div()
-                        .id("detail-loading")
-                        .test_support()
-                        .role(Role::Image)
-                        .aria_label("Loading selected detail")
-                        .flex_none()
-                        .child(Spinner::new().xsmall().color(cx.theme().muted_foreground)),
-                )
             });
+        let actions = h_flex().flex_none().gap_1().when(loading, |actions| {
+            actions.child(
+                div()
+                    .id("detail-loading")
+                    .test_support()
+                    .role(Role::Image)
+                    .aria_label("Loading selected detail")
+                    .flex_none()
+                    .child(Spinner::new().xsmall().color(cx.theme().muted_foreground)),
+            )
+        });
+        let relation = self.parent_relation(cx);
+        let close = detail_close(cx);
         let header = if let Some(target) = target {
             let desk = cx.entity().downgrade();
             let menu_desk = desk.clone();
@@ -2198,23 +2242,23 @@ impl HjDesk {
                 }),
                 _ => None,
             };
+            let actions = actions.children(start).child(
+                Button::new("detail-actions")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Ellipsis)
+                    .tooltip("Actions")
+                    .accessibility_label("Actions")
+                    // A click listener advertises AX Click; GPUI's press sends mouse down/up to the dropdown.
+                    .on_click(|_, _, _| {})
+                    .dropdown_menu(move |popup, window, cx| HjDesk::build_menu(popup, menu_target.clone(), &menu_desk, window, cx)),
+            );
             header
-                .children(start)
-                .child(
-                    Button::new("detail-actions")
-                        .small()
-                        .ghost()
-                        .icon(IconName::Ellipsis)
-                        .tooltip("Actions")
-                        .accessibility_label("Actions")
-                        // A click listener advertises AX Click; GPUI's press sends mouse down/up to the dropdown.
-                        .on_click(|_, _, _| {})
-                        .dropdown_menu(move |popup, window, cx| HjDesk::build_menu(popup, menu_target.clone(), &menu_desk, window, cx)),
-                )
+                .child(actions.child(close))
                 .context_menu(move |popup, window, cx| HjDesk::build_menu(popup, target.clone(), &desk, window, cx))
                 .into_any_element()
         } else {
-            header.into_any_element()
+            header.child(actions.child(close)).into_any_element()
         };
         let content = if let Some(count) = multiple {
             let desk = cx.weak_entity();
@@ -2318,21 +2362,13 @@ impl HjDesk {
                     .child(err.clone())
                     .into_any_element(),
                 None if loading => hint("No details yet", cx),
-                None => hint("Select a ticket or ref", cx),
+                None => hint("No additional details", cx),
             }
         };
-        v_flex()
-            .id("detail-pane")
-            .accessibility_id("detail-pane")
-            .test_support()
-            .role(Role::Group)
-            .aria_label("Detail pane")
-            .size_full()
-            .min_w_0()
-            .min_h_0()
-            .when(!list_has_focus, |pane| pane.track_focus(&self.detail.focus))
+        detail_surface(&self.detail.pane_focus)
             .child(header)
-            .child(div().flex_1().min_h_0().child(content))
+            .children(relation)
+            .child(div().flex_1().min_h_0().when(!list_has_focus, |pane| pane.track_focus(&self.detail.focus)).child(content))
             .into_any_element()
     }
 
@@ -2409,7 +2445,7 @@ impl HjDesk {
                 .into_any_element()
         })
         .size_full();
-        self.comment_viewport(div(), "detail-pr-scroll", cx).child(thread).child(Scrollbar::vertical(scroll)).into_any_element()
+        Self::comment_viewport(div(), "detail-pr-scroll", scroll, &self.detail.focus, cx).child(thread).child(Scrollbar::vertical(scroll)).into_any_element()
     }
 
     fn render_pull_request_header(&self, pr: &PullRequest, comment_status: Option<&'static str>, owner: &WeakEntity<Self>, cx: &App) -> AnyElement {
@@ -2547,7 +2583,14 @@ impl HjDesk {
             .into_any_element()
     }
 
-    fn comment_viewport(&self, surface: Div, id: &'static str, cx: &Context<Self>) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
+    fn comment_viewport(
+        surface: Div,
+        id: &'static str,
+        scroll: &ListState,
+        focus: &FocusHandle,
+        cx: &Context<Self>,
+    ) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
+        let (top, bottom) = (scroll.clone(), scroll.clone());
         surface
             .id(id)
             .test_support()
@@ -2557,15 +2600,15 @@ impl HjDesk {
             .flex_1()
             .size_full()
             .min_h_0()
-            .track_focus(&self.detail.focus)
+            .track_focus(focus)
             .tab_index(0)
             .key_context("DeskTicketDetail")
-            .on_action(cx.listener(|this, _: &Home, _, cx| {
-                this.detail.thread_scroll.scroll_to(Default::default());
+            .on_action(cx.listener(move |_, _: &Home, _, cx| {
+                top.scroll_to(Default::default());
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &End, _, cx| {
-                this.detail.thread_scroll.scroll_to_end();
+            .on_action(cx.listener(move |_, _: &End, _, cx| {
+                bottom.scroll_to_end();
                 cx.notify();
             }))
     }
@@ -2622,9 +2665,15 @@ impl HjDesk {
             .size_full()
             .min_h_0()
             .child(
-                self.comment_viewport(div().on_children_prepainted(move |_, window, cx| viewport.finish_viewport(window, cx)), "detail-ticket-scroll", cx)
-                    .child(thread)
-                    .child(Scrollbar::vertical(scroll)),
+                Self::comment_viewport(
+                    div().on_children_prepainted(move |_, window, cx| viewport.finish_viewport(window, cx)),
+                    "detail-ticket-scroll",
+                    scroll,
+                    &self.detail.focus,
+                    cx,
+                )
+                .child(thread)
+                .child(Scrollbar::vertical(scroll)),
             )
             .when_some(self.detail.comment.as_ref(), |pane, input| pane.child(self.render_comment_composer(input, &view.ticket, running, cx)))
             .into_any_element()
@@ -3316,6 +3365,32 @@ impl Element for GitChanges {
         self.files.paint(window, cx);
         self.form.paint(window, cx);
     }
+}
+
+fn detail_close(cx: &Context<HjDesk>) -> Button {
+    Button::new("detail-close")
+        .accessibility_id("detail-close")
+        .accessibility_label("Close detail")
+        .tooltip("Close detail")
+        .small()
+        .ghost()
+        .size_6()
+        .px_0()
+        .icon(Icon::new(IconName::Close).size(px(14.)))
+        .on_click(cx.listener(|desk, _, window, cx| desk.clear_selection(window, cx)))
+}
+
+fn detail_surface(focus: &FocusHandle) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
+    v_flex()
+        .id("detail-pane")
+        .accessibility_id("detail-pane")
+        .test_support()
+        .role(Role::Group)
+        .aria_label("Detail pane")
+        .size_full()
+        .min_w_0()
+        .min_h_0()
+        .track_focus(focus)
 }
 
 fn reading_text(id: impl Into<ElementId>, text: impl Into<SharedString>) -> impl Styled + StatefulInteractiveElement + IntoElement {

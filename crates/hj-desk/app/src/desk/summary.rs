@@ -137,7 +137,7 @@ impl HjDesk {
         self.summary.dismiss = None;
         self.summary.open = Some(false);
         if self.summary.focus.contains_focused(window, cx) || window.bounds().size.width < px(DOCK_WIDTH) {
-            self.detail.focus.focus(window, cx);
+            self.focus_detail_or_graph(window, cx);
         }
         cx.notify();
     }

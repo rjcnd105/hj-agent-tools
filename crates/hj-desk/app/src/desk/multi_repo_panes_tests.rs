@@ -78,7 +78,7 @@ fn mr4_marks_follow_the_desk_even_when_work_is_filtered(cx: &mut TestAppContext)
         assert_eq!(window.within("work-repo-pay-pay").find("repo-mark").bounds().size, size(px(8.), px(8.)));
         window.find("work-item-pay-feature/PAY-22-card-brand");
         window.find("work-local-pay-main");
-        window.find("work-section-pay-Worktrees");
+        assert!(window.try_find("work-section-pay-Worktrees").is_none());
     });
 }
 
@@ -263,7 +263,7 @@ fn mr8_work_keys_and_option_chevrons_navigate_and_fold_siblings(cx: &mut TestApp
         for expanded in [false, true] {
             window.within("work-section-shop-Local").click_with_modifiers("work-section-chevron", option, cx);
             window.render_frame(cx);
-            for section in ["Local", "Remote", "Worktrees", "Stashes", "Tags"] {
+            for section in ["Local", "Remote", "Stashes", "Tags"] {
                 assert_eq!(window.find(format!("work-section-shop-{section}")).expanded(), Some(expanded));
             }
             assert_eq!(window.find("work-section-pay-Local").expanded(), Some(true));

@@ -419,6 +419,8 @@ fn parallel_start_in_herdr_probes_each_existing_pane_once_per_batch() {
             desk: desk.config.desks[0].name.clone(),
             repo: "app".into(),
             mode: WorkMode::Parallel,
+            create_worktree: true,
+            start_server: false,
             base: "main".into(),
             head: None,
             available_presets: vec![],
@@ -770,6 +772,7 @@ fn a_second_server_takes_the_next_port() {
     desk.git("git worktree add -q -b feature/ABC-1-a ../wt-a dev");
     let mut running = Terminal {
         address: "t9".into(),
+        parent: None,
         agent: None,
         cwd: Some(desk.root.join("elsewhere")),
         state: "live".into(),
@@ -794,6 +797,7 @@ fn nested_worktree_server_actions_only_belong_to_the_deepest_worktree() {
     let url = "https://child-local.test:3394/";
     desk.terminals.push(Terminal {
         address: "child-server".into(),
+        parent: None,
         cwd: Some(child.join("src")),
         state: "live".into(),
         labels: [("hj-desk.server".into(), "child".into()), ("hj.url".into(), url.into())].into(),
@@ -1355,6 +1359,7 @@ fn every_offered_item_has_a_plan() {
     let transitions = desk.tickets.transitions(&ticket.key).unwrap();
     let terminal = Terminal {
         address: "t1".into(),
+        parent: None,
         agent: Some("claude-code".into()),
         cwd: Some(tree.path.clone()),
         state: "live".into(),
@@ -1561,6 +1566,126 @@ impl WorkspaceMenu {
         let transitions = vec![hj_desk_core::ticket::Transition { id: "1".into(), name: "Todo".into(), to: status }];
         Target::Ticket { ticket, transitions }
     }
+}
+
+fn menu_agent(address: &str, parent: Option<&str>) -> serde_json::Value {
+    serde_json::json!({"address": address, "parent": parent, "agent": "pi", "state": "live", "status": "idle"})
+}
+
+fn ticket_menu_with_agents(fixture: &mut WorkspaceMenu, terminals: Vec<serde_json::Value>) -> Vec<hj_desk_core::action::MenuItem> {
+    let dir = fixture.repos[0].dir_of(WORKSPACE_BRANCH).unwrap();
+    fixture.desk.terminals = serde_json::from_value(serde_json::Value::Array(terminals)).unwrap();
+    for terminal in &mut fixture.desk.terminals {
+        terminal.cwd.get_or_insert_with(|| dir.to_owned());
+    }
+    workitem::link_terminals(&mut fixture.desk.items, &fixture.desk.terminals);
+    menu(&fixture.ticket(), &fixture.env())
+}
+
+fn agent_menu_targets(items: &[hj_desk_core::action::MenuItem]) -> (Vec<&str>, Vec<&str>) {
+    let for_action = |prefix| items.iter().filter_map(|item| item.id.strip_prefix(prefix)).collect();
+    (for_action("agent.focus:"), for_action("agent.ask:"))
+}
+
+#[test]
+fn ticket_menu_parent_hides_workers_and_keeps_branch_and_worktree_menus() {
+    let mut fixture = WorkspaceMenu::new();
+    let items =
+        ticket_menu_with_agents(&mut fixture, vec![menu_agent("worker-1", Some("root")), menu_agent("root", None), menu_agent("worker-2", Some("root"))]);
+    assert_eq!(agent_menu_targets(&items), (vec!["root"], vec!["root"]));
+    assert_eq!(items.iter().find(|item| item.id == "agent.focus:root").unwrap().label, "Go to agent (pi, idle)");
+    assert_eq!(items.iter().find(|item| item.id == "agent.ask:root").unwrap().label, "Ask agent…");
+
+    let tree = fixture.repos[0].worktrees.iter().find(|tree| tree.branch.as_deref() == Some(WORKSPACE_BRANCH)).unwrap().clone();
+    for target in [fixture.desk.branch(WORKSPACE_BRANCH), Target::Worktree { repo: "app".into(), tree }] {
+        let all = vec!["worker-1", "root", "worker-2"];
+        assert_eq!(agent_menu_targets(&menu(&target, &fixture.env())), (all.clone(), all));
+    }
+}
+
+#[test]
+fn ticket_menu_parent_deduplicates_in_first_seen_order() {
+    let mut fixture = WorkspaceMenu::new();
+    let items = ticket_menu_with_agents(
+        &mut fixture,
+        vec![
+            menu_agent("child-b", Some("root-b")),
+            menu_agent("root-a", None),
+            menu_agent("child-a", Some("root-a")),
+            menu_agent("root-b", None),
+            menu_agent("other-b", Some("root-b")),
+        ],
+    );
+    assert_eq!(agent_menu_targets(&items), (vec!["root-b", "root-a"], vec!["root-b", "root-a"]));
+
+    // Legacy listings have no parent addresses. A repeated terminal still gets one entry.
+    let items = ticket_menu_with_agents(&mut fixture, vec![menu_agent("legacy-b", None), menu_agent("legacy-a", None), menu_agent("legacy-b", None)]);
+    assert_eq!(agent_menu_targets(&items), (vec!["legacy-b", "legacy-a"], vec!["legacy-b", "legacy-a"]));
+}
+
+#[test]
+fn ticket_menu_parent_follows_multiple_hops_outside_the_worktree() {
+    let mut fixture = WorkspaceMenu::new();
+    let outside = fixture.desk.repo.with_file_name("outside");
+    let mut root = menu_agent("root", None);
+    root["cwd"] = serde_json::json!(outside);
+    let mut child = menu_agent("child", Some(" root "));
+    child["cwd"] = serde_json::json!(outside);
+    let items = ticket_menu_with_agents(&mut fixture, vec![menu_agent("grandchild", Some("child")), child, root]);
+    let env = fixture.env();
+    assert_eq!(env.items.iter().flat_map(|item| item.agents.iter().map(|agent| agent.address.as_str())).collect::<Vec<_>>(), ["grandchild"]);
+    assert_eq!(agent_menu_targets(&items), (vec!["root"], vec!["root"]));
+
+    let answers = [("text".into(), "fixture".into())].into();
+    let steps = plan("agent.ask:root", &fixture.ticket(), &answers, &env).unwrap();
+    let [Step::Run(command)] = steps.as_slice() else { panic!("expected one send command") };
+    assert_eq!(command.argv(), ["hc", "send", "--", "root", "fixture"]);
+}
+
+#[test]
+fn ticket_menu_parent_omits_cycles_and_orphans_but_keeps_an_agent_under_a_shell() {
+    let mut fixture = WorkspaceMenu::new();
+    let shell = serde_json::json!({"address":"shell","agent":"fish","state":"live"});
+    let items = ticket_menu_with_agents(
+        &mut fixture,
+        vec![
+            menu_agent("self", Some("self")),
+            menu_agent("a", Some("b")),
+            menu_agent("b", Some("a")),
+            menu_agent("orphan", Some("missing")),
+            menu_agent("under-shell", Some("shell")),
+            menu_agent("blank-parent", Some("  ")),
+            shell,
+        ],
+    );
+    assert_eq!(agent_menu_targets(&items), (vec!["under-shell", "blank-parent"], vec!["under-shell", "blank-parent"]));
+}
+
+#[test]
+fn ticket_menu_parent_omits_non_live_ancestors_before_classifying_them_as_agents_or_shells() {
+    let mut fixture = WorkspaceMenu::new();
+    for (state, status) in [("lost", Some("idle")), ("lost", None), ("finished", Some("idle"))] {
+        for parent in [None, Some("live-root")] {
+            let mut unavailable = menu_agent("unavailable", parent);
+            unavailable["state"] = serde_json::json!(state);
+            unavailable["status"] = serde_json::json!(status);
+            unavailable["cwd"] = serde_json::json!(fixture.desk.repo.with_file_name("outside"));
+            let mut live_root = menu_agent("live-root", None);
+            live_root["cwd"] = unavailable["cwd"].clone();
+            let items =
+                ticket_menu_with_agents(&mut fixture, vec![menu_agent("child", Some("unavailable")), unavailable, live_root, menu_agent("direct", None)]);
+            assert_eq!(agent_menu_targets(&items), (vec!["direct"], vec!["direct"]), "{state}, {status:?}, {parent:?}");
+        }
+    }
+}
+
+#[test]
+fn ticket_menu_parent_omits_a_non_live_direct_root_without_parent_lookups() {
+    let mut fixture = WorkspaceMenu::new();
+    let mut lost = menu_agent("lost", None);
+    lost["state"] = serde_json::json!("lost");
+    let items = ticket_menu_with_agents(&mut fixture, vec![lost, menu_agent("live", None)]);
+    assert_eq!(agent_menu_targets(&items), (vec!["live"], vec!["live"]));
 }
 
 #[test]

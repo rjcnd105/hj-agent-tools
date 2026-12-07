@@ -11,6 +11,7 @@ mod cache_tests;
 mod changes;
 mod comment_herdr;
 mod detail;
+mod git_logs;
 mod graph;
 mod herdr_link;
 #[cfg(test)]
@@ -28,6 +29,7 @@ mod start_auto;
 mod summary;
 mod tickets;
 mod work;
+mod worktrees;
 
 use crate::model::{self, Backend, CacheBatch, CacheWrites, Prs, RefreshKind, RefreshQueue, RefreshRequest, Row, SectionKind, Snapshot, UiState};
 use crate::{demo, deploy};
@@ -73,11 +75,12 @@ use std::time::Duration;
 use summary::SummaryPane;
 use tickets::TicketsPane;
 use work::WorkPane;
+use worktrees::WorktreesPane;
 
 gpui_kit::assets::icon_assets!(ToolbarIcons, [Archive, ArchiveRestore, ArrowDownToLine, GitBranch, GitBranchPlus, Redo2, Undo2]);
 
-const FILTER_PLACEHOLDER: &str = "Filter Tickets, Work & PRs";
-const FILTER_LABEL: &str = "Filter Tickets, Work and Pull requests";
+const FILTER_PLACEHOLDER: &str = "Filter Desk";
+const FILTER_LABEL: &str = "Filter Tickets, Work, Worktrees and Pull requests";
 const PULL_MENU: [&str; 4] = ["repo.fetch", "repo.pull:ff", "repo.pull:ff-only", "repo.pull:rebase"];
 const TOOLBAR_HISTORY: [ToolbarCommand; 2] = [
     ToolbarCommand::new("toolbar-undo", "repo.undo", AssetIcon::Undo2, "Undo", Some("⌘Z")),
@@ -373,6 +376,7 @@ impl DeskButtonLabel for Button {
 pub fn init(cx: &mut App) {
     work::init(cx);
     pull_requests::init(cx);
+    worktrees::init(cx);
     body::init(cx);
     changes::init(cx);
     detail::init(cx);
@@ -529,11 +533,14 @@ pub struct HjDesk {
     tickets: TicketsPane,
     work: WorkPane,
     pull_requests: PullRequestsPane,
+    worktrees: WorktreesPane,
     graph: graph::GraphPane,
     changes: changes::ChangesPane,
     detail: DetailPane,
     summary: SummaryPane,
     menus: Menus,
+    git_log_view: git_logs::LogView,
+    git_log_watch: Option<Task<()>>,
     palette: Option<palette::PaletteHandle>,
     snapshot: Arc<Snapshot>,
     ui: UiState,
@@ -822,11 +829,14 @@ impl HjDesk {
             tickets: TicketsPane::new(cx),
             work,
             pull_requests: PullRequestsPane::new(cx),
+            worktrees: WorktreesPane::new(cx),
             graph: graph::GraphPane::new(cx),
             changes: changes::ChangesPane::new(cx),
             detail: DetailPane::new(cx),
             summary: SummaryPane::new(cx),
             menus: Menus::new(),
+            git_log_view: git_logs::LogView::default(),
+            git_log_watch: None,
             palette: None,
             snapshot: Arc::new(Snapshot::default()),
             ui: UiState::default(),
@@ -1023,7 +1033,12 @@ impl HjDesk {
         self.cached_desks.clear();
         self.sync_view_agent_settings(&session.config);
         let state_dir = session.backend.state_dir.clone();
+        let logs = session.backend.git.logs.clone();
+        let first_session = self.session.is_none();
         self.session = Some(session);
+        if first_session {
+            self.watch_git_logs(logs, window, cx);
+        }
         self.work.install_preference_dir(&state_dir);
         self.load_zoom(state_dir.clone(), window, cx);
         self.load_reviews(state_dir, window, cx);
@@ -1077,7 +1092,7 @@ impl HjDesk {
             match loaded.snapshot {
                 Ok(update) if matches!(request, RefreshRequest::Git(_)) => {
                     if detail_refresh.force {
-                        self.detail.invalidate_source();
+                        self.detail.invalidate_source(window, cx);
                     } else {
                         self.invalidate_git_detail(&detail_refresh.git);
                     }
@@ -1106,7 +1121,7 @@ impl HjDesk {
                         snapshot.preserve_feed(&self.snapshot);
                     }
                     if detail_refresh.force || reloaded {
-                        self.detail.invalidate_source();
+                        self.detail.invalidate_source(window, cx);
                     } else {
                         self.invalidate_git_detail(&detail_refresh.git);
                     }
@@ -1176,6 +1191,9 @@ impl HjDesk {
         });
         self.invalidate_replaced_detail_source(&snapshot);
         self.graph.invalidate(&self.snapshot, &snapshot);
+        if let Some(session) = &self.session {
+            session.backend.git.update_worktrees(&snapshot);
+        }
         self.snapshot = Arc::new(snapshot);
         self.sync_inbox_merge_eligibility();
         self.refresh_review_worktrees(window, cx, |_, _| true);
@@ -1191,6 +1209,9 @@ impl HjDesk {
         }
         self.graph.invalidate_git_changes(&self.snapshot, &update);
         let dirty = Arc::make_mut(&mut self.snapshot).splice_git_changes(update, &changed);
+        if let Some(session) = &self.session {
+            session.backend.git.update_worktrees(&self.snapshot);
+        }
         let desks: Vec<_> = self
             .session
             .iter()
@@ -1268,6 +1289,7 @@ impl HjDesk {
         let has_repos = self.desk().is_some_and(|desk| !desk.repos.is_empty());
         self.work.replace_rows(rows, &self.ui, &self.snapshot, has_repos);
         self.rebuild_pull_requests();
+        self.rebuild_worktrees();
         self.rebuild_ticket_rows();
         if did_reveal {
             self.work.scroll_to_selected();
@@ -1392,6 +1414,53 @@ impl HjDesk {
         // Only a selection change can search other Repositories in the Desk.
         let desk = self.desk()?;
         items.iter().find(|item| item.tickets.contains(key) && desk.repos.contains(&item.repo)).map(|item| item.repo.as_str())
+    }
+
+    fn has_detail_selection(&self) -> bool {
+        // Ticket and commit multi-selections both keep their focused row here.
+        // Inactive pane highlights and already-loaded Detail content do not open it.
+        self.ui.selected.is_some()
+    }
+
+    fn open_palette_with_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.parent_view_open() {
+            self.open_palette(window, cx);
+        }
+    }
+
+    fn focus_detail_or_graph(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = if self.has_detail_selection() { &self.detail.focus } else { &self.graph.focus };
+        focus.focus(window, cx);
+    }
+
+    fn clear_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.detail.pane_focus.contains_focused(window, cx) {
+            let focus = match self.ui.selected.as_ref() {
+                Some(model::Selection::Ticket(_) | model::Selection::TicketRow { .. }) => &self.tickets.focus,
+                Some(model::Selection::InRepo { kind: model::SelectionKind::PullRequest, .. }) => &self.pull_requests.focus,
+                Some(model::Selection::InRepo { kind: model::SelectionKind::Worktree, .. }) => {
+                    if self.worktrees_collapsed() || !self.worktrees.has_rows() {
+                        &self.worktrees.collapse_focus
+                    } else {
+                        &self.worktrees.focus
+                    }
+                }
+                Some(model::Selection::InRepo { kind: model::SelectionKind::Commit, .. }) | None => &self.graph.focus,
+                Some(model::Selection::InRepo { .. }) if self.work.selected_row().is_some() => &self.work.focus,
+                Some(model::Selection::InRepo { .. }) => &self.graph.focus,
+            };
+            focus.focus(window, cx);
+        }
+        self.ui.selected = None;
+        self.ui.reveal = None;
+        self.graph.clear_selection();
+        self.tickets.clear_selection();
+        self.work.clear_selection();
+        self.pull_requests.clear_selection();
+        self.worktrees.clear_selection();
+        self.detail.clear_selection(window);
+        self.rebuild_toolbar();
+        cx.notify();
     }
 
     fn rebuild_toolbar(&mut self) {
@@ -1564,7 +1633,8 @@ impl HjDesk {
         self.updated_text = format!("Fetched {}{suffix}", clock.get(..5).unwrap_or(&clock));
     }
 
-    fn invalidate_backend_settings(&mut self) {
+    fn invalidate_backend_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.detail.invalidate_parent_source(window, cx);
         self.config_revision += 1;
         self.backend_revision = self.config_revision;
     }
@@ -1584,13 +1654,13 @@ impl HjDesk {
             Ok(config) if self.apply_view_settings(&config, window, cx) || self.apply_summary_settings(&config, window, cx) => {}
             Ok(config) => {
                 self.pending_config = Some(config);
-                self.invalidate_backend_settings();
+                self.invalidate_backend_settings(window, cx);
                 self.deploy_timer = None;
                 self.refresh(RefreshKind::Reload, window, cx);
             }
             Err(error) => {
                 if self.pending_config.take().is_some() {
-                    self.invalidate_backend_settings();
+                    self.invalidate_backend_settings(window, cx);
                 }
                 self.config_problem = Some(format!("{error:#}"));
                 cx.notify();
@@ -1651,7 +1721,7 @@ impl HjDesk {
         let config = self.presentation_config().expect("a Desk needs loaded settings").clone();
         let next = chosen_desk(&config, chosen.as_deref()).map(|desk| desk.name.clone());
         if previous != next {
-            self.detail.switch_desk(window);
+            self.detail.switch_desk(window, cx);
             if self.changes.active {
                 self.close_changes(window, cx);
             }
@@ -1661,6 +1731,7 @@ impl HjDesk {
             let restored = next.as_ref().and_then(|key| self.desk_ui.remove(key)).unwrap_or_default();
             self.work.clear_selection();
             self.pull_requests.switch_desks(cx);
+            self.worktrees.switch_desks();
             self.ui.filter = self.filter.read(cx).value().to_string();
             let outgoing = std::mem::replace(&mut self.ui, restored);
             self.last_repo_selection.clone_from(&self.ui.selected);
@@ -1885,7 +1956,7 @@ impl HjDesk {
                     Ok(session) => {
                         let previous = desk.desk().map(|desk| desk.name.clone());
                         let chosen = selection.or_else(|| previous.clone());
-                        desk.invalidate_backend_settings();
+                        desk.invalidate_backend_settings(window, cx);
                         desk.pending_config = None;
                         desk.session = Some(session);
                         desk.restore_desk(previous, chosen, window, cx);
@@ -2054,12 +2125,14 @@ impl HjDesk {
         }
     }
 
-    fn live_agent_detail_changed(&self, row: &Row, next: &[hj_desk_core::herdr::Terminal]) -> bool {
-        let dir = match row {
-            Row::Item { repo, branch } => self.snapshot.item(repo, branch).and_then(|item| item.worktree_path()).map(PathBuf::as_path),
-            Row::Branch { branch, .. } => branch.worktree.as_deref(),
-            Row::Worktree { tree, .. } => Some(tree.path.as_path()),
-            _ => None,
+    fn live_agent_detail_changed(&self, next: &[hj_desk_core::herdr::Terminal]) -> bool {
+        let dir = match self.work.selected_row() {
+            Some(Row::Item { repo, branch }) => self.snapshot.item(repo, branch).and_then(|item| item.worktree_path()).map(PathBuf::as_path),
+            Some(Row::Branch { branch, .. }) => branch.worktree.as_deref(),
+            _ => match self.ui.selected.as_ref() {
+                Some(model::Selection::InRepo { kind: model::SelectionKind::Worktree, name, .. }) => Some(Path::new(name)),
+                _ => None,
+            },
         };
         dir.is_some_and(|dir| {
             let here = |terminal: &&hj_desk_core::herdr::Terminal| terminal.is_agent() && terminal.state == "live" && terminal.is_in(dir);
@@ -2537,8 +2610,9 @@ impl HjDesk {
         )
         .when(show_actions_label, |button| button.child(div().id("toolbar-actions-label").test_support().text_size(UI_FONT).child("Actions")))
         .accessibility_label("Actions")
-        .tooltip_with_action("Actions", &OpenPalette, Some("Desk"))
-        .on_click(cx.listener(|desk, _, window, cx| desk.open_palette(window, cx)));
+        .when(!self.parent_view_open(), |button| button.tooltip_with_action("Actions", &OpenPalette, Some("Desk")))
+        .when(self.parent_view_open(), |button| button.disabled(true).tooltip("Go back to use selected Ticket actions"))
+        .on_click(cx.listener(|desk, _, window, cx| desk.open_palette_with_selection(window, cx)));
         h_flex()
             .id("desk-toolbar-row")
             .accessibility_id("desk-toolbar-row")
@@ -2657,7 +2731,7 @@ impl HjDesk {
             )
     }
 
-    fn render_status(&self, cx: &Context<Self>) -> AnyElement {
+    fn render_status(&mut self, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let problem = self
             .config_problem
@@ -2784,6 +2858,8 @@ impl Render for HjDesk {
         let rem = window.rem_size();
         let viewport = window.bounds().size;
         let pane_height = (viewport.height - (TITLEBAR_H + TOOLBAR_H + FOOTER_H).to_pixels(rem)).max(px(0.));
+        self.prepare_left_split(pane_height, rem, window, cx);
+        let show_detail = self.has_detail_selection();
         let summary_open = self.summary_open(window);
         let docked = summary_open && viewport.width >= px(summary::DOCK_WIDTH);
         let overlay = summary_open && !docked;
@@ -2822,12 +2898,18 @@ impl Render for HjDesk {
                             resizable_panel()
                                 .size(left)
                                 .size_range(rem * 20. ..left_max)
-                                .when(docked, |panel| panel.fixed())
+                                // Graph takes Detail's freed width, not the left column.
+                                .when(docked || !show_detail, |panel| panel.fixed())
                                 .child(div().id("desk-left-column").test_support().size_full().child(self.render_left_column(pane_height, window, cx))),
                         )
                         .child(resizable_panel().size_range(rem * 26. ..rem * 200.).child(self.render_graph(window, cx)))
                         .child(
-                            resizable_panel().size(detail).size_range(rem * 22. ..detail_max).when(docked, |panel| panel.fixed()).child(self.render_detail(cx)),
+                            resizable_panel()
+                                .size(detail)
+                                .size_range(rem * 22. ..detail_max)
+                                .when(docked, |panel| panel.fixed())
+                                .visible(show_detail)
+                                .when(show_detail, |panel| panel.child(self.render_detail(cx))),
                         )
                         .child(
                             resizable_panel()
@@ -2875,7 +2957,7 @@ impl Render for HjDesk {
             .on_action(cx.listener(|this, _: &FocusFilter, window, cx| this.filter.read(cx).focus_handle(cx).focus(window, cx)))
             .on_action(cx.listener(|this, _: &FocusTickets, window, cx| this.tickets.focus.focus(window, cx)))
             .on_action(cx.listener(|this, _: &FocusWork, window, cx| this.work.focus.focus(window, cx)))
-            .on_action(cx.listener(|this, _: &FocusDetail, window, cx| this.detail.focus.focus(window, cx)))
+            .on_action(cx.listener(|this, _: &FocusDetail, window, cx| this.focus_detail_or_graph(window, cx)))
             .on_action(cx.listener(|this, _: &FocusGraph, window, cx| {
                 if this.changes.active {
                     this.changes.focus.focus(window, cx);
@@ -2888,7 +2970,7 @@ impl Render for HjDesk {
             .on_action(cx.listener(|this, _: &summary::ToggleSummary, window, cx| this.summary_toggle(window, cx)))
             .on_action(cx.listener(|this, _: &OpenNeedsYou, window, cx| this.toggle_needs_you(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleActivity, window, cx| this.toggle_activity(window, cx)))
-            .on_action(cx.listener(|this, _: &OpenPalette, window, cx| this.open_palette(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenPalette, window, cx| this.open_palette_with_selection(window, cx)))
             .on_action(cx.listener(|this, _: &UndoRepository, window, cx| this.toolbar_history_action("repo.undo", window, cx)))
             .on_action(cx.listener(|this, _: &RedoRepository, window, cx| this.toolbar_history_action("repo.redo", window, cx)))
             .on_action(cx.listener(|this, _: &CopyBranchName, window, cx| this.copy_branch_name(window, cx)))
@@ -3265,11 +3347,42 @@ mod desk_tabs_tests {
     }
 
     #[gpui_kit::test]
+    fn detail_close_clears_ticket_pr_and_work_selection(cx: &mut TestAppContext) {
+        let (handle, desk) = open_demo(cx);
+        wait_for_first_snapshot(cx, &desk);
+        let work = format!("work-item-shop-{}", crate::demo::MAIL);
+        for id in ["tickets-row-ABC-135", "pr-shop-7", work.as_str()] {
+            frame(cx, handle, |window, cx| {
+                window.click(id.to_owned(), cx);
+                assert_eq!(window.find(id.to_owned()).selected(), Some(true));
+                assert!(window.find("detail-pane").visible());
+                assert_eq!(window.find("detail-close").label(), Some("Close detail"));
+                let detail_focus = desk.read(cx).detail.pane_focus.clone();
+                detail_focus.focus(window, cx);
+                window.click("detail-close", cx);
+                assert!(window.try_find("detail-pane").is_none());
+                let desk = desk.read(cx);
+                assert!(desk.ui.selected.is_none());
+                assert_eq!(window.find(id.to_owned()).selected(), Some(false));
+                let focus = match id {
+                    "tickets-row-ABC-135" => &desk.tickets.focus,
+                    "pr-shop-7" => &desk.pull_requests.focus,
+                    _ => &desk.work.focus,
+                };
+                assert!(focus.is_focused(window));
+            });
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui_kit::test]
     fn pane_headers_share_one_baseline_with_compact_section_headers(cx: &mut TestAppContext) {
         let (handle, desk) = open_demo(cx);
         wait_for_first_snapshot(cx, &desk);
         cx.simulate_window_resize(handle, size(px(1440.), px(900.)));
-        frame(cx, handle, |window, _| {
+        frame(cx, handle, |window, cx| {
+            assert!(window.try_find("detail-header").is_none(), "Detail should not allocate an empty header");
+            window.click("tickets-row-ABC-135", cx);
             let toolbar = window.find("desk-toolbar-row").bounds();
             let baseline = window.find("graph-header").bounds().bottom();
             for id in ["tickets-header", "graph-header", "detail-header", "summary-header"] {
@@ -3278,7 +3391,7 @@ mod desk_tabs_tests {
                 assert_eq!(header.bottom(), baseline, "{id} ends off the shared baseline");
                 assert_eq!(header.size.height, px(32.), "{id}");
             }
-            for id in ["work-header", "pull-requests-header"] {
+            for id in ["work-header", "worktrees-header", "pull-requests-header"] {
                 assert_eq!(window.find(id).bounds().size.height, px(32.), "{id}");
             }
             for id in ["tickets-groups", "summary-filters"] {
@@ -3867,11 +3980,13 @@ mod desk_tabs_tests {
             menu.click(item.path().last().unwrap().clone(), cx);
         };
         frame(cx, handle, |window, cx| {
-            // To the end of the list, where pay's sections are.
-            window.scroll("work-list", gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-5000.))), cx);
+            window.click("desk-filter", cx);
+            window.input("pay", cx);
+        });
+        frame(cx, handle, |window, cx| {
+            window.click("work-item-pay-main", cx);
             window.render_frame(cx);
-            window.click("work-local-pay-main", cx);
-            window.render_frame(cx);
+            assert_eq!(window.find("work-item-pay-main").selected(), Some(true));
             assert_eq!(window.find("toolbar-repo").label(), Some("Repository pay"));
             choose(window, cx, "toolbar-repo", "shop");
         });
@@ -3954,8 +4069,8 @@ mod desk_tabs_tests {
         wait_for_first_snapshot(cx, &desk);
         frame(cx, handle, |window, cx| {
             let field = window.find("desk-filter");
-            assert_eq!(field.label(), Some("Filter Tickets, Work and Pull requests"));
-            assert_eq!(field.placeholder(), Some("Filter Tickets, Work & PRs"));
+            assert_eq!(field.label(), Some(FILTER_LABEL));
+            assert_eq!(field.placeholder(), Some(FILTER_PLACEHOLDER));
             cx.set_reduce_motion(true);
             window.hover("desk-filter", cx);
         });
@@ -3963,7 +4078,7 @@ mod desk_tabs_tests {
         cx.executor().advance_clock(Duration::from_millis(800));
         cx.run_until_parked();
         frame(cx, handle, |window, cx| {
-            assert_eq!(window.find("tooltip-content").label(), Some("Filter Tickets, Work and Pull requests"));
+            assert_eq!(window.find("tooltip-content").label(), Some(FILTER_LABEL));
             window.press("cmd-f", cx);
             assert!(desk.read(cx).filter.read(cx).focus_handle(cx).is_focused(window));
         });

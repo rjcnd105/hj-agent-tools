@@ -8,8 +8,8 @@ use anyhow::{Context, Result, bail, ensure};
 use hj_desk_core::config::SummaryRules;
 use hj_desk_core::feed::{RECENT_TICKET_LIMIT, RecentTicketScope, TicketCommentEntry};
 use hj_desk_core::ticket::{
-    ATTACHMENT_LIMIT, Attachment, COMMENT_ATTACHMENT_COUNT, Comment, CommentExtras, MentionUser, Status, StatusCategory, Ticket, TicketKey, TicketProvider,
-    Transition, comment_attachment,
+    ATTACHMENT_LIMIT, Attachment, COMMENT_ATTACHMENT_COUNT, Comment, CommentExtras, MentionUser, Status, StatusCategory, Ticket, TicketKey, TicketParent,
+    TicketProvider, Transition, comment_attachment,
 };
 use serde_json::{Value, json};
 use std::{
@@ -59,7 +59,7 @@ impl Jira {
     }
 
     fn fields(&self, with_description: bool) -> Vec<String> {
-        let mut fields: Vec<String> = ["summary", "status", "issuetype", "priority", "assignee", "updated", "comment"].map(String::from).into();
+        let mut fields: Vec<String> = ["summary", "status", "issuetype", "priority", "assignee", "updated", "comment", "parent"].map(String::from).into();
         if with_description {
             fields.extend(["description".into(), "attachment".into()]);
         }
@@ -146,7 +146,7 @@ impl TicketProvider for Jira {
         } else {
             Vec::new()
         };
-        let issue_url = format!("{}/browse/{key}", self.host);
+        let issue_url = browse_url(&self.host, key);
         let mut document = JiraDocument::new(&self.host, &issue_url, &files);
         Ok(parse_comments(&rows, &mut document))
     }
@@ -382,6 +382,23 @@ fn sprint_name(field: &Value) -> Option<String> {
     some_text(&active.or(sprints.last())?["name"])
 }
 
+fn browse_url(host: &str, key: &TicketKey) -> String {
+    format!("{host}/browse/{key}")
+}
+
+fn parse_parent(parent: &Value, host: &str) -> Option<TicketParent> {
+    let key = TicketKey::parse(parent["key"].as_str()?)?;
+    let fields = &parent["fields"];
+    let status = &fields["status"];
+    Some(TicketParent {
+        url: browse_url(host, &key),
+        key,
+        title: fields["summary"].as_str().unwrap_or_default().trim().to_owned(),
+        kind: text(&fields["issuetype"]["name"]),
+        status: status["name"].as_str().filter(|name| !name.trim().is_empty()).map(|_| parse_status(status)),
+    })
+}
+
 pub fn parse_issue(issue: &Value, host: &str, sprint_field: &str) -> Result<Ticket> {
     parse_issue_with_comments(issue, &[], host, sprint_field).map(|(ticket, _)| ticket)
 }
@@ -390,7 +407,7 @@ fn parse_issue_with_comments(issue: &Value, rows: &[Value], host: &str, sprint_f
     let key_text = issue["key"].as_str().context("Jira issue without a key")?;
     let key = TicketKey::parse(key_text).with_context(|| format!("Jira returned an odd key {key_text:?}"))?;
     let fields = &issue["fields"];
-    let url = format!("{host}/browse/{key}");
+    let url = browse_url(host, &key);
     let files = attachments(&fields["attachment"], host);
     let mut document = JiraDocument::new(host, &url, &files);
     let mut description = document.body(issue["renderedFields"]["description"].as_str(), fields["description"].as_str().unwrap_or_default());
@@ -410,6 +427,7 @@ fn parse_issue_with_comments(issue: &Value, rows: &[Value], host: &str, sprint_f
             updated: text(&fields["updated"]),
             description,
             comment_count: fields["comment"]["total"].as_u64().unwrap_or(0) as u32,
+            parent: parse_parent(&fields["parent"], host),
         },
         comments,
     ))
@@ -521,6 +539,43 @@ mod tests {
         match next {
             Some(token) => json!({ "issues": issues, "nextPageToken": token, "isLast": false }),
             None => json!({ "issues": issues, "isLast": true }),
+        }
+    }
+
+    #[test]
+    fn search_and_ticket_preserve_parent_metadata_without_requiring_it() {
+        let keys = ["ABC-20", "ABC-21", "ABC-22", "ABC-23", "ABC-24", "ABC-25"];
+        let mut page = search_page(&keys, None);
+        let issues = page["issues"].as_array_mut().unwrap();
+        issues[0]["fields"]["parent"] = json!({"key":"ABC-10", "fields":{
+            "summary":"  A parent Story  ", "issuetype":{"name":"Story"},
+            "status":{"name":"In Progress", "statusCategory":{"key":"indeterminate"}}
+        }});
+        issues[2]["fields"]["parent"] = json!({"key":"not-a-key"});
+        issues[3]["fields"]["parent"] = json!(["unexpected"]);
+        issues[4]["fields"]["parent"] = json!({"key":"ABC-11"});
+        issues[5]["fields"]["parent"] = Value::Null;
+        let detail_rows = issues.clone();
+        let fake = Arc::new(Fake::new(std::iter::once(page).chain(detail_rows)));
+        let jira = jira(&fake);
+        let expected = [
+            json!({"key":"ABC-10", "title":"A parent Story", "kind":"Story", "status":{"name":"In Progress", "category":"in-progress"},
+                "url":format!("{HOST}/browse/ABC-10")}),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            json!({"key":"ABC-11", "title":"", "kind":"", "status":null, "url":format!("{HOST}/browse/ABC-11")}),
+            Value::Null,
+        ];
+        let found = jira.search("project = ABC").unwrap();
+        assert_eq!(found.len(), keys.len());
+        for ((row, expected), key) in found.into_iter().zip(expected).zip(keys.map(self::key)) {
+            assert_eq!(row.key, key);
+            let detail = jira.ticket(&key).unwrap();
+            assert_eq!(detail.key, key);
+            for ticket in [row, detail] {
+                assert_eq!(serde_json::to_value(ticket).unwrap().get("parent"), Some(&expected));
+            }
         }
     }
 
@@ -646,7 +701,7 @@ mod tests {
         assert_eq!(first["jql"], "project = A");
         assert_eq!(first["maxResults"], 100);
         assert!(first.get("nextPageToken").is_none());
-        assert_eq!(first["fields"], json!(["summary", "status", "issuetype", "priority", "assignee", "updated", "comment", "customfield_10020"]));
+        assert_eq!(first["fields"], json!(["summary", "status", "issuetype", "priority", "assignee", "updated", "comment", "parent", "customfield_10020"]));
         assert_eq!(calls[1].2.as_ref().unwrap()["nextPageToken"], "tok2");
         assert_eq!(fake.header(0, "Authorization").as_deref(), Some("Basic bWVAYWNtZS5jb206dG9r"));
     }
@@ -671,7 +726,7 @@ mod tests {
         assert_eq!(calls[0].0, Method::Get);
         assert_eq!(
             calls[0].1,
-            "https://acme.atlassian.net/rest/api/2/issue/A-7?fields=summary%2Cstatus%2Cissuetype%2Cpriority%2Cassignee%2Cupdated%2Ccomment%2Cdescription%2Cattachment%2Ccustomfield_10020&expand=renderedFields"
+            "https://acme.atlassian.net/rest/api/2/issue/A-7?fields=summary%2Cstatus%2Cissuetype%2Cpriority%2Cassignee%2Cupdated%2Ccomment%2Cparent%2Cdescription%2Cattachment%2Ccustomfield_10020&expand=renderedFields"
         );
     }
 

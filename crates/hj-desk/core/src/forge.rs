@@ -231,19 +231,34 @@ impl ForgeRef {
         let (host, path) = if let Some(scp) = rest.strip_prefix("git@") {
             scp.split_once(':')?
         } else {
-            let no_scheme = rest.split_once("://").map_or(rest, |(_, r)| r);
-            let no_user = no_scheme.rsplit_once('@').map_or(no_scheme, |(_, r)| r);
-            no_user.split_once('/')?
+            let scheme = rest.split_once("://");
+            if let Some((prefix, _)) = scheme {
+                // A scheme starts the input and has the form ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
+                let (first, rest) = prefix.as_bytes().split_first()?;
+                if !first.is_ascii_alphabetic() || !rest.iter().all(|&byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')) {
+                    return None;
+                }
+            }
+            let (authority, path) = scheme.map_or(rest, |(_, r)| r).split_once('/')?;
+            // Only the authority can contain user info; an '@' in the path is not a host delimiter.
+            let mut host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+            if scheme.is_some()
+                && let Some((domain, port)) = host.split_once(':')
+            {
+                if !port.bytes().all(|byte| byte.is_ascii_digit()) || port.parse::<u16>().is_err() {
+                    return None;
+                }
+                host = domain;
+            }
+            (host, path)
         };
-        let mut parts = path.rsplitn(2, '/');
-        let name = parts.next()?.to_owned();
-        let owner = parts.next()?.rsplit('/').next()?.to_owned();
-        if name.is_empty() || owner.is_empty() {
+        let (owner, name) = path.split_once('/')?;
+        if owner.is_empty() || name.is_empty() || name.contains('/') {
             return None;
         }
-        match host {
-            "bitbucket.org" => Some(Self::Bitbucket { workspace: owner, slug: name }),
-            "github.com" => Some(Self::Github { owner, repo: name }),
+        match host.to_ascii_lowercase().as_str() {
+            "bitbucket.org" | "ssh.bitbucket.org" | "altssh.bitbucket.org" => Some(Self::Bitbucket { workspace: owner.to_owned(), slug: name.to_owned() }),
+            "github.com" | "ssh.github.com" => Some(Self::Github { owner: owner.to_owned(), repo: name.to_owned() }),
             _ => None,
         }
     }
@@ -386,6 +401,65 @@ mod tests {
         assert!(read_only.pr_comments(1).unwrap().is_empty());
         assert!(read_only.pr_comment(1, "42", true).unwrap().is_none());
         assert_eq!(*calls.lock().unwrap(), ["id", "account_id", "pull_requests", "compare_url", "recent_activity", "pr_comments", "pr_comment"]);
+    }
+
+    #[test]
+    fn reads_official_ssh_hosts_with_optional_ports() {
+        let bitbucket = Some(ForgeRef::Bitbucket { workspace: "ws".into(), slug: "repo".into() });
+        for url in [
+            "git@ssh.bitbucket.org:ws/repo.git",
+            "ssh://git@ssh.bitbucket.org/ws/repo.git",
+            "ssh://git@altssh.bitbucket.org:443/ws/repo.git",
+            "git@SSH.BITBUCKET.ORG:ws/repo.git",
+            "https://BITBUCKET.ORG:443/ws/repo.git",
+        ] {
+            assert_eq!(ForgeRef::from_remote_url(url), bitbucket, "{url}");
+        }
+
+        let github = Some(ForgeRef::Github { owner: "o".into(), repo: "r".into() });
+        for url in ["git@ssh.github.com:o/r.git", "ssh://git@ssh.github.com:443/o/r.git", "ssh://git@ssh.github.com:443/o/r.git/"] {
+            assert_eq!(ForgeRef::from_remote_url(url), github, "{url}");
+        }
+        assert_eq!(ForgeRef::from_remote_url("ssh://git@SSH.GITHUB.COM:443/O/R.git"), Some(ForgeRef::Github { owner: "O".into(), repo: "R".into() }));
+    }
+
+    #[test]
+    fn rejects_unofficial_hosts_invalid_ports_and_incomplete_paths() {
+        for url in [
+            "git@evil-bitbucket.org:ws/repo.git",
+            "ssh://git@bitbucket.org.evil.com:443/ws/repo.git",
+            "ssh://git@foo.bitbucket.org:443/ws/repo.git",
+            "ssh://git@ssh.github.com.evil.com:443/o/r.git",
+            "https://unknown.invalid/path@bitbucket.org/ws/repo.git",
+            "ssh://git@altssh.bitbucket.org:notaport/ws/repo.git",
+            "ssh://git@altssh.bitbucket.org:/ws/repo.git",
+            "ssh://git@altssh.bitbucket.org:+443/ws/repo.git",
+            "ssh://git@altssh.bitbucket.org:65536/ws/repo.git",
+            "git@ssh.bitbucket.org:/repo.git",
+            "ssh://git@ssh.github.com:443/o/.git",
+            "/local/path",
+        ] {
+            assert_eq!(ForgeRef::from_remote_url(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn rejects_paths_other_than_one_owner_and_one_repository() {
+        for url in [
+            "ssh://git@ssh.github.com:443/team/sub/repo.git",
+            "ssh://git@ssh.github.com:443//o/r.git",
+            "git@ssh.bitbucket.org:/ws/repo.git",
+            "git@ssh.bitbucket.org:ws//repo.git",
+        ] {
+            assert_eq!(ForgeRef::from_remote_url(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn rejects_scheme_delimiters_outside_a_valid_scheme_prefix() {
+        for url in ["/local/clones/ssh://git@ssh.github.com:443/o/r.git", "1ssh://git@ssh.github.com:443/o/r.git", "://bitbucket.org/ws/repo.git"] {
+            assert_eq!(ForgeRef::from_remote_url(url), None, "{url}");
+        }
     }
 
     #[test]

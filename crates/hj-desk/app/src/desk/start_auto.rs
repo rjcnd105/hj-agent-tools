@@ -7,7 +7,10 @@ use super::branch_picker::{BranchNames, BranchPicker};
 use super::running_agents::{self, RunningAgent};
 use super::*;
 use anyhow::{Context as _, ensure};
-use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::{
+    checkbox::Checkbox,
+    input::{Textarea, TextareaState},
+};
 use hj_desk_core::action::{AutoWork, AutoWorkInput, AutoWorkLaunch, MAX_PARALLEL_STARTS, StartAgent};
 use hj_desk_core::auto_work::{self, ExecutionChoice, WorkMode};
 use hj_desk_core::herdr::{self, TeamPreset};
@@ -58,10 +61,13 @@ impl HjDesk {
         let agents = session.config.agents.iter().filter(|agent| agent.name != "none").map(|agent| agent.name.clone()).collect();
         let base = StartAutoForm::base_picker(&self.snapshot, repo, window, cx);
         let preset_source = repo.map(|repo| (session.backend.runner.clone(), repo.path.clone()));
+        let (create_worktree, start_server) = launch_defaults(repo.and_then(|repo| session.config.repo(&repo.id)));
         let input = AutoWorkInput {
             desk: desk.name.clone(),
             repo: repo.map(|repo| repo.id.clone()).unwrap_or_default(),
             mode: WorkMode::Combined,
+            create_worktree,
+            start_server,
             base: repo.map(|repo| repo.base.clone()).unwrap_or_default(),
             head: repo.and_then(RepoEnv::configured_worktree).and_then(|tree| tree.branch.clone()),
             available_presets: vec![],
@@ -179,11 +185,18 @@ impl StartAutoForm {
         }
     }
 
+    fn launch_input(&self) -> AutoWorkInput {
+        let mut input = self.input.clone();
+        // The stored choice belongs to One branch, even after visiting the other modes.
+        input.create_worktree = input.mode.creates_worktree(input.create_worktree);
+        input
+    }
+
     fn update_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.preview = self.desk.upgrade().ok_or_else(|| "Desk is no longer available".to_owned()).and_then(|owner| {
             let desk = owner.read(cx);
             let session = desk.session.as_ref().ok_or_else(|| "Settings are not loaded".to_owned())?;
-            action::plan_auto_work(&desk.snapshot.env(&session.config), &self.tickets, &self.input).map_err(|error| error.to_string())
+            action::plan_auto_work(&desk.snapshot.env(&session.config), &self.tickets, &self.launch_input()).map_err(|error| error.to_string())
         });
         let value = if self.existing_route() {
             self.existing_edit.clone().unwrap_or_else(|| auto_work::ticket_context(&self.tickets))
@@ -251,7 +264,7 @@ impl StartAutoForm {
             return true;
         }
         self.store_edit(cx);
-        let mut input = self.input.clone();
+        let mut input = self.launch_input();
         input.base = self.base.value(cx).to_owned();
         input.edited_prompts = self.edit_slots().to_vec();
         let Ok(request) = serde_json::to_string(&input) else { return false };
@@ -274,15 +287,58 @@ impl StartAutoForm {
         let snapshot = desk.snapshot.clone();
         let Some(repo) = snapshot.repo_env(id) else { return };
         let source = desk.session.as_ref().map(|session| (session.backend.runner.clone(), repo.path.clone()));
+        let (create_worktree, start_server) = launch_defaults(desk.session.as_ref().and_then(|session| session.config.repo(id)));
         let (head, base) = (repo.configured_worktree().and_then(|tree| tree.branch.clone()), repo.base.clone());
         let picker = Self::base_picker(&snapshot, Some(repo), window, cx);
         self.store_edit(cx);
         self.input.repo = id.into();
         self.input.head = head;
         self.input.base = base;
+        self.input.create_worktree = create_worktree;
+        self.input.start_server = start_server;
         self.base = picker;
         self.load_presets(source, window, cx);
         self.update_preview(window, cx);
+    }
+
+    fn launch_options(&self, cx: &Context<Self>) -> impl IntoElement {
+        let mode = self.input.mode;
+        let worktree = mode.creates_worktree(self.input.create_worktree);
+        let worktree_reason = match mode {
+            WorkMode::Combined => None,
+            WorkMode::CurrentBranch => Some("Uses the current branch’s checkout"),
+            WorkMode::Parallel => Some("Parallel branches require separate worktrees"),
+        };
+        let has_server = self.desk.upgrade().is_some_and(|desk| desk.read(cx).snapshot.repo_env(&self.input.repo).is_some_and(|repo| repo.server.is_some()));
+        let server_reason = (!has_server).then_some("No local dev server is configured for this repository");
+        let server_label = if mode == WorkMode::Parallel { "Start a local dev server for each branch" } else { "Start local dev server" };
+        v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .child(launch_checkbox("start-auto-worktree", "Create worktree", worktree, worktree_reason).on_change(cx.listener(
+                        |form, value: &bool, window, cx| {
+                            form.store_edit(cx);
+                            form.input.create_worktree = *value;
+                            form.update_preview(window, cx);
+                        },
+                    )))
+                    .child(launch_checkbox("start-auto-server", server_label, has_server && self.input.start_server, server_reason).on_change(cx.listener(
+                        |form, value: &bool, window, cx| {
+                            form.store_edit(cx);
+                            form.input.start_server = *value;
+                            form.update_preview(window, cx);
+                        },
+                    ))),
+            )
+            .when(mode == WorkMode::Combined && !worktree, |group| {
+                group.child(
+                    label_line("start-auto-checkout-note", "Switch the existing checkout to the new branch".into()).text_color(cx.theme().muted_foreground),
+                )
+            })
     }
 
     fn modes(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -500,6 +556,7 @@ impl Render for StartAutoForm {
                         }),
                 )
             })
+            .when(!existing, |form| form.child(self.launch_options(cx)))
             .when(current, |form| {
                 form.child(
                     label_line(
@@ -589,6 +646,22 @@ impl Render for StartAutoForm {
                 form.child(label_line("start-auto-error", error.clone()).text_color(theme.danger))
             })
     }
+}
+
+fn launch_defaults(repo: Option<&hj_desk_core::config::Repo>) -> (bool, bool) {
+    (repo.is_none_or(|repo| repo.worktree), repo.is_some_and(|repo| repo.start_server && repo.server.is_some()))
+}
+
+fn launch_checkbox(id: &'static str, label: &'static str, checked: bool, disabled: Option<&'static str>) -> Checkbox {
+    Checkbox::new(id)
+        .accessibility_id(id)
+        .label(label)
+        .small()
+        .text_size(OVERLAY_FONT)
+        .flex_none()
+        .checked(checked)
+        .disabled(disabled.is_some())
+        .when_some(disabled, |checkbox, reason| checkbox.aria_description(reason).tooltip(reason))
 }
 
 fn plural_suffix(count: usize) -> &'static str {

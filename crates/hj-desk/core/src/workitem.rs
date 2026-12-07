@@ -263,6 +263,7 @@ mod tests {
     fn terminal(address: &str, agent: Option<&str>, cwd: &str) -> Terminal {
         Terminal {
             address: address.into(),
+            parent: None,
             agent: agent.map(str::to_owned),
             cwd: Some(cwd.into()),
             state: "live".into(),

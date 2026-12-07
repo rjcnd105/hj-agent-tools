@@ -255,6 +255,20 @@ fn write_spans(spans: &[BodySpan], out: &mut impl std::fmt::Write) -> std::fmt::
     Ok(())
 }
 
+/// Parent issue metadata returned alongside a ticket, without fetching the parent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketParent {
+    pub key: TicketKey,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub status: Option<Status>,
+    #[serde(default)]
+    pub url: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ticket {
     pub key: TicketKey,
@@ -280,6 +294,8 @@ pub struct Ticket {
     pub description: TicketBody,
     #[serde(default)]
     pub comment_count: u32,
+    #[serde(default)]
+    pub parent: Option<TicketParent>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -688,7 +704,22 @@ mod tests {
             updated: String::new(),
             description: TicketBody::default(),
             comment_count: 0,
+            parent: None,
         }
+    }
+
+    #[test]
+    fn ticket_parent_is_optional_in_cached_json() {
+        use serde_json::{from_value, json, to_value};
+
+        let cached = json!({"key":"ABC-12", "title":"Child", "status":{"name":"Open", "category":"todo"}});
+        let old: Ticket = from_value(cached.clone()).unwrap();
+        assert_eq!(to_value(old).unwrap().get("parent"), Some(&json!(null)));
+
+        let mut cached = cached;
+        cached["parent"] = json!({"key":"ABC-10"});
+        let ticket: Ticket = from_value(cached).unwrap();
+        assert_eq!(to_value(ticket).unwrap()["parent"], json!({"key":"ABC-10", "title":"", "kind":"", "status":null, "url":""}));
     }
 
     #[test]

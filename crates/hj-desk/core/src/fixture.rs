@@ -6,7 +6,7 @@ use crate::feed::{PrActivity, PrActivityKind, RecentTicketScope, TicketCommentEn
 use crate::forge::{Forge, MergeStrategy, NewPullRequest, PrComment, PrState, PullRequest, ReviewState};
 use crate::ticket::{
     Attachment, BodyBlock as Block, BodySpan as Span, COMMENT_ATTACHMENT_COUNT, Comment, MentionUser, Status, StatusCategory, Ticket, TicketBody, TicketKey,
-    TicketProvider, Transition, comment_attachment,
+    TicketParent, TicketProvider, Transition, comment_attachment,
 };
 use crate::time;
 use anyhow::{Result, anyhow, ensure};
@@ -85,6 +85,7 @@ pub fn ticket(key: &str, title: &str, status: &str, sprint: Option<&str>) -> Tic
         updated: "2026-12-01T09:00:00.000+0900".into(),
         description: Default::default(),
         comment_count: 0,
+        parent: None,
     }
 }
 
@@ -210,6 +211,22 @@ impl Tickets {
         let key = ticket.key.clone();
         self.tickets.get_mut().unwrap().push(ticket);
         self.comments.get_mut().unwrap().extend(comments.into_iter().map(|comment| (key.clone(), comment)));
+        self
+    }
+
+    /// Link two existing demo tickets without adding another row or fetching it.
+    pub fn with_story_parent(mut self, child_key: &str, parent_key: &str) -> Self {
+        let tickets = self.tickets.get_mut().unwrap();
+        let story = tickets.iter_mut().find(|ticket| ticket.key.as_str() == parent_key).expect("the parent Story is on the demo board");
+        story.kind = "Story".into();
+        let parent = TicketParent {
+            key: story.key.clone(),
+            title: story.title.clone(),
+            kind: story.kind.clone(),
+            status: Some(story.status.clone()),
+            url: story.url.clone(),
+        };
+        tickets.iter_mut().find(|ticket| ticket.key.as_str() == child_key).expect("the child is on the demo board").parent = Some(parent);
         self
     }
 

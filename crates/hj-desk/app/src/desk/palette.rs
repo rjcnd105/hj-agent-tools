@@ -253,6 +253,7 @@ impl HjDesk {
                 .changes_action_target(window, cx)
                 .or_else(|| self.graph_commit_target())
                 .or_else(|| self.detail.selected_target(&self.snapshot, window, cx))
+                .or_else(|| self.selected_worktree_target())
                 .or_else(|| {
                     let Selection::InRepo { repo, kind: SelectionKind::PullRequest, name } = self.ui.selected.as_ref()? else { return None };
                     let pr = self.snapshot.pull_request(repo, name.parse().ok()?)?.clone();

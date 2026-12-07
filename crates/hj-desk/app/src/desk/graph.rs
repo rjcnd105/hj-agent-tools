@@ -12,7 +12,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputEvent, InputState},
     list::ListItem,
-    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem, ShowContextMenu},
     popover::Popover,
     scroll::{ScrollableMask, Scrollbar, ScrollbarMode},
     spinner::Spinner,
@@ -20,10 +20,10 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, CursorStyle, Entity, FocusHandle, Focusable as _, Hsla, InteractiveElement as _, IntoElement, Modifiers,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PathBuilder, Pixels, Point, Role, ScrollHandle, ScrollStrategy,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, UniformListScrollHandle, WeakEntity, Window, canvas,
-    div, point, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Bounds, Context, CursorStyle, Entity, FocusHandle, Focusable as _, Font, Hsla, InteractiveElement as _, IntoElement,
+    Modifiers, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PathBuilder, Pixels, Point, Role, ScrollEvent,
+    ScrollHandle, ScrollStrategy, SharedString, Size, StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
+    UniformListScrollHandle, WeakEntity, Window, anchored, canvas, deferred, div, point, prelude::FluentBuilder as _, px, size,
 };
 use gpui_kit::{AssetSource as _, assets::IconName};
 use hj_desk_core::action::{self, RefTarget, RepoEnv, Target, ViewOp};
@@ -35,10 +35,12 @@ use hj_desk_core::git::{
 use hj_desk_core::{forge::PrState, run::Runner, store};
 use hj_desk_providers::time;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::PathBuf,
+    rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 
 #[cfg(test)]
@@ -278,6 +280,8 @@ pub(super) struct GraphPane {
     parked: VecDeque<(History, UniformListScrollHandle)>,
     desk: Option<String>,
     author_picker: Option<AuthorPicker>,
+    ref_stack: Option<GraphRefStack>,
+    suppressed_ref_hover: Option<Point<Pixels>>,
     compare_drag: Option<WeakEntity<CompareDrag>>,
     columns: GraphColumnWidths,
     column_drag: Option<ColumnDrag>,
@@ -364,7 +368,7 @@ struct History {
     task: Option<Task<()>>,
     stale: bool,
     rows: Vec<Entry>,
-    /// Branch decorations on the installed pages (including the overflow tooltip).
+    /// Branch decorations on the installed pages, including stacked refs.
     branch_refs: Option<Arc<BTreeSet<String>>>,
     drafts: DraftRows,
     selection: Option<CommitSelection>,
@@ -496,18 +500,154 @@ struct Entry {
 #[derive(Default)]
 struct CommitRefs {
     head: bool,
-    chip: Option<CommitChip>,
-    more: Option<RefOverflow>,
+    items: Option<Arc<[CommitChip]>>,
+    width: Option<Box<RefStackWidth>>,
+    #[cfg(test)]
+    width_probes: usize,
 }
 
-struct RefOverflow {
-    count: SharedString,
-    names: SharedString,
+struct RefStackWidth {
+    font: Font,
+    size: Pixels,
+    next: usize,
+    widest: Pixels,
+}
+
+impl CommitRefs {
+    fn primary(&self) -> Option<&CommitChip> {
+        self.items.as_deref()?.first()
+    }
+
+    fn stack(&self) -> Option<&Arc<[CommitChip]>> {
+        self.items.as_ref().filter(|items| items.len() >= 2)
+    }
+
+    fn stack_width(&mut self, window: &Window, cap: Pixels) -> Pixels {
+        let text_style = window.text_style();
+        let font_size = ROW_META_FONT.to_pixels(window.rem_size());
+        self.measure_stack_width(text_style.font(), font_size, cap, |name| {
+            let run = text_style.to_run(name.len());
+            window.text_system().shape_line(name, font_size, &[run], None).width()
+        })
+    }
+
+    fn measure_stack_width(&mut self, font: Font, size: Pixels, cap: Pixels, mut measure: impl FnMut(SharedString) -> Pixels) -> Pixels {
+        // Widths are in logical pixels; GPUI shapes with the resolved size and
+        // Font. A higher cap can resume; a ref or metrics change starts over.
+        let cached = match self.width.as_mut() {
+            Some(previous) if previous.font == font && previous.size == size => previous,
+            _ => self.width.insert(Box::new(RefStackWidth { font, size, next: 0, widest: px(0.) })),
+        };
+        let items = self.items.as_ref().expect("only disclosures request a stack width");
+        while cached.widest < cap {
+            let Some(chip) = items.get(cached.next) else { break };
+            let StackRef(_, name, icon, head, _) = chip.stack_row();
+            let icons = usize::from(icon.is_some()) + usize::from(icon.is_some() && head);
+            let fixed = 2. * (REF_STACK_BORDER + REF_STACK_PAD) + (REF_STACK_ICON + REF_STACK_GAP) * icons as f32;
+            cached.widest = cached.widest.max(measure(name) + fixed);
+            cached.next += 1;
+            #[cfg(test)]
+            {
+                self.width_probes += 1;
+            }
+        }
+        cached.widest.min(cap)
+    }
 }
 
 enum CommitChip {
     DetachedHead,
     Ref { id: SharedString, label: SharedString, visible: SharedString, icon: IconName, head: bool, tracking: bool, target: Arc<Target> },
+}
+
+const REF_STACK_ROW: Pixels = px(24.);
+const REF_STACK_INSET: Pixels = px(8.);
+const REF_STACK_PAD: Pixels = px(6.);
+const REF_STACK_GAP: Pixels = px(4.);
+const REF_STACK_ICON: Pixels = px(12.);
+const REF_STACK_BORDER: Pixels = px(1.);
+const REF_STACK_LEAVE: Duration = Duration::from_millis(120);
+
+#[derive(Clone)]
+struct RefStackAnchor {
+    repo: String,
+    sha: String,
+    index: usize,
+    items: Arc<[CommitChip]>,
+    trigger: FocusHandle,
+}
+
+impl RefStackAnchor {
+    fn trigger_id(&self) -> SharedString {
+        format!("graph-ref-stack-trigger-{}-{}", self.repo, self.sha).into()
+    }
+
+    fn item_id(&self, prefix: &str, name: &str) -> SharedString {
+        format!("graph-ref-stack-item-{}-{}-{prefix}{name}", self.repo, self.sha).into()
+    }
+}
+
+struct GraphRefStack {
+    anchor: RefStackAnchor,
+    trigger_bounds: Bounds<Pixels>,
+    bounds: Bounds<Pixels>,
+    viewport: Size<Pixels>,
+    scroll_offset: Point<Pixels>,
+    horizontal_offset: Point<Pixels>,
+    flipped: bool,
+    scroll: UniformListScrollHandle,
+    focus: FocusHandle,
+    focused: usize,
+    leave: Option<Task<()>>,
+    menu: bool,
+    _keys: Subscription,
+}
+
+impl GraphRefStack {
+    fn width_cap(viewport: Pixels) -> Pixels {
+        px(480.).min((viewport - REF_STACK_INSET * 2.).max(px(0.)))
+    }
+
+    fn position(trigger: Bounds<Pixels>, viewport: Size<Pixels>, bottom: Pixels, width: Pixels, count: usize) -> (Bounds<Pixels>, bool) {
+        let border = REF_STACK_BORDER * 2.;
+        let wanted = REF_STACK_ROW * count.min(8) as f32 + border;
+        let end = bottom.min(viewport.height - REF_STACK_INSET);
+        let below = end - trigger.top();
+        let above = trigger.top() - REF_STACK_INSET + REF_STACK_ROW + border;
+        let flipped = below < wanted && above > below;
+        let available = if flipped { above } else { below };
+        let rows = (((available - border) / REF_STACK_ROW).floor() as usize).clamp(1, count.min(8));
+        let height = REF_STACK_ROW * rows as f32 + border;
+        let width = width.max(trigger.size.width).min(Self::width_cap(viewport.width));
+        let left = trigger.left().clamp(REF_STACK_INSET, (viewport.width - REF_STACK_INSET - width).max(REF_STACK_INSET));
+        let top = if flipped { trigger.top() - REF_STACK_ROW * (rows - 1) as f32 } else { trigger.top() };
+        let top = top.clamp(REF_STACK_INSET, (end - height).max(REF_STACK_INSET));
+        (Bounds { origin: point(left, top), size: size(width, height) }, flipped)
+    }
+
+    fn visual_slot(&self, index: usize) -> usize {
+        if self.flipped { self.anchor.items.len() - 1 - index } else { index }
+    }
+
+    fn menu_position(&self, index: usize) -> Point<Pixels> {
+        let y = if index == 0 {
+            if self.flipped { self.bounds.bottom() - REF_STACK_ROW } else { self.bounds.top() }
+        } else {
+            let offset = self.scroll.0.borrow().base_handle.offset().y;
+            let base = if self.flipped { self.bounds.top() } else { self.bounds.top() + REF_STACK_ROW };
+            base + REF_STACK_ROW * (self.visual_slot(index) - usize::from(!self.flipped)) as f32 + offset
+        };
+        point(self.bounds.left() + REF_STACK_INSET, y + REF_STACK_ROW / 2.)
+    }
+
+    fn contains(&self, position: Point<Pixels>) -> bool {
+        // Bridge any gap caused by clamping the card independently of the cell.
+        let primary = Bounds {
+            origin: point(self.bounds.left(), if self.flipped { self.bounds.bottom() - REF_STACK_ROW } else { self.bounds.top() }),
+            size: size(self.bounds.size.width, REF_STACK_ROW),
+        };
+        self.bounds.contains(&position) || primary.union(&self.trigger_bounds).contains(&position)
+    }
 }
 
 struct Page {
@@ -586,6 +726,8 @@ impl GraphPane {
             parked: VecDeque::new(),
             desk: None,
             author_picker: None,
+            ref_stack: None,
+            suppressed_ref_hover: None,
             compare_drag: None,
             columns: GraphColumnWidths::default(),
             column_drag: None,
@@ -719,6 +861,14 @@ impl GraphPane {
                 history.roots = roots;
                 history.replace_on_next_load();
             }
+        }
+    }
+}
+
+impl GraphPane {
+    pub(super) fn clear_selection(&mut self) {
+        if let Some(history) = &mut self.history {
+            history.selection = None;
         }
     }
 }
@@ -1146,9 +1296,19 @@ impl HjDesk {
         }
     }
 
-    fn click_graph_commit(&mut self, ix: usize, row: &Selection, modifiers: Modifiers, window: &mut Window, cx: &mut Context<Self>) {
+    fn click_graph_commit(&mut self, ix: usize, row: &Selection, event: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(history) = &mut self.graph.history else { return };
         if !history.rows.get(ix).is_some_and(|entry| history.selected_commit(Some(row)) == Some(entry.commit.sha.as_str())) {
+            return;
+        }
+        let modifiers = event.modifiers();
+        if event.click_count() == 1
+            && modifiers == Modifiers::default()
+            && self.ui.selected.as_ref() == Some(row)
+            && history.selection.as_ref().is_none_or(|set| set.rows.as_slice() == [ix])
+        {
+            self.graph.focus.focus(window, cx);
+            self.clear_selection(window, cx);
             return;
         }
         let mut set = history.selection.take();
@@ -1181,9 +1341,7 @@ impl HjDesk {
                     set.rows.remove(at);
                     let Some(&first) = set.rows.first() else {
                         self.graph.focus.focus(window, cx);
-                        self.ui.selected = None;
-                        self.rebuild(window, cx);
-                        self.reload_detail(window, cx);
+                        self.clear_selection(window, cx);
                         return;
                     };
                     if set.focus == ix {
@@ -1254,6 +1412,184 @@ impl HjDesk {
             && action::menu(target, &self.snapshot.env(&session.config)).iter().any(|item| item.id == CHECKOUT && item.disabled.is_none())
         {
             self.invoke(target.clone(), CHECKOUT, window, cx);
+        }
+    }
+
+    fn ref_stack_context(&self, anchor: &RefStackAnchor) -> bool {
+        !self.graph.refs_mode
+            && !self.changes.active
+            && self.graph.history.as_ref().is_some_and(|history| {
+                history.repo == anchor.repo
+                    && history
+                        .rows
+                        .get(anchor.index)
+                        .is_some_and(|row| row.commit.sha == anchor.sha && row.refs.stack().is_some_and(|refs| Arc::ptr_eq(refs, &anchor.items)))
+            })
+    }
+
+    fn ref_stack_current(&self, stack: &GraphRefStack, window: &Window) -> bool {
+        self.ref_stack_context(&stack.anchor)
+            && stack.viewport == window.viewport_size()
+            && stack.scroll_offset == self.graph.scroll.0.borrow().base_handle.offset()
+            && stack.horizontal_offset == self.graph.horizontal_scroll.offset()
+    }
+
+    fn open_ref_stack(&mut self, anchor: RefStackAnchor, trigger: Bounds<Pixels>, keyboard: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ref_stack_context(&anchor) || cx.has_active_drag() || (!keyboard && self.graph.suppressed_ref_hover.is_some()) {
+            return;
+        }
+        if let Some(stack) = self.graph.ref_stack.as_mut() {
+            // Moving over an adjacent trigger during the leave grace period must not steal the card.
+            if keyboard && stack.anchor.trigger == anchor.trigger {
+                stack.leave = None;
+                stack.focus.focus(window, cx);
+                cx.notify();
+            }
+            return;
+        }
+        let viewport = window.viewport_size();
+        let base_scroll = &self.graph.scroll.0.borrow().base_handle;
+        let bottom = base_scroll.bounds().bottom() + Scrollbar::width();
+        let refs = &mut self.graph.history.as_mut().expect("validated stack history").rows[anchor.index].refs;
+        let width = refs.stack_width(window, GraphRefStack::width_cap(viewport.width));
+        let (bounds, flipped) = GraphRefStack::position(trigger, viewport, bottom, width, anchor.items.len());
+        let scroll = UniformListScrollHandle::new();
+        if flipped {
+            scroll.scroll_to_item(anchor.items.len() - 2, ScrollStrategy::Bottom);
+        }
+        let focused = usize::from(matches!(anchor.items[0], CommitChip::DetachedHead));
+        let focus = cx.focus_handle();
+        if keyboard {
+            focus.focus(window, cx);
+        }
+        let owner = cx.weak_entity();
+        let id = window.window_handle().window_id();
+        let keys = cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle().window_id() == id {
+                let _ = owner.update(cx, |desk, cx| desk.ref_stack_key(&event.keystroke, window, cx));
+            }
+        });
+        self.graph.suppressed_ref_hover = None;
+        self.graph.ref_stack = Some(GraphRefStack {
+            anchor,
+            trigger_bounds: trigger,
+            bounds,
+            viewport,
+            scroll_offset: base_scroll.offset(),
+            horizontal_offset: self.graph.horizontal_scroll.offset(),
+            flipped,
+            scroll,
+            focus,
+            focused,
+            leave: None,
+            menu: false,
+            _keys: keys,
+        });
+        cx.notify();
+    }
+
+    fn close_ref_stack(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(stack) = self.graph.ref_stack.take() {
+            let pointer = window.mouse_position();
+            // After dismissing, even a secondary row can expose another ref trigger under the pointer.
+            if restore_focus || stack.contains(pointer) {
+                self.graph.suppressed_ref_hover = Some(pointer);
+            }
+            if restore_focus {
+                stack.anchor.trigger.focus(window, cx);
+            } else if stack.focus.is_focused(window) {
+                self.graph.focus.focus(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn ref_stack_leave(&mut self, outside_window: bool, window: &Window, cx: &mut Context<Self>) {
+        let menu_open = self.render_action_popup().is_some();
+        let Some(stack) = self.graph.ref_stack.as_mut() else { return };
+        if (!outside_window && stack.contains(window.mouse_position())) || (stack.menu && menu_open) || stack.focus.is_focused(window) {
+            stack.leave = None;
+        } else if stack.leave.is_none() {
+            stack.leave = Some(cx.spawn_in(window, async move |desk, cx| {
+                cx.background_executor().timer(REF_STACK_LEAVE).await;
+                let _ = desk.update_in(cx, |desk, window, cx| desk.close_ref_stack(false, window, cx));
+            }));
+        }
+    }
+
+    fn ref_stack_menu(&mut self, target: &Target, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu(target.clone(), position, window, cx);
+        if self.render_action_popup().is_some()
+            && let Some(stack) = self.graph.ref_stack.as_mut()
+        {
+            stack.menu = true;
+            stack.leave = None;
+        }
+    }
+
+    fn ref_stack_key(&mut self, key: &gpui_kit::Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(stack) = self.graph.ref_stack.as_ref() else { return };
+        if stack.menu && self.render_action_popup().is_some() {
+            // The positioned registry menu owns Escape and other keys until it dismisses.
+            return;
+        }
+        if key.key == "escape" {
+            self.close_ref_stack(true, window, cx);
+        } else if key.key == "tab" && (stack.focus.is_focused(window) || stack.anchor.trigger.is_focused(window)) {
+            self.close_ref_stack(true, window, cx);
+            if key.modifiers.shift {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
+            }
+        } else if !stack.focus.is_focused(window) {
+            if !stack.anchor.trigger.is_focused(window) || !matches!(key.key.as_str(), "enter" | "space") {
+                return;
+            }
+            stack.focus.focus(window, cx);
+            cx.notify();
+        } else {
+            let first = usize::from(matches!(stack.anchor.items[0], CommitChip::DetachedHead));
+            let last = stack.anchor.items.len() - 1;
+            let current = stack.focused;
+            let (top, bottom) = if stack.flipped { (last, first) } else { (first, last) };
+            let next = match key.key.as_str() {
+                "enter" => {
+                    if let StackRef(_, _, _, _, Some(target)) = stack.anchor.items[current].stack_row() {
+                        let target = target.clone();
+                        self.activate_graph_ref(&target, 1, true, window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "up" if stack.flipped => (current + 1).min(last),
+                "down" if !stack.flipped => (current + 1).min(last),
+                "up" | "down" => current.saturating_sub(1).max(first),
+                "home" => top,
+                "end" => bottom,
+                _ => return,
+            };
+            let stack = self.graph.ref_stack.as_mut().unwrap();
+            stack.focused = next;
+            if next > 0 {
+                let slot = stack.visual_slot(next) - usize::from(!stack.flipped);
+                stack.scroll.scroll_to_item(slot, ScrollStrategy::Nearest);
+            }
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+
+    fn activate_graph_ref(&mut self, target: &Target, count: usize, retain_ref_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let selection = match target {
+            Target::Branch { repo, name, kind, .. } => branch_selection(repo, name, kind, || self.snapshot.item(repo, name).is_some()),
+            Target::Tag { repo, name } => in_repo(repo, Kind::Tag, name),
+            _ => return,
+        };
+        let focused = self.graph.ref_stack.as_ref().filter(|stack| retain_ref_focus && stack.focus.is_focused(window)).map(|stack| stack.focus.clone());
+        self.click_graph_ref(selection, target, count, window, cx);
+        if let Some(focus) = focused {
+            focus.focus(window, cx);
         }
     }
 
@@ -1492,7 +1828,131 @@ impl HjDesk {
             .child(header)
             .child(div().flex_1().min_h_0().child(body))
             .child(Self::column_drag_events(cx.weak_entity(), self.graph.column_drag.is_some()))
+            .children(self.render_graph_ref_stack(window, cx))
+            .when(self.graph.ref_stack.is_some() || self.graph.suppressed_ref_hover.is_some(), |graph| graph.child(Self::ref_stack_events(cx.weak_entity())))
             .into_any_element()
+    }
+
+    fn render_graph_ref_stack(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let stack = self.graph.ref_stack.as_ref()?;
+        let owner = cx.weak_entity();
+        if !self.ref_stack_current(stack, window) {
+            window.defer(cx, move |window, cx| {
+                let _ = owner.update(cx, |desk, cx| desk.close_ref_stack(false, window, cx));
+            });
+            return None;
+        }
+        if stack.menu && self.render_action_popup().is_none() {
+            let owner = owner.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = owner.update(cx, |desk, cx| {
+                    if let Some(stack) = &mut desk.graph.ref_stack {
+                        stack.menu = false;
+                    }
+                    desk.ref_stack_leave(false, window, cx);
+                });
+            });
+        }
+        let length = stack.anchor.items.len();
+        let flipped = stack.flipped;
+        let focus = stack.focus.clone();
+        let focused = stack.focused;
+        let anchor = stack.anchor.clone();
+        let primary = render_stack_ref(&anchor, 0, (focused == 0).then_some(&focus), &owner, window, cx);
+        let list = gpui_kit::uniform_list("graph-ref-stack-siblings", length - 1, move |range, window, cx| {
+            range
+                .map(|slot| {
+                    let index = if flipped { length - 1 - slot } else { slot + 1 };
+                    render_stack_ref(&anchor, index, (focused == index).then_some(&focus), &owner, window, cx)
+                })
+                .collect()
+        })
+        .w_full()
+        .h((stack.bounds.size.height - REF_STACK_ROW - REF_STACK_BORDER * 2.).max(px(0.)))
+        .flex_none()
+        .track_scroll(&stack.scroll);
+        let mut rows = v_flex().id("graph-ref-stack-list").accessibility_id("graph-ref-stack-list").role(Role::List).aria_label("Commit refs").test_support();
+        rows = if flipped { rows.child(list).child(primary) } else { rows.child(primary).child(list) };
+        let card = v_flex()
+            .id("graph-ref-stack")
+            .accessibility_id("graph-ref-stack")
+            .role(Role::Group)
+            .aria_label("Refs on this commit")
+            .test_support()
+            .block_mouse_except_scroll()
+            .w(stack.bounds.size.width)
+            .h(stack.bounds.size.height)
+            .rounded(cx.theme().radius)
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_md()
+            .child(rows);
+        Some(deferred(anchored().position(stack.bounds.origin).child(card)).with_priority(gpui_kit::base::POPUP_PRIORITY - 1).into_any_element())
+    }
+
+    fn ref_stack_events(owner: WeakEntity<Self>) -> impl IntoElement {
+        canvas(
+            |_, _, _| (),
+            move |_, (), window, _| {
+                let moved = owner.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase.capture() {
+                        let _ = moved.update(cx, |desk, cx| {
+                            if desk.graph.suppressed_ref_hover.is_some_and(|position| position != event.position) {
+                                desk.graph.suppressed_ref_hover = None;
+                                cx.notify();
+                            }
+                            desk.ref_stack_leave(false, window, cx);
+                        });
+                    }
+                });
+                let exited = owner.clone();
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
+                    if phase.capture() {
+                        let _ = exited.update(cx, |desk, cx| {
+                            desk.graph.suppressed_ref_hover = None;
+                            desk.ref_stack_leave(true, window, cx);
+                        });
+                    }
+                });
+                let clicked = owner.clone();
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase.capture() {
+                        let _ = clicked.update(cx, |desk, cx| {
+                            if let Some(stack) = &desk.graph.ref_stack
+                                && !stack.contains(event.position)
+                                && !(stack.menu && desk.render_action_popup().is_some())
+                            {
+                                desk.close_ref_stack(false, window, cx);
+                            }
+                        });
+                    }
+                });
+                let scrolled = owner.clone();
+                window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                    if phase.capture() {
+                        let _ = scrolled.update(cx, |desk, cx| {
+                            let Some(stack) = &desk.graph.ref_stack else { return };
+                            if stack.bounds.contains(&event.position) && !(stack.menu && desk.render_action_popup().is_some()) {
+                                let list = &stack.scroll.0.borrow().base_handle;
+                                let delta = event.delta.pixel_delta(REF_STACK_ROW);
+                                let y = (list.offset().y + delta.y).clamp(-list.max_offset().y, px(0.));
+                                list.set_offset(point(px(0.), y));
+                                cx.stop_propagation();
+                                cx.notify();
+                            } else if desk.graph.scroll.0.borrow().base_handle.bounds().contains(&event.position)
+                                && !(stack.menu && desk.render_action_popup().is_some())
+                            {
+                                desk.close_ref_stack(false, window, cx);
+                            }
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
     }
 
     fn column_drag_events(owner: WeakEntity<Self>, dragging: bool) -> impl IntoElement {
@@ -1597,21 +2057,26 @@ impl HjDesk {
         let defaults = self.graph.columns == GraphColumnWidths::default();
         let columns = self.graph.columns.layout(viewport, scale);
         let width = |column| px(columns.width(column));
-        let list = gpui_kit::uniform_list("graph-list", count, move |range, _, cx| {
+        let list = gpui_kit::uniform_list("graph-list", count, move |range, window, cx| {
             let Some(entity) = owner.upgrade() else { return Vec::new() };
-            let desk = entity.read(cx);
-            let Some(history) = &desk.graph.history else { return Vec::new() };
-            range
-                .filter_map(|ix| {
-                    if let Some((draft, head)) = history.drafts.at(ix) {
-                        let stat = desk.snapshot.draft(&history.repo, &draft.path)?;
-                        Some(draft_row(draft, stat, &history.rows[head], history, columns, &owner, cx))
-                    } else {
-                        let commit = history.drafts.commit_index(ix);
-                        history.rows.get(commit).map(|entry| commit_row((commit, entry), history, columns, now, author_count > 0, &owner, cx))
-                    }
-                })
-                .collect()
+            entity.update(cx, |desk, cx| {
+                let Some(history) = &desk.graph.history else { return Vec::new() };
+                range
+                    .filter_map(|ix| {
+                        if let Some((draft, head)) = history.drafts.at(ix) {
+                            let stat = desk.snapshot.draft(&history.repo, &draft.path)?;
+                            Some(draft_row(draft, stat, &history.rows[head], history, columns, &owner, cx))
+                        } else {
+                            let commit = history.drafts.commit_index(ix);
+                            history.rows.get(commit).map(|entry| {
+                                let open =
+                                    desk.graph.ref_stack.as_ref().is_some_and(|stack| stack.anchor.index == commit && desk.ref_stack_current(stack, window));
+                                commit_row((commit, entry), history, columns, (now, author_count > 0), (open, &owner), window, cx)
+                            })
+                        }
+                    })
+                    .collect()
+            })
         })
         .size_full()
         .track_scroll(&self.graph.scroll)
@@ -2226,6 +2691,8 @@ fn draft_row(draft: &DraftHead, stat: &DraftStat, head: &Entry, history: &Histor
                 } else {
                     in_repo(&repo, Kind::Worktree, &path.to_string_lossy())
                 };
+                // A Draft is also a shortcut to its Changes. Keep that navigation
+                // even if Work already has the same Work Item selected.
                 desk.select_graph_revision(selection, window, cx);
                 desk.open_draft_changes(&repo, &path, None, window, cx);
             });
@@ -2393,10 +2860,10 @@ fn commit_row(
     (ix, entry): (usize, &Entry),
     history: &History,
     columns: ColumnLayout,
-    now: i64,
-    filtered: bool,
-    owner: &WeakEntity<HjDesk>,
-    cx: &App,
+    (now, filtered): (i64, bool),
+    (ref_open, owner): (bool, &WeakEntity<HjDesk>),
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     let scale = columns.scale;
     let row_h = ROW * scale;
@@ -2424,7 +2891,7 @@ fn commit_row(
     let hover = onto.clone();
     let draft_onto = onto.clone();
     let draft_hover = onto.repo.clone();
-    let first = entry.refs.chip.as_ref();
+    let first = entry.refs.primary();
     let colors = lane_colors(cx);
     let color = colors[entry.lanes.lane % colors.len()];
     let hint = entry.lanes.branch.as_ref().filter(|_| first.is_none());
@@ -2448,7 +2915,7 @@ fn commit_row(
         .w_full()
         .text_size(ROW_FONT)
         .on_click(move |event, window, cx| {
-            let _ = click.update(cx, |desk, cx| desk.click_graph_commit(ix, &selection, event.modifiers(), window, cx));
+            let _ = click.update(cx, |desk, cx| desk.click_graph_commit(ix, &selection, event, window, cx));
         })
         .on_drag(onto.clone(), move |from: &DragRef, anchor, window, cx| {
             let RefTarget::Commit { sha } = &from.reference else { unreachable!() };
@@ -2589,7 +3056,14 @@ fn commit_row(
                                     .when(first.is_none() && !selected, |bar| bar.invisible().group_hover("graph-row", |style| style.visible())),
                             )
                         })
-                        .when_some(first, |cell, chip| cell.child(commit_chip(chip, owner, color, refs_width, scale, cx)))
+                        .when_some(first, |cell, chip| {
+                            let chip = commit_chip(chip, owner, (color, refs_width, scale), (entry.refs.stack().is_some(), ref_open), cx);
+                            let Some(items) = entry.refs.stack() else { return cell.child(chip) };
+                            let focus_key = SharedString::from(format!("graph-ref-stack-focus-{}-{}", history.repo, commit.sha));
+                            let trigger = window.use_keyed_state(focus_key, cx, |_, cx| cx.focus_handle()).read(cx).clone();
+                            let anchor = RefStackAnchor { repo: history.repo.clone(), sha: commit.sha.clone(), index: ix, items: items.clone(), trigger };
+                            cell.child(ref_stack_trigger(chip, anchor, ref_open, owner, cx))
+                        })
                         .when_some(hint, |cell, branch| {
                             let branch = SharedString::from(branch);
                             cell.child(
@@ -2610,21 +3084,6 @@ fn commit_row(
                                     .bg(color.opacity(0.12))
                                     .when(!selected, |chip| chip.invisible().group_hover("graph-row", |style| style.visible()))
                                     .child(branch),
-                            )
-                        })
-                        .when_some(entry.refs.more.as_ref(), |cell, more| {
-                            let names = more.names.clone();
-                            cell.child(
-                                div()
-                                    .id("graph-more-refs")
-                                    .test_support()
-                                    .role(Role::Label)
-                                    .aria_label(names.clone())
-                                    .tooltip(move |window, cx| Tooltip::new(names.clone()).build(window, cx))
-                                    .flex_none()
-                                    .text_size(ROW_META_FONT)
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(observed_graph_text(more.count.clone())),
                             )
                         }),
                 )
@@ -2796,90 +3255,259 @@ fn graph_ref_name(raw: &str) -> Option<&str> {
 fn install_commit_refs(rows: &mut [Entry], branches: &[git::Branch], repo: &str) -> BTreeSet<String> {
     let mut branch_refs = BTreeSet::new();
     let by_name: HashMap<_, _> = branches.iter().map(|b| ((b.name.as_str(), b.kind == RefKind::Local), b)).collect();
-    let upstreams: HashSet<_> = branches.iter().filter(|b| b.kind == RefKind::Local).filter_map(|b| Some((b.sha.as_str(), b.upstream.as_deref()?))).collect();
+    // Git's %(HEAD) branch marker describes the same checkout as the graph
+    // walk. The parsed log has already lost the distinction between “->” and “,”.
+    let attached =
+        branches.iter().find(|branch| branch.kind == RefKind::Local && branch.is_head).map(|branch| (&branch.sha, format!("refs/heads/{}", branch.name)));
     for row in rows {
         let commit = &row.commit;
         let head = commit.refs.iter().any(|r| r == "HEAD");
-        let head_branch = commit.refs.windows(2).find_map(|pair| (pair[0] == "HEAD" && pair[1].starts_with("refs/heads/")).then_some(pair[1].as_str()));
-        let visible = || {
-            commit.refs.iter().filter_map(|raw| {
+        let head_branch = attached.as_ref().filter(|(sha, name)| head && *sha == &commit.sha && commit.refs.contains(name)).map(|(_, name)| name.as_str());
+        let mut seen = HashSet::new();
+        let mut visible = commit
+            .refs
+            .iter()
+            .filter_map(|raw| {
                 let name = graph_ref_name(raw)?;
-                let suppressed =
-                    (raw == "HEAD" && head_branch.is_some()) || (raw.starts_with("refs/remotes/") && upstreams.contains(&(commit.sha.as_str(), name)));
-                (!suppressed).then_some((raw.as_str(), name))
+                (seen.insert(raw.as_str()) && !(raw == "HEAD" && head_branch.is_some())).then_some((raw.as_str(), name))
             })
+            .collect::<Vec<_>>();
+        let order = |raw: &str| match raw {
+            "HEAD" => 0,
+            _ if head_branch == Some(raw) => 0,
+            _ if raw.starts_with("refs/heads/") => 1,
+            _ if raw.starts_with("refs/remotes/") => 2,
+            _ => 3,
         };
-        let first = visible().min_by_key(|(raw, _)| {
-            if *raw == "HEAD" || head_branch == Some(raw) {
-                0
-            } else if raw.starts_with("refs/heads/") {
-                1
-            } else if raw.starts_with("refs/remotes/") {
-                2
-            } else {
-                3
-            }
+        // Keep the previously preferred first ref; sort only its siblings.
+        if let Some((first, _)) = visible.iter().enumerate().min_by_key(|(_, (raw, _))| order(raw)) {
+            visible[..=first].rotate_right(1);
+            visible[1..].sort_unstable_by(|a, b| order(a.0).cmp(&order(b.0)).then_with(|| a.1.cmp(b.1)));
+        }
+
+        let items = (!visible.is_empty()).then(|| {
+            visible
+                .into_iter()
+                .enumerate()
+                .map(|(index, (raw, name))| {
+                    if raw == "HEAD" {
+                        return CommitChip::DetachedHead;
+                    }
+                    let (icon, visible, target) = if raw.starts_with("tag: ") {
+                        (IconName::Tag, name, Target::Tag { repo: repo.to_owned(), name: name.to_owned() })
+                    } else {
+                        branch_refs.insert(raw.to_owned());
+                        let (icon, visible, kind) = if raw.starts_with("refs/heads/") {
+                            (IconName::Laptop, name, RefKind::Local)
+                        } else {
+                            let (remote, bare) = name.split_once('/').expect("graph_ref_name validated the remote name");
+                            (REMOTE_ICON, bare, RefKind::Remote { remote: remote.to_owned() })
+                        };
+                        let upstream = by_name.get(&(name, kind == RefKind::Local)).and_then(|branch| branch.upstream.clone());
+                        (icon, visible, Target::Branch { repo: repo.to_owned(), name: name.to_owned(), kind, upstream, sha: commit.sha.clone() })
+                    };
+                    let tracking = match &target {
+                        Target::Branch { kind: RefKind::Local, upstream: Some(upstream), .. }
+                            if index == 0 && seen.contains(format!("refs/remotes/{upstream}").as_str()) =>
+                        {
+                            Some(upstream)
+                        }
+                        _ => None,
+                    };
+                    CommitChip::Ref {
+                        id: format!("graph-ref-{name}").into(),
+                        label: tracking.map_or_else(|| SharedString::from(name), |upstream| format!("{name} · {upstream}").into()),
+                        visible: visible.into(),
+                        icon,
+                        head: head_branch == Some(raw),
+                        tracking: tracking.is_some(),
+                        target: Arc::new(target),
+                    }
+                })
+                .collect::<Arc<[_]>>()
         });
-        let chip = first.map(|(raw, name)| {
-            if raw == "HEAD" {
-                return CommitChip::DetachedHead;
-            }
-            let (icon, visible, target) = if raw.starts_with("tag: ") {
-                (IconName::Tag, name, Target::Tag { repo: repo.to_owned(), name: name.to_owned() })
-            } else {
-                branch_refs.insert(raw.to_owned());
-                let (icon, visible, kind) = if raw.starts_with("refs/heads/") {
-                    (IconName::Laptop, name, RefKind::Local)
-                } else {
-                    let (remote, bare) = name.split_once('/').expect("graph_ref_name validated the remote name");
-                    (REMOTE_ICON, bare, RefKind::Remote { remote: remote.to_owned() })
-                };
-                let upstream = by_name.get(&(name, kind == RefKind::Local)).and_then(|branch| branch.upstream.clone());
-                (icon, visible, Target::Branch { repo: repo.to_owned(), name: name.to_owned(), kind, upstream, sha: commit.sha.clone() })
-            };
-            let tracking = match &target {
-                Target::Branch { kind: RefKind::Local, upstream: Some(upstream), .. } => {
-                    commit.refs.iter().any(|raw| raw.strip_prefix("refs/remotes/") == Some(upstream.as_str())).then_some(upstream)
-                }
-                _ => None,
-            };
-            if let Some(upstream) = tracking {
-                branch_refs.insert(format!("refs/remotes/{upstream}"));
-            }
-            CommitChip::Ref {
-                id: format!("graph-ref-{name}").into(),
-                label: tracking.map_or_else(|| SharedString::from(name), |upstream| format!("{name} · {upstream}").into()),
-                visible: visible.into(),
-                icon,
-                head: head_branch == Some(raw),
-                tracking: tracking.is_some(),
-                target: Arc::new(target),
-            }
-        });
-        let more = first.and_then(|first| {
-            let mut names = String::new();
-            let mut count = 0;
-            for (raw, name) in visible().filter(|(raw, _)| *raw != first.0) {
-                if raw.starts_with("refs/heads/") || raw.starts_with("refs/remotes/") {
-                    branch_refs.insert(raw.to_owned());
-                }
-                if count != 0 {
-                    names.push_str(", ");
-                }
-                names.push_str(name);
-                count += 1;
-            }
-            (count > 0).then(|| RefOverflow { count: format!("+{count}").into(), names: names.into() })
-        });
-        row.refs = CommitRefs { head, chip, more };
+        row.refs = CommitRefs { head, items, ..CommitRefs::default() };
     }
     branch_refs
 }
 
-fn commit_chip(chip: &CommitChip, owner: &WeakEntity<HjDesk>, color: Hsla, refs_width: f32, scale: f32, cx: &App) -> AnyElement {
+struct StackRef<'a>(&'static str, SharedString, Option<IconName>, bool, Option<&'a Arc<Target>>);
+
+impl CommitChip {
+    fn stack_row(&self) -> StackRef<'_> {
+        let Self::Ref { label, visible, tracking, icon, head, target, .. } = self else {
+            return StackRef("", "HEAD".into(), None, true, None);
+        };
+        let prefix = match target.as_ref() {
+            Target::Branch { kind: RefKind::Local, .. } => "refs/heads/",
+            Target::Branch { .. } => "refs/remotes/",
+            Target::Tag { .. } => "refs/tags/",
+            _ => unreachable!("only real refs have a Graph chip"),
+        };
+        // Only a synced local chip has a compound label. Its visible
+        // name is the full local ref; other refs have the full name in label.
+        let name = if *tracking { visible } else { label };
+        StackRef(prefix, name.clone(), Some(*icon), *head, Some(target))
+    }
+}
+
+fn ref_stack_trigger(chip: AnyElement, anchor: RefStackAnchor, open: bool, owner: &WeakEntity<HjDesk>, cx: &App) -> AnyElement {
+    let bounds = Rc::new(Cell::new(None));
+    let record = bounds.clone();
+    let hover = owner.clone();
+    let click = owner.clone();
+    let keys = owner.clone();
+    let hovered = anchor.clone();
+    let clicked = anchor.clone();
+    let click_bounds = bounds.clone();
+    let key_bounds = bounds.clone();
+    let id = anchor.trigger_id();
+    let count = anchor.items.len();
+    let short = anchor.sha.get(..7).unwrap_or(&anchor.sha);
+    let label = format!("Show all {count} refs for {short}");
+    h_flex()
+        .id(("graph-ref-activator", anchor.index))
+        .block_mouse_except_scroll()
+        .relative()
+        .min_w_0()
+        .h(CHIP_H)
+        .gap(px(2.))
+        .on_hover(move |entered, window, cx| {
+            if *entered && let Some(bounds) = bounds.get() {
+                let _ = hover.update(cx, |desk, cx| desk.open_ref_stack(hovered.clone(), bounds, false, window, cx));
+            }
+        })
+        .child(chip)
+        .child(
+            div()
+                .id(id.clone())
+                .accessibility_id(id)
+                .test_support()
+                .role(Role::Button)
+                .aria_label(label)
+                .aria_expanded(open)
+                .track_focus(&anchor.trigger)
+                .tab_index(0)
+                .flex_none()
+                .text_size(ROW_META_FONT)
+                .text_color(cx.theme().muted_foreground)
+                .focus_visible(|style| style.bg(cx.theme().ring.opacity(0.2)))
+                .child(observed_graph_text(format!("+{}", count - 1)))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(bounds) = click_bounds.get() {
+                        let _ = click.update(cx, |desk, cx| desk.open_ref_stack(clicked.clone(), bounds, true, window, cx));
+                    }
+                })
+                .on_key_down(move |event, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                        && let Some(bounds) = key_bounds.get()
+                    {
+                        cx.stop_propagation();
+                        let _ = keys.update(cx, |desk, cx| desk.open_ref_stack(anchor.clone(), bounds, true, window, cx));
+                    }
+                }),
+        )
+        .child(canvas(move |bounds, _, _| record.set(Some(bounds)), |_, (), _, _| {}).absolute().size_full())
+        .into_any_element()
+}
+
+fn render_stack_ref(anchor: &RefStackAnchor, index: usize, focus: Option<&FocusHandle>, owner: &WeakEntity<HjDesk>, window: &Window, cx: &App) -> AnyElement {
+    let StackRef(prefix, name, icon, head, target) = anchor.items[index].stack_row();
+    let kind = match prefix {
+        "refs/heads/" => "Local branch",
+        "refs/remotes/" => "Remote branch",
+        "refs/tags/" => "Tag",
+        _ => "Detached",
+    };
+    let tooltip = name.clone();
+    let id = anchor.item_id(prefix, &name);
+    let label = if head && target.is_some() { format!("{kind}: {name} · HEAD") } else { format!("{kind}: {name}") };
+    let background = cx.theme().list_hover;
+    let outline = cx.theme().ring;
+    let active = focus.is_some_and(|focus| focus.is_focused(window));
+    let row = h_flex()
+        .id(id.clone())
+        .accessibility_id(id)
+        .test_support()
+        .role(if target.is_some() { Role::Button } else { Role::Label })
+        .aria_label(label)
+        .block_mouse_except_scroll()
+        .h(REF_STACK_ROW)
+        .w_full()
+        .min_w_0()
+        .flex_none()
+        .px(REF_STACK_PAD)
+        .gap(REF_STACK_GAP)
+        .text_size(ROW_META_FONT)
+        .text_color(cx.theme().foreground)
+        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .when_some(focus, |row, focus| row.track_focus(focus).tab_stop(false))
+        .relative()
+        .when(active, |row| row.bg(background).child(div().absolute().inset_0().border_1().border_color(outline)))
+        .when(head && target.is_some(), |row| row.child(ref_icon(IconName::Check).with_size(REF_STACK_ICON)))
+        .when_some(icon, |row, icon| row.child(ref_icon(icon).with_size(REF_STACK_ICON)))
+        .child(
+            div().id("graph-ref-stack-name").test_support().min_w_0().truncate().text_overflow(gpui_kit::TextOverflow::TruncateMiddle("…".into())).child(name),
+        );
+    let Some(target) = target else { return row.into_any_element() };
+    let clicked = owner.clone();
+    let click = target.clone();
+    let menu_owner = owner.clone();
+    let key_menu_owner = owner.clone();
+    let key_menu = target.clone();
+    let menu = target.clone();
+    let row = row
+        .cursor_pointer()
+        .hover(move |style| style.bg(background))
+        .on_click(move |event, window, cx| {
+            cx.stop_propagation();
+            let _ = clicked.update(cx, |desk, cx| desk.activate_graph_ref(&click, event.click_count(), true, window, cx));
+        })
+        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            cx.stop_propagation();
+            let _ = menu_owner.update(cx, |desk, cx| desk.ref_stack_menu(&menu, event.position, window, cx));
+        })
+        .on_action(move |_: &ShowContextMenu, window, cx| {
+            let _ = key_menu_owner.update(cx, |desk, cx| {
+                if let Some(position) = desk.graph.ref_stack.as_ref().map(|stack| stack.menu_position(index)) {
+                    desk.ref_stack_menu(&key_menu, position, window, cx);
+                }
+            });
+        });
+    let drag = owner.clone();
+    row.when_some(graph_ref_drag(target), |row, payload| {
+        row.on_drag(payload, move |from: &DragRef, _, window, cx| {
+            let RefTarget::Branch { name, .. } = &from.reference else { unreachable!() };
+            let preview = cx.new(|_| BranchDrag(name.clone()));
+            // GPUI already owns `from`; removing the source surface cannot change the payload.
+            let _ = drag.update(cx, |desk, cx| desk.close_ref_stack(false, window, cx));
+            preview
+        })
+    })
+    .into_any_element()
+}
+
+fn graph_ref_drag(target: &Target) -> Option<DragRef> {
+    match target {
+        Target::Branch { repo, name, kind, .. } => {
+            Some(DragRef { repo: repo.clone(), reference: RefTarget::Branch { name: name.clone(), kind: kind.clone() } })
+        }
+        _ => None,
+    }
+}
+
+fn commit_chip(
+    chip: &CommitChip,
+    owner: &WeakEntity<HjDesk>,
+    (color, refs_width, scale): (Hsla, f32, f32),
+    (in_trigger, hidden): (bool, bool),
+    cx: &App,
+) -> AnyElement {
     let CommitChip::Ref { id, label, visible, icon, head, tracking, target } = chip else {
         return h_flex()
             .id("graph-ref-HEAD")
+            .when(hidden, |chip| chip.invisible())
             .role(Role::Label)
             .aria_label("HEAD")
             .test_support()
@@ -2894,23 +3522,18 @@ fn commit_chip(chip: &CommitChip, owner: &WeakEntity<HjDesk>, color: Hsla, refs_
     };
     let icon = *icon;
     let label = label.clone();
-    let drag = match target.as_ref() {
-        Target::Branch { repo, name, kind, .. } => {
-            Some(DragRef { repo: repo.clone(), reference: RefTarget::Branch { name: name.clone(), kind: kind.clone() } })
-        }
-        _ => None,
-    };
+    let drag = graph_ref_drag(target);
     let menu = owner.clone();
     let click = owner.clone();
     let target = target.clone();
     let click_target = target.clone();
     let chip = h_flex()
         .id(id.clone())
+        .when(hidden, |chip| chip.invisible())
         .test_support()
         .role(Role::Button)
         .aria_label(label.clone())
-        .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
-        .block_mouse_except_scroll()
+        .when(!in_trigger, |chip| chip.block_mouse_except_scroll().tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx)))
         .min_w_0()
         .h(CHIP_H)
         .max_w(px(refs_width - REF_CELL_INSET))
@@ -2941,12 +3564,7 @@ fn commit_chip(chip: &CommitChip, owner: &WeakEntity<HjDesk>, color: Hsla, refs_
         .on_click(move |event, window, cx| {
             cx.stop_propagation();
             let _ = click.update(cx, |desk, cx| {
-                let selection = match click_target.as_ref() {
-                    Target::Branch { repo, name, kind, .. } => branch_selection(repo, name, kind, || desk.snapshot.item(repo, name).is_some()),
-                    Target::Tag { repo, name } => in_repo(repo, Kind::Tag, name),
-                    _ => return,
-                };
-                desk.click_graph_ref(selection, click_target.as_ref(), event.click_count(), window, cx);
+                desk.activate_graph_ref(&click_target, event.click_count(), false, window, cx);
             });
         });
     let chip =
@@ -3214,7 +3832,13 @@ mod tests {
         impl gpui_kit::Render for RemoteChip {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 // GPUI paints the inherited underline in the same color as the glyphs.
-                div().text_color(cx.theme().foreground).underline().child(commit_chip(&self.0, &WeakEntity::new_invalid(), lane_colors(cx)[0], 120., 1., cx))
+                div().text_color(cx.theme().foreground).underline().child(commit_chip(
+                    &self.0,
+                    &WeakEntity::new_invalid(),
+                    (lane_colors(cx)[0], 120., 1.),
+                    (false, false),
+                    cx,
+                ))
             }
         }
 
@@ -3275,7 +3899,9 @@ mod tests {
             let head_scope = window.within(head_id);
             assert_eq!(head_scope.find("graph-ref-main").label(), Some("main · origin/main"));
             assert!(head_scope.try_find("graph-ref-origin/main").is_none());
-            assert_eq!(head_scope.find("graph-more-refs").label(), Some("v1.0.0"));
+            let sha = head_row.path().last().unwrap().to_string();
+            let sha = sha.trim_start_matches("graph-commit-");
+            assert_eq!(head_scope.find(format!("graph-ref-stack-trigger-shop-{sha}")).label(), Some(format!("Show all 3 refs for {}", &sha[..7]).as_str()));
             let row = window.within("graph-pane").find_all_by_role(Role::ListItem).into_iter().find(|row| chip.path().starts_with(row.path())).unwrap();
             window.click(SharedString::from(format!("work-item-shop-{PAGING}")), cx);
             let row_id = row.path().last().unwrap().clone();
@@ -3432,7 +4058,11 @@ mod tests {
         cx.run_until_parked();
         let count = cx.read(|cx| desk.read(cx).graph.history.as_ref().unwrap().rows.len());
         assert!(count > 1);
-        cx.update_window(handle, |_, window, cx| window.click("graph-author-open", cx)).unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.click("tickets-row-ABC-135", cx);
+            window.click("graph-author-open", cx);
+        })
+        .unwrap();
         cx.run_until_parked();
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
@@ -3501,6 +4131,7 @@ mod tests {
             window.render_frame(cx);
             assert_eq!(window.within("desk-tabs").find_by_label("Pay").selected(), Some(true));
             assert_eq!(window.find("graph-repository").label(), Some("pay"));
+            window.click("tickets-row-PAY-21", cx);
             let lanes = window.find("graph-column-lanes").bounds();
             let refs = window.find("graph-column-refs").bounds();
             let drawn = texts(window);
@@ -3538,6 +4169,383 @@ mod tests {
         .unwrap();
     }
 
+    fn ref_stack_fixture(cx: &mut TestAppContext, desk: &Entity<HjDesk>, refs: &[&str]) -> String {
+        desk.update(cx, |desk, cx| {
+            let history = desk.graph.history.as_mut().unwrap();
+            let row = history.rows.iter_mut().find(|row| row.refs.head).unwrap();
+            row.commit.refs = refs.iter().map(|name| (*name).into()).collect();
+            let branches = &desk.snapshot.repos.iter().find(|repo| repo.id == history.repo).unwrap().branches;
+            install_commit_refs(std::slice::from_mut(row), branches, &history.repo);
+            cx.notify();
+            row.commit.sha.clone()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn graph_ref_stack_opens_on_chip_hover_and_debounces_leave(cx: &mut TestAppContext) {
+        use std::time::Duration;
+        let (handle, desk) = crate::tests::open_demo(cx);
+        crate::tests::wait_for_first_snapshot(cx, &desk);
+        cx.run_until_parked();
+        let sha = ref_stack_fixture(cx, &desk, &["HEAD", "refs/heads/main", "refs/remotes/origin/main", "tag: refs/tags/release"]);
+        let commit = SharedString::from(format!("graph-commit-{sha}"));
+        let tag = SharedString::from(format!("graph-ref-stack-item-shop-{sha}-refs/tags/release"));
+        let frame = |cx: &mut TestAppContext, active| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(window.try_find("graph-ref-stack").is_some(), active);
+            })
+            .unwrap();
+        };
+        cx.update_window(handle, |_, window, cx| {
+            let mut row = window.within(commit.clone());
+            row.hover("graph-subject", cx);
+            assert!(window.try_find("graph-ref-stack").is_none());
+            window.within(commit.clone()).hover("graph-ref-main", cx);
+        })
+        .unwrap();
+        frame(cx, true);
+        cx.update_window(handle, |_, window, cx| window.hover(tag, cx)).unwrap();
+        cx.executor().advance_clock(Duration::from_millis(120));
+        frame(cx, true);
+        cx.update_window(handle, |_, window, cx| {
+            window.press("escape", cx);
+            assert_eq!(desk.read(cx).graph.suppressed_ref_hover, Some(window.mouse_position()), "a secondary row can expose a different trigger");
+            assert!(window.try_find("graph-ref-stack").is_none());
+            window.within(commit).hover("graph-ref-main", cx);
+        })
+        .unwrap();
+        frame(cx, true);
+        cx.update_window(handle, |_, window, cx| window.hover("graph-column-lanes", cx)).unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(119));
+        frame(cx, true);
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        frame(cx, false);
+        assert!(desk.read_with(cx, |desk, _| desk.ui.selected.is_none()), "hover must not select a ref");
+    }
+
+    #[gpui_kit::test]
+    fn graph_ref_stack_disclosure_keeps_canonical_refs_and_keyboard_focus(cx: &mut TestAppContext) {
+        let (handle, desk, _, _) = checkout_demo(cx);
+        let sha = ref_stack_fixture(
+            cx,
+            &desk,
+            &[
+                "HEAD",
+                "refs/heads/main",
+                "refs/heads/z-local",
+                "refs/heads/a-local",
+                "refs/heads/a-local",
+                "refs/remotes/origin/HEAD",
+                "tag: refs/tags/v1.0.0",
+                "refs/remotes/origin/main",
+                "refs/remotes/origin/main",
+            ],
+        );
+        let trigger = SharedString::from(format!("graph-ref-stack-trigger-shop-{sha}"));
+        let item = |name: &str| SharedString::from(format!("graph-ref-stack-item-shop-{sha}-{name}"));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find(trigger.clone()).expanded(), Some(false));
+            assert_eq!(window.find(trigger.clone()).label(), Some(format!("Show all 5 refs for {}", &sha[..7]).as_str()));
+            let chip = window.within(format!("graph-commit-{sha}")).find("graph-ref-main").bounds();
+            window.hover(trigger.clone(), cx);
+            let stack = window.find("graph-ref-stack");
+            assert_eq!(stack.bounds().origin, chip.origin);
+            assert_eq!(stack.role(), Some(Role::Group));
+            assert_eq!(window.find(trigger.clone()).expanded(), Some(true));
+            let mut prev = px(0.);
+            for (canonical, label) in [
+                ("refs/heads/main", "Local branch: main · HEAD"),
+                ("refs/heads/a-local", "Local branch: a-local"),
+                ("refs/heads/z-local", "Local branch: z-local"),
+                ("refs/remotes/origin/main", "Remote branch: origin/main"),
+                ("refs/tags/v1.0.0", "Tag: v1.0.0"),
+            ] {
+                let row = window.find(item(canonical));
+                assert_eq!(row.label(), Some(label));
+                assert!(row.bounds().top() > prev);
+                prev = row.bounds().top();
+            }
+            assert!(window.try_find("graph-ref-main").is_none_or(|chip| !chip.visible()), "the primary has only one visible action");
+            window.press("escape", cx);
+            assert!(window.try_find("graph-ref-stack-list").is_none());
+            assert_eq!(window.find(trigger.clone()).focused(), Some(true));
+            window.render_frame(cx);
+            assert!(window.try_find("graph-ref-stack").is_none(), "Escape suppresses reopening under a stationary pointer");
+            window.press("space", cx);
+            assert_eq!(window.find(item("refs/heads/main")).focused(), Some(true));
+            window.press("end", cx);
+            assert_eq!(window.find(item("refs/tags/v1.0.0")).focused(), Some(true));
+            window.press("up", cx);
+            assert_eq!(window.find(item("refs/remotes/origin/main")).focused(), Some(true));
+            window.press("shift-f10", cx);
+            window.within("popup-menu").find_by_label("Copy branch name");
+            window.press("escape", cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("popup-menu").is_none());
+            assert_eq!(window.find(item("refs/remotes/origin/main")).focused(), Some(true));
+            window.press("enter", cx);
+            assert_eq!(desk.read(cx).ui.selected, Some(in_repo("shop", Kind::RemoteBranch, "origin/main")));
+            window.press("home", cx);
+            assert_eq!(window.find(item("refs/heads/main")).focused(), Some(true));
+            window.press("tab", cx);
+            assert!(window.try_find("graph-ref-stack").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn graph_ref_stack_dispatches_the_non_primary_target_and_pins_its_menu(cx: &mut TestAppContext) {
+        use hj_desk_core::run::Runner as _;
+        use std::time::Duration;
+
+        const BRANCH: &str = "fixture-stack-checkout";
+        let (handle, desk, runner, repo) = checkout_demo(cx);
+        let name = format!("origin/{BRANCH}");
+        let raw = format!("refs/remotes/{name}");
+        runner.run(&git::git(&repo).args(["update-ref", raw.as_str(), "HEAD"])).unwrap().ok().unwrap();
+        cx.update_window(handle, |_, window, cx| desk.update(cx, |desk, cx| desk.refresh(super::super::RefreshKind::Keep, window, cx))).unwrap();
+        cx.run_until_parked();
+        let sha = ref_stack_fixture(cx, &desk, &["HEAD", "refs/heads/main", &raw, "tag: refs/tags/v1.0.0"]);
+        let item = SharedString::from(format!("graph-ref-stack-item-shop-{sha}-{raw}"));
+        let trigger = SharedString::from(format!("graph-ref-stack-trigger-shop-{sha}"));
+        cx.update_window(handle, |_, window, cx| {
+            window.hover(trigger.clone(), cx);
+            window.right_click(item.clone(), cx);
+            window.within("popup-menu").find_by_label(&format!("Checkout {name} as a local branch"));
+            window.hover("graph-column-lanes", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(120));
+        cx.update_window(handle, |_, window, cx| window.press("escape", cx)).unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("popup-menu").is_none());
+            assert!(window.try_find("graph-ref-stack").is_some(), "Escape dismisses the pinned menu first");
+            window.click(item.clone(), cx);
+            assert_eq!(desk.read(cx).ui.selected, Some(in_repo("shop", Kind::RemoteBranch, &name)));
+            assert!(window.try_find("graph-ref-stack").is_some(), "the first click must not leak the second click to Graph");
+            window.double_click(item.clone(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_checkouts(&runner, &repo, Some(&["checkout", "-b", BRANCH, "--track", &raw]));
+    }
+
+    #[gpui_kit::test]
+    fn graph_ref_stack_preserves_a_branch_drag_after_dismissing_the_card(cx: &mut TestAppContext) {
+        let (handle, desk, runner, repo) = checkout_demo(cx);
+        let sha = ref_stack_fixture(cx, &desk, &["HEAD", "refs/heads/main", "refs/remotes/origin/main"]);
+        let item = format!("graph-ref-stack-item-shop-{sha}-refs/remotes/origin/main");
+        cx.update_window(handle, |_, window, cx| {
+            let alternate = desk.read(cx).graph.history.as_ref().unwrap().rows.iter().rev().find(|row| row.commit.sha != sha).unwrap().commit.sha.clone();
+            let id = format!("graph-commit-{alternate}");
+            window.hover(format!("graph-ref-stack-trigger-shop-{sha}"), cx);
+            let from = window.find(item).bounds().center();
+            let to = window.within(id).find("graph-subject").bounds().center();
+            window.drag(from, to, cx);
+            assert!(window.try_find("graph-ref-stack").is_none());
+            let popup = window.within("popup-menu");
+            popup.find_by_label(&format!("Compare origin/main with {}", short(&alternate)));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_checkouts(&runner, &repo, None);
+        assert!(desk.read_with(cx, |desk, _| desk.ui.selected.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn graph_ref_stack_flips_and_wheels_only_its_own_virtual_rows(cx: &mut TestAppContext) {
+        let (handle, desk, _, _) = checkout_demo(cx);
+        cx.simulate_window_resize(handle, size(px(900.), px(420.)));
+        let mut raw = vec!["refs/heads/primary".to_owned()];
+        raw.extend((0..12).map(|index| format!("tag: refs/tags/v{index:02}-{}", "long-branch-name-".repeat(6))));
+        let (sha, offset) = cx
+            .update_window(handle, |_, window, cx| {
+                let sha = desk.update(cx, |desk, cx| {
+                    let history = desk.graph.history.as_mut().unwrap();
+                    let entry = &history.rows[0];
+                    let commit = entry.commit.clone();
+                    let lanes = entry.lanes.clone();
+                    let at = history.rows.len() + 20;
+                    history.rows.extend((0..60).map(|index| Entry {
+                        commit: Commit { sha: format!("{index:040x}"), ..commit.clone() },
+                        lanes: lanes.clone(),
+                        refs: CommitRefs::default(),
+                    }));
+                    let row = &mut history.rows[at];
+                    row.commit.refs = raw.clone();
+                    install_commit_refs(std::slice::from_mut(row), &[], &history.repo);
+                    desk.graph.scroll.scroll_to_item(history.drafts.list_index(at), ScrollStrategy::Bottom);
+                    cx.notify();
+                    row.commit.sha.clone()
+                });
+                window.render_frame(cx);
+                let offset = desk.read(cx).graph.scroll.0.borrow().base_handle.offset();
+                (sha, offset)
+            })
+            .unwrap();
+        let primary = format!("graph-ref-stack-item-shop-{sha}-refs/heads/primary");
+        let first = format!("graph-ref-stack-item-shop-{sha}-refs/tags/{}", &raw[1][15..]);
+        let last = format!("graph-ref-stack-item-shop-{sha}-refs/tags/{}", &raw.last().unwrap()[15..]);
+        cx.update_window(handle, |_, window, cx| {
+            let chip = window.within(format!("graph-commit-{sha}")).find("graph-ref-primary").bounds();
+            window.hover(format!("graph-ref-stack-trigger-shop-{sha}"), cx);
+            let stack = window.find("graph-ref-stack").bounds();
+            assert!(stack.top() < chip.top());
+            assert!(stack.right() <= px(892.) && stack.left() >= px(8.));
+            assert!(stack.size.height <= px(194.) && stack.size.width <= px(480.));
+            assert!(window.find(primary).bounds().contains(&chip.center()));
+            assert!(window.find(first).visible());
+            assert!(window.try_find(last.clone()).is_none_or(|row| !row.visible()));
+            window.scroll("graph-ref-stack-list", gpui_kit::ScrollDelta::Lines(point(0., 15.)), cx);
+            assert!(window.find(last).visible());
+            assert_eq!(desk.read(cx).graph.scroll.0.borrow().base_handle.offset(), offset);
+            // The list center is covered by the flipped card. Wheel over an uncovered lane.
+            window.within(format!("graph-commit-{sha}")).scroll("graph-lanes-cell", gpui_kit::ScrollDelta::Lines(point(0., -5.)), cx);
+            assert!(window.try_find("graph-ref-stack").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn graph_ref_stack_reuses_width_probes_and_stops_at_the_cap(cx: &mut TestAppContext) {
+        let (handle, desk, _, _) = checkout_demo(cx);
+        let mut raw = vec!["HEAD".to_owned(), "refs/heads/main".to_owned()];
+        raw.extend((0..1_000).map(|n| format!("refs/remotes/origin/ref-{n:04}")));
+        let sha = ref_stack_fixture(cx, &desk, &raw.iter().map(String::as_str).collect::<Vec<_>>());
+        let trigger = format!("graph-ref-stack-trigger-shop-{sha}");
+        let reopen = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.hover("graph-column-lanes", cx);
+                window.hover(trigger.clone(), cx);
+                let width = window.find("graph-ref-stack").bounds().size.width;
+                let probes = desk.read(cx).graph.history.as_ref().unwrap().rows.iter().find(|row| row.commit.sha == sha).unwrap().refs.width_probes;
+                window.press("escape", cx);
+                (width, probes)
+            })
+            .unwrap()
+        };
+        let (short_width, probes) = reopen(cx);
+        assert!(short_width < px(480.));
+        assert_eq!(probes, 1_001, "the uncapped result measures all refs once");
+        assert_eq!(reopen(cx), (short_width, 1_001));
+
+        // Same commit and ref count, with a changed name in the first remote row.
+        raw[2] = format!("refs/remotes/origin/{}", "W".repeat(100));
+        assert_eq!(ref_stack_fixture(cx, &desk, &raw.iter().map(String::as_str).collect::<Vec<_>>()), sha);
+        assert_eq!(reopen(cx), (px(480.), 2), "only main and the first remote are probed");
+        assert_eq!(reopen(cx), (px(480.), 2));
+
+        desk.update(cx, |desk, _| {
+            let refs = &mut desk.graph.history.as_mut().unwrap().rows.iter_mut().find(|row| row.commit.sha == sha).unwrap().refs;
+            let width = refs.width.as_ref().unwrap();
+            let mut font = width.font.clone();
+            let size = width.size;
+            let mut measure = |name: SharedString| {
+                assert_eq!(name.as_ref(), "main");
+                px(500.)
+            };
+            font.weight = if font.weight == gpui_kit::FontWeight::BOLD { gpui_kit::FontWeight::NORMAL } else { gpui_kit::FontWeight::BOLD };
+            assert_eq!(refs.measure_stack_width(font.clone(), size, px(480.), &mut measure), px(480.));
+            assert_eq!(refs.width_probes, 3, "a different font restarts from the first row");
+            assert_eq!(refs.measure_stack_width(font, size + px(1.), px(480.), &mut measure), px(480.));
+            assert_eq!(refs.width_probes, 4, "a different effective font size also restarts");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn graph_ref_stack_distinguishes_real_attached_and_detached_head_at_the_same_tip(cx: &mut TestAppContext) {
+        let (mut config, backend) = crate::demo::build().unwrap();
+        let path = backend.state_dir.join("graph-main-only");
+        std::fs::create_dir(&path).unwrap();
+        let runner = backend.runner.clone();
+        let git = |args: &[&str]| runner.run(&git::git(&path).args(args.iter().copied())).unwrap().ok().unwrap().trim().to_owned();
+        git(&["init", "-q", "-b", "main"]);
+        git(&[
+            "-c",
+            "user.name=Graph Fixture",
+            "-c",
+            "user.email=graph@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "Graph HEAD fixture",
+        ]);
+        let sha = git(&["rev-parse", "HEAD"]);
+        let decorations = || git(&["log", "-1", "--decorate=full", "--format=%D"]);
+        assert_eq!(decorations(), "HEAD -> refs/heads/main");
+        config.repos.iter_mut().find(|repo| repo.id == "shop").unwrap().path = path.clone();
+        config.save(&backend.config_path).unwrap();
+        let (handle, desk) = super::super::cache_tests::open_with(cx, config, backend, Duration::ZERO);
+        crate::tests::wait_for_first_snapshot(cx, &desk);
+        cx.run_until_parked();
+        let trigger = format!("graph-ref-stack-trigger-shop-{sha}");
+        let row = format!("graph-commit-{sha}");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.within(row.clone()).find("graph-ref-main");
+            assert!(window.try_find(trigger.clone()).is_none());
+            let history = desk.read(cx).graph.history.as_ref().unwrap();
+            let primary = history.rows.iter().find(|entry| entry.commit.sha == sha).unwrap().refs.primary().unwrap();
+            assert!(matches!(primary, CommitChip::Ref { head: true, .. }));
+        })
+        .unwrap();
+
+        git(&["checkout", "-q", "--detach", "HEAD"]);
+        assert_eq!(git(&["rev-parse", "HEAD"]), sha);
+        assert_eq!(decorations(), "HEAD, refs/heads/main");
+        cx.update_window(handle, |_, window, cx| {
+            desk.update(cx, |desk, cx| desk.refresh(super::super::RefreshKind::Keep, window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.within(row).find("graph-ref-HEAD");
+            assert_eq!(window.find(trigger.clone()).label(), Some(format!("Show all 2 refs for {}", &sha[..7]).as_str()));
+            window.hover(trigger, cx);
+            let head = window.find(format!("graph-ref-stack-item-shop-{sha}-HEAD"));
+            let main = window.find(format!("graph-ref-stack-item-shop-{sha}-refs/heads/main"));
+            assert_eq!(head.role(), Some(Role::Label));
+            assert_eq!(head.label(), Some("Detached: HEAD"));
+            assert_eq!(main.role(), Some(Role::Button));
+            assert_eq!(main.label(), Some("Local branch: main"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn graph_ref_stack_does_not_open_for_zero_or_one_ref(cx: &mut TestAppContext) {
+        let (handle, desk, _, _) = checkout_demo(cx);
+        let sha = ref_stack_fixture(cx, &desk, &["HEAD", "refs/heads/main", "refs/remotes/origin/HEAD"]);
+        let trigger = format!("graph-ref-stack-trigger-shop-{sha}");
+        let commit = SharedString::from(format!("graph-commit-{sha}"));
+        cx.update_window(handle, |_, window, cx| {
+            window.within(commit.clone()).hover("graph-ref-main", cx);
+            assert!(window.try_find(trigger.clone()).is_none());
+            assert!(window.try_find("graph-ref-stack").is_none());
+        })
+        .unwrap();
+        ref_stack_fixture(cx, &desk, &[]);
+        cx.update_window(handle, |_, window, cx| {
+            window.within(commit).hover("graph-refs-cell", cx);
+            assert!(window.try_find(trigger).is_none());
+            assert!(window.try_find("graph-ref-stack").is_none());
+        })
+        .unwrap();
+    }
+
     #[gpui_kit::test]
     fn a_commit_with_many_refs_refreshes_its_cached_overflow_when_tracking_changes(cx: &mut TestAppContext) {
         use gpui_kit::base::test_support::texts;
@@ -3566,17 +4574,17 @@ mod tests {
             }
             install_commit_refs(std::slice::from_mut(row), &repo.branches, REPO);
             cx.notify();
-            SharedString::from(format!("graph-commit-{}", row.commit.sha))
+            row.commit.sha.clone()
         });
-        let names = (0..REMOTES).map(|i| format!("origin/fixture-{i}")).collect::<Vec<_>>();
-        let before = names.join(", ");
-        let after = names[1..].join(", ");
+        let trigger = SharedString::from(format!("graph-ref-stack-trigger-shop-{row_id}"));
+        let label = format!("Show all 1001 refs for {}", &row_id[..7]);
+        let row_id = SharedString::from(format!("graph-commit-{row_id}"));
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             let row = window.within(row_id.clone());
             assert_eq!(row.find("graph-ref-main").label(), Some("main"));
-            let more = row.find("graph-more-refs");
-            assert_eq!(more.label(), Some(before.as_str()));
+            let more = row.find(trigger.clone());
+            assert_eq!(more.label(), Some(label.as_str()));
             assert!(texts(window).iter().any(|t| t.path().starts_with(more.path()) && t.text() == "+1000"));
 
             desk.update(cx, |desk, cx| {
@@ -3589,9 +4597,9 @@ mod tests {
             window.render_frame(cx);
             let row = window.within(row_id);
             assert_eq!(row.find("graph-ref-main").label(), Some("main · origin/fixture-0"));
-            let more = row.find("graph-more-refs");
-            assert_eq!(more.label(), Some(after.as_str()));
-            assert!(texts(window).iter().any(|t| t.path().starts_with(more.path()) && t.text() == "+999"));
+            let more = row.find(trigger);
+            assert_eq!(more.label(), Some(label.as_str()), "the synced remote remains an independent target");
+            assert!(texts(window).iter().any(|t| t.path().starts_with(more.path()) && t.text() == "+1000"));
         })
         .unwrap();
     }
@@ -3882,7 +4890,7 @@ mod tests {
         let (handle, desk, _, _) = checkout_demo(cx);
         cx.simulate_window_resize(handle, gpui_kit::size(px(1440.), px(900.)));
         cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
+            window.click("tickets-row-ABC-135", cx);
             let viewport = window.find("graph-horizontal-scroll").bounds();
             assert_eq!(viewport.size.width, px(432.));
             let history = desk.read(cx).graph.history.as_ref().unwrap();
@@ -3994,7 +5002,7 @@ mod tests {
         let (handle, desk, _, _) = checkout_demo(cx);
         let state = cx.read(|cx| desk.read(cx).session.as_ref().unwrap().backend.state_dir.join("graph-columns.json"));
         cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
+            window.click("tickets-row-ABC-135", cx);
             let (id, _) = Column::Refs.handle();
             let hairline = window.within(id).find("graph-resize-hairline").bounds();
             let scale = window.scale_factor();
@@ -4050,7 +5058,7 @@ mod tests {
         let stored = || store::load::<GraphColumnWidths>(&dir, COLUMN_STATE, COLUMN_STATE_VERSION).map(|widths| widths.data.refs);
         let drag_gate = pause();
         cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
+            window.click("tickets-row-ABC-135", cx);
             drag_column(window, cx, Column::Refs, 34.);
             assert_eq!(window.find("graph-column-refs").bounds().size.width, px(146.));
         })
@@ -4075,7 +5083,7 @@ mod tests {
     fn graph_column_overflow_keeps_the_commit_column_reachable(cx: &mut TestAppContext) {
         let (handle, desk, _, _) = checkout_demo(cx);
         cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
+            window.click("tickets-row-ABC-135", cx);
             drag_column(window, cx, Column::Lanes, 240.);
             drag_column(window, cx, Column::Refs, 250.);
             let viewport = window.find("graph-horizontal-scroll").bounds();
@@ -4157,7 +5165,7 @@ mod tests {
             crate::tests::wait_for_first_snapshot(cx, &desk);
             cx.run_until_parked();
             cx.update_window(window, |_, window, cx| {
-                window.render_frame(cx);
+                window.click("tickets-row-ABC-135", cx);
                 let width = |window: &Window| window.find("graph-column-refs").bounds().size.width;
                 assert_eq!(width(window), px(expected));
                 if let Some(dx) = dx {
@@ -4183,6 +5191,61 @@ mod tests {
 
     fn commit_ids(desk: &HjDesk) -> [String; 3] {
         std::array::from_fn(|ix| format!("graph-commit-{}", desk.graph.history.as_ref().unwrap().rows[ix].commit.sha))
+    }
+
+    #[gpui_kit::test]
+    fn detail_visibility_follows_a_plain_click_on_the_same_commit(cx: &mut TestAppContext) {
+        let (handle, desk, _, _) = checkout_demo(cx);
+        cx.update_window(handle, |_, window, cx| {
+            let [first, _, _] = commit_ids(desk.read(cx));
+            window.within(first.clone()).click("graph-subject", cx);
+            assert_eq!(window.find(first.clone()).selected(), Some(true));
+            assert!(window.find("detail-pane").visible());
+            window.within(first.clone()).double_click("graph-subject", cx);
+            assert_eq!(window.find(first.clone()).selected(), Some(true), "a double click does not toggle Detail off");
+            window.within(first.clone()).click("graph-subject", cx);
+            assert_eq!(window.find(first).selected(), Some(false));
+            assert!(window.try_find("detail-pane").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn detail_close_clears_graph_range_and_command_selection(cx: &mut TestAppContext) {
+        let (handle, desk, _, _) = checkout_demo(cx);
+        cx.update_window(handle, |_, window, cx| {
+            let [first, middle, last] = commit_ids(desk.read(cx));
+            for modifiers in [SHIFT_CLICK, CMD_CLICK] {
+                window.within(first.clone()).click("graph-subject", cx);
+                window.within(last.clone()).click_with_modifiers("graph-subject", modifiers, cx);
+                assert_eq!(window.find("detail-title").label(), Some(if modifiers.shift { "3 commits selected" } else { "2 commits selected" }));
+                window.click("detail-close", cx);
+                assert!(window.try_find("detail-pane").is_none());
+                assert!(window.try_find("graph-selected-count").is_none());
+                for id in [&first, &middle, &last] {
+                    assert_eq!(window.find(id.clone()).selected(), Some(false));
+                }
+                assert!(desk.read(cx).graph.history.as_ref().unwrap().selection.is_none());
+            }
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_selected_work_item_draft_still_opens_changes(cx: &mut TestAppContext) {
+        let (handle, _, _, _) = checkout_demo(cx);
+        cx.update_window(handle, |_, window, cx| {
+            let work = format!("work-item-shop-{MAIL}");
+            window.click(work.clone(), cx);
+            window.click(format!("graph-draft-{MAIL}"), cx);
+            assert!(window.find("changes-pane").visible());
+            assert!(window.find("detail-pane").visible());
+            assert_eq!(window.find(work.clone()).selected(), Some(true));
+            window.click("detail-close", cx);
+            assert!(window.find("changes-pane").visible(), "closing Detail does not close the separate Changes view");
+            assert_eq!(window.find(work).selected(), Some(false));
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

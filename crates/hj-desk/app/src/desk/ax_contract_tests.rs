@@ -34,9 +34,8 @@ fn core_landmarks_and_commands_are_uniquely_named(cx: &mut TestAppContext) {
     let (handle, desk) = open_demo(cx);
     wait_for_first_snapshot(cx, &desk);
     frame(cx, handle, |window, _| {
-        for id in
-            ["desk-titlebar", "desk-toolbar-row", "tickets-pane", "work-pane", "pull-requests-pane", "graph-pane", "detail-pane", "summary-pane", "desk-status"]
-        {
+        assert!(window.try_find("detail-pane").is_none(), "startup exposes no empty Detail landmark");
+        for id in ["desk-titlebar", "desk-toolbar-row", "tickets-pane", "work-pane", "pull-requests-pane", "graph-pane", "summary-pane", "desk-status"] {
             semantic(window, id, Role::Group);
         }
         for id in [
@@ -64,6 +63,13 @@ fn core_landmarks_and_commands_are_uniquely_named(cx: &mut TestAppContext) {
         semantic(window, "desk-filter", Role::TextInput);
         assert_eq!(semantic(window, "work-filter", Role::TextInput).label(), Some("Filter Work branches"));
     });
+    frame(cx, handle, |window, cx| window.click("tickets-row-ABC-135", cx));
+    frame(cx, handle, |window, cx| {
+        semantic(window, "detail-pane", Role::Group);
+        assert_eq!(semantic(window, "detail-close", Role::Button).label(), Some("Close detail"));
+        window.click("detail-close", cx);
+    });
+    frame(cx, handle, |window, _| assert!(window.try_find("detail-pane").is_none()));
 }
 
 #[gpui_kit::test]

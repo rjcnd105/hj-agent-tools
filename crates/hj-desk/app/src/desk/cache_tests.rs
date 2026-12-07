@@ -467,8 +467,9 @@ fn cache_refresh_persists_herdr_activity_and_cross_desk_terminal_moves(cx: &mut 
     cx.run_until_parked();
 
     let mut terminal: herdr::Terminal = serde_json::from_value(json!({"address":"t-abc", "agent":"pi", "cwd":nested.join("src"), "status":"working"})).unwrap();
-    let outside: Vec<_> =
-        (0..500).map(|ix| herdr::Terminal { address: format!("outside-{ix}"), cwd: Some(state_dir.join("outside")), ..terminal.clone() }).collect();
+    let outside: Vec<_> = (0..500)
+        .map(|ix| herdr::Terminal { address: format!("outside-{ix}"), parent: None, cwd: Some(state_dir.join("outside")), ..terminal.clone() })
+        .collect();
     let emit = |cx: &mut TestAppContext, terminal: &herdr::Terminal| {
         let terminals: Vec<_> = outside.iter().chain([terminal]).cloned().collect();
         let checks = cx
@@ -559,6 +560,36 @@ fn cache_refresh_persists_herdr_activity_and_cross_desk_terminal_moves(cx: &mut 
 }
 
 #[test]
+fn older_snapshots_load_without_ticket_parents_but_unsupported_versions_are_ignored() {
+    let (config, backend) = demo::build().unwrap();
+    let shop = config.desk(demo::SHOP).unwrap();
+    let view = &shop.views[0].id;
+    let view_data = (view.clone(), tickets(&config, &backend));
+    model::save_cache(&backend.state_dir, &config, shop, &model::Snapshot::default(), Some(view_data)).unwrap();
+    let path = std::fs::read_dir(backend.state_dir.join("snapshot")).unwrap().next().unwrap().unwrap().path();
+    let mut legacy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let rows = legacy["data"]["ticket_views"][view]["tickets"].as_array_mut().unwrap();
+    assert!(rows.iter().any(|row| !row["parent"].is_null()), "the test must remove actual parent data");
+    for row in rows {
+        row.as_object_mut().unwrap().remove("parent");
+    }
+    for version in [5, 6] {
+        legacy["version"] = json!(version);
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let cache = model::load_cache(&backend.state_dir, &config, shop).unwrap_or_else(|| panic!("snapshot version {version} must still load"));
+        assert_eq!(cache.version, version);
+        let child_key = hj_desk_core::fixture::demo_keys::RESET_MAIL;
+        let child = cache.data.ticket_views[view].tickets.iter().find(|ticket| ticket.key.as_str() == child_key).unwrap();
+        assert!(child.parent.is_none());
+    }
+    for version in [4, 8] {
+        legacy["version"] = json!(version);
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(model::load_cache(&backend.state_dir, &config, shop).is_none(), "snapshot version {version} must be a cache miss");
+    }
+}
+
+#[test]
 fn demo_snapshot_schema_is_versioned() {
     let (config, backend) = demo::build().unwrap();
     let mut demo = model::load(&config, &backend, Prs::Fetch);
@@ -575,6 +606,11 @@ fn demo_snapshot_schema_is_versioned() {
     let mut detail = model::load_ticket_detail(&backend, &key, Some(&source)).unwrap();
     detail.ticket.source = None;
     assert!(demo.remember_ticket_detail(connection.clone(), detail.clone()));
+    let child_key = TicketKey::parse(hj_desk_core::fixture::demo_keys::RESET_MAIL).unwrap();
+    let mut child = model::load_ticket_detail(&backend, &child_key, Some(&source)).unwrap();
+    child.ticket.source = None;
+    assert_eq!(child.ticket.parent.as_ref().map(|parent| &parent.key), Some(&key));
+    assert!(demo.remember_ticket_detail(connection.clone(), child.clone()));
     let candidates = config
         .desks
         .iter()
@@ -597,6 +633,7 @@ fn demo_snapshot_schema_is_versioned() {
     model::save_cache(&backend.state_dir, &config, desk, &demo, Some((desk.views[0].id.clone(), tickets(&config, &backend)))).unwrap();
     let stored = model::load_cache(&backend.state_dir, &config, desk).unwrap();
     assert_eq!(stored.data.ticket_detail(&key, &connection), Some(detail));
+    assert_eq!(stored.data.ticket_detail(&child_key, &connection), Some(child));
     assert!(!stored.data.feed_observations.is_empty());
     assert_eq!(stored.version, model::SNAPSHOT_VERSION);
     assert!(stored.data.repos.iter().all(|repo| repo.id == "shop"));

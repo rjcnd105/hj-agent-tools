@@ -448,6 +448,11 @@ pub(super) struct TicketsPane {
 }
 
 impl TicketsPane {
+    pub(super) fn clear_selection(&mut self) {
+        self.tab.selected.clear();
+        self.tab.anchor = None;
+    }
+
     pub(super) fn new(cx: &mut Context<HjDesk>) -> Self {
         Self {
             focus: cx.focus_handle(),
@@ -2058,7 +2063,15 @@ mod tests {
         });
         config.save(&backend.config_path).unwrap();
         let (handle, desk) = super::super::cache_tests::open_with(cx, config, backend, Duration::ZERO);
+        cx.update(|cx| {
+            desk.update(cx, |desk, _| {
+                // Native file events are unrelated to these Tickets and Summary refresh tests.
+                desk.watch_in_test = false;
+                desk.git_watch = None;
+            });
+        });
         wait_for_first_snapshot(cx, &desk);
+        cx.read(|cx| assert!(desk.read(cx).git_watch.is_none(), "the refresh fixture must not start the native Git watcher"));
         (handle, desk, forge)
     }
 
@@ -2067,7 +2080,8 @@ mod tests {
         use hj_desk_core::fixture::WORKFLOW;
 
         let (handle, desk, forge) = refresh_fixture(cx);
-        let delay = Duration::from_secs(1);
+        // Hold the search pending without waking the 1s Herdr and config timers.
+        let delay = Duration::from_millis(50);
         let (runner, commands, forge_calls) = frame(cx, handle, |window, cx| {
             window.find("tickets-row-SYN-1");
             assert!(window.try_find("tickets-row-SYN-2").is_none());
@@ -2113,7 +2127,9 @@ mod tests {
             );
         });
         assert_eq!(forge.0.load(std::sync::atomic::Ordering::Relaxed), forge_calls, "Tickets refresh cannot query the Forge");
-        assert!(runner.commands()[commands..].iter().all(|cmd| !matches!(cmd.program.as_str(), "git" | "hc" | "hc-team")));
+        let unexpected: Vec<_> =
+            runner.commands()[commands..].iter().filter(|cmd| matches!(cmd.program.as_str(), "git" | "hc" | "hc-team")).map(|cmd| cmd.display()).collect();
+        assert!(unexpected.is_empty(), "Tickets refresh ran unexpected commands: {unexpected:#?}");
     }
 
     #[gpui_kit::test]

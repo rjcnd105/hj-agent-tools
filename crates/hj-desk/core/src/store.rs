@@ -39,9 +39,14 @@ pub fn save<T: Serialize>(dir: &Path, name: &str, version: u32, data: &T) -> io:
 }
 
 pub fn load<T: DeserializeOwned>(dir: &Path, name: &str, version: u32) -> Option<Stored<T>> {
+    load_versions(dir, name, &[version])
+}
+
+/// Read the final file once and accept it only if its version is in `versions`.
+pub fn load_versions<T: DeserializeOwned>(dir: &Path, name: &str, versions: &[u32]) -> Option<Stored<T>> {
     let file = File::open(dir.join(format!("{name}.json"))).ok()?;
     let stored: Stored<T> = serde_json::from_reader(BufReader::new(file)).ok()?;
-    (stored.version == version).then_some(stored)
+    versions.contains(&stored.version).then_some(stored)
 }
 
 #[cfg(test)]
@@ -64,6 +69,34 @@ mod tests {
         save(dir.path(), "desk", 1, &23).unwrap();
         assert!(load::<u32>(dir.path(), "desk", 2).is_none());
         assert!(dir.path().join("desk.json").is_file());
+    }
+
+    #[test]
+    fn version_allowlist_deserializes_the_payload_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static PARSES: AtomicUsize = AtomicUsize::new(0);
+        struct Counted(u32);
+        impl<'de> Deserialize<'de> for Counted {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                PARSES.fetch_add(1, Ordering::Relaxed);
+                u32::deserialize(deserializer).map(Self)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        for (version, accepted) in [(7, true), (6, true), (5, true), (4, false), (8, false)] {
+            save(dir.path(), "desk", version, &23).unwrap();
+            PARSES.store(0, Ordering::Relaxed);
+            let stored = load_versions::<Counted>(dir.path(), "desk", &[7, 6, 5]);
+            assert_eq!(stored.map(|stored| (stored.version, stored.data.0)), accepted.then_some((version, 23)));
+            let parses = PARSES.load(Ordering::Relaxed);
+            if accepted {
+                assert_eq!(parses, 1, "when loading version {version}");
+            } else {
+                assert!(parses <= 1, "when rejecting version {version}, parsed {parses} times");
+            }
+        }
     }
 
     #[test]

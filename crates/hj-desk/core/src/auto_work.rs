@@ -12,6 +12,16 @@ pub enum WorkMode {
     Parallel,
 }
 
+impl WorkMode {
+    pub fn creates_worktree(self, combined_choice: bool) -> bool {
+        match self {
+            Self::Combined => combined_choice,
+            Self::CurrentBranch => false,
+            Self::Parallel => true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExecutionChoice {
     SingleAgent(String),
@@ -73,7 +83,7 @@ pub fn recommend_execution(
 ) -> WorkRecommendation {
     let (choice, rationale) = recommend_staffing(tickets, mode, repo_count, available_presets, default_agent);
     let branch = if mode == WorkMode::CurrentBranch { "{current_branch}" } else { "{branch}" };
-    let prompt = compose_prompt(&ticket_context(tickets), tickets, mode, branch, read_only_tracker);
+    let prompt = compose_prompt(&ticket_context(tickets), tickets, mode, branch, mode.creates_worktree(true), read_only_tracker);
     WorkRecommendation { choice, rationale, prompt }
 }
 
@@ -112,9 +122,12 @@ pub(crate) fn recommend_staffing(
     }
 }
 
-fn work_rules(tickets: &[Ticket], mode: WorkMode, branch: &str) -> String {
+fn work_rules(tickets: &[Ticket], mode: WorkMode, branch: &str, create_worktree: bool) -> String {
     let (heading, instruction) = match mode {
-        WorkMode::Combined => ("One branch", format!("Work together on shared branch `{branch}` covering all listed tickets.")),
+        WorkMode::Combined => {
+            let checkout = if create_worktree { "Use the new worktree for this branch." } else { "Use the existing checkout, now switched to this branch." };
+            ("One branch", format!("Work together on shared branch `{branch}` covering all listed tickets. {checkout}"))
+        }
         WorkMode::CurrentBranch => {
             let boundary = if tickets.len() > 1 {
                 "Keep this checkout on the current branch; do not create separate delivery branches."
@@ -170,9 +183,9 @@ pub fn existing_agent_prompt(context: &str, tickets: &[Ticket]) -> String {
     rules
 }
 
-pub(crate) fn compose_prompt(context: &str, tickets: &[Ticket], mode: WorkMode, branch: &str, read_only: bool) -> String {
+pub(crate) fn compose_prompt(context: &str, tickets: &[Ticket], mode: WorkMode, branch: &str, create_worktree: bool, read_only: bool) -> String {
     // Generate the authoritative execution rules once from the final Work Mode and checkout.
-    let mut prompt = work_rules(tickets, mode, branch);
+    let mut prompt = work_rules(tickets, mode, branch, create_worktree);
     if read_only {
         let _ = writeln!(prompt, "{READ_ONLY}");
     }
@@ -239,8 +252,8 @@ mod tests {
     #[test]
     fn current_branch_prompt_names_every_commit_prefix_and_keeps_read_only_after_edits() {
         let tickets = [ticket("ABC-241", "Tweak copy", "To do", None), ticket("ABC-448", "Update a label", "Open", None)];
-        let generated = compose_prompt(&ticket_context(&tickets), &tickets, WorkMode::CurrentBranch, "main", true);
-        let edited = compose_prompt("Run the local tests.", &tickets, WorkMode::CurrentBranch, "main", true);
+        let generated = compose_prompt(&ticket_context(&tickets), &tickets, WorkMode::CurrentBranch, "main", false, true);
+        let edited = compose_prompt("Run the local tests.", &tickets, WorkMode::CurrentBranch, "main", false, true);
         for prompt in [generated, edited] {
             for text in ["current branch `main`", "`[KEY] <summary>`", "`[ABC-241]", "`[ABC-448]", READ_ONLY] {
                 assert!(prompt.contains(text), "missing {text}: {prompt}");

@@ -6,7 +6,7 @@ use crate::time::{epoch_seconds, iso_utc};
 use anyhow::{Context, Result, anyhow, bail};
 use hj_desk_core::config::SummaryRules;
 use hj_desk_core::feed::{RECENT_TICKET_LIMIT, RecentTicketScope, TicketCommentEntry};
-use hj_desk_core::ticket::{ATTACHMENT_LIMIT, Attachment, Comment, Status, StatusCategory, Ticket, TicketKey, TicketProvider, Transition};
+use hj_desk_core::ticket::{ATTACHMENT_LIMIT, Attachment, Comment, Status, StatusCategory, Ticket, TicketKey, TicketParent, TicketProvider, Transition};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use std::sync::Arc;
 const ENDPOINT: &str = "https://api.linear.app/graphql";
 const SEARCH_CAP: usize = 300;
 const SEARCH_PAGE: usize = 100;
-const ISSUE_FIELDS: &str = "identifier title description url updatedAt priority priorityLabel assignee { name } state { name type } cycle { name number }";
+const ISSUE_FIELDS: &str = "identifier title description url updatedAt priority priorityLabel assignee { name } state { name type } cycle { name number } parent { identifier title url state { name type } }";
 
 pub struct Linear {
     http: Arc<dyn Http>,
@@ -331,12 +331,26 @@ struct Issue {
     assignee: Option<Person>,
     state: LinearStatus,
     cycle: Option<Cycle>,
+    // Invalid parent data must not prevent the child from being deserialized.
+    parent: Option<Value>,
 }
 
 #[derive(Deserialize)]
 struct Cycle {
     name: Option<String>,
     number: f64,
+}
+
+fn parse_parent(mut parent: Value) -> Option<TicketParent> {
+    let key = TicketKey::parse(parent["identifier"].as_str()?)?;
+    let status = parent.get_mut("state").and_then(|state| serde_json::from_value::<LinearStatus>(state.take()).ok()).map(Status::from);
+    Some(TicketParent {
+        key,
+        title: parent["title"].as_str().unwrap_or_default().to_owned(),
+        kind: String::new(),
+        status,
+        url: parent["url"].as_str().unwrap_or_default().to_owned(),
+    })
 }
 
 impl TryFrom<Issue> for Ticket {
@@ -356,6 +370,7 @@ impl TryFrom<Issue> for Ticket {
             updated: issue.updated_at,
             description: ticket_body::linear(issue.description.as_deref().unwrap_or_default()),
             comment_count: 0, // The list API has no comment count; detail reads the actual comments.
+            parent: issue.parent.and_then(parse_parent),
         })
     }
 }
@@ -535,6 +550,39 @@ mod tests {
 
     fn variables(http: &Fake, at: usize) -> Value {
         http.calls()[at].2.as_ref().unwrap()["variables"].clone()
+    }
+
+    #[test]
+    fn search_and_ticket_preserve_valid_parents_without_requiring_them() {
+        let mut child = issue("ABC-20", "Open", "unstarted", Value::Null);
+        child["parent"] = json!({"identifier":"ABC-10", "title":"Parent issue", "url":"https://linear.app/demo/issue/ABC-10",
+            "state":{"name":"Started", "type":"started"}});
+        let absent = issue("ABC-21", "Open", "unstarted", Value::Null);
+        let mut invalid_key = issue("ABC-22", "Open", "unstarted", Value::Null);
+        invalid_key["parent"] = json!({"identifier":"not-a-key"});
+        let mut invalid_shape = issue("ABC-23", "Open", "unstarted", Value::Null);
+        invalid_shape["parent"] = json!([1, 2]);
+        let mut explicit_null = issue("ABC-24", "Open", "unstarted", Value::Null);
+        explicit_null["parent"] = Value::Null;
+        let fake = Arc::new(Fake::new([
+            json!({"data":{"issues":page(json!([child, absent, invalid_key, invalid_shape, explicit_null]), None)}}),
+            json!({"data":{"issue":child}}),
+        ]));
+        let linear = Linear::new(fake.clone(), "token");
+        let rows = linear.search("{}").unwrap();
+        assert_eq!(rows.len(), 5);
+        let detail = linear.ticket(&rows[0].key).unwrap();
+        let parent = json!({"key":"ABC-10", "title":"Parent issue", "kind":"", "url":"https://linear.app/demo/issue/ABC-10",
+            "status":{"name":"Started", "category":"in-progress"}});
+        for row in [&rows[0], &detail] {
+            assert_eq!(serde_json::to_value(row).unwrap().get("parent"), Some(&parent));
+        }
+        for row in &rows[1..] {
+            assert_eq!(serde_json::to_value(row).unwrap().get("parent"), Some(&Value::Null));
+        }
+        for (_, _, body) in fake.calls() {
+            assert!(body.unwrap()["query"].as_str().unwrap().contains("parent { identifier title url state { name type } }"));
+        }
     }
 
     #[test]

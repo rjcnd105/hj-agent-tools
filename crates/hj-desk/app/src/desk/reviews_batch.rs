@@ -28,6 +28,7 @@ pub(super) struct PendingReview {
     item: Option<WorkItem>,
     tickets: Vec<Ticket>,
     context: RepoContext,
+    git_action: Option<(String, u64)>,
     persisted: bool,
 }
 
@@ -141,7 +142,8 @@ impl HjDesk {
             self.select_review_panel(&id, window, cx);
         }
         let mut entry = Entry::new(record);
-        entry.pending = Some(PendingReview { scope, agent, commit, item, tickets, context, persisted: false });
+        let git_action = self.reserve_git_action();
+        entry.pending = Some(PendingReview { scope, agent, commit, item, tickets, context, git_action, persisted: false });
         self.reviews.order.insert(0, id.clone());
         self.reviews.entries.insert(id.clone(), entry);
         cx.notify();
@@ -248,7 +250,7 @@ impl HjDesk {
 
     fn start_background_review(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let entry = self.reviews.entries.get_mut(id).expect("the queue selected an existing review");
-        let PendingReview { scope, agent, commit, item, tickets, context, .. } = entry.pending.take().expect("a queued review has pending work");
+        let PendingReview { scope, agent, commit, item, tickets, context, git_action, .. } = entry.pending.take().expect("a queued review has pending work");
         let Some(session) = self.session.clone().filter(|session| {
             self.reviews.dir.as_ref() == Some(&session.backend.state_dir)
                 && session.config.repo(&entry.record.subject.repo).is_some_and(|repo| repo.path == scope.root)
@@ -271,6 +273,7 @@ impl HjDesk {
             .map(|entry| entry.record.clone());
         let dir = session.backend.state_dir.clone();
         let starting_id = id.to_owned();
+        let git = git_action.map(|(desk, job)| session.backend.git.for_action(desk, job));
         #[cfg(test)]
         let pause = self.reviews.pause_launch_reply.take_if(|(scope, _)| scope == &launch.subject.scope);
         let task = cx.spawn_in(window, async move |desk, cx| {
@@ -289,7 +292,8 @@ impl HjDesk {
                         context: &context,
                         commit_after_review: commit,
                     };
-                    let warning = match exec::launch_review(session.backend.runner.as_ref(), &mut launch, request) {
+                    let runner = git.as_ref().map_or(session.backend.runner.as_ref(), |git| git as &dyn hj_desk_core::run::Runner);
+                    let warning = match exec::launch_review(runner, &mut launch, request) {
                         Ok(warning) => warning,
                         Err(error) => {
                             review::apply_event(&mut launch, Event::StartFailed(&format!("{error:#}")), time::now());

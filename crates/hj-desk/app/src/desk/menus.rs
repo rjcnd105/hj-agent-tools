@@ -58,6 +58,7 @@ struct Prepared {
     lane: Lane,
     view_repo: Option<String>,
     qualifies_push: bool,
+    desk: Option<String>,
 }
 
 struct Pending {
@@ -213,6 +214,23 @@ struct WaitingLine {
     from: SharedString,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum LogTab {
+    #[default]
+    Activity,
+    Git,
+    Automation,
+    Reviews,
+}
+
+impl LogTab {
+    const ORDER: [Self; 4] = [Self::Activity, Self::Git, Self::Automation, Self::Reviews];
+
+    fn index(self) -> usize {
+        Self::ORDER.iter().position(|tab| *tab == self).expect("every drawer tab is in ORDER")
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Menus {
     pub(super) message: Option<Status>,
@@ -223,7 +241,7 @@ pub(super) struct Menus {
     queued_fetches: VecDeque<String>,
     show_activity: bool,
     log_focus: Option<FocusHandle>,
-    log_tab: usize,
+    log_tab: LogTab,
     activity: VecDeque<ActivityLine>,
     activity_scroll: UniformListScrollHandle,
     automation: VecDeque<AutomationLine>,
@@ -527,7 +545,7 @@ impl HjDesk {
         let lane = model::lane(target, &steps, &self.snapshot);
         let view_repo = view_repo(target, &lane, &self.snapshot);
         let qualifies_push = id == "repo.push" && self.desk().is_some_and(|desk| desk.repos.len() > 1);
-        Ok(Prepared { session, item, steps, lane, view_repo, qualifies_push })
+        Ok(Prepared { session, item, steps, lane, view_repo, qualifies_push, desk: self.desk().map(|desk| desk.name.clone()) })
     }
 
     pub(super) fn fetch_repositories(&mut self, repos: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -864,6 +882,18 @@ impl HjDesk {
         cx.notify();
     }
 
+    pub(super) fn reserve_git_action(&mut self) -> Option<(String, u64)> {
+        let name = self.desk()?.name.clone();
+        let seq = self.menus.sequence;
+        self.menus.sequence += 1;
+        Some((name, seq))
+    }
+
+    pub(super) fn standalone_git_action(&mut self) -> Option<model::git_runner::GitRunner> {
+        let (name, seq) = self.reserve_git_action()?;
+        Some(self.session.as_ref()?.backend.git.for_action(name, seq))
+    }
+
     fn start_ready_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         while let Some(ix) = self.menus.next_ready() {
             let job = match self.menus.pending.remove(ix).expect("ready index is valid") {
@@ -906,11 +936,15 @@ impl HjDesk {
             let audit_label = label.clone();
             let seen_after = self.agents_seen_after_action(&item.id, &steps);
             let checked = job.target.clone();
+            let git = job.prepared.desk.map(|name| session.backend.git.for_action(name, seq));
             let task = cx.spawn_in(window, async move |desk, cx| {
                 let report = cx
                     .background_spawn(async move {
                         let report = match checked.validate_live(session.backend.runner.as_ref()) {
-                            Ok(()) => exec::run(&steps, &session.backend.services()),
+                            Ok(()) => {
+                                let runner = git.as_ref().map_or(session.backend.runner.as_ref(), |git| git as &dyn Runner);
+                                exec::run(&steps, &session.backend.services_with(runner))
+                            }
                             Err(error) => Report { failed: Some(("Check stash identity".into(), format!("{error:#}"))), ..Report::default() },
                         };
                         let mut result = report.done.join("; ");
@@ -1120,7 +1154,14 @@ impl HjDesk {
 
     pub(super) fn toggle_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.menus.show_activity && self.menus.log_focus.as_ref().is_some_and(|focus| focus.contains_focused(window, cx)) {
-            self.work.focus.focus(window, cx);
+            if self.git_tab_visible()
+                && self.git_action_footer().1.is_some()
+                && let Some(focus) = &self.git_log_view.footer
+            {
+                focus.focus(window, cx);
+            } else {
+                self.work.focus.focus(window, cx);
+            }
         }
         self.menus.show_activity = !self.menus.show_activity;
         cx.notify();
@@ -1128,13 +1169,13 @@ impl HjDesk {
 
     pub(super) fn show_activity(&mut self, cx: &mut Context<Self>) {
         self.menus.show_activity = true;
-        self.menus.log_tab = 0;
+        self.menus.log_tab = LogTab::Activity;
         cx.notify();
     }
 
     pub(super) fn show_reviews_log(&mut self, cx: &mut Context<Self>) {
         self.menus.show_activity = true;
-        self.menus.log_tab = 2;
+        self.menus.log_tab = LogTab::Reviews;
         cx.notify();
     }
 
@@ -1150,17 +1191,54 @@ impl HjDesk {
             .on_click(cx.listener(|desk, _, window, cx| desk.toggle_activity(window, cx)))
     }
 
-    pub(super) fn render_action_status(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        self.menus.running.first_key_value().map(|(_, job)| {
-            let remaining = self.menus.running.len() + self.menus.pending.len() - 1;
-            h_flex()
-                .gap_2()
-                .min_w_0()
-                .child(Spinner::new().small())
-                .child(div().truncate().child(job.label.clone()))
-                .when(remaining > 0, |row| row.child(div().text_color(cx.theme().muted_foreground).child(format!("+{remaining}"))))
-                .into_any_element()
-        })
+    pub(super) fn git_tab_visible(&self) -> bool {
+        self.menus.show_activity && self.menus.log_tab == LogTab::Git
+    }
+
+    pub(super) fn git_action_footer(&self) -> (usize, Option<model::git_logs::RunId>) {
+        self.session
+            .as_ref()
+            .zip(self.desk())
+            .map_or((0, None), |(session, desk)| session.backend.git.logs.action_footer(&desk.name, self.menus.running.first_key_value().map(|(&id, _)| id)))
+    }
+
+    pub(super) fn render_action_status(&mut self, cx: &Context<Self>) -> Option<AnyElement> {
+        let (_, job) = self.menus.running.first_key_value()?;
+        let remaining = self.menus.running.len() + self.menus.pending.len() - 1;
+        let row = h_flex()
+            .gap_2()
+            .min_w_0()
+            .child(Spinner::new().small())
+            .child(div().truncate().child(job.label.clone()))
+            .when(remaining > 0, |row| row.child(div().text_color(cx.theme().muted_foreground).child(format!("+{remaining}"))));
+        let Some(run) = self.git_action_footer().1 else { return Some(row.into_any_element()) };
+        let aria = match &job.lane {
+            Lane::Repo(repo) if !job.label.ends_with(&format!(" · {repo}")) => format!("Show Git logs for {} in {repo}", job.label.trim_end_matches('…')),
+            _ => format!("Show Git logs for {}", job.label.trim_end_matches('…')),
+        };
+        let focus = self.git_log_view.footer.get_or_insert_with(|| cx.focus_handle());
+        Some(
+            Button::new("footer-open-git-log")
+                .accessibility_id("footer-open-git-log")
+                .accessibility_label(aria.clone())
+                .ghost()
+                .compact()
+                .small()
+                .h(super::FOOTER_ICON_BUTTON_H)
+                .max_w_full()
+                .track_focus(focus)
+                .tooltip(aria)
+                .child(row)
+                .on_click(cx.listener(move |desk, _, window, cx| {
+                    if let Some(name) = desk.desk().map(|desk| desk.name.clone()) {
+                        desk.menus.show_activity = true;
+                        desk.menus.log_tab = LogTab::Git;
+                        desk.git_log_view.open(&name, run, window, cx);
+                        cx.notify();
+                    }
+                }))
+                .into_any_element(),
+        )
     }
 
     pub(super) fn render_activity(&mut self, cx: &Context<Self>) -> Option<AnyElement> {
@@ -1170,6 +1248,8 @@ impl HjDesk {
         let focus = self.menus.log_focus.get_or_insert_with(|| cx.focus_handle()).clone();
         let name = self.desk().map(|desk| desk.name.as_str());
         let waiting = name.map_or(0, |name| self.menus.waiting_for(name).len());
+        let git_running = self.git_action_footer().0;
+        let git = if git_running == 0 { "Git logs".into() } else { format!("Git logs · {git_running} running") };
         let label = if waiting == 0 { "Automation".into() } else { format!("Automation · {waiting} waiting") };
         let running = self.review_running_count();
         let reviews = if running == 0 { "Reviews".into() } else { format!("Reviews · {running} running") };
@@ -1177,20 +1257,24 @@ impl HjDesk {
             .underline()
             .small()
             .size_full()
-            .selected_index(self.menus.log_tab)
-            .children([
-                desk_tab("Activity").accessibility_id("log-tab-activity"),
-                desk_tab(label).accessibility_id("log-tab-automation"),
-                desk_tab(reviews).accessibility_id("log-tab-reviews"),
-            ])
+            .selected_index(self.menus.log_tab.index())
+            .children(LogTab::ORDER.map(|tab| match tab {
+                LogTab::Activity => desk_tab("Activity").accessibility_id("log-tab-activity"),
+                LogTab::Git => desk_tab(git.clone()).accessibility_id("log-tab-git"),
+                LogTab::Automation => desk_tab(label.clone()).accessibility_id("log-tab-automation"),
+                LogTab::Reviews => desk_tab(reviews.clone()).accessibility_id("log-tab-reviews"),
+            }))
             .on_click(cx.listener(|desk, index: &usize, _, cx| {
-                desk.menus.log_tab = *index;
-                cx.notify();
+                if let Some(tab) = LogTab::ORDER.get(*index) {
+                    desk.menus.log_tab = *tab;
+                    cx.notify();
+                }
             }));
         let content = match self.menus.log_tab {
-            1 => self.render_automation(name, cx),
-            2 => self.render_reviews(cx),
-            _ => self.render_activity_lines(cx),
+            LogTab::Activity => self.render_activity_lines(cx),
+            LogTab::Git => self.render_git_logs(cx),
+            LogTab::Automation => self.render_automation(name, cx),
+            LogTab::Reviews => self.render_reviews(cx),
         };
         Some(
             v_flex()
@@ -1198,7 +1282,7 @@ impl HjDesk {
                 .accessibility_id("desk-activity")
                 .test_support()
                 .role(Role::Group)
-                .aria_label("Activity, Automation and Reviews")
+                .aria_label("Activity, Git logs, Automation and Reviews")
                 .track_focus(&focus)
                 .w_full()
                 .h_48()
@@ -2338,6 +2422,65 @@ mod tests {
         git::RefKind,
     };
     use std::time::Duration;
+
+    #[gpui_kit::test]
+    fn git_logs_footer_opens_the_displayed_job_and_restores_focus(cx: &mut TestAppContext) {
+        use crate::model::git_logs::{GitStatus, RunScope};
+        use hj_desk_core::run::Cmd;
+
+        let (handle, desk) = crate::tests::open_demo(cx);
+        crate::tests::wait_for_first_snapshot(cx, &desk);
+        cx.update_window(handle, |_, window, cx| {
+            let (logs, repo) = desk.update(cx, |desk, cx| {
+                for (seq, repo) in [(20, "shop"), (21, "pay")] {
+                    desk.menus.running.insert(
+                        seq,
+                        Running {
+                            target: Target::Repo { repo: repo.into() },
+                            action: "changes.commit".into(),
+                            label: "Commit…".into(),
+                            push_message: None,
+                            lane: Lane::Repo(repo.into()),
+                            _task: Task::ready(()),
+                        },
+                    );
+                }
+                cx.notify();
+                (desk.session.as_ref().unwrap().backend.git.logs.clone(), desk.desk().unwrap().name.clone())
+            });
+            let start =
+                |action| logs.begin(RunScope { desks: vec![repo.clone()], repo: "shop".into(), cwd: ".".into(), action }, &Cmd::new("git").arg("commit"));
+            let matching = start(Some(20));
+            let other = start(Some(21));
+            let poll = start(None);
+            window.render_frame(cx);
+            assert!(window.try_find("git-logs-panel").is_none());
+            let footer = window.find("footer-open-git-log");
+            assert_eq!(footer.label(), Some("Show Git logs for Commit in shop"));
+            window.click("footer-open-git-log", cx);
+            window.render_frame(cx);
+            window.within("log-tabs").find_by_label("Git logs · 2 running");
+            window.find(format!("git-log-output-{}", matching.0));
+            assert!(window.try_find(format!("git-log-run-{}", poll.0)).is_none());
+            assert!(desk.read(cx).menus.log_focus.as_ref().unwrap().contains_focused(window, cx));
+            window.press("cmd-l", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("git-logs-panel").is_none());
+            assert!(desk.read(cx).git_log_view.footer.as_ref().unwrap().is_focused(window));
+            window.press("space", cx);
+            window.render_frame(cx);
+            window.find(format!("git-log-output-{}", matching.0));
+            logs.finish(matching, GitStatus::Exit(0));
+            // A different running Git command must not take over this button.
+            window.render_frame(cx);
+            assert!(window.try_find("footer-open-git-log").is_none());
+            window.press("cmd-l", cx);
+            assert!(desk.read(cx).work.focus.is_focused(window));
+            logs.finish(other, GitStatus::Exit(0));
+            logs.finish(poll, GitStatus::Exit(0));
+        })
+        .unwrap();
+    }
 
     #[gpui_kit::test]
     fn create_pull_request_form_prefills_the_cached_ticket_title(cx: &mut TestAppContext) {

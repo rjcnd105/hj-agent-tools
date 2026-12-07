@@ -74,7 +74,7 @@ fn jira(probe: &Arc<Probe>, desk: &str, config: &mut Config, backend: &mut Backe
 }
 
 fn view_ticket(id: u32) -> Ticket {
-    Ticket { updated: time::iso_utc(NOW - i64::from(id)), comment_count: 1, ..fixture::ticket(&format!("IN-{id}"), "Title", "할 일", None) }
+    Ticket { updated: time::iso_utc(NOW - i64::from(id)), comment_count: 1, parent: None, ..fixture::ticket(&format!("IN-{id}"), "Title", "할 일", None) }
 }
 
 #[derive(Default)]

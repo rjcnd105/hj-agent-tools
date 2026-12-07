@@ -917,6 +917,7 @@ fn build_in(state: Option<&PersistentState>, inbox_fixture: bool, batch_fixture:
     let fakes = Arc::new(Fakes {
         root: root.clone(),
         http: Arc::new(DemoHttp(root.clone())),
+        git_logs: Default::default(),
         runner: Arc::new(DemoRunner {
             sandbox: Arc::new(sandbox),
             terminals,
@@ -977,7 +978,7 @@ fn build_in(state: Option<&PersistentState>, inbox_fixture: bool, batch_fixture:
 }
 
 fn ticket_board(now: i64) -> fixture::Tickets {
-    fixture::Tickets::demo().with_document().with_demo_feed(now).with_demo_watched_ticket(now)
+    fixture::Tickets::demo().with_document().with_story_parent(demo_keys::RESET_MAIL, demo_keys::DOCUMENT_KEY).with_demo_feed(now).with_demo_watched_ticket(now)
 }
 
 pub(crate) fn preview_provider(tracker: &Tracker) -> Box<dyn TicketProvider> {
@@ -992,6 +993,7 @@ pub(crate) fn preview_provider(tracker: &Tracker) -> Box<dyn TicketProvider> {
 struct Fakes {
     root: PathBuf,
     http: Arc<dyn Http>,
+    git_logs: crate::model::git_logs::GitLogs,
     runner: Arc<DemoRunner>,
     config_path: PathBuf,
     forges: BTreeMap<&'static str, (ForgeRef, fixture::Prs)>,
@@ -1029,8 +1031,10 @@ fn backend(config: &Config, fakes: Arc<Fakes>) -> Backend {
             forge_refs.insert(repo.id.clone(), forge.clone());
         }
     }
+    let git = Arc::new(crate::model::git_runner::GitRunner::new(fakes.runner.clone(), config, fakes.git_logs.clone()));
     Backend {
-        runner: fakes.runner.clone(),
+        runner: git.clone(),
+        git,
         #[cfg(test)]
         demo_runner: Some(fakes.runner.clone()),
         config_path: fakes.config_path.clone(),
@@ -1214,6 +1218,18 @@ mod tests {
         let (_, reopened) = build_in(Some(&state), false, true).unwrap();
         assert_eq!(reopened.state_dir, backend.state_dir);
         assert_eq!(std::fs::read_to_string(note).unwrap(), "current demo work");
+    }
+
+    #[test]
+    fn demo_child_links_to_the_existing_rich_story() {
+        let board = ticket_board(0);
+        let (child, _) = board.ticket_with_comments(&TicketKey::parse(demo_keys::RESET_MAIL).unwrap()).unwrap();
+        let parent = child.parent.expect("the reset mail ticket links to its parent Story");
+        assert_eq!(parent.key.as_str(), demo_keys::DOCUMENT_KEY);
+        let (story, comments) = board.ticket_with_comments(&parent.key).unwrap();
+        assert_eq!(parent.kind, "Story");
+        assert_eq!((parent.title, parent.kind, parent.url, parent.status), (story.title, story.kind, story.url, Some(story.status)));
+        assert!(story.description.blocks.len() > 1 && !comments.is_empty());
     }
 
     #[test]

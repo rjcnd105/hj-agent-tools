@@ -286,8 +286,7 @@ impl HjDesk {
             return;
         }
         self.mark_herdr_cache_dirty(terminals, error);
-        let detail_changed = terminals_changed
-            && (self.selected_agent_detail_changed(terminals) || self.work.selected_row().is_some_and(|row| self.live_agent_detail_changed(row, terminals)));
+        let detail_changed = terminals_changed && (self.selected_agent_detail_changed(terminals) || self.live_agent_detail_changed(terminals));
         if terminals_changed {
             self.update_view_agents(terminals, cx);
         }

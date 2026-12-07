@@ -80,15 +80,25 @@ impl Cmd {
         self
     }
 
+    /// Whether arguments and output must be kept out of recordings.
+    pub fn is_private(&self) -> bool {
+        self.private_output
+    }
+
     pub(crate) fn run_for_report(&self, runner: &dyn Runner) -> Result<String> {
-        let result = runner.run(self).and_then(Output::ok);
-        if self.private_output { result.map(|_| String::new()).map_err(|_| anyhow::anyhow!("Could not {}", self.display())) } else { result }
+        let result = runner.run_action(self).and_then(Output::ok);
+        if self.is_private() { result.map(|_| String::new()).map_err(|_| anyhow::anyhow!("Could not {}", self.display())) } else { result }
+    }
+
+    /// The explicit display label, without formatting arguments or environment values.
+    pub fn display_label(&self) -> Option<&str> {
+        self.display_as.as_deref()
     }
 
     /// One line a person can read, with private arguments omitted when a label is set.
     pub fn display(&self) -> String {
-        if let Some(label) = &self.display_as {
-            return label.clone();
+        if let Some(label) = self.display_label() {
+            return label.to_owned();
         }
         let quote = |part: &str| {
             if !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./=:@,+%".contains(&b)) {
@@ -137,8 +147,33 @@ pub struct BoundedOutput {
     pub rows: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitStream {
+    Stdout,
+    Stderr,
+}
+
 pub trait Runner: Send + Sync {
     fn run(&self, cmd: &Cmd) -> Result<Output>;
+
+    /// Run a command as part of executing a user action rather than a background read.
+    fn run_action(&self, cmd: &Cmd) -> Result<Output> {
+        self.run(cmd)
+    }
+
+    /// Observe raw chunks without changing the returned output. Streams may emit
+    /// concurrently; observers must return promptly and handle private output.
+    /// Runners backed by canned results emit their captured output after `run`.
+    fn run_streaming(&self, cmd: &Cmd, emit: &(dyn Fn(GitStream, &[u8]) + Sync)) -> Result<Output> {
+        let output = self.run(cmd)?;
+        if !output.stdout.is_empty() {
+            emit(GitStream::Stdout, output.stdout.as_bytes());
+        }
+        if !output.stderr.is_empty() {
+            emit(GitStream::Stderr, output.stderr.as_bytes());
+        }
+        Ok(output)
+    }
 
     /// The local shell argv configured for new Herdr terminals, if known.
     fn herdr_shell(&self) -> Option<Vec<String>> {
@@ -151,6 +186,23 @@ pub trait Runner: Send + Sync {
         let mut capture = Capture::new(limit);
         capture.push(std::mem::take(&mut output.stdout).as_bytes());
         Ok(capture.finish(output))
+    }
+
+    /// Observe raw chunks without changing the bounded result. Implementations may emit
+    /// concurrently and beyond the stdout limit, as in `run_streaming`.
+    /// The default uses `run_bounded` and reports only complete lines of a cut stdout,
+    /// because a partial last line could hide a credential delimiter from the observer.
+    fn run_bounded_streaming(&self, cmd: &Cmd, limit: StdoutLimit, emit: &(dyn Fn(GitStream, &[u8]) + Sync)) -> Result<BoundedOutput> {
+        let bounded = self.run_bounded(cmd, limit)?;
+        let stdout = &bounded.output.stdout;
+        let stdout = if bounded.cut { stdout.rfind('\n').map_or("", |end| &stdout[..=end]) } else { stdout };
+        if !stdout.is_empty() {
+            emit(GitStream::Stdout, stdout.as_bytes());
+        }
+        if !bounded.output.stderr.is_empty() {
+            emit(GitStream::Stderr, bounded.output.stderr.as_bytes());
+        }
+        Ok(bounded)
     }
 
     fn lines(&self, cmd: &Cmd) -> Result<Lines> {
@@ -180,6 +232,10 @@ impl Runner for System {
         run_within(&with_login_path(cmd), DEADLINE)
     }
 
+    fn run_streaming(&self, cmd: &Cmd, emit: &(dyn Fn(GitStream, &[u8]) + Sync)) -> Result<Output> {
+        run_process(&with_login_path(cmd), DEADLINE, None, Some(emit))
+    }
+
     fn herdr_shell(&self) -> Option<Vec<String>> {
         let core_home = std::env::var_os("HERDR_CORE_HOME");
         let home = std::env::var_os("HOME");
@@ -187,9 +243,11 @@ impl Runner for System {
     }
 
     fn run_bounded(&self, cmd: &Cmd, limit: StdoutLimit) -> Result<BoundedOutput> {
-        let mut capture = Capture::new(limit);
-        let output = run_process(&with_login_path(cmd), DEADLINE, Some(&mut capture))?;
-        Ok(capture.finish(output))
+        run_bounded_process(&with_login_path(cmd), limit, None)
+    }
+
+    fn run_bounded_streaming(&self, cmd: &Cmd, limit: StdoutLimit, emit: &(dyn Fn(GitStream, &[u8]) + Sync)) -> Result<BoundedOutput> {
+        run_bounded_process(&with_login_path(cmd), limit, Some(emit))
     }
 
     fn lines(&self, cmd: &Cmd) -> Result<Lines> {
@@ -335,10 +393,18 @@ fn path_after_mark(stdout: &str) -> Option<String> {
 }
 
 fn run_within(cmd: &Cmd, deadline: Duration) -> Result<Output> {
-    run_process(cmd, deadline, None)
+    run_process(cmd, deadline, None, None)
 }
 
-fn run_process(cmd: &Cmd, deadline: Duration, capture: Option<&mut Capture>) -> Result<Output> {
+type ChunkObserver<'a> = dyn Fn(GitStream, &[u8]) + Sync + 'a;
+
+fn run_bounded_process(cmd: &Cmd, limit: StdoutLimit, emit: Option<&ChunkObserver<'_>>) -> Result<BoundedOutput> {
+    let mut capture = Capture::new(limit);
+    let output = run_process(cmd, DEADLINE, Some(&mut capture), emit)?;
+    Ok(capture.finish(output))
+}
+
+fn run_process(cmd: &Cmd, deadline: Duration, capture: Option<&mut Capture>, emit: Option<&ChunkObserver<'_>>) -> Result<Output> {
     use std::os::unix::process::CommandExt;
     let mut command = Command::new(&cmd.program);
     command.args(&cmd.args).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -365,8 +431,8 @@ fn run_process(cmd: &Cmd, deadline: Duration, capture: Option<&mut Capture>) -> 
         }
         late
     });
-    let out = if let Some(capture) = capture {
-        collect_bounded(child, cmd.stdin.as_deref(), capture)
+    let out = if capture.is_some() || emit.is_some() {
+        collect_pipes(child, cmd.stdin.as_deref(), capture, emit)
     } else {
         if let Some(text) = &cmd.stdin
             && let Some(mut pipe) = child.stdin.take()
@@ -387,37 +453,61 @@ fn run_process(cmd: &Cmd, deadline: Duration, capture: Option<&mut Capture>) -> 
     })
 }
 
-/// Drain both pipes so the child exits normally, while retaining only a stdout prefix.
-fn collect_bounded(mut child: Child, input: Option<&str>, capture: &mut Capture) -> io::Result<std::process::Output> {
-    let mut stdout = child.stdout.take().expect("piped stdout");
+/// Drain both pipes while writing stdin. A child can fill either pipe before reading input.
+fn collect_pipes(
+    mut child: Child,
+    input: Option<&str>,
+    mut capture: Option<&mut Capture>,
+    emit: Option<&ChunkObserver<'_>>,
+) -> io::Result<std::process::Output> {
+    let stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
     let stdin = child.stdin.take();
     std::thread::scope(|threads| {
         let stderr = threads.spawn(move || {
             let mut bytes = Vec::new();
-            stderr.read_to_end(&mut bytes)?;
+            if let Some(emit) = emit {
+                read_chunks(stderr, |chunk| {
+                    bytes.extend_from_slice(chunk);
+                    emit(GitStream::Stderr, chunk);
+                })?;
+            } else {
+                stderr.read_to_end(&mut bytes)?;
+            }
             Ok::<_, io::Error>(bytes)
         });
         let stdin = input.zip(stdin).map(|(input, mut stdin)| threads.spawn(move || stdin.write_all(input.as_bytes())));
-        let read = (|| {
-            let mut buf = [0_u8; 8192];
-            loop {
-                let read = stdout.read(&mut buf)?;
-                if read == 0 {
-                    return Ok::<_, io::Error>(());
-                }
-                capture.push(&buf[..read]);
+        let mut bytes = Vec::new();
+        let read = read_chunks(stdout, |chunk| {
+            if let Some(capture) = &mut capture {
+                capture.push(chunk);
+            } else {
+                bytes.extend_from_slice(chunk);
             }
-        })();
-        drop(stdout);
+            if let Some(emit) = emit {
+                emit(GitStream::Stdout, chunk);
+            }
+        });
         let status = child.wait()?;
         let stderr = stderr.join().expect("stderr reader")?;
         if let Some(stdin) = stdin {
             stdin.join().expect("stdin writer")?;
         }
         read?;
-        Ok(std::process::Output { status, stdout: Vec::new(), stderr })
+        Ok(std::process::Output { status, stdout: bytes, stderr })
     })
+}
+
+fn read_chunks(mut pipe: impl io::Read, mut consume: impl FnMut(&[u8])) -> io::Result<()> {
+    let mut buf = [0_u8; 8192];
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(read) => consume(&buf[..read]),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 struct Capture {
@@ -488,6 +578,82 @@ mod tests {
     }
 
     #[test]
+    fn streaming_observes_both_partial_git_hook_streams_before_release() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::time::Instant;
+
+        let repo = tempfile::tempdir().unwrap();
+        let git = |program| Cmd::new(program).cwd(repo.path()).clean_env().env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null");
+        System.run(&git("git").args(["init", "--quiet", "--template="])).unwrap().ok().unwrap();
+        let hooks = repo.path().join(".git/hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        // Git routes hook stdout to stderr. FD 3 lets the hook write to the
+        // commit command's stdout as well, without adding a buffering layer.
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\nprintf 'hook-out' >&3\nprintf 'hook-err' >&2\nwhile [ ! -f .git/release-hook ]; do /bin/sleep 0.02; done\nprintf '%s' '-done' >&3\nprintf '%s' '-done' >&2\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let commit = git("sh").args([
+            "-c",
+            "exec 3>&1; exec git -c user.name=Test -c user.email=test@example.invalid -c core.hooksPath=.git/hooks commit --quiet --allow-empty -m test",
+        ]);
+        let (send, recv) = std::sync::mpsc::channel();
+        let (before_release, output) = std::thread::scope(|threads| {
+            let worker = threads.spawn(|| {
+                System.run_streaming(&commit, &|stream, chunk| {
+                    let _ = send.send((stream, chunk.to_vec()));
+                })
+            });
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let limit = Instant::now() + Duration::from_secs(5);
+            while (stdout.len() < b"hook-out".len() || stderr.len() < b"hook-err".len())
+                && let Ok((stream, chunk)) = recv.recv_timeout(limit.saturating_duration_since(Instant::now()))
+            {
+                match stream {
+                    GitStream::Stdout => stdout.extend(chunk),
+                    GitStream::Stderr => stderr.extend(chunk),
+                }
+            }
+            // Release even if the observer emitted nothing, so the test fails
+            // at the assertion rather than waiting for the command deadline.
+            std::fs::write(repo.path().join(".git/release-hook"), []).unwrap();
+            ((stdout, stderr), worker.join().unwrap().unwrap())
+        });
+        assert_eq!(before_release, (b"hook-out".to_vec(), b"hook-err".to_vec()), "observer must emit before releasing the hook: {output:?}");
+        assert_eq!((output.code, output.stdout.as_str(), output.stderr.as_str()), (0, "hook-out-done", "hook-err-done"));
+    }
+
+    #[test]
+    fn streaming_drains_before_stdin_is_consumed_and_preserves_raw_bytes() {
+        let input = "in".repeat(512 * 1024);
+        // Fill stdout before consuming stdin; serial writes and reads would deadlock.
+        let cmd =
+            Cmd::new("sh").args(["-c", "dd if=/dev/zero bs=4096 count=256 2>/dev/null; printf '\\377'; printf 'err\\377' >&2; cat; exit 3"]).stdin(&input);
+        let stdout = std::sync::Mutex::new(Vec::new());
+        let stderr = std::sync::Mutex::new(Vec::new());
+        let emit = |stream, chunk: &[u8]| {
+            let bytes = match stream {
+                GitStream::Stdout => &stdout,
+                GitStream::Stderr => &stderr,
+            };
+            bytes.lock().unwrap().extend_from_slice(chunk);
+        };
+        let output = run_process(&cmd, Duration::from_secs(10), None, Some(&emit)).unwrap();
+        let mut expected = vec![0; 1024 * 1024];
+        expected.push(255);
+        expected.extend(input.as_bytes());
+        assert_eq!(stdout.into_inner().unwrap(), expected);
+        assert_eq!(stderr.into_inner().unwrap(), b"err\xff");
+        assert_eq!(output.code, 3);
+        assert_eq!(output.stdout, String::from_utf8_lossy(&expected));
+        assert_eq!(output.stderr, "err\u{fffd}");
+    }
+
+    #[test]
     fn clean_env_keeps_only_runner_defaults_and_explicit_variables() {
         let cmd = Cmd::new("/usr/bin/env").env("PATH", "/usr/bin:/bin").env("DEMO_SANDBOX", "only").clean_env();
         let output = System.run(&cmd).unwrap().ok().unwrap();
@@ -506,6 +672,86 @@ mod tests {
         let bytes = System.run_bounded(&cmd, StdoutLimit::Bytes(9)).unwrap();
         assert_eq!((bytes.output.code, bytes.output.stdout.as_str(), bytes.cut), (3, "abc\nabc\na", true));
         assert!(bytes.output.stdout.capacity() <= 9);
+    }
+
+    #[test]
+    fn bounded_streaming_observes_both_pipes_before_child_can_exit() {
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = Cmd::new("/bin/sh").cwd(dir.path()).args([
+            "-c",
+            "printf 'first\\nbefore'; printf 'err-before' >&2; while [ ! -f release ]; do /bin/sleep 0.02; done; printf '\\nlast'; printf '%s' '-after' >&2; exit 7",
+        ]);
+        let (send, recv) = std::sync::mpsc::channel();
+        let (before, output, after) = std::thread::scope(|threads| {
+            let runner: &dyn Runner = &System;
+            let worker = threads.spawn(move || {
+                runner.run_bounded_streaming(&cmd, StdoutLimit::Rows(1), &|stream, chunk| {
+                    let _ = send.send((stream, chunk.to_vec()));
+                })
+            });
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while (stdout.len() < b"first\nbefore".len() || stderr.len() < b"err-before".len())
+                && let Ok((stream, chunk)) = recv.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                match stream {
+                    GitStream::Stdout => stdout.extend(chunk),
+                    GitStream::Stderr => stderr.extend(chunk),
+                }
+            }
+            // Release even on a missing observation, so the regression fails promptly.
+            std::fs::write(dir.path().join("release"), []).unwrap();
+            let output = worker.join().unwrap().unwrap();
+            ((stdout, stderr), output, recv.try_iter().collect::<Vec<_>>())
+        });
+        assert_eq!(before, (b"first\nbefore".to_vec(), b"err-before".to_vec()), "both pipes must emit while the child is blocked: {output:?}");
+        let (mut stdout, mut stderr) = before;
+        for (stream, chunk) in after {
+            match stream {
+                GitStream::Stdout => stdout.extend(chunk),
+                GitStream::Stderr => stderr.extend(chunk),
+            }
+        }
+        assert_eq!(stdout, b"first\nbefore\nlast");
+        assert_eq!(stderr, b"err-before-after");
+        assert!(output.cut);
+        assert_eq!(output.rows, 3);
+        assert_eq!(output.output, Output { code: 7, stdout: "first\n".into(), stderr: "err-before-after".into() });
+    }
+
+    #[test]
+    fn bounded_streaming_default_preserves_custom_capture_and_omits_a_cut_line() {
+        struct Fixture(&'static str, bool);
+        impl Runner for Fixture {
+            fn run(&self, _: &Cmd) -> Result<Output> {
+                panic!("run_bounded_streaming must delegate to the custom run_bounded");
+            }
+
+            fn run_bounded(&self, cmd: &Cmd, limit: StdoutLimit) -> Result<BoundedOutput> {
+                assert_eq!(cmd.program, "fixture");
+                assert_eq!(limit, StdoutLimit::Rows(7));
+                Ok(BoundedOutput { output: Output { code: 3, stdout: self.0.into(), stderr: "detail".into() }, cut: self.1, rows: 17 })
+            }
+        }
+        for (stdout, cut, safe) in
+            [("ok\nhttps://unfinished", true, "ok\n"), ("https://unfinished", true, ""), ("ok\n", true, "ok\n"), ("partial", false, "partial")]
+        {
+            let emitted = std::sync::Mutex::new(Vec::new());
+            let result = Fixture(stdout, cut)
+                .run_bounded_streaming(&Cmd::new("fixture"), StdoutLimit::Rows(7), &|stream, chunk| emitted.lock().unwrap().push((stream, chunk.to_vec())))
+                .unwrap();
+            let mut expected = Vec::new();
+            if !safe.is_empty() {
+                expected.push((GitStream::Stdout, safe.as_bytes().to_vec()));
+            }
+            expected.push((GitStream::Stderr, b"detail".to_vec()));
+            assert_eq!(emitted.into_inner().unwrap(), expected);
+            assert_eq!((result.cut, result.rows), (cut, 17));
+            assert_eq!(result.output, Output { code: 3, stdout: stdout.into(), stderr: "detail".into() });
+        }
     }
 
     #[test]
@@ -588,6 +834,12 @@ mod tests {
         struct Echo(i32);
         impl Runner for Echo {
             fn run(&self, _: &Cmd) -> Result<Output> {
+                panic!("report commands must be marked as actions");
+            }
+
+            fn run_action(&self, cmd: &Cmd) -> Result<Output> {
+                assert!(cmd.is_private());
+                assert_eq!(cmd.display_label(), Some("reply to t1"));
                 Ok(Output { code: self.0, stdout: "private reply text".into(), stderr: "private reply text".into() })
             }
         }
@@ -606,9 +858,13 @@ mod tests {
 
     #[test]
     fn a_command_past_its_deadline_is_stopped_with_what_it_started() {
-        let started = std::time::Instant::now();
-        let err = run_within(&Cmd::new("sh").args(["-c", "sleep 30 & sleep 30"]), Duration::from_millis(200)).unwrap_err().to_string();
-        assert!(err.contains("did not finish within 0.2 seconds"), "{err}");
-        assert!(started.elapsed() < Duration::from_secs(5), "the grandchild kept the pipes open");
+        let cmd = Cmd::new("sh").args(["-c", "sleep 30 & sleep 30"]);
+        let discard = |_, _: &[u8]| {};
+        for emit in [None, Some(&discard as &ChunkObserver<'_>)] {
+            let started = std::time::Instant::now();
+            let err = run_process(&cmd, Duration::from_millis(200), None, emit).unwrap_err().to_string();
+            assert!(err.contains("did not finish within 0.2 seconds"), "{err}");
+            assert!(started.elapsed() < Duration::from_secs(5), "the grandchild kept the pipes open");
+        }
     }
 }

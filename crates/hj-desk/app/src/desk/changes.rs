@@ -599,9 +599,15 @@ impl HjDesk {
         let target = &fetch.target;
         let cmd = git::git(&scope.root).args(["fetch", "--", remote, source, target]);
         let runner = session.backend.runner.clone();
+        let git = self.standalone_git_action();
         let revision = self.changes.revision;
         self.changes.fetch = Some(cx.spawn_in(window, async move |desk, cx| {
-            let result = cx.background_spawn(async move { runner.run(&cmd).and_then(|output| output.ok()) }).await;
+            let result = cx
+                .background_spawn(async move {
+                    let runner = git.as_ref().map_or(runner.as_ref(), |git| git as &dyn hj_desk_core::run::Runner);
+                    runner.run_action(&cmd).and_then(|output| output.ok())
+                })
+                .await;
             let _ = desk.update_in(cx, |desk, window, cx| {
                 if desk.changes.revision != revision {
                     return;

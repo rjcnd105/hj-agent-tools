@@ -53,13 +53,16 @@ test('choosing the Sprint view tab selects it', async ({ screen }) => {
 
 test('creating a worktree from the Work Item menu updates its status', async ({ desktop, screen }) => {
   await expect(screen.getByTestId('toolbar-repo')).toHaveAccessibleName('Repository shop');
-  // Filter to the branch so its ref section and any new worktree fit in the virtualized viewport.
-  await screen.getByRole('textbox', 'Filter Tickets, Work and Pull requests', { exact: true }).fill('ABC-140');
+  // The Desk filter narrows both the Work Item list and the dedicated Worktrees pane.
+  await screen.getByRole('textbox', 'Filter Tickets, Work, Worktrees and Pull requests', { exact: true }).fill('ABC-140');
   const work = screen.getByRole('list', 'Work items and refs');
   const paging = work.getByRole('group', 'feature/ABC-140-paging', { exact: true }).first();
   await expect(paging).toBeVisible();
   await expect(work.getByRole('checkbox')).toHaveCount(0);
   await expect(work.getByRole('image', 'Worktree', { exact: true })).toHaveCount(0);
+  const worktrees = screen.getByTestId('worktrees-pane');
+  const count = worktrees.getByTestId('worktrees-count');
+  await expect(count).toHaveAccessibleName('0');
 
   // The headless macOS driver can only right-click elements exposing AXShowMenu.
   // GPUI tests cover pointer right-click; Return opens the same Work Item menu here.
@@ -69,6 +72,15 @@ test('creating a worktree from the Work Item menu updates its status', async ({ 
 
   const withTree = work.getByRole('group', 'feature/ABC-140-paging, Worktree', { exact: true });
   await expect(withTree.getByRole('image', 'Worktree', { exact: true })).toBeVisible();
-  await expect(work.getByRole('group', 'Worktrees (1)', { exact: true })).toBeVisible();
-  await expect(work.getByRole('group', 'feature-abc-140-paging', { exact: true })).toBeVisible();
+  await expect(work.getByRole('group', /^Worktrees \(\d+\)$/)).toHaveCount(0);
+
+  await expect(count).toHaveAccessibleName('1');
+  const list = worktrees.getByTestId('worktrees-list');
+  const collapse = worktrees.getByTestId('worktrees-collapse');
+  await expect(list).toHaveCount(0);
+  await expect(collapse).toHaveAccessibleName('Expand Worktrees');
+  await collapse.tap();
+  await expect(collapse).toHaveAccessibleName('Collapse Worktrees');
+  // macOS exposes AccessKit ListItem as a group; the row ID contains the sandbox path.
+  await expect(list.getByRole('group', /^feature-abc-140-paging, Linked worktree, Repository shop, .*\/feature-abc-140-paging, branch feature\/ABC-140-paging(?:,|$)/)).toBeVisible();
 });

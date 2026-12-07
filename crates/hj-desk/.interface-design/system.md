@@ -179,7 +179,7 @@ Panes, left to right (`desk-pane-split`):
 
 | Pane | Default | Range |
 | --- | --- | --- |
-| Left column (Tickets, Work, Pull requests) | 352 (22 rem) | 320 – 480 |
+| Left column (Tickets, Work, Worktrees, Pull requests) | 352 (22 rem) | 320 – 480 |
 | Centre (Graph, Refs or Changes) | rest | min 416 |
 | Detail | 416 (26 rem) | 352 – 640 |
 | Summary (4th column, R67) | 288 (18 rem) when viewport ≥ 1360 (default open ≥ 1440) | 256 – 416 (16 – 26 rem); < 1360 renders as 320 px right-edge overlay over Detail |
@@ -196,21 +196,20 @@ toolbar and status bar (`border_l_1`, `theme.background`, kit overlay shadow)
 over `Detail`. Initial open state (`summary_open: Option<bool>`, in-memory
 window state, not persisted) resolves to `viewport >= 1440 px`.
 
-**Left vertical split (`desk-left-split`).** Three-way split top to bottom:
-Tickets, Work, and Pull requests (`app/src/desk/pull_requests.rs`, R60 / S92).
-Pull requests defaults to **208 px**, and Tickets / Work split the remainder
-**55 / 45**; heights and collapsed state stay per-Desk in memory (window state,
-no launch persistence). Each panel's minimum is its own header (Tickets 28,
-Work and Pull requests 26);
-at the minimum the panel shows only the header and the header's chevron points
-right. Each split handle is the 1 px border between panels, with a 4 px hit
-area on each side.
+**Left vertical split (`desk-left-split`).** Tickets → Work → Worktrees → Pull
+requests. Pull requests keeps its **208 px** default or its manually set height
+first. Worktrees starts collapsed and first opens to **152 px** (header plus
+five rows); Tickets / Work split the remainder **55 / 45** by default. Heights
+and disclosure state stay per Desk in window memory. Each pane reserves its
+32 px header; only the list scrolls as space tightens. A splitter draws the
+single 1 px seam between panes, with a 4 px hit area on each side. A collapsed
+header has no bottom rule; an open header has a 1 px rule above its body.
 
 ## Pane header
 
-Tickets, Graph, Detail and Summary share a 28 px header with one aligned
-1 px bottom rule. Work and Pull requests use 26 px; the Diff scope and Reviews
-headers use a 26 px minimum so controls can wrap. Bulk bars are 28 px, and the
+Tickets, Graph, Detail and Summary share a 32 px header with one aligned
+1 px bottom rule. Work, Worktrees and Pull requests also use 32 px; the Diff
+scope and Reviews headers can wrap their controls. Bulk bars are 28 px, and the
 Tickets grouping and Summary filter sub-bars are 24 px.
 
 - Use `px_3` and `gap_2` in headers, with contents centered. Titles are 11 / 600;
@@ -289,8 +288,8 @@ In work.rs: `INSET = 8`, `SCROLLBAR_GUTTER = 16`, `CHEVRON = 12`, `GAP = 4`,
 | Repo | chevron 12 at 8, then (when >1 Repository) 8 px Repository mark + repo name 11 / 600 and head 10 / muted at 24; blocked/stale chips, hidden menu, and tabular count right (no WT/SRV header icons) |
 | Item | 24 high; 2 px warning bar at `x = 0` when an Agent is blocked; branch name in 11 px UI font at `NAME_X = 24`; trailing cells + right-aligned 2-icon status rail clear of the 16 px scrollbar gutter |
 | Item sub-row: agent, server, PR | 21 high; text starts at `CHILD_X = 36`; metadata and badges use 10. PR number, target branch, and counts keep their own cells. The title truncates first; a target wider than 72 px uses a middle ellipsis and keeps its full name in the tooltip and accessibility label. Approvals and comments use a 12 px icon and number each; a tooltip and accessible name spell out both counts. |
-| Section (Local, Remote, Worktrees, Stashes, Tags) | chevron 12 at 8; label 10 / 600 / muted at `REF_X = 24`; tabular count right (per-Repository Pull requests moved to the Desk-wide Pull requests pane; Work Item `Row::ItemPr` sub-rows stay inside Work Items) |
-| Ref under a section (local branch, worktree, stash, tag) | 11 px UI font aligned with the section label at `REF_X = 24` |
+| Section (Local, Remote, Stashes, Tags) | chevron 12 at 8; label 10 / 600 / muted at `REF_X = 24`; tabular count right. Worktree indicators and pull request sub-rows stay inside Work Items. |
+| Ref under a section (local branch, stash, tag) | 11 px UI font aligned with the section label at `REF_X = 24` |
 | Remote group | One row per remote, folded by default: chevron at `REF_X = 24`, cloud icon, then name; its branches align at `REMOTE_REF_X = 56` and omit the remote prefix visually, keeping full ref identity for actions and accessibility |
 | Problem line | 10 / warning, at `NAME_X = 24` |
 
@@ -338,11 +337,27 @@ Top to bottom, inside the left column's Tickets panel:
 | Bulk bar (`tickets-bulk`) | 28, `border_t_1`, inset 12; visible from one selected row, muted tabular count, primary `Start with Agent…`, ghost `Actions`, and ghost `Clear` for multiple rows. Keep Start with Agent visible but disabled with a reason if no Repository is connected. |
 | Connect card (`tickets-connect`) | `p_3`, `gap_2`; command never wraps (mono, truncate, copy button right) |
 
-## Pull requests pane (left column, below Work — R60 / S92)
+## Worktrees pane (below Work — R119 / S166)
+
+One 24 px row per Worktree, in Desk Repository order, with each main Worktree
+first and the rest sorted by path. The folder name leads; the muted mono branch
+or `Detached HEAD` and short SHA yields space at 320 px. Folder and branch use
+middle ellipsis. Show a Repository mark and id only in multi-Repository Desks,
+`Main` only on main Worktrees, and `locked` / `prunable` when present. A dirty
+dot requires a Draft in the Snapshot. Tooltip and accessible name include the
+full path, branch or HEAD, Repository, kind, and status.
+
+The 32 px header uses a 12 px inset with a muted 10 px tabular result count
+and a chevron on the right. The Desk Filter applies; Work's `In Graph` and
+`Filter branches…` do not. Click or Return selects a Worktree in Detail;
+right-click opens its action menu. Collapsing the pane keeps the Detail open
+and returns focus from the list to the chevron.
+
+## Pull requests pane (left column, below Worktrees — R60 / S92)
 
 Shows every pull request across all Repositories in the Desk in one place.
 
-- **Header:** 26 high, `px_3`, collapse chevron, title `"Pull requests"` 11 / 600, open count 10 / muted tabular right.
+- **Header:** 32 high, `px_3`, title `"Pull requests"` 11 / 600, open count 10 / muted tabular, then collapse chevron.
 - **Groups:** `Yours`, `Review requested`, `Others`, and `Recently closed` (collapsed by default); empty groups omitted; sorted by most recent activity (fallback: id desc).
 - **Row:** 24 high, 8 left inset and 16 right gutter (`pl_2().pr_4()`) so trailing counts and icons stay clear of the vertical scrollbar; left state glyph + title (11 / 400, `min_w 112` end-truncate so the title stays readable at 320 px) + muted `#id` and `source → target` (middle-truncated branches, yielding before the title) + muted Repository tag with 8 px mark when Desk has >1 Repository; right tabular build glyph, review state, comment count when >0; tooltip shows author and age.
 - **Notice & empty rows:** `px_3` (12 left/right, aligned with header title), Small outline `Connect` button, and a 1 px `border_b_1` when PR rows follow below.
@@ -695,7 +710,7 @@ Groups, left to right. A divider stands at each `|`.
 | Stash, Pop | icon only | `archive`, `archive-restore` | "Stash changes…", "Pop stash" |
 | Terminal | icon only | `square-terminal` | "Open in Herdr" |
 | Actions (`toolbar-actions`) | icon and label "Actions", 11 | `search` | "Actions (⌘K)" |
-| Filter (`desk-filter`) | input, Small, `min_w 96`, `max_w 200`; placeholder `"Filter Tickets, Work & PRs"` | | accessible name `"Filter Tickets, Work and Pull requests"`, tooltip `"Filter Tickets, Work and Pull requests (⌘F)"` — narrows the left column (`Tickets`, `Work`, `Pull requests`) only; `Graph`/`Refs`/`Changes` stay Active-Repository-scoped, `Detail` drops `ui.filter` on files and keeps selection unchanged, and `Summary` stays decoupled (S100 D1) |
+| Filter (`desk-filter`) | input, Small, `min_w 96`, `max_w 200`; placeholder `"Filter Desk"` | | accessible name `"Filter Tickets, Work, Worktrees and Pull requests"`, tooltip `"Filter Tickets, Work, Worktrees and Pull requests (⌘F)"` — narrows the left column (`Tickets`, `Work`, `Worktrees`, `Pull requests`) only; `Graph`/`Refs`/`Changes` stay Active-Repository-scoped, `Detail` drops `ui.filter` on files and keeps selection unchanged, and `Summary` stays decoupled (S100 D1) |
 | Refresh (`desk-refresh`) | icon only | `refresh-cw` | "Refresh (⌘R)" |
 
 - Pickers keep their names because the name is the state: it says which

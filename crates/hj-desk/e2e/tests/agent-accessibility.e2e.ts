@@ -9,12 +9,12 @@ test('a native AX client can address demo landmarks and switch panes', async ({ 
     ['work-pane', 'Work pane'],
     ['pull-requests-pane', 'Pull requests pane'],
     ['graph-pane', 'Graph pane'],
-    ['detail-pane', 'Detail pane'],
     ['summary-pane', 'Summary pane'],
   ]) {
     await expect(screen.getByTestId(id)).toHaveAccessibleName(label);
   }
-  await expect(screen.getByTestId('desk-filter')).toHaveAccessibleName('Filter Tickets, Work and Pull requests');
+  await expect(screen.getByTestId('detail-pane')).toHaveCount(0);
+  await expect(screen.getByTestId('desk-filter')).toHaveAccessibleName('Filter Tickets, Work, Worktrees and Pull requests');
   await screen.getByTestId('graph-show-refs').tap();
   await expect(screen.getByTestId('graph-refs-list')).toHaveAccessibleName('Repository refs');
   await expect(screen.getByTestId('graph-ref-shop-item-dev')).toHaveAccessibleName('dev');
@@ -22,8 +22,13 @@ test('a native AX client can address demo landmarks and switch panes', async ({ 
   await expect(screen.getByTestId('graph-list')).toHaveAccessibleName('Commit history');
   await expect(screen.getByTestId('graph-resize-author')).toHaveAccessibleName('Resize Author');
   await screen.getByTestId('tickets-row-ABC-135').tap();
+  await expect(screen.getByTestId('detail-pane')).toHaveAccessibleName('Detail pane');
   await expect(screen.getByTestId('detail-comment-input')).toHaveAccessibleName('Add a comment');
   await expect(screen.getByTestId('detail-comment-submit')).toBeDisabled();
+  const closeDetail = screen.getByTestId('detail-close');
+  await expect(closeDetail).toHaveAccessibleName('Close detail');
+  await closeDetail.tap();
+  await expect(screen.getByTestId('detail-pane')).toHaveCount(0);
   await screen.getByTestId('titlebar-bell').tap();
   await expect(screen.getByTestId('inbox')).toHaveAccessibleName('Needs you');
 });

@@ -146,7 +146,7 @@ fn run_one<'step>(step: &'step Step, services: &Services, report: &mut Report, w
             }
             // `hc` and `herdr-app` take the folder as an argument; anything else runs in it.
             cmd.cwd = Some(dir.clone());
-            report.output = services.runner.run(&cmd)?.ok()?;
+            report.output = services.runner.run_action(&cmd)?.ok()?;
         }
         Step::StartInHerdr(start) => {
             let mut item = start.item.clone();
@@ -158,7 +158,7 @@ fn run_one<'step>(step: &'step Step, services: &Services, report: &mut Report, w
             if !trees.iter().any(matches)
                 && let Some(create) = &start.create
             {
-                services.runner.run(create)?.ok()?;
+                services.runner.run_action(create)?.ok()?;
                 report.done.push(create.display());
                 worktrees.0.remove(start.repo.as_path());
                 trees = worktrees.at(services.runner, &start.repo)?;
@@ -272,7 +272,7 @@ pub struct ReviewLaunch<'a> {
 pub fn launch_review(runner: &dyn Runner, record: &mut review::Review, request: ReviewLaunch<'_>) -> Result<Option<String>> {
     let changes = match diff::changes(runner, request.root, request.scope) {
         Err(_) if let Some((remote, source, target)) = request.fetch => {
-            runner.run(&git::git(request.root).args(["fetch", "--", remote, source, target]))?.ok()?;
+            runner.run_action(&git::git(request.root).args(["fetch", "--", remote, source, target]))?.ok()?;
             let scope = diff::Scope::Pr { source: format!("{remote}/{source}"), target: format!("{remote}/{target}") };
             diff::changes(runner, request.root, &scope)?
         }
@@ -334,7 +334,7 @@ pub fn launch_review(runner: &dyn Runner, record: &mut review::Review, request: 
                 if let Some(tree) = trees.iter().find(|tree| tree.path == folder || canonical.as_ref() == Some(&tree.path)) {
                     ensure!(!tree.prunable && tree.branch.is_none() && tree.sha == *sha, "the review Worktree is occupied by another checkout");
                 } else {
-                    runner.run(&review::add_worktree_cmd(request.root, request.state_dir, &record.subject.repo, sha)?)?.ok()?;
+                    runner.run_action(&review::add_worktree_cmd(request.root, request.state_dir, &record.subject.repo, sha)?)?.ok()?;
                 }
                 record.owns_worktree = true;
                 folder
@@ -462,7 +462,13 @@ fn start_auto_launch(
         }
     };
     // A launch may echo its task on failure. Do not copy it into the activity log.
-    output.map_err(|_| anyhow!("Could not start {} in Herdr; check Herdr before retrying", launch.agent.name()))
+    let output = output.map_err(|_| anyhow!("Could not start {} in Herdr; check Herdr before retrying", launch.agent.name()))?;
+    if let Some(server) = &launch.server
+        && let Err(error) = server.run_for_report(runner)
+    {
+        warnings.push(format!("Could not start the local dev server for {}: {error:#}", item.branch));
+    }
+    Ok(output)
 }
 
 fn start_preset(runner: &dyn Runner, preset: &str, item: &WorkItem, task: String, warnings: &mut Vec<String>) -> Result<String> {
@@ -481,8 +487,9 @@ pub(crate) fn start_preset_in(
         .args(["launch", preset, "--no-parent", "--json"])
         .arg(format!("--task={task}"))
         .cwd(cwd)
-        .display_as(format!("start hc-team preset {preset}"));
-    let output = runner.run(&cmd)?;
+        .display_as(format!("start hc-team preset {preset}"))
+        .private_output();
+    let output = runner.run_action(&cmd)?;
     // The launcher may return exit 0 with only some tasks delivered, or exit 1
     // with role details. Label the terminals it created even in a partial run.
     let launch: PresetLaunch = match serde_json::from_str(&output.stdout) {

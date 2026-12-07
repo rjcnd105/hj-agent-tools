@@ -56,20 +56,68 @@ pub(super) fn init(cx: &mut App) {
 }
 
 #[derive(Clone, Copy, Default)]
+struct DisclosureLayout {
+    expanded_height: Option<Pixels>,
+    expanded: bool,
+}
+
+impl DisclosureLayout {
+    fn height(self, default: Pixels, min: Pixels, max: Pixels) -> Pixels {
+        if self.expanded { self.expanded_height.unwrap_or(default).clamp(min, max) } else { min }
+    }
+
+    fn resized(&mut self, actual: Pixels, prior: Pixels, header: Pixels) {
+        if actual != prior {
+            self.expanded = actual > header;
+            if self.expanded {
+                self.expanded_height = Some(actual);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct LeftLayout {
     tickets: Option<Pixels>,
-    pull_requests: Option<Pixels>,
-    collapsed: bool,
+    pull_requests: DisclosureLayout,
+    worktrees: DisclosureLayout,
+}
+
+impl Default for LeftLayout {
+    fn default() -> Self {
+        Self { tickets: None, pull_requests: DisclosureLayout { expanded: true, ..Default::default() }, worktrees: DisclosureLayout::default() }
+    }
+}
+
+struct LeftSizes {
+    pull_requests: Pixels,
+    pr_max: Pixels,
+    worktrees: Pixels,
+    worktrees_max: Pixels,
+    tickets: Pixels,
+}
+
+impl LeftLayout {
+    fn sizes(self, height: Pixels, tickets_header: Pixels, section_header: Pixels) -> LeftSizes {
+        let pr_max = (height - tickets_header - section_header * 2.).max(section_header);
+        let pull_requests = self.pull_requests.height(px(208.), section_header, pr_max);
+        let worktrees_max = (height - pull_requests - tickets_header - section_header).max(section_header);
+        let worktrees = self.worktrees.height(px(super::worktrees::DEFAULT_HEIGHT), section_header, worktrees_max);
+        let remainder = height - pull_requests - worktrees;
+        let tickets = self.tickets.unwrap_or(remainder * 0.55).clamp(tickets_header, (remainder - section_header).max(tickets_header));
+        LeftSizes { pull_requests, pr_max, worktrees, worktrees_max, tickets }
+    }
 }
 
 pub(super) struct PullRequestsPane {
     layouts: BTreeMap<String, LeftLayout>,
     split: Entity<ResizableState>,
+    split_extent: Option<(Pixels, Pixels)>,
     list: PrList,
     needs_connection: bool,
     loading: bool,
     stale: Option<String>,
-    focus: FocusHandle,
+    pub(super) focus: FocusHandle,
     scroll: ListState,
     selected_group: bool,
     checked: BTreeMap<String, BTreeSet<u64>>,
@@ -80,6 +128,7 @@ impl PullRequestsPane {
         Self {
             layouts: BTreeMap::new(),
             split: cx.new(|_| ResizableState::default()),
+            split_extent: None,
             list: PrList::default(),
             needs_connection: false,
             loading: true,
@@ -91,8 +140,13 @@ impl PullRequestsPane {
         }
     }
 
-    pub(super) fn switch_desks(&mut self, cx: &mut Context<HjDesk>) {
+    pub(super) fn clear_selection(&mut self) {
+        // Review checkboxes are a separate queue, not the active Detail selection.
         self.selected_group = false;
+    }
+
+    pub(super) fn switch_desks(&mut self, cx: &mut Context<HjDesk>) {
+        self.clear_selection();
         self.checked.clear();
         self.scroll.reset(0);
         self.split = cx.new(|_| ResizableState::default());
@@ -197,45 +251,69 @@ fn row_content(
 }
 
 impl HjDesk {
+    pub(super) fn prepare_left_split(&mut self, height: Pixels, rem: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+        let extent = (height, rem);
+        if self.pull_requests.split_extent.replace(extent) != Some(extent) {
+            // The kit retains measured sizes over frame changes. Reapply the
+            // Desk preferences on window resize, including after a clamp.
+            self.pull_requests.split = cx.new(|_| ResizableState::default());
+            if self.worktrees_collapsed() {
+                self.worktrees.return_focus_on_collapse(window, cx);
+            }
+        }
+    }
+
+    fn left_layout(&self) -> LeftLayout {
+        self.desk().and_then(|desk| self.pull_requests.layouts.get(&desk.name)).copied().unwrap_or_default()
+    }
+
+    pub(super) fn worktrees_collapsed(&self) -> bool {
+        self.pull_requests.split_extent.is_none_or(|(height, rem)| {
+            let header = SECTION_HEADER_H.to_pixels(rem);
+            self.left_layout().sizes(height, PANE_HEADER_H.to_pixels(rem), header).worktrees <= header
+        })
+    }
+
     pub(super) fn render_left_column(&self, height: Pixels, window: &Window, cx: &mut Context<Self>) -> ResizablePanelGroup {
         let rem = window.rem_size();
         let pane = &self.pull_requests;
         let desk = self.desk().map(|desk| desk.name.clone());
-        let layout = desk.as_ref().and_then(|name| pane.layouts.get(name)).copied().unwrap_or_default();
         let pane_header_h = PANE_HEADER_H.to_pixels(rem);
         let section_header_h = SECTION_HEADER_H.to_pixels(rem);
-        let pr_max = (height - pane_header_h - section_header_h).max(section_header_h);
-        let prs = if layout.collapsed { section_header_h } else { layout.pull_requests.unwrap_or(px(208.)).clamp(section_header_h, pr_max) };
-        let tickets = layout.tickets.unwrap_or((height - prs) * 0.55).clamp(pane_header_h, (height - prs - section_header_h).max(pane_header_h));
+        let preferred = self.left_layout().sizes(height, pane_header_h, section_header_h);
         let owner = cx.weak_entity();
         // At the minimum only the header fits, and the next split handle
         // already separates that header from the following pane.
         let sizes = pane.split.read(cx).sizes();
-        let has_body = |index: usize, header: Pixels| sizes.get(index).is_none_or(|&size| size == px(0.) || size > header);
-        let tickets_have_body = has_body(0, pane_header_h);
-        let work_has_body = has_body(1, section_header_h);
+        let has_body = |index: usize, preferred: Pixels, header: Pixels| sizes.get(index).copied().filter(|size| *size > px(0.)).unwrap_or(preferred) > header;
+        let tickets_have_body = has_body(0, preferred.tickets, pane_header_h);
+        let work_have = height - preferred.tickets - preferred.worktrees - preferred.pull_requests;
+        let work_has_body = has_body(1, work_have, section_header_h);
         v_resizable("desk-left-split")
             .with_state(&pane.split)
-            .on_resize(move |state, _, cx| {
-                let [tickets, _, prs] = state.read(cx).sizes().as_slice() else { return };
-                let (tickets, prs) = (*tickets, *prs);
+            .on_resize(move |state, window, cx| {
+                let [tickets, _, trees, prs] = state.read(cx).sizes().as_slice() else { return };
+                let (tickets, trees, prs) = (*tickets, *trees, *prs);
                 let Some(name) = desk.as_ref() else { return };
                 let _ = owner.update(cx, |desk, cx| {
                     if desk.pull_requests.split != *state || desk.desk().is_none_or(|desk| &desk.name != name) {
                         return;
                     }
                     let layout = desk.pull_requests.layouts.entry(name.clone()).or_default();
-                    layout.tickets = Some(tickets);
-                    layout.collapsed = prs <= section_header_h;
-                    if !layout.collapsed {
-                        layout.pull_requests = Some(prs);
+                    if tickets != preferred.tickets {
+                        layout.tickets = Some(tickets);
+                    }
+                    layout.worktrees.resized(trees, preferred.worktrees, section_header_h);
+                    layout.pull_requests.resized(prs, preferred.pull_requests, section_header_h);
+                    if trees <= section_header_h {
+                        desk.worktrees.return_focus_on_collapse(window, cx);
                     }
                     cx.notify();
                 });
             })
             .child(
                 resizable_panel()
-                    .size(tickets)
+                    .size(preferred.tickets)
                     .size_range(pane_header_h..Pixels::MAX)
                     .child(div().size_full().overflow_hidden().child(self.render_tickets(tickets_have_body, cx))),
             )
@@ -246,24 +324,35 @@ impl HjDesk {
             ))))
             .child(
                 resizable_panel()
-                    .size(prs)
-                    .size_range(section_header_h..pr_max)
+                    .size(preferred.worktrees)
+                    .size_range(section_header_h..preferred.worktrees_max)
                     .fixed()
-                    .child(div().size_full().overflow_hidden().child(self.render_pull_requests(layout.collapsed, cx))),
+                    .child(div().size_full().overflow_hidden().child(self.render_worktrees(preferred.worktrees <= section_header_h, window, cx))),
+            )
+            .child(
+                resizable_panel()
+                    .size(preferred.pull_requests)
+                    .size_range(section_header_h..preferred.pr_max)
+                    .fixed()
+                    .child(div().size_full().overflow_hidden().child(self.render_pull_requests(preferred.pull_requests <= section_header_h, cx))),
             )
     }
 
     fn toggle_pull_requests(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let Some(desk) = self.desk().map(|desk| desk.name.clone()) else { return };
-        let sizes = self.pull_requests.split.read(cx).sizes().as_slice();
         let layout = self.pull_requests.layouts.entry(desk).or_default();
-        if let [tickets, _, prs] = sizes {
-            layout.tickets = Some(*tickets);
-            if !layout.collapsed {
-                layout.pull_requests = Some(*prs);
-            }
+        layout.pull_requests.expanded = !layout.pull_requests.expanded;
+        self.pull_requests.split = cx.new(|_| ResizableState::default());
+        cx.notify();
+    }
+
+    pub(super) fn toggle_worktrees(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(desk) = self.desk().map(|desk| desk.name.clone()) else { return };
+        let collapsed = self.worktrees_collapsed();
+        self.pull_requests.layouts.entry(desk).or_default().worktrees.expanded = collapsed;
+        if !collapsed {
+            self.worktrees.return_focus_on_collapse(window, cx);
         }
-        layout.collapsed = !layout.collapsed;
         self.pull_requests.split = cx.new(|_| ResizableState::default());
         cx.notify();
     }

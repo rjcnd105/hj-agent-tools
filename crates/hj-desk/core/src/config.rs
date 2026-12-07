@@ -9,7 +9,7 @@ use crate::ticket::{GroupBy, TicketKey};
 use crate::workitem::BranchNaming;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,9 +299,15 @@ fn default_port() -> u16 {
 }
 
 impl ServerSpec {
-    /// The lowest port from `self.port` up that no listed URL already uses.
-    pub fn free_port(&self, urls_in_use: &[&str]) -> u16 {
-        (self.port..=u16::MAX).find(|port| !urls_in_use.iter().any(|url| url.contains(&format!(":{port}")))).unwrap_or(self.port)
+    /// The lowest port from `self.port` up that is neither advertised nor reserved for this batch.
+    pub fn free_port(&self, urls_in_use: &[&str], reserved_ports: &HashSet<u16>) -> Option<u16> {
+        (self.port..=u16::MAX).find(|port| {
+            if reserved_ports.contains(port) {
+                return false;
+            }
+            let suffix = format!(":{port}");
+            !urls_in_use.iter().any(|url| url.contains(&suffix))
+        })
     }
 
     pub fn fill(&self, text: &str, port: u16, branch: &str) -> String {
@@ -1108,8 +1114,10 @@ mod tests {
     fn server_takes_the_next_free_port() {
         let spec =
             ServerSpec { argv: vec!["pnpm".into(), "dev".into(), "--port".into(), "{port}".into()], url: "https://app-local.test:{port}/".into(), port: 3394 };
-        let port = spec.free_port(&["https://app-local.test:3394/", "https://app-local.test:3396/"]);
+        let advertised = ["https://app-local.test:3394/", "https://app-local.test:3396/"];
+        let port = spec.free_port(&advertised, &HashSet::new()).unwrap();
         assert_eq!(port, 3395);
+        assert_eq!(spec.free_port(&advertised, &HashSet::from([port])), Some(3397));
         assert_eq!(spec.fill(&spec.url, port, "feature/ABC-1-x"), "https://app-local.test:3395/");
         assert_eq!(spec.fill("{keys}/{slug}", port, "feature/ABC-1,ABC-2-x"), "ABC-1-ABC-2/feature-abc-1-abc-2-x");
     }

@@ -1,6 +1,8 @@
 //! The desk's read model. The window can render a snapshot without doing I/O.
 
 pub mod feed;
+pub mod git_logs;
+pub(crate) mod git_runner;
 
 use anyhow::{Result, anyhow};
 use hj_desk_core::action::{Env, RefTarget, RepoEnv, Step, Target, Tracking, ViewOp};
@@ -26,6 +28,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub struct Backend {
     pub runner: Arc<dyn Runner>,
+    pub(crate) git: Arc<git_runner::GitRunner>,
     #[cfg(test)]
     pub demo_runner: Option<Arc<crate::demo::DemoRunner>>,
     pub config_path: PathBuf,
@@ -94,6 +97,12 @@ impl Backend {
     }
 
     pub fn connect(config: &Config, runner: Arc<dyn Runner>, config_path: PathBuf) -> Self {
+        Self::connect_with_logs(config, runner, config_path, git_logs::GitLogs::default())
+    }
+
+    fn connect_with_logs(config: &Config, base: Arc<dyn Runner>, config_path: PathBuf, logs: git_logs::GitLogs) -> Self {
+        let git = Arc::new(git_runner::GitRunner::new(base.clone(), config, logs.clone()));
+        let runner: Arc<dyn Runner> = git.clone();
         let trackers = hj_desk_providers::trackers(config, runner.as_ref());
         let mut factory = hj_desk_providers::Forges::default();
         let mut forges = BTreeMap::new();
@@ -129,11 +138,12 @@ impl Backend {
         let audit = Audit::new(Audit::default_path());
         let automation_state = automation::State::default_path();
         let reconnect = {
-            let (runner, config_path) = (runner.clone(), config_path.clone());
-            Arc::new(move |config: &Config| Backend::connect(config, runner.clone(), config_path.clone()))
+            let config_path = config_path.clone();
+            Arc::new(move |config: &Config| Backend::connect_with_logs(config, base.clone(), config_path.clone(), logs.clone()))
         };
         Self {
             runner,
+            git,
             #[cfg(test)]
             demo_runner: None,
             config_path,
@@ -153,8 +163,13 @@ impl Backend {
         }
     }
 
+    #[cfg(test)]
     pub fn services(&self) -> Services<'_> {
-        Services { runner: self.runner.as_ref(), tickets: &self.trackers, forges: &self.forges }
+        self.services_with(self.runner.as_ref())
+    }
+
+    pub(crate) fn services_with<'a>(&'a self, runner: &'a dyn Runner) -> Services<'a> {
+        Services { runner, tickets: &self.trackers, forges: &self.forges }
     }
 }
 
@@ -227,7 +242,7 @@ pub struct TerminalActivity {
 }
 
 /// The cache schema (including nested core types) is covered by the demo golden test.
-pub const SNAPSHOT_VERSION: u32 = 6;
+pub const SNAPSHOT_VERSION: u32 = 7;
 
 fn desk_cache_name(desk: &Desk) -> String {
     let slug = workitem::slug(&desk.name, 40);
@@ -248,8 +263,8 @@ pub fn state_dir() -> PathBuf {
 fn read_desk_cache(state_dir: &Path, desk: &Desk) -> Option<store::Stored<Snapshot>> {
     let dir = state_dir.join("snapshot");
     let name = desk_cache_name(desk);
-    // Version 5 has the same Feed and Ticket documents and simply omits Drafts.
-    store::load(&dir, &name, SNAPSHOT_VERSION).or_else(|| store::load(&dir, &name, 5))
+    // Version 6 has no Ticket parents; version 5 also omits Draft facts.
+    store::load_versions(&dir, &name, &[SNAPSHOT_VERSION, 6, 5])
 }
 
 pub fn load_startup_cache(state_dir: &Path, config: &Config, desk: &Desk) -> Option<(store::Stored<Snapshot>, feed::FeedRefresh)> {
@@ -723,6 +738,10 @@ impl Snapshot {
         self.envs.iter().find(|repo| repo.id == id)
     }
 
+    pub fn worktree(&self, repo: &str, path: &Path) -> Option<&Worktree> {
+        self.repo_env(repo)?.worktrees.iter().find(|tree| tree.path == path)
+    }
+
     pub fn pull_request(&self, repo: &str, id: u64) -> Option<&PullRequest> {
         self.repos.iter().find(|data| data.id == repo)?.prs.iter().find(|pr| pr.id == id)
     }
@@ -1175,7 +1194,6 @@ fn read_part<T: Default>(label: &str, result: Result<T>, errors: &mut Vec<String
 pub enum SectionKind {
     Local,
     Remote,
-    Worktrees,
     Stashes,
     Tags,
 }
@@ -1185,7 +1203,6 @@ impl SectionKind {
         match self {
             Self::Local => "Local",
             Self::Remote => "Remote",
-            Self::Worktrees => "Worktrees",
             Self::Stashes => "Stashes",
             Self::Tags => "Tags",
         }
@@ -1205,7 +1222,6 @@ pub enum Row {
     ItemAgent { repo: String, branch: String, terminal: Terminal },
     ItemServer { repo: String, branch: String, terminal: Terminal },
     Branch { repo: String, branch: Branch },
-    Worktree { repo: String, tree: Worktree },
     Stash { repo: String, stash: Stash },
     Tag { repo: String, tag: Tag },
     Remote { repo: String, name: String, url: Option<String>, count: usize },
@@ -1302,7 +1318,6 @@ impl Row {
             Self::ItemAgent { repo, terminal, .. } => (repo, Kind::Agent, terminal.address.clone()),
             Self::ItemServer { repo, terminal, .. } => (repo, Kind::Server, terminal.address.clone()),
             Self::Branch { repo, branch } => (repo, if branch.kind == RefKind::Local { Kind::Local } else { Kind::RemoteBranch }, branch.name.clone()),
-            Self::Worktree { repo, tree } => (repo, Kind::Worktree, tree.path.to_string_lossy().into_owned()),
             Self::Stash { repo, stash } => (repo, Kind::Stash, stash.sha.clone()),
             Self::Tag { repo, tag } => (repo, Kind::Tag, tag.name.clone()),
             Self::Remote { repo, name, .. } => (repo, Kind::Remote, name.clone()),
@@ -1617,6 +1632,53 @@ impl WorkFilter {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeRow {
+    pub repo: String,
+    pub tree: Worktree,
+}
+
+impl WorktreeRow {
+    pub fn selection(&self) -> Selection {
+        Selection::InRepo { repo: self.repo.clone(), kind: SelectionKind::Worktree, name: self.tree.path.to_string_lossy().into_owned() }
+    }
+
+    pub fn target(&self) -> Target {
+        Target::Worktree { repo: self.repo.clone(), tree: self.tree.clone() }
+    }
+}
+
+#[derive(Default)]
+pub struct WorktreeList {
+    pub rows: Vec<WorktreeRow>,
+    pub total: usize,
+    pub errors: Vec<String>,
+}
+
+/// The Worktrees pane receives only Desk scope and the Desk-wide filter.
+pub fn worktree_rows(snapshot: &Snapshot, repos: &[String], filter: &str) -> WorktreeList {
+    let filter = WorkFilter::new(filter);
+    let mut list = WorktreeList::default();
+    for repo in repos {
+        let Some(env) = snapshot.repo_env(repo) else { continue };
+        // keep_stale_from can retain the last good Worktrees after a failed refresh.
+        if let Some(error) = snapshot.repos.iter().find(|data| data.id == *repo).and_then(|data| data.error.as_deref()) {
+            list.errors.push(format!("{repo}: {error}"));
+        }
+        let mut trees: Vec<_> = env.worktrees.iter().collect();
+        trees.sort_by(|a, b| b.is_main.cmp(&a.is_main).then_with(|| a.path.cmp(&b.path)));
+        let mut seen = BTreeSet::new();
+        for tree in trees.into_iter().filter(|tree| seen.insert(&tree.path)) {
+            list.total += 1;
+            let branch = tree.branch.as_deref().unwrap_or("Detached HEAD");
+            if filter.matches(&[repo, &tree.path.to_string_lossy(), branch, &tree.sha]) {
+                list.rows.push(WorktreeRow { repo: repo.clone(), tree: tree.clone() });
+            }
+        }
+    }
+    list
+}
+
 pub fn terminal_activity_changes_work_filter(ui: &UiState, item: &WorkItem, previous: &Terminal, current: &Terminal) -> bool {
     if ui.filter.trim().is_empty()
         || (previous.status == current.status && previous.agent == current.agent)
@@ -1705,23 +1767,6 @@ pub fn rows_with_branches<'a>(
                 .map(|branch| Row::Branch { repo: id.clone(), branch: branch.clone() }),
         );
         remote_section(&mut rows, repo, &groups, ui, &filter, &names, repo_matches);
-        section(
-            &mut rows,
-            id,
-            SectionKind::Worktrees,
-            ui,
-            snapshot
-                .repo_env(id)
-                .into_iter()
-                .flat_map(|env| &env.worktrees)
-                .filter(|tree| {
-                    let name = tree.branch.as_deref().unwrap_or(&tree.sha);
-                    ui.shows(id, name)
-                        && (!searching || names.matches(&[name, &tree.path.file_name().unwrap_or_default().to_string_lossy()]))
-                        && (repo_matches || filter.matches(&[name, &tree.path.to_string_lossy()]))
-                })
-                .map(|tree| Row::Worktree { repo: id.clone(), tree: tree.clone() }),
-        );
         section(
             &mut rows,
             id,
@@ -1822,7 +1867,6 @@ pub fn target(row: &Row, snapshot: &Snapshot) -> Option<Target> {
             }
         }
         Row::Branch { repo, branch } => branch_target(repo, branch),
-        Row::Worktree { repo, tree } => Target::Worktree { repo: repo.clone(), tree: tree.clone() },
         Row::Stash { repo, stash } => Target::Stash { repo: repo.clone(), name: stash.name.clone() },
         Row::Tag { repo, tag } => Target::Tag { repo: repo.clone(), name: tag.name.clone() },
         Row::ItemPr { repo, pr, .. } => Target::PullRequest { repo: repo.clone(), pr: pr.clone() },
@@ -2136,6 +2180,13 @@ mod tests {
     fn a_rebuilt_demo_backend_follows_a_renamed_desk_and_keeps_its_state() {
         let (mut config, backend) = demo::build().unwrap();
         backend.forges["shop"].merge(7, MergeStrategy::Squash).unwrap();
+        let name = "demo.reconnect";
+        let value = "fixture value";
+        hj_desk_providers::secret::store(backend.runner.as_ref(), name, value).unwrap();
+        let status = git::git(&config.repo("shop").unwrap().path).args(["status", "--short"]);
+        backend.runner.run(&status).unwrap().ok().unwrap();
+        let before = backend.git.logs.snapshot("Shop", true);
+        assert!(!before.is_empty());
         config.desk_mut("Shop").unwrap().name = "Storefront".into();
 
         let rebuilt = (backend.reconnect)(&config);
@@ -2145,7 +2196,11 @@ mod tests {
         assert_eq!(rebuilt.slack.keys().collect::<Vec<_>>(), ["Storefront"]);
         let merged = rebuilt.forges["shop"].pull_requests().unwrap().into_iter().find(|pr| pr.id == 7).unwrap();
         assert_eq!(merged.state, PrState::Merged, "the demo's pull requests outlive the rebuild");
-        assert!(Arc::ptr_eq(&rebuilt.runner, &backend.runner), "and so does its keychain");
+        assert_eq!(hj_desk_providers::secret::read(rebuilt.runner.as_ref(), name).unwrap().as_deref(), Some(value));
+        assert_eq!(rebuilt.git.logs.snapshot("Shop", true), before, "the recorded history outlives the rebuild");
+        rebuilt.runner.run(&status).unwrap().ok().unwrap();
+        assert_eq!(rebuilt.git.logs.snapshot("Storefront", true).len(), 1, "new Git reads use the rebuilt Desk scope");
+        assert_eq!(rebuilt.git.logs.snapshot("Shop", true), before);
     }
 
     #[test]
@@ -2251,8 +2306,9 @@ mod tests {
                     _ => None,
                 })
                 .collect::<Vec<_>>(),
-            ["Local", "Remote", "Worktrees", "Stashes", "Tags"]
+            ["Local", "Remote", "Stashes", "Tags"]
         );
+        assert!(worktree_rows(&snapshot, &["shop".into()], MAIL).rows.iter().any(|row| Some(&row.tree.path) == mail.worktree_path()));
         assert!(!rows.iter().any(|row| matches!(row, Row::Section { count: 0, .. } | Row::Problem { .. })));
 
         let detail = load_work_detail(&backend, &snapshot, "shop", Some(MAIL), &UiState::default(), 50).unwrap();
@@ -2281,7 +2337,7 @@ mod tests {
         let snapshot = load(&config, &backend, Prs::Fetch);
         assert!(!snapshot.repo_env("shop").unwrap().worktrees.iter().any(|tree| tree.path == folder));
         assert!(!snapshot.items.iter().any(|item| item.worktree_path() == Some(&folder)));
-        assert!(!rows(&snapshot, &UiState::default()).iter().any(|row| matches!(row, Row::Worktree { tree, .. } if tree.path == folder)));
+        assert!(!worktree_rows(&snapshot, &["shop".into()], "").rows.iter().any(|row| row.tree.path == folder));
     }
 
     #[test]
@@ -2395,7 +2451,7 @@ mod tests {
         assert!(expected.is_dir());
         let after = load(&config, &backend, Prs::Keep(&before));
         assert_eq!(after.item("shop", PAGING).unwrap().worktree_path(), Some(&expected));
-        assert!(rows(&after, &UiState::default()).iter().any(|row| matches!(row, Row::Worktree { repo, tree } if repo == "shop" && tree.path == expected)));
+        assert!(worktree_rows(&after, &["shop".into()], "").rows.iter().any(|row| row.tree.path == expected));
     }
 
     #[test]

@@ -90,6 +90,7 @@ fn sends_to_existing_agent(cx: &mut TestAppContext, configured: bool) {
                 let template = terminals.last().unwrap().clone();
                 terminals.extend((0..8).map(|idx| herdr::Terminal {
                     address: format!("demo-extra-{idx}"),
+                    parent: None,
                     name: Some(format!("Additional running agent {idx}")),
                     ..template.clone()
                 }));
@@ -131,6 +132,8 @@ fn sends_to_existing_agent(cx: &mut TestAppContext, configured: bool) {
     assert_eq!(runner.commands().len(), offset, "classifying or picking does not query Herdr");
     frame(cx, handle, |window, cx| {
         assert!(window.try_find("start-auto-branches").is_none());
+        assert!(window.try_find("start-auto-worktree").is_none());
+        assert!(window.try_find("start-auto-server").is_none());
         assert_eq!(window.find("start-auto-submit").label(), Some("Send to Herdr"));
         window.click("start-auto-submit", cx);
     });
@@ -200,6 +203,90 @@ fn auto_start_combined_creates_one_multi_ticket_branch_and_starts_a_team(cx: &mu
     assert_eq!(jobs[0].args[1], "jira-ticket-delivery");
     assert!(jobs[0].args.last().unwrap().contains("shared branch `feature/ABC-241,ABC-448-tweak-copy`"));
     assert_ne!(jobs[0].cwd.as_ref(), Some(&repo.path));
+}
+
+#[gpui_kit::test]
+fn auto_start_launch_options_follow_mode_and_repository_and_submit_the_effective_values(cx: &mut TestAppContext) {
+    const WORKTREE: &str = "start-auto-worktree";
+    const SERVER: &str = "start-auto-server";
+    let (mut config, backend) = crate::demo::build().unwrap();
+    config.desk_mut(SHOP).unwrap().repos.push("pay".into());
+    let shop = config.repos.iter_mut().find(|repo| repo.id == "shop").unwrap();
+    shop.start_server = true;
+    let folder = shop.path.clone();
+    let pay = config.repos.iter_mut().find(|repo| repo.id == "pay").unwrap();
+    pay.worktree = false;
+    pay.start_server = true;
+    assert!(pay.server.is_none());
+    config.save(&backend.config_path).unwrap();
+    let runner = backend.demo_runner.as_ref().unwrap().clone();
+    let (handle, desk) = super::super::cache_tests::open_with(cx, config, backend, Duration::ZERO);
+    crate::tests::wait_for_first_snapshot(cx, &desk);
+    let tickets = vec![ticket("ABC-241", "Tweak copy", "To Do", None), ticket("ABC-448", "Fix startup crash", "Open", None)];
+    frame(cx, handle, |window, cx| desk.update(cx, |desk, cx| desk.open_auto_start_work(tickets, window, cx)));
+
+    frame(cx, handle, |window, cx| {
+        for (id, label) in [(WORKTREE, "Create worktree"), (SERVER, "Start local dev server")] {
+            let node = window.find(id);
+            assert_eq!(node.label(), Some(label));
+            assert_eq!(node.role(), Some(Role::CheckBox));
+            assert_eq!(node.checked(), Some(true));
+            assert_ne!(node.disabled(), Some(true));
+        }
+        window.click(WORKTREE, cx);
+        assert_eq!(window.find(WORKTREE).checked(), Some(false));
+        assert_eq!(window.find("start-auto-checkout-note").label(), Some("Switch the existing checkout to the new branch"));
+        window.click("start-auto-mode-current", cx);
+    });
+    frame(cx, handle, |window, cx| {
+        assert_eq!(window.find(WORKTREE).checked(), Some(false));
+        assert_eq!(window.find(WORKTREE).disabled(), Some(true));
+        assert_ne!(window.find(SERVER).disabled(), Some(true));
+        window.click("start-auto-mode-parallel", cx);
+    });
+    frame(cx, handle, |window, cx| {
+        assert_eq!(window.find(WORKTREE).checked(), Some(true));
+        assert_eq!(window.find(WORKTREE).disabled(), Some(true));
+        assert_eq!(window.find(SERVER).label(), Some("Start a local dev server for each branch"));
+        assert_eq!(window.find(SERVER).checked(), Some(true));
+        window.click("start-auto-mode-combined", cx);
+        assert_eq!(window.find(WORKTREE).checked(), Some(false));
+        window.click("start-auto-repo", cx);
+    });
+    let pick_repo = |window: &mut Window, cx: &mut App, name| {
+        let mut menu = window.within("popup-menu");
+        let row = menu.find_by_label(name).path().last().unwrap().clone();
+        menu.click(row, cx);
+    };
+    frame(cx, handle, |window, cx| pick_repo(window, cx, "pay"));
+    frame(cx, handle, |window, cx| {
+        assert_eq!(window.find(SERVER).checked(), Some(false));
+        assert_eq!(window.find(SERVER).disabled(), Some(true));
+        assert_eq!(window.find(WORKTREE).checked(), Some(false));
+        window.click("start-auto-repo", cx);
+    });
+    frame(cx, handle, |window, cx| pick_repo(window, cx, "shop"));
+    let trees_before = git::worktrees(runner.as_ref(), &folder).unwrap().len();
+    frame(cx, handle, |window, cx| {
+        assert_eq!(window.find(WORKTREE).checked(), Some(true));
+        assert_eq!(window.find(SERVER).checked(), Some(true));
+        window.click(WORKTREE, cx);
+        window.click("start-auto-submit", cx);
+    });
+    cx.read(|cx| {
+        let request = desk.read(cx).menus.last_request.as_ref().unwrap();
+        assert_eq!(request.id, action::START_AUTO);
+        let input: serde_json::Value = serde_json::from_str(&request.answers.as_ref().unwrap()["request"]).unwrap();
+        assert_eq!(input["create_worktree"], false);
+        assert_eq!(input["start_server"], true);
+    });
+    let trees = git::worktrees(runner.as_ref(), &folder).unwrap();
+    assert_eq!(trees.len(), trees_before);
+    let branch = trees.iter().find(|tree| tree.path == folder).unwrap().branch.as_deref().unwrap();
+    assert!(branch.contains("ABC-241,ABC-448"));
+    let commands = runner.commands();
+    let server = commands.iter().find(|cmd| cmd.args.contains(&format!("hj-desk.server={branch}"))).unwrap();
+    assert_eq!(&server.argv()[5..7], ["--cwd", folder.to_str().unwrap()]);
 }
 
 #[gpui_kit::test]
