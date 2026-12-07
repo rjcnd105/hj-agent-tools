@@ -515,6 +515,8 @@ export function deriveSlices(events = [], { hasParent = null } = {}) {
           slice.needsOperator = false;
         }
         if (event.accept) slice.accept = event.accept;
+        if (Array.isArray(event.owns) && event.owns.length) slice.owns = [...event.owns];
+        if (Array.isArray(event.tags) && event.tags.length) slice.tags = [...event.tags];
         slice.updatedAt = event.ts ?? slice.updatedAt;
       }
       continue;

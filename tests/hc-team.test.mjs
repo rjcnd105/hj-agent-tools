@@ -3951,6 +3951,25 @@ test('universal parallel workflow applies across all presets without per-preset 
   writeFileSync(join(repo, 'app.js'), 'export const v = 1;\n');
   writeFileSync(join(repo, 'other.js'), 'export const o = 1;\n');
 
+  // PO scope expansion on an open slice: `send --slice S# --owns` replaces the write-set the Stage-0 ready gate checks.
+  const narrow = box.json(['send', 'dev', 'Update app only', '--accept', 'app ok', '--owns', 'app.js', '--strict-owns', '--run', shared.runId], { env: poEnv });
+  writeFileSync(join(repo, 'app.js'), 'export const v = 3;\n');
+  writeFileSync(join(repo, 'other.js'), 'export const o = 3;\n');
+  const readyBoth = ['ready', narrow.slice, 'app and other', '--no-preview', '--run', shared.runId, '--json', '--', 'app.js', 'other.js'];
+  const gated = box.command(readyBoth, { env: { HC_TERMINAL_ID: sharedDevAddr } });
+  assert.equal(gated.status, 1);
+  assert.match(JSON.parse(gated.stdout).error.message, /Stage-0 Write-Set gate rejected .*other\.js/);
+  const expanded = box.json(['send', 'dev', 'PO approves other.js', '--slice', narrow.slice, '--owns', 'app.js,other.js', '--strict-owns', '--run', shared.runId], { env: poEnv });
+  assert.deepEqual(expanded.owns, ['app.js', 'other.js']);
+  assert.deepEqual(deriveSlices(readLog(join(shared.runDir, 'events.jsonl'))).find(s => s.id === narrow.slice).owns, ['app.js', 'other.js']);
+  const widened = JSON.parse(box.run(readyBoth, { env: { HC_TERMINAL_ID: sharedDevAddr } }).stdout);
+  assert.deepEqual([...widened.changedFiles].sort(), ['app.js', 'other.js']);
+  const closedOwns = box.command(['send', 'dev', 'Late scope', '--slice', 'S99', '--owns', 'x.js', '--run', shared.runId, '--json'], { env: poEnv });
+  assert.equal(closedOwns.status, 1);
+  assert.match(JSON.parse(closedOwns.stdout).error.message, /Unknown slice S99/);
+  writeFileSync(join(repo, 'app.js'), 'export const v = 1;\n');
+  writeFileSync(join(repo, 'other.js'), 'export const o = 1;\n');
+
   // 2. Analysis-head (`startRule`) preset launch notice includes parallel rule & valid `--owns <globs> --strict-owns`.
   box.save(preset({
     id: 'intake-squad',

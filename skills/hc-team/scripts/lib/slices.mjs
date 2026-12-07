@@ -66,6 +66,18 @@ import {
 } from './workflow.mjs';
 
 // The report slice a finished slice hands to the run's report role(s).
+function parseOwnsOption(raw) {
+  const owns = raw
+    ? [...new Set(String(raw).split(',').map(s => s.trim()).filter(Boolean))]
+    : [];
+  for (const glob of owns) {
+    if (glob.startsWith('-')) {
+      throw new CliError(`Invalid --owns glob ${JSON.stringify(glob)}; pass --owns <globs> before other flags`);
+    }
+  }
+  return owns;
+}
+
 function reportSliceText(slice, round, verdicts) {
   const checked = verdicts ? `verified r${round}: ${verdicts}` : `r${round}, no reviewer`;
   const preview = slice.url ? ` | preview: ${slice.url}` : '';
@@ -213,6 +225,7 @@ export async function send(to, summaryArg, options) {
   if (sliceOpt !== undefined && !sliceIdPattern.test(sliceOpt)) {
     throw new CliError(`Invalid slice ID: ${sliceOpt}; expected S1, S2, ...`);
   }
+  if (options.owns !== undefined) parseOwnsOption(options.owns);
   const upstreamOpt = options.upstream;
   if (upstreamOpt !== undefined && !sliceIdPattern.test(upstreamOpt)) {
     throw new CliError(`Invalid upstream slice ID: ${upstreamOpt}; expected S1, S2, ...`);
@@ -334,14 +347,7 @@ export async function send(to, summaryArg, options) {
     for (const depId of dependsOn) {
       if (!sliceIdPattern.test(depId)) throw new CliError(`Invalid --depends-on slice ID: ${depId}; expected S1, S2, ...`);
     }
-    const owns = options.owns
-      ? [...new Set(String(options.owns).split(',').map(s => s.trim()).filter(Boolean))]
-      : [];
-    for (const glob of owns) {
-      if (glob.startsWith('-')) {
-        throw new CliError(`Invalid --owns glob ${JSON.stringify(glob)}; pass --owns <globs> before other flags`);
-      }
-    }
+    const owns = parseOwnsOption(options.owns);
     const tags = options.tags
       ? [...new Set(String(options.tags).split(',').map(s => s.trim().toLowerCase()).filter(Boolean))]
       : [];
@@ -670,10 +676,31 @@ export async function send(to, summaryArg, options) {
     && poNotify !== 'all'
     && !['blocked', 'ask'].includes(kind);
 
+  // `--owns` on a PO follow-up (`--slice S#`) replaces that open slice's declared write-set, so the ready gate sees PO-approved scope changes.
+  const followUpOwns = isParentSender && sliceOpt && kind === 'handoff' && options.owns !== undefined
+    ? parseOwnsOption(options.owns)
+    : [];
+  if (followUpOwns.length) {
+    const { state: bb } = await readRunBlackboard(runId, { hasParent: runParent !== null });
+    const { slices } = blackboardViews(bb);
+    const targetSlice = slices.find(s => s.id === sliceOpt);
+    if (!targetSlice) throw new CliError(`Unknown slice ${sliceOpt} in run ${runId}; --owns with --slice updates an existing slice`);
+    if (targetSlice.closed) throw new CliError(`${sliceOpt} is closed; open a new slice instead of changing its --owns`);
+    if (targetSlice.owner !== to) throw new CliError(`${sliceOpt} is owned by ${targetSlice.owner}, not ${to}; send its --owns change to ${targetSlice.owner}`);
+    if (!isRuntimeWorktree(targetRole, targetTerminal?.cwd, projectRoot, { runId, instanceId: to })) {
+      const conflicts = findWriteSetConflicts(slices, followUpOwns, { excludeSliceId: sliceOpt, excludeOwner: to });
+      if (conflicts.length && options['strict-owns']) {
+        const desc = conflicts.map(c => `${c.slice}(${c.owner}): ${c.overlaps.map(o => `${o.requested}↔${o.existing}`).join(', ')}`).join('; ');
+        throw new CliError(`Write-Set conflict on non-worktree role ${to}: ${desc}`);
+      }
+    }
+  }
+
   const event = {
     ts: new Date().toISOString(), from, to, kind, summary,
     ...(sliceOpt ? { slice: sliceOpt } : {}),
     ...(options.accept?.trim() ? { accept: options.accept.trim() } : {}),
+    ...(followUpOwns.length ? { owns: followUpOwns } : {}),
     ...(options.artifact !== undefined ? { artifact: options.artifact } : {}),
     ...(deferToPeerMailbox ? { deferredMailbox: true } : {}),
     ...(deferToPoInbox ? { queuedPoInbox: true } : {}),
