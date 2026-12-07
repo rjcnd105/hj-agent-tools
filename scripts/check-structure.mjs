@@ -21,13 +21,12 @@ const MAX_AGENTS_MD_LINES = 80;
 // Lower these as files are split; never add new files here.
 const LEGACY_LINE_RATCHET = {
   'crates/ade/src/store.rs': 1550,
-  'crates/hj-desk/app/src/desk.rs': 4600,
-  'crates/hj-desk/app/src/desk/detail.rs': 5200,
-  'crates/hj-desk/app/src/desk/graph.rs': 6400,
-  'crates/hj-desk/app/src/desk/menus.rs': 4550,
-  'crates/hj-desk/app/src/desk/settings.rs': 4900,
-  'crates/hj-desk/app/src/desk/tickets.rs': 3750,
-  'crates/hj-desk/app/src/desk/work.rs': 2600,
+  'crates/hj-desk/app/src/desk.rs': 3100,
+  'crates/hj-desk/app/src/desk/detail.rs': 3550,
+  'crates/hj-desk/app/src/desk/graph.rs': 3800,
+  'crates/hj-desk/app/src/desk/menus.rs': 2500,
+  'crates/hj-desk/app/src/desk/settings.rs': 3550,
+  'crates/hj-desk/app/src/desk/tickets.rs': 2050,
   'crates/hj-desk/app/src/model.rs': 2700,
   'crates/hj-desk/core/src/action.rs': 2900,
   'external/chrome-extensions/ego-recorder/src/derive.rs': 2050,
@@ -36,14 +35,7 @@ const LEGACY_LINE_RATCHET = {
 };
 
 const LEGACY_INLINE_RUST_TEST_RATCHET = {
-  'crates/hj-desk/app/src/desk.rs': 1600,
-  'crates/hj-desk/app/src/desk/detail.rs': 1600,
-  'crates/hj-desk/app/src/desk/graph.rs': 2600,
-  'crates/hj-desk/app/src/desk/menus.rs': 2100,
   'crates/hj-desk/app/src/desk/palette.rs': 600,
-  'crates/hj-desk/app/src/desk/settings.rs': 1400,
-  'crates/hj-desk/app/src/desk/tickets.rs': 1750,
-  'crates/hj-desk/app/src/desk/work.rs': 1150,
   'crates/hj-desk/app/src/model.rs': 600,
   'crates/hj-desk/providers/src/jira.rs': 700,
   'external/chrome-extensions/ego-recorder/src/derive.rs': 1050,
