@@ -39,7 +39,7 @@ function sandbox(t) {
   mkdirSync(bin);
   writeFileSync(config, '{}');
   writeFileSync(log, '');
-  const env = { ...process.env, HOME: home, HERDR_MOD_HJ_TEAM_DIR: '', HC_TEAM_PRESETS_DIR: '', HC_TEAM_MACHINE_CONFIG: '', HC_TEAM_NO_LOGIN_SHELL: '1', HC_TERMINAL_ID: '', HC_FAKE_CONFIG: config, HC_FAKE_LOG: log, PATH: `${bin}:${process.env.PATH}` };
+  const env = { ...process.env, HOME: home, HERDR_MOD_HJ_TEAM_DIR: '', HC_TEAM_PRESETS_DIR: '', HC_TEAM_MACHINE_CONFIG: '', PI_CODING_AGENT_DIR: '', CLAUDE_CONFIG_DIR: '', HC_TEAM_NO_LOGIN_SHELL: '1', HC_TERMINAL_ID: '', HC_FAKE_CONFIG: config, HC_FAKE_LOG: log, PATH: `${bin}:${process.env.PATH}` };
   const command = (args, options = {}) => spawnSync(process.execPath, [cli, ...args], {
     encoding: 'utf8', cwd, timeout: 25000, ...options, env: { ...env, ...options.env },
   });
@@ -324,7 +324,7 @@ test('seed and preset CRUD honor HERDR_MOD_HJ_TEAM_DIR and HC_TEAM_PRESETS_DIR, 
   assert.ok(list.presets.every(x => x.defaultRoles.length > 0 && !x.hasOverlay && x.globalPreset && x.preset));
   assert.match(list.routesReviewed, /^\d{4}-\d{2}-\d{2}$/);
   assert.equal(list.routesSha, sha(join(dir, '_routes.json')));
-  assert.deepEqual(new Set(list.presets.flatMap(x => x.preset.roles.map(y => y.command[0]))), new Set(['pi', 'claude', 'agy']));
+  assert.deepEqual(new Set(list.presets.flatMap(x => x.preset.roles.map(y => y.command[0]))), new Set(['pi', 'claude']));
   assert.deepEqual(box.json(['preset', 'list']), { presetsDir: box.presets, projectRoot: box.cwd, routesReviewed: null, routes: {}, routesSha: null, presets: [], errors: [] });
   const stored = box.json(['preset', 'get', 'web-feature-squad'], options);
   assert.deepEqual(stored, readJson(join(dir, 'web-feature-squad.json')));
@@ -600,7 +600,7 @@ test('route table validates, reports usage and raw SHAs, guards writes, and reso
   assert.deepEqual(box.json(['routes']), {
     routesPath: path, reviewed: table.reviewed, routes: table.routes, routesSha,
     modelsPath: join(box.presets, '_models.md'), modelsText: '', modelsSha: null,
-    usage: { implement: ['example.dev'], review: [] }, literalRoles: ['example.reviewer'],
+    syncedModels: {}, usage: { implement: ['example.dev'], review: [] }, literalRoles: ['example.reviewer'],
   });
   const savedModels = box.json(['models', 'save', '--text', '# Models\n- claude-6']);
   assert.equal(savedModels.modelsPath, join(box.presets, '_models.md'));
@@ -642,6 +642,58 @@ test('route table validates, reports usage and raw SHAs, guards writes, and reso
   const unresolved = box.json(['preset', 'list']).presets[0].preset.roles[1];
   assert.equal(unresolved.routeError, 'unknown route: review');
   assert.ok(!Object.hasOwn(unresolved, 'command'));
+});
+
+test('route catalog syncs Pi enabledModels and Claude Code settings, binds bare Pi routes to Pi scope, and checks fallback refs on write', t => {
+  const box = sandbox(t);
+  const repo = join(box.cwd, 'repo');
+  mkdirSync(repo, { recursive: true });
+  execFileSync('git', ['init', '-q', repo]);
+  writeFileSync(join(repo, 'app.js'), 'export const v = 1;\n');
+  execFileSync('git', ['add', '.'], { cwd: repo });
+  execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'init'], { cwd: repo });
+  for (const binName of ['claude', 'pi']) box.executable(binName, 'process.exit(0);');
+  mkdirSync(join(box.home, '.pi/agent'), { recursive: true });
+  mkdirSync(join(box.home, '.claude'), { recursive: true });
+  // A glob scope entry and the `opus` alias name no single model, so neither is synced.
+  writeFileSync(join(box.home, '.pi/agent/settings.json'), JSON.stringify({
+    enabledModels: ['openai-codex/gpt-6.2-sol', 'google-ai-ultra/gemini-4-neon:high', 'openai/*'],
+  }));
+  writeFileSync(join(box.home, '.claude/settings.json'), JSON.stringify({
+    model: 'opus', fallbackModel: ['claude-sonnet-5-5'], modelSettings: { 'claude-opus-5-5[1m]': {} },
+    env: { CLAUDE_CODE_SUBAGENT_MODEL: 'claude-opus-5-5' },
+  }));
+  const table = routeTable({
+    implement: {
+      command: ['pi', '--model', 'gpt-6.2-sol', '--thinking', 'high'],
+      fallbacks: [{ model: 'gemini-4-neon', effort: 'medium' }, { model: 'claude-sonnet-5-5', effort: 'high' }],
+    },
+    pinned: { command: ['pi', '--provider', 'openai', '--model', 'gpt-6.2-sol'] },
+  });
+  box.json(['routes', 'save', '--stdin'], { input: JSON.stringify(table) });
+  // A fallback naming no synced, declared, or routed model is refused on write.
+  assert.equal(box.command(['routes', 'save', '--json', JSON.stringify(routeTable({
+    implement: { command: ['pi', '--model', 'gpt-6.2-sol'], fallbacks: [{ model: 'gpt-9-missing' }] },
+  }))]).status, 1);
+
+  const shown = box.json(['routes']);
+  assert.deepEqual(shown.routes, table.routes, 'routes shows the table as stored, unbound');
+  assert.deepEqual(Object.keys(shown.syncedModels), ['openai-codex/gpt-6.2-sol', 'google-ai-ultra/gemini-4-neon', 'claude-sonnet-5-5', 'claude-opus-5-5']);
+  assert.deepEqual(shown.syncedModels['google-ai-ultra/gemini-4-neon'].command, ['pi', '--provider', 'google-ai-ultra', '--model', 'gemini-4-neon']);
+  assert.equal(JSON.parse(readFileSync(join(box.presets, '_routes.json'), 'utf8')).models, undefined, 'synced models are never written');
+
+  box.save(preset({ roles: [role('dev', { route: 'implement' }), role('pin', { route: 'pinned' })] }));
+  const [listed] = box.json(['preset', 'list', '--cwd', repo]).presets;
+  assert.deepEqual(listed.preset.roles.map(r => r.command), [
+    ['pi', '--provider', 'openai-codex', '--model', 'gpt-6.2-sol', '--thinking', 'high'],
+    ['pi', '--provider', 'openai', '--model', 'gpt-6.2-sol'],
+  ]);
+
+  const dryCmd = (...flags) => box.json(['launch', 'example', '--cwd', repo, '--no-parent', '--roles', 'dev', '--dry-run', ...flags])
+    .roles.find(r => r.id === 'dev').command.map(x => basename(x));
+  // A bare model name in the pool covers it on the provider Pi's scope gives it.
+  assert.deepEqual(dryCmd('--allow-models', 'gemini-4-neon'), ['pi', '--provider', 'google-ai-ultra', '--model', 'gemini-4-neon', '--thinking', 'medium']);
+  assert.deepEqual(dryCmd('--allow-harnesses', 'claude'), ['claude', '--model', 'claude-sonnet-5-5', '--effort', 'high']);
 });
 
 test('overlay show and preset list report none, docs, config, and broken without resolving authored routes', t => {
@@ -2867,7 +2919,7 @@ test('launch --allow-harnesses/--allow-models resolves fallbacks per route & tie
   execFileSync('git', ['add', '.'], { cwd: repo });
   execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'init'], { cwd: repo });
 
-  for (const binName of ['claude', 'pi-bolt', 'agy']) {
+  for (const binName of ['claude', 'pi', 'agy']) {
     box.executable(binName, 'process.exit(0);');
   }
   const fullRoutes = {
@@ -2876,8 +2928,8 @@ test('launch --allow-harnesses/--allow-models resolves fallbacks per route & tie
     models: {
       'claude-fable-5-2': { harness: 'claude', command: ['claude', '--model', 'claude-fable-5-2'], effortFlag: '--effort', efforts: ['low', 'medium', 'high', 'xhigh'], tier: 3 },
       'claude-opus-5-5': { harness: 'claude', command: ['claude', '--model', 'claude-opus-5-5'], effortFlag: '--effort', efforts: ['low', 'medium', 'high', 'xhigh'], tier: 2 },
-      'gpt-6.2-astra': { harness: 'pi', command: ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-astra'], effortFlag: '--thinking', efforts: ['low', 'medium', 'high', 'xhigh'], readOnlyArgs: ['--exclude-tools', 'edit,write'], tier: 3 },
-      'gpt-6.2-sol': { harness: 'pi', command: ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-sol'], effortFlag: '--thinking', efforts: ['low', 'medium', 'high', 'xhigh'], readOnlyArgs: ['--exclude-tools', 'edit,write'], tier: 2 },
+      'gpt-6.2-astra': { harness: 'pi', command: ['pi', '--provider', 'openai', '--model', 'gpt-6.2-astra'], effortFlag: '--thinking', efforts: ['low', 'medium', 'high', 'xhigh'], readOnlyArgs: ['--exclude-tools', 'edit,write'], tier: 3 },
+      'gpt-6.2-sol': { harness: 'pi', command: ['pi', '--provider', 'openai', '--model', 'gpt-6.2-sol'], effortFlag: '--thinking', efforts: ['low', 'medium', 'high', 'xhigh'], readOnlyArgs: ['--exclude-tools', 'edit,write'], tier: 2 },
       'gemini-4-neon': { harness: 'agy', command: ['agy', '--model', 'gemini-4-neon-{effort}'], efforts: ['low', 'medium', 'high', 'xhigh'], tier: 3 },
     },
     routes: {
@@ -2891,11 +2943,11 @@ test('launch --allow-harnesses/--allow-models resolves fallbacks per route & tie
         ],
       },
       implement: {
-        command: ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-sol', '--thinking', 'high'],
+        command: ['pi', '--provider', 'openai', '--model', 'gpt-6.2-sol', '--thinking', 'high'],
         fallbacks: [{ model: 'gpt-6.2-astra', effort: 'medium' }],
       },
       'deep-review': {
-        command: ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-astra', '--thinking', 'high', '--exclude-tools', 'edit,write'],
+        command: ['pi', '--provider', 'openai', '--model', 'gpt-6.2-astra', '--thinking', 'high', '--exclude-tools', 'edit,write'],
         readOnly: true,
         fallbacks: [{ model: 'claude-fable-5-2', effort: 'high' }, { model: 'gpt-6.2-sol', effort: 'xhigh' }],
       },
@@ -2922,16 +2974,16 @@ test('launch --allow-harnesses/--allow-models resolves fallbacks per route & tie
   const dry = box.json(['launch', 'squad', '--cwd', repo, '--no-parent', '--allow-harnesses', 'pi', '--allow-models', 'gpt-6.2-astra,gpt-6.2-sol', '--dynamic-models', '--dry-run']);
   assert.equal(dry.dynamicModels, true);
   const cmdOf = id => dry.roles.find(r => r.id === id).command.map(x => basename(x));
-  assert.deepEqual(cmdOf('advisor'), ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-astra', '--thinking', 'xhigh']);
-  assert.deepEqual(cmdOf('dev'), ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-sol', '--thinking', 'high']);
-  assert.deepEqual(cmdOf('reviewer'), ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-astra', '--thinking', 'high', '--exclude-tools', 'edit,write']);
-  assert.deepEqual(cmdOf('designer'), ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-astra', '--thinking', 'high']);
+  assert.deepEqual(cmdOf('advisor'), ['pi', '--provider', 'openai', '--model', 'gpt-6.2-astra', '--thinking', 'xhigh']);
+  assert.deepEqual(cmdOf('dev'), ['pi', '--provider', 'openai', '--model', 'gpt-6.2-sol', '--thinking', 'high']);
+  assert.deepEqual(cmdOf('reviewer'), ['pi', '--provider', 'openai', '--model', 'gpt-6.2-astra', '--thinking', 'high', '--exclude-tools', 'edit,write']);
+  assert.deepEqual(cmdOf('designer'), ['pi', '--provider', 'openai', '--model', 'gpt-6.2-astra', '--thinking', 'high']);
   assert.equal(dry.modelSubstitutions.length, 2);
 
   // Narrowing to ONLY gpt-6.2-sol bumps deep-review to sol xhigh with --exclude-tools, while advisor gets sol xhigh without blocking write.
   const solOnly = box.json(['launch', 'squad', '--cwd', repo, '--no-parent', '--allow-harnesses', 'pi', '--allow-models', 'gpt-6.2-sol', '--dry-run']);
-  assert.deepEqual(solOnly.roles.find(r => r.id === 'advisor').command.map(x => basename(x)), ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-sol', '--thinking', 'xhigh']);
-  assert.deepEqual(solOnly.roles.find(r => r.id === 'reviewer').command.map(x => basename(x)), ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-sol', '--thinking', 'xhigh', '--exclude-tools', 'edit,write']);
+  assert.deepEqual(solOnly.roles.find(r => r.id === 'advisor').command.map(x => basename(x)), ['pi', '--provider', 'openai', '--model', 'gpt-6.2-sol', '--thinking', 'xhigh']);
+  assert.deepEqual(solOnly.roles.find(r => r.id === 'reviewer').command.map(x => basename(x)), ['pi', '--provider', 'openai', '--model', 'gpt-6.2-sol', '--thinking', 'xhigh', '--exclude-tools', 'edit,write']);
 
   // Live run with --dynamic-models: PO.md + notification describe auto-fallback; status detects quota; fallback rotates & continues S1.
   mockHc(box, { trackRuns: true, terminals: [{ address: 'tpo', state: 'live', reported: true, status: { state: 'idle' } }] });
@@ -3002,19 +3054,19 @@ test('fallback preserves old terminal on failure, isolates scaled instances, enf
   execFileSync('git', ['-C', repo, 'add', '.']);
   execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init']);
 
-  for (const binName of ['claude', 'pi-bolt', 'agy']) box.executable(binName, 'process.exit(0);');
+  for (const binName of ['claude', 'pi', 'agy']) box.executable(binName, 'process.exit(0);');
   box.run(['routes', 'save', '--stdin'], {
     input: JSON.stringify({
       schemaVersion: 1, reviewed: '2026-12-03',
       models: {
         'claude-fable-5-2': { harness: 'claude', command: ['claude', '--model', 'claude-fable-5-2'], effortFlag: '--effort', efforts: ['high', 'xhigh'], readOnlyArgs: ['--disallowedTools', 'Edit,Write,NotebookEdit'], tier: 3 },
-        'gpt-6.2-astra': { harness: 'pi', command: ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-astra'], effortFlag: '--thinking', efforts: ['high', 'xhigh'], readOnlyArgs: ['--exclude-tools', 'edit,write'], tier: 3 },
-        'gpt-6.2-sol': { harness: 'pi', command: ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-sol'], effortFlag: '--thinking', efforts: ['medium', 'high', 'xhigh'], readOnlyArgs: ['--exclude-tools', 'edit,write'], tier: 2 },
+        'gpt-6.2-astra': { harness: 'pi', command: ['pi', '--provider', 'openai', '--model', 'gpt-6.2-astra'], effortFlag: '--thinking', efforts: ['high', 'xhigh'], readOnlyArgs: ['--exclude-tools', 'edit,write'], tier: 3 },
+        'gpt-6.2-sol': { harness: 'pi', command: ['pi', '--provider', 'openai', '--model', 'gpt-6.2-sol'], effortFlag: '--thinking', efforts: ['medium', 'high', 'xhigh'], readOnlyArgs: ['--exclude-tools', 'edit,write'], tier: 2 },
         'gemini-4-neon': { harness: 'agy', command: ['agy', '--model', 'gemini-4-neon-{effort}'], efforts: ['high', 'xhigh'], tier: 3 },
       },
       routes: {
-        implement: { command: ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-sol', '--thinking', 'high'], fallbacks: [{ model: 'gpt-6.2-astra', effort: 'high' }, { model: 'claude-fable-5-2', effort: 'high' }] },
-        'deep-review': { command: ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-astra', '--thinking', 'high', '--exclude-tools', 'edit,write'], readOnly: true, fallbacks: [{ model: 'claude-fable-5-2', effort: 'high' }, { model: 'gemini-4-neon', effort: 'high' }] },
+        implement: { command: ['pi', '--provider', 'openai', '--model', 'gpt-6.2-sol', '--thinking', 'high'], fallbacks: [{ model: 'gpt-6.2-astra', effort: 'high' }, { model: 'claude-fable-5-2', effort: 'high' }] },
+        'deep-review': { command: ['pi', '--provider', 'openai', '--model', 'gpt-6.2-astra', '--thinking', 'high', '--exclude-tools', 'edit,write'], readOnly: true, fallbacks: [{ model: 'claude-fable-5-2', effort: 'high' }, { model: 'gemini-4-neon', effort: 'high' }] },
       },
     }),
   });
@@ -3066,9 +3118,9 @@ test('fallback preserves old terminal on failure, isolates scaled instances, enf
   // 3. Successful fallback on dev-2 updates ONLY meta.instanceCommands['dev-2'], leaving dev template in preset.json intact!
   mockHc(box, { terminals: liveTerms });
   const dev2Fb = box.json(['fallback', 'dev-2', '--run', runId], { env: poEnv });
-  assert.equal(dev2Fb.to.model, 'gpt-6.2-astra');
-  assert.deepEqual(readJson(join(launched.runDir, 'meta.json')).instanceCommands['dev-2'], ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-astra', '--thinking', 'high']);
-  assert.deepEqual(readJson(join(launched.runDir, 'preset.json')).roles.find(r => r.id === 'dev').command, ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-sol', '--thinking', 'high']);
+  assert.equal(dev2Fb.to.model, 'openai/gpt-6.2-astra');
+  assert.deepEqual(readJson(join(launched.runDir, 'meta.json')).instanceCommands['dev-2'], ['pi', '--provider', 'openai', '--model', 'gpt-6.2-astra', '--thinking', 'high']);
+  assert.deepEqual(readJson(join(launched.runDir, 'preset.json')).roles.find(r => r.id === 'dev').command, ['pi', '--provider', 'openai', '--model', 'gpt-6.2-sol', '--thinking', 'high']);
 
   // 4. --to respects meta.modelPool (agy disallowed unless --force).
   const disallowed = box.command(['fallback', 'dev-2', '--run', runId, '--to', 'gemini-4-neon:high', '--json'], { env: poEnv });
@@ -3100,13 +3152,13 @@ test('launch --dynamic-models automatically retries a role on fallback model whe
   const repo = join(box.cwd, 'repo');
   mkdirSync(repo, { recursive: true });
   execFileSync('git', ['init', '-q', repo]);
-  for (const binName of ['claude', 'pi-bolt']) box.executable(binName, 'process.exit(0);');
+  for (const binName of ['claude', 'pi']) box.executable(binName, 'process.exit(0);');
   box.run(['routes', 'save', '--stdin'], {
     input: JSON.stringify({
       schemaVersion: 1, reviewed: '2026-12-03',
       models: {
         'claude-fable-5-2': { harness: 'claude', command: ['claude', '--model', 'claude-fable-5-2'], effortFlag: '--effort', efforts: ['high', 'xhigh'], tier: 3 },
-        'gpt-6.2-astra': { harness: 'pi', command: ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-astra'], effortFlag: '--thinking', efforts: ['high', 'xhigh'], tier: 3 },
+        'gpt-6.2-astra': { harness: 'pi', command: ['pi', '--provider', 'openai', '--model', 'gpt-6.2-astra'], effortFlag: '--thinking', efforts: ['high', 'xhigh'], tier: 3 },
       },
       routes: {
         plan: { command: ['claude', '--model', 'claude-fable-5-2', '--effort', 'xhigh'], fallbacks: [{ model: 'gpt-6.2-astra', effort: 'xhigh' }] },
@@ -3121,10 +3173,10 @@ test('launch --dynamic-models automatically retries a role on fallback model whe
   const res = box.json(['launch', 'solo', '--cwd', repo, '--no-parent', '--dynamic-models']);
   assert.equal(res.roles[0].sent, true);
   assert.equal(res.roles[0].fallback.from.model, 'claude-fable-5-2');
-  assert.equal(res.roles[0].fallback.to.model, 'gpt-6.2-astra');
+  assert.equal(res.roles[0].fallback.to.model, 'openai/gpt-6.2-astra');
   assert.equal(res.roles[0].fallback.to.effort, 'xhigh');
   const snap = readJson(join(res.runDir, 'preset.json'));
-  assert.deepEqual(snap.roles[0].command, ['pi-bolt', '--provider', 'openai', '--model', 'gpt-6.2-astra', '--thinking', 'xhigh']);
+  assert.deepEqual(snap.roles[0].command, ['pi', '--provider', 'openai', '--model', 'gpt-6.2-astra', '--thinking', 'xhigh']);
 });
 
 test('explicit close, parallel rework safety, persistent human queue, atomic --human, dedupe --key, and cross-run listing', t => {

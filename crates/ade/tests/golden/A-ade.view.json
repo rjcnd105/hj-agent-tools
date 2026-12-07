@@ -1,0 +1,610 @@
+{
+  "author": {
+    "address": null,
+    "app": null,
+    "created_ms": null,
+    "cwd": "/fixture",
+    "machine": null,
+    "model": "qa",
+    "name": null
+  },
+  "feedback": [],
+  "head": {
+    "ask": {
+      "t": "복합 인덱스 추가 일정 잡기 · 작업 하루"
+    },
+    "gaps": [],
+    "risk": {
+      "t": "인덱스를 만드는 동안 쓰기가 약 10분 느려질 수 있다"
+    },
+    "status": "partial",
+    "status_label": "진행 중",
+    "title": {
+      "t": "v2.41.0 주문 조회 필터가 결제를 47분 동안 막은 사고"
+    },
+    "verdict": {
+      "t": "주문 조회가 orders를 풀스캔해 결제 시도 18,400건 중 883건이 실패했다. 롤백으로 복구했고, 복합 인덱스를 추가해 재발을 막는다."
+    }
+  },
+  "history": [],
+  "id": "A-ade",
+  "overview": {
+    "sections": [
+      {
+        "folded": [
+          "5행 접힘"
+        ],
+        "lead": null,
+        "rank": 1,
+        "section": "s1",
+        "show": [
+          {
+            "as": "full",
+            "block": "b1"
+          },
+          {
+            "as": "bad",
+            "block": "b2"
+          }
+        ]
+      },
+      {
+        "folded": [
+          "글 접힘"
+        ],
+        "lead": {
+          "t": "결제 서비스는 주문 서비스를 동기로 부르고, postgres에는 주문 서비스만 붙는다."
+        },
+        "rank": 2,
+        "section": "s2",
+        "show": [
+          {
+            "as": "bad",
+            "block": "b4"
+          }
+        ]
+      },
+      {
+        "folded": [
+          "6행 접힘",
+          "글 접힘"
+        ],
+        "lead": {
+          "t": "경보는 payment-api에서 울렸고 결제 서비스 로그에는 timeout만 보였지만, 바뀐 것은 결제 코드가 아니라 주문 조회 쿼리였다."
+        },
+        "rank": 3,
+        "section": "s3",
+        "show": [
+          {
+            "as": "bad",
+            "block": "b5"
+          }
+        ]
+      },
+      {
+        "folded": [
+          "다른 안 2개 접힘",
+          "글 접힘"
+        ],
+        "lead": {
+          "t": "복합 인덱스는 (user_id, status, created_at)이다."
+        },
+        "rank": 4,
+        "section": "s4",
+        "show": [
+          {
+            "as": "pick",
+            "block": "b7"
+          }
+        ]
+      }
+    ],
+    "todo": null
+  },
+  "pins": [],
+  "published_ms": 1796712345000,
+  "schema": 1,
+  "sections": [
+    {
+      "blocks": [
+        {
+          "axis": null,
+          "id": "b1",
+          "kind": "stats",
+          "ln": [
+            10,
+            16
+          ],
+          "rows": [
+            {
+              "bars": [
+                0.14516129032258063,
+                1.0
+              ],
+              "label": {
+                "t": "결제 API p95"
+              },
+              "note": null,
+              "series": [
+                {
+                  "v": "180ms"
+                },
+                {
+                  "m": "!",
+                  "v": "1,240ms"
+                }
+              ]
+            },
+            {
+              "bars": null,
+              "label": {
+                "t": "롤백 뒤 p95"
+              },
+              "note": null,
+              "series": [
+                {
+                  "v": "195ms"
+                }
+              ]
+            },
+            {
+              "bars": [
+                0.04166666666666667,
+                1.0
+              ],
+              "label": {
+                "t": "오류율"
+              },
+              "note": null,
+              "series": [
+                {
+                  "v": "0.2%"
+                },
+                {
+                  "m": "!",
+                  "v": "4.8%"
+                }
+              ]
+            },
+            {
+              "bars": null,
+              "label": {
+                "t": "롤백 뒤 오류율"
+              },
+              "note": null,
+              "series": [
+                {
+                  "v": "0.3%"
+                }
+              ]
+            },
+            {
+              "bars": [
+                0.3804347826086957,
+                1.0
+              ],
+              "label": {
+                "t": "DB CPU"
+              },
+              "note": null,
+              "series": [
+                {
+                  "v": "35%"
+                },
+                {
+                  "m": "!",
+                  "v": "92%"
+                }
+              ]
+            }
+          ],
+          "title": "사고 전 -> 사고 중, 그리고 롤백 뒤"
+        },
+        {
+          "id": "b2",
+          "kind": "trace",
+          "ln": [
+            18,
+            25
+          ],
+          "path": null,
+          "phases": [],
+          "rows": [
+            {
+              "bad": false,
+              "datum": null,
+              "node": null,
+              "text": {
+                "t": "v2.41.0 배포 (주문 조회 필터 추가)"
+              },
+              "time": "14:10"
+            },
+            {
+              "bad": true,
+              "datum": null,
+              "node": null,
+              "text": {
+                "t": "payment-api p95 경보(P1)"
+              },
+              "time": "14:18"
+            },
+            {
+              "bad": false,
+              "datum": null,
+              "node": null,
+              "text": {
+                "t": "결제 → 주문 호출 타임아웃, 주문 서비스 커넥션 풀 고갈 확인"
+              },
+              "time": "14:31"
+            },
+            {
+              "bad": false,
+              "datum": null,
+              "node": null,
+              "text": {
+                "t": "DBA가 느린 쿼리 로그에서 orders 풀스캔 발견"
+              },
+              "time": "14:41"
+            },
+            {
+              "bad": false,
+              "datum": null,
+              "node": null,
+              "text": {
+                "t": "롤백 결정"
+              },
+              "time": "14:52"
+            },
+            {
+              "bad": false,
+              "datum": null,
+              "node": null,
+              "text": {
+                "t": "롤백 완료, 지연 회복"
+              },
+              "time": "14:57"
+            }
+          ],
+          "title": "배포에서 복구까지",
+          "total": null
+        }
+      ],
+      "id": "s1",
+      "level": 2,
+      "title": {
+        "t": "결제 지연은 롤백 뒤 회복됐다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b3",
+          "kind": "prose",
+          "ln": [
+            29,
+            29
+          ],
+          "marks": [],
+          "md": "결제 서비스는 주문 서비스를 동기로 부르고, postgres에는 주문 서비스만 붙는다. 그래서 주문 DB가 느려지면 그 지연이 그대로 결제까지 올라온다. redis 캐시가 있지만 주문 조회에는 쓰지 않는다.",
+          "sub": "p",
+          "title": null
+        },
+        {
+          "id": "b4",
+          "kind": "trace",
+          "ln": [
+            31,
+            33
+          ],
+          "path": {
+            "edges": [
+              [
+                0,
+                1,
+                false
+              ],
+              [
+                1,
+                2,
+                false
+              ],
+              [
+                2,
+                3,
+                false
+              ],
+              [
+                3,
+                4,
+                false
+              ]
+            ],
+            "nodes": [
+              {
+                "bad": false,
+                "muted": false,
+                "name": "client",
+                "times": []
+              },
+              {
+                "bad": false,
+                "muted": false,
+                "name": "api gateway",
+                "times": []
+              },
+              {
+                "bad": false,
+                "muted": false,
+                "name": "payment svc",
+                "times": []
+              },
+              {
+                "bad": false,
+                "muted": false,
+                "name": "order svc",
+                "times": []
+              },
+              {
+                "bad": true,
+                "muted": false,
+                "name": "postgres(orders)",
+                "times": []
+              }
+            ]
+          },
+          "phases": [],
+          "rows": [],
+          "title": null,
+          "total": null
+        }
+      ],
+      "id": "s2",
+      "level": 2,
+      "title": {
+        "t": "주문 DB 지연이 결제까지 올라왔다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b5",
+          "kind": "trace",
+          "ln": [
+            37,
+            44
+          ],
+          "path": null,
+          "phases": [],
+          "rows": [
+            {
+              "bad": false,
+              "datum": null,
+              "node": null,
+              "text": {
+                "md": true,
+                "t": "v2.41.0이 주문 조회 쿼리에 `status IN` 조건을 더함"
+              },
+              "time": null
+            },
+            {
+              "bad": false,
+              "datum": null,
+              "node": null,
+              "text": {
+                "t": "orders 인덱스는 (user_id, created_at)뿐이라 이 조건으로는 인덱스를 못 탐"
+              },
+              "time": null
+            },
+            {
+              "bad": false,
+              "datum": null,
+              "node": null,
+              "text": {
+                "t": "4,200만 행짜리 orders를 매번 풀스캔"
+              },
+              "time": null
+            },
+            {
+              "bad": false,
+              "datum": null,
+              "node": null,
+              "text": {
+                "t": "주문 서비스 커넥션 풀 50개가 다 참"
+              },
+              "time": null
+            },
+            {
+              "bad": false,
+              "datum": null,
+              "node": null,
+              "text": {
+                "t": "결제 서비스의 주문 서비스 호출이 3초 타임아웃으로 끊김"
+              },
+              "time": null
+            },
+            {
+              "bad": false,
+              "datum": null,
+              "node": null,
+              "text": {
+                "t": "결제 실패"
+              },
+              "time": null
+            }
+          ],
+          "title": null,
+          "total": null
+        },
+        {
+          "id": "b6",
+          "kind": "prose",
+          "ln": [
+            46,
+            46
+          ],
+          "marks": [],
+          "md": "경보는 payment-api에서 울렸고 결제 서비스 로그에는 timeout만 보였지만, 바뀐 것은 결제 코드가 아니라 주문 조회 쿼리였다. 원인은 DB 쪽 느린 쿼리 로그를 보고서야 찾았다.",
+          "sub": "p",
+          "title": null
+        }
+      ],
+      "id": "s3",
+      "level": 2,
+      "title": {
+        "t": "주문 조회 하나가 결제를 막기까지"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "cols": [
+            {
+              "decision": false,
+              "head": {
+                "t": "작업 기간"
+              },
+              "num": true
+            },
+            {
+              "decision": false,
+              "head": {
+                "t": "예상 p95"
+              },
+              "num": true
+            },
+            {
+              "decision": false,
+              "head": {
+                "t": "대가"
+              },
+              "num": false
+            }
+          ],
+          "corner": {
+            "t": "방법"
+          },
+          "id": "b7",
+          "kind": "compare",
+          "ln": [
+            50,
+            56
+          ],
+          "rows": [
+            {
+              "cells": [
+                {
+                  "bar": 0.07142857142857142,
+                  "t": "하루"
+                },
+                {
+                  "bar": 0.8095238095238096,
+                  "t": "170ms"
+                },
+                {
+                  "t": "인덱스 만드는 동안 쓰기가 10분쯤 느려짐"
+                }
+              ],
+              "name": {
+                "t": "복합 인덱스"
+              },
+              "pick": true
+            },
+            {
+              "cells": [
+                {
+                  "bar": 0.03571428571428571,
+                  "t": "반나절"
+                },
+                {
+                  "bar": 1.0,
+                  "t": "210ms"
+                },
+                {
+                  "t": "응답 3배, 메모리 더 씀"
+                }
+              ],
+              "name": {
+                "t": "status 조건 빼고 앱에서 거르기"
+              },
+              "pick": false
+            },
+            {
+              "cells": [
+                {
+                  "bar": 1.0,
+                  "t": "2주"
+                },
+                {
+                  "bar": 0.7142857142857143,
+                  "t": "150ms"
+                },
+                {
+                  "t": "복제 지연으로 방금 만든 주문이 안 보일 수 있음"
+                }
+              ],
+              "name": {
+                "t": "읽기 복제본으로 조회 분리"
+              },
+              "pick": false
+            }
+          ],
+          "title": "회고(11/29)에서 본 고칠 방법"
+        },
+        {
+          "id": "b8",
+          "kind": "prose",
+          "ln": [
+            58,
+            58
+          ],
+          "marks": [],
+          "md": "복합 인덱스는 (user_id, status, created_at)이다. 읽기 복제본은 다음 분기에 한다.",
+          "sub": "p",
+          "title": null
+        },
+        {
+          "id": "b9",
+          "kind": "prose",
+          "ln": [
+            60,
+            60
+          ],
+          "marks": [],
+          "md": "재발 방지로 정한 것:",
+          "sub": "p",
+          "title": null
+        },
+        {
+          "id": "b10",
+          "kind": "prose",
+          "ln": [
+            62,
+            64
+          ],
+          "marks": [],
+          "md": "- CI에 쿼리 플랜 회귀 검사 넣기 (플랫폼팀, 12/15까지)\n- p95 경보 기준을 800ms에서 400ms로 낮추기\n- 커넥션 풀 고갈 경보 새로 만들기",
+          "sub": "list",
+          "title": null
+        }
+      ],
+      "id": "s4",
+      "level": 2,
+      "title": {
+        "t": "복합 인덱스를 추가해 재발을 막는다"
+      }
+    }
+  ],
+  "version": 1,
+  "warnings": [
+    {
+      "code": "ko-punct",
+      "ln": 4,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "many-marks",
+      "ln": 10,
+      "msg": "::stats has 3 anomaly marks (over 2)"
+    }
+  ]
+}

@@ -1158,8 +1158,10 @@ fn a_work_item_right_click_opens_with_agent_and_workspace(cx: &mut TestAppContex
         let popup = window.within("popup-menu");
         let header = popup.find_by_label("Agent & Workspace").bounds();
         let focus = popup.find_by_label("Go to agent (pi, blocked)").bounds();
-        let editor = popup.find_by_label("Open in Zed").bounds();
-        assert!(header.bottom() <= focus.top() && focus.bottom() <= editor.top());
+        let start = popup.find_by_label("Start with Agent…").bounds();
+        assert!(header.bottom() <= focus.top() && focus.bottom() <= start.top());
+        popup.find_by_label("Open with");
+        assert!(popup.try_find_by_label("Open in Zed").is_none(), "editors live in the Open with submenu");
         let labels: Vec<_> = popup.elements().iter().filter_map(|row| row.label().map(str::to_owned)).collect();
         let first = labels.iter().position(|label| label == "Agent & Workspace").unwrap();
         assert_eq!(labels[first + 1], "Go to agent (pi, blocked)");
@@ -1500,6 +1502,31 @@ fn action_notifications_keep_a_failed_quiet_action_and_link_to_activity(cx: &mut
         window.click("action-toast-activity", cx);
         window.render_frame(cx);
         window.within("menu-activity-log").find_by_label(error);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_branch_that_already_exists_fails_with_a_toast_that_selects_it(cx: &mut TestAppContext) {
+    let (handle, desk) = crate::tests::open_demo(cx);
+    crate::tests::wait_for_first_snapshot(cx, &desk);
+    cx.update_window(handle, |_, window, cx| {
+        desk.update(cx, |desk, cx| {
+            let target = branch(desk, "shop", "main");
+            desk.invoke_with(target, "branch.create-here", Answers::from([("name".into(), PAGING.into())]), None, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let toast = window.find("action-toast-message").label().unwrap().to_owned();
+        assert!(toast.contains(&format!("a branch named '{PAGING}' already exists")), "{toast}");
+        assert!(window.try_find("action-toast-activity").is_none(), "the branch replaces the Activity link");
+        assert_ne!(window.find(format!("work-item-shop-{PAGING}")).selected(), Some(true));
+        window.click("action-toast-branch", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find(format!("work-item-shop-{PAGING}")).selected(), Some(true));
     })
     .unwrap();
 }
@@ -2013,10 +2040,10 @@ fn comment_launch_waits_for_an_inflight_start_in_the_same_repository(cx: &mut Te
         window.click("detail-comment-herdr-1", cx);
         window.render_frame(cx);
         assert_eq!(window.find("comment-herdr-target").label(), Some("Start new agent"));
-        let start = "herdr.start:claude";
+        let start = "git.agent:claude";
         desk.update(cx, |desk, cx| {
             let target = branch(desk, "shop", MAIL);
-            desk.invoke(target.clone(), start, window, cx);
+            desk.invoke_with(target.clone(), start, Answers::new(), None, window, cx);
             assert!(desk.menus.is_running(&target, start));
         });
         // Before the GPUI executor polls either worker, the first launch

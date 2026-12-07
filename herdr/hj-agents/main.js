@@ -11,7 +11,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, checking, exec, home, readTextFile, watchFolder } from "herdr";
-import { buildAgentMenuItems, buildAgentRows, buildClosePlan, buildShellServerGroups, countServerRows, liveChildren, openUrlCommand, shortUrl, worktreeName } from "./model.js";
+import { buildAgentMenuItems, buildAgentRows, buildClosePlan, buildServerMenuItems, buildShellServerGroups, buildStopServerPlan, countServerRows, liveChildren, openUrlCommand, pruneStoppedServer, shortUrl, worktreeName } from "./model.js";
 // Copied from herdr/lib/mod-config.js by `just herdr-mods`.
 import { createModConfig, SETTINGS_REV } from "./mod-config.js";
 import { projectLocation } from "./mod-project.js";
@@ -19,7 +19,9 @@ import { defaultsOf } from "./mod-settings.js";
 import declaration from "./settings.js";
 import { HJ_CONFIG, modifiersMatch, openInApp } from "./hj-config.js";
 import { shownIn } from "./shown.js";
+import { createAgentNotices, supportsNoticeAddress } from "./agent-notice.js";
 
+const agentNotices = createAgentNotices({ home, readTextFile, exec });
 const where = () => projectLocation(spaces(), focused());
 const modConfig = createModConfig({
   settings: declaration, home, exec, readTextFile, checking, where, revision: () => shared(SETTINGS_REV),
@@ -60,9 +62,46 @@ function pollAllowed(now = Date.now(), collapsed) {
   return agentsConfig.serversEnabled && !checking() && now >= backoffUntil && !(collapsed ?? narrow()) && window()?.active !== false;
 }
 
-async function pollServers(cx) {
+// Terminate a server PID and its descendant tree (post-order), never touching guardPid (the parent agent/shell).
+const STOP_PID_SH = `
+pid="$1"; guard="$2"
+[ "$pid" -gt 1 ] 2>/dev/null || exit 1
+[ "$pid" = "$guard" ] && exit 1
+tree() {
+  ps -axo pid=,ppid= | awk -v root="$1" -v guard="$2" '
+    { p=$1+0; pp=$2+0; kids[pp]=kids[pp] " " p }
+    END {
+      q[1]=root; h=1; t=1; seen[root]=1
+      while (h<=t) {
+        cur=q[h++]
+        if (cur != guard && cur > 1) out[++n]=cur
+        m=split(kids[cur], arr, " ")
+        for (i=1; i<=m; i++) {
+          c=arr[i]+0
+          if (c > 1 && c != guard && !seen[c]) { seen[c]=1; q[++t]=c }
+        }
+      }
+      for (i=n; i>=1; i--) printf "%d ", out[i]
+    }'
+}
+pids="$(tree "$pid" "$guard")"
+[ -n "$pids" ] || exit 0
+kill -TERM $pids 2>/dev/null || true
+i=0
+while [ $i -lt 8 ]; do
+  kill -0 "$pid" 2>/dev/null || exit 0
+  sleep 0.1
+  i=$((i+1))
+done
+pids="$(tree "$pid" "$guard")"
+[ -n "$pids" ] && kill -KILL $pids 2>/dev/null || true
+`;
+
+const FALLBACK_SEND_SH = 'PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"; command -v hc >/dev/null 2>&1 && hc send "$1" "$2" </dev/null >/dev/null 2>&1 &';
+
+async function pollServers(cx, force = false) {
   const now = Date.now();
-  if (inFlight || now - lastPollAt < SERVER_REFRESH_MS || !pollAllowed(now)) return;
+  if (inFlight || (!force && now - lastPollAt < SERVER_REFRESH_MS) || !pollAllowed(now)) return;
   inFlight = true;
   lastPollAt = now;
   scannedTerminalKey = latestTerminalKey;
@@ -79,14 +118,14 @@ async function pollServers(cx) {
         const result = await exec(command, args, { timeout: 5000 });
         if (result.code !== 0) continue;
         stdout = result.stdout;
-        if (stdout === rawJson) return;
+        if (!force && stdout === rawJson) return;
         const { byTerminal, detached } = JSON.parse(stdout);
         if (!byTerminal || typeof byTerminal !== "object" || Array.isArray(byTerminal) || !Array.isArray(detached)) continue;
         next = { byTerminal, detached };
       } catch { continue; }
       rawJson = stdout;
       // updatedAt can change on every scan without changing any rows.
-      if (JSON.stringify(next) !== JSON.stringify(snapshot)) {
+      if (JSON.stringify(next) !== JSON.stringify(snapshot) || JSON.stringify(next) !== JSON.stringify(shared("hj-agents.servers"))) {
         snapshot = next;
         snapshotVersion++;
         setShared("hj-agents.servers", snapshot);
@@ -190,7 +229,7 @@ function focusTerminal(terminal) {
 export default class Agents extends View {
   init(_props, cx) {
     if (props()?.sortMenu) return;
-    if (props()?.agentMenu) {
+    if (props()?.agentMenu || props()?.serverMenu) {
       this.menuAt = -1;
       this.handle = cx.focus_handle();
       this.handle.focus();
@@ -219,7 +258,7 @@ export default class Agents extends View {
   // Timers run only while this copy's block is shown: one that fires hidden ends there, and the
   // render that shows the block again starts it. A hidden sidebar costs no scan and no repaint.
   wake(cx) {
-    if (checking() || props()?.sortMenu || props()?.agentMenu) return;
+    if (checking() || props()?.sortMenu || props()?.agentMenu || props()?.serverMenu) return;
     const servers = props()?.view === "servers";
     const shown = () => shownIn(layout(), "hj-agents", (p) => (p?.view === "servers") === servers);
     if (!this.serverTimer) {
@@ -229,7 +268,7 @@ export default class Agents extends View {
         if (!servers) {
           if (pollAllowed()) cx.spawn(pollServers);
         } else {
-          if (this.seenVersion !== snapshotVersion || this.seenFolded !== Boolean(shared("servers.folded"))) cx.notify();
+          if (this.seenVersion !== snapshotVersion || this.seenFolded !== Boolean(shared("servers.folded")) || this.seenRescan !== (shared("hj-agents.servers.rescan") ?? 0)) cx.notify();
           // Normally Agents scans. A standalone Servers copy can bootstrap the snapshot.
           if (snapshotVersion === 0 && pollAllowed() && Date.now() - lastPollAt >= SERVER_POLL_MS) cx.spawn(pollServers);
         }
@@ -333,6 +372,123 @@ export default class Agents extends View {
 
   rank(a) {
     return RANK[a.status] ?? 0;
+  }
+
+  openServerMenu(e, target) {
+    openOverlay({
+      mod: "hj-agents",
+      kind: "popup",
+      width: 240,
+      ...(e?.position ? { at: e.position } : {}),
+      props: { serverMenu: target },
+    });
+  }
+
+  async stopServer(target) {
+    const plan = buildStopServerPlan(target, { agents: agents(), terminals: terminals() });
+    if (!plan.kill) return;
+    // Optimistically clear the row across sidebar and standalone Servers views right away.
+    const cur = shared("hj-agents.servers") ?? snapshot;
+    const pruned = pruneStoppedServer(cur, {
+      pid: plan.kill.kind === "pid" ? plan.kill.pid : target?.srv?.pid,
+      terminal: plan.kill.kind === "terminal" ? plan.kill.terminal : null,
+    });
+    snapshot = pruned;
+    snapshotVersion++;
+    rawJson = "";
+    setShared("hj-agents.servers", pruned);
+
+    try {
+      if (plan.kill.kind === "terminal") {
+        run("terminal.kill", { terminal: plan.kill.terminal });
+      } else {
+        await exec("/bin/sh", ["-c", STOP_PID_SH, "_", String(plan.kill.pid), String(plan.kill.ownerPid ?? 0)], { timeout: 5000 }).catch(() => null);
+      }
+
+      if (plan.notice && supportsNoticeAddress(plan.parentAgent)) {
+        const parent = terminals().find((t) => t?.address === plan.parentAgent);
+        if (await agentNotices.isHooked(plan.parentAgent, Number(parent?.created_ms ?? 0))) {
+          // Zero-turn passive notice: consumed automatically on the agent's next prompt or tool call.
+          const { event, url, port, pid, text } = plan.notice;
+          await agentNotices.append(plan.parentAgent, { ts: Date.now(), event, url, port, pid, text }).catch(() => null);
+        } else if (!plan.redundantHcSend) {
+          // Fallback for already-running or non-hooked agents: fire-and-forget so a draft pause never freezes the menu.
+          await exec("/bin/sh", ["-c", FALLBACK_SEND_SH, "_", plan.parentAgent, plan.notice.fallbackText], { timeout: 2000 }).catch(() => null);
+        }
+      }
+    } finally {
+      setShared("hj-agents.servers.rescan", Date.now());
+    }
+  }
+
+  chooseServerMenuItem(item, target, cx) {
+    if (!item || this.stopping) return;
+    if (item.action === "copy-url") {
+      if (item.value) cx?.write_to_clipboard?.(item.value);
+      closeOverlay(props()?.overlay);
+      return;
+    }
+    if (item.action === "focus-terminal") {
+      closeOverlay(props()?.overlay);
+      if (item.value) focusTerminal(item.value);
+      return;
+    }
+    if (item.action === "stop-server") {
+      this.stopping = true;
+      cx.notify();
+      cx.spawn(async () => {
+        try { await this.stopServer(target); }
+        finally { closeOverlay(props()?.overlay); }
+      });
+    }
+  }
+
+  serverMenu(t) {
+    const target = props()?.serverMenu ?? {};
+    const items = buildServerMenuItems(target, { agents: agents(), terminals: terminals() });
+    if (this.menuAt >= items.length) this.menuAt = items.length - 1;
+    const header = shortUrl(target.srv?.url ?? "");
+    return v_flex()
+      .id("server-menu")
+      .track_focus(this.handle)
+      .w_full()
+      .min_h(0)
+      .p(5)
+      .bg(t.popover)
+      .text_size(12.8)
+      .on_key_down((e, cx) => {
+        if (e.key === "down" && items.length) this.menuAt = this.menuAt < 0 ? 0 : (this.menuAt + 1) % items.length;
+        else if (e.key === "up" && items.length) this.menuAt = this.menuAt < 0 ? items.length - 1 : (this.menuAt + items.length - 1) % items.length;
+        else if (e.key === "enter" && this.menuAt >= 0) this.chooseServerMenuItem(items[this.menuAt], target, cx);
+        else if (e.key === "escape" && !this.stopping) closeOverlay(props()?.overlay);
+        else return;
+        cx.stop_propagation();
+        cx.notify();
+      })
+      .when(Boolean(header), (el) => el.child(div().px(8).pt(4).pb(6).truncate().text_size(11).text_color(t.dim).child(header)))
+      .children(items.map((item, i) => v_flex()
+        .when(item.separator, (el) => el.child(div().mx(7).my(4).h(1).bg(t.border)))
+        .child(h_flex()
+          .id(`server-mi-${item.id}`)
+          .h(31)
+          .px(8)
+          .gap(9)
+          .rounded(7)
+          .items_center()
+          .text_color(t.foreground)
+          .cursor_pointer()
+          .when(i === this.menuAt, (el) => el.bg(t.selected))
+          .hover((el) => el.bg(t.hover))
+          .on_hover((on, cx) => {
+            if (on && this.menuAt !== i) {
+              this.menuAt = i;
+              cx.notify();
+            }
+          })
+          .on_click((_e, cx) => this.chooseServerMenuItem(item, target, cx))
+          .child(svg(`mods/workspace-chrome/${item.icon}.svg`).size(14).flex_none().text_color(t.muted))
+          .child(div().flex_1().min_w(0).truncate().child(this.stopping && item.action === "stop-server" ? "Stopping…" : item.label))
+          .when(Boolean(item.hint), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(item.hint))))));
   }
 
   openAgentMenu(e, target) {
@@ -450,6 +606,10 @@ export default class Agents extends View {
     const ownerId = ownerAddr ?? `${ownerKey}-${srv.pid}`;
     const url = shortUrl(srv.url);
     const link = base.id(`srv-${ownerId}-${srv.port}`).tooltip(url)
+      .on_mouse_down("right", (e, cx) => {
+        cx.stop_propagation();
+        this.openServerMenu(e, { ownerKey, ownerAddr, srv });
+      })
       .on_click((e, cx) => {
         cx.stop_propagation();
         if (checking() || !/^https?:\/\/[^\s]+$/i.test(url)) return;
@@ -516,8 +676,10 @@ export default class Agents extends View {
     const folded = Boolean(shared("servers.folded"));
     this.seenVersion = snapshotVersion;
     this.seenFolded = folded;
+    this.seenRescan = shared("hj-agents.servers.rescan") ?? 0;
+    const activeSnap = shared("hj-agents.servers") ?? snapshot;
     // The block scrolls, so it can show every URL without per-owner expand state.
-    const groups = buildShellServerGroups(terminals(), agents().map((a) => a.address), spaces(), snapshot.byTerminal, snapshot.detached, this.expandedServers, Infinity);
+    const groups = buildShellServerGroups(terminals(), agents().map((a) => a.address), spaces(), activeSnap.byTerminal, activeSnap.detached, this.expandedServers, Infinity);
     const total = groups.reduce((n, g) => n + g.owners.reduce((rows, owner) => rows + owner.rows.length, 0), 0);
     return v_flex().size_full().min_h(0).bg(t.chrome).border_t(1).border_color(t.border)
       .child(h_flex().id("servers-fold").px(16).h(SERVER_HEADER_PX - 1).gap(6).flex_none().items_center()
@@ -591,8 +753,18 @@ export default class Agents extends View {
     const t = theme();
     if (props()?.sortMenu) return this.sortMenu(t);
     if (props()?.agentMenu) return this.agentMenu(t);
+    if (props()?.serverMenu) return this.serverMenu(t);
     this.wake(cx);
     if (props()?.view === "servers") return this.renderServers(t);
+    const rescanAt = shared("hj-agents.servers.rescan") ?? 0;
+    if (!checking() && rescanAt && rescanAt !== this.seenRescan) {
+      this.seenRescan = rescanAt;
+      cx.spawn(async (cx) => {
+        await cx.sleep(450);
+        await pollServers(cx, true);
+      });
+    }
+    const activeSnap = shared("hj-agents.servers") ?? snapshot;
     // Read the layout once: narrow() and the Servers block lookup both walk it.
     const tree = layout();
     const collapsed = narrow(tree);
@@ -610,7 +782,7 @@ export default class Agents extends View {
     // A kept sub-agent (one with a pane) is in agents() too: where a tree shows
     // it, it gets no row of its own, unless it's pinned.
     const kidsByParent = liveChildren(all);
-    const trees = new Map(list.map((a) => [a.address, buildAgentRows(a.address, kidsByParent, snapshot.byTerminal, this.expandedServers)]));
+    const trees = new Map(list.map((a) => [a.address, buildAgentRows(a.address, kidsByParent, activeSnap.byTerminal, this.expandedServers)]));
     const subsByAgent = new Map([...trees].map(([addr, rows]) => [addr, rows.filter((row) => row.kind === "sub")]));
     const nested = new Set(collapsed ? [] : [...subsByAgent.values()].flatMap((subs) => subs.map((s) => s.t.address)));
     list = list.filter((a) => a.pinned || !nested.has(a.address));
@@ -675,7 +847,7 @@ export default class Agents extends View {
     const allSpaces = spaces();
     const tabs = new Map(allSpaces.flatMap(s => s.tabs).map(tab => [tab.id, tab]));
     const serversBlock = find(tree, "servers");
-    const standalone = collapsed ? [] : buildShellServerGroups(all, this.listed.keys(), allSpaces, snapshot.byTerminal, snapshot.detached, this.expandedServers, serversBlock ? Infinity : undefined);
+    const standalone = collapsed ? [] : buildShellServerGroups(all, this.listed.keys(), allSpaces, activeSnap.byTerminal, activeSnap.detached, this.expandedServers, serversBlock ? Infinity : undefined);
     if (serversBlock && !checking()) this.syncServersBlock(serversBlock, standalone, collapsed);
     const shellGroups = serversBlock ? [] : standalone;
     const labels = new Map(list.map(a => {

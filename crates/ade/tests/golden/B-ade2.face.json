@@ -1,0 +1,40 @@
+{
+  "as": "band",
+  "ask": "herdr-app check 재실행과 실제 drag 1회·click/fling 1회 기록 · 수동 실행 3번",
+  "block": {
+    "band": {
+      "groups": [
+        {
+          "count": 3,
+          "items": [],
+          "label": "일부 미확인",
+          "tone": "wn",
+          "unknown": 4
+        },
+        {
+          "count": 3,
+          "items": [],
+          "label": "전부 확인됨",
+          "tone": "gd",
+          "unknown": null
+        }
+      ],
+      "note": null
+    },
+    "head": [],
+    "id": "b1",
+    "kind": "states",
+    "ln": [
+      12,
+      21
+    ],
+    "rows": [],
+    "state_cols": [],
+    "title": null
+  },
+  "face": 2,
+  "lead": null,
+  "status_label": "진행 중",
+  "title": "Herdr는 ADE 화면을 다 그렸지만, 입력과 check는 아직 아무것도 확인되지 않았다",
+  "verdict": "Herdr 0.1.20에서 ADE 표시 6가지는 모두 됐다. 입력 4가지와 herdr-app check는 미확인이라 실제 입력으로 다시 돌려야 한다."
+}

@@ -150,19 +150,15 @@ impl TicketProvider for Jira {
         Ok(parse_comments(&rows, &mut document))
     }
 
-    fn recent_summary_tickets(&self, rules: &SummaryRules, assigned_projects: &[String], since: i64) -> Result<Vec<Ticket>> {
+    fn recent_summary_tickets(&self, rules: &SummaryRules, projects: &[String], since: i64) -> Result<Vec<Ticket>> {
+        let keys = projects.iter().map(|project| json!(project).to_string()).collect::<Vec<_>>().join(", ");
+        let scoped = |rule: &str| if projects.is_empty() { rule.to_owned() } else { format!("({rule} AND project in ({keys}))") };
         let mut clauses = Vec::new();
         if rules.include_assigned_tickets {
-            let assigned = "assignee = currentUser()";
-            clauses.push(if assigned_projects.is_empty() {
-                assigned.to_owned()
-            } else {
-                let projects = assigned_projects.iter().map(|project| json!(project).to_string()).collect::<Vec<_>>().join(", ");
-                format!("({assigned} AND project in ({projects}))")
-            });
+            clauses.push(scoped("assignee = currentUser()"));
         }
         if rules.include_watched_tickets {
-            clauses.push("watcher = currentUser()".to_owned());
+            clauses.push(scoped("watcher = currentUser()"));
         }
         if let Some(extra) = rules.extra_jql() {
             clauses.push(format!("({extra})"));
@@ -596,14 +592,15 @@ mod tests {
         assert!(fake.calls().is_empty());
         for (include_assigned_tickets, include_watched_tickets, extra, keys, filter) in [
             (true, false, None, &[][..], "(assignee = currentUser())"),
-            (false, true, None, &["SYN"], "(watcher = currentUser())"),
+            (false, true, None, &[][..], "(watcher = currentUser())"),
+            (false, true, None, &["SYN"], r#"((watcher = currentUser() AND project in ("SYN")))"#),
             (true, false, None, &["SYN"], r#"((assignee = currentUser() AND project in ("SYN")))"#),
             (
                 true,
                 true,
                 Some(" project = JQL "),
                 &["SYN", "ZED"],
-                r#"((assignee = currentUser() AND project in ("SYN", "ZED")) OR watcher = currentUser() OR (project = JQL))"#,
+                r#"((assignee = currentUser() AND project in ("SYN", "ZED")) OR (watcher = currentUser() AND project in ("SYN", "ZED")) OR (project = JQL))"#,
             ),
         ] {
             let fake = Arc::new(Fake::new([search_page(&["SYN-1"; RECENT_TICKET_LIMIT + 1], Some("do-not-follow"))]));

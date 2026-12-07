@@ -52,6 +52,7 @@ import {
 import {
   applyModelPoolToPreset,
   getPreset,
+  loadRouteCatalog,
   loadRoutes,
   parseCsvSet,
   readSnapshot,
@@ -270,7 +271,7 @@ export async function launch(id, options) {
   if (hindsightWorkersOpt !== undefined && !HINDSIGHT_MODES.has(hindsightWorkersOpt)) {
     throw new CliError(`Invalid --hindsight-workers value: ${hindsightWorkersOpt}; expected off, read, or full`);
   }
-  const { routes, models } = await loadRoutes().catch(() => ({ routes: {}, models: null }));
+  const { routes, models } = await loadRouteCatalog();
   let meta, preset, modelSubstitutions = [], modelPoolErrors = new Map();
   if (existing) {
     meta = await readJson(metaPath);
@@ -680,7 +681,7 @@ async function replaceRoleSession(targetRoleId, options, { mode = 'fallback' } =
   }
   const currentCommand = meta.instanceCommands?.[targetRoleId] ?? baseSpec.command;
   const roleSpec = { ...baseSpec, id: targetRoleId, templateId: baseSpec.id, command: [...currentCommand] };
-  const { routes, models } = await loadRoutes().catch(() => ({ routes: {}, models: null }));
+  const { routes, models } = await loadRouteCatalog();
   const extraCommands = [
     ...preset.roles.map(r => r.command),
     ...Object.values(meta.instanceCommands ?? {}),
@@ -1152,7 +1153,7 @@ export async function spawnRole(options) {
   // Inherit the run's active modelPool so spawned roles obey the same harness/model restrictions and exhausted set.
   const spawnPool = meta.modelPool ?? null;
   if (spawnPool && (spawnPool.allowHarnesses || spawnPool.allowModels || spawnPool.exhaustedHarnesses?.length || spawnPool.exhaustedModels?.length)) {
-    const { routes: spawnRoutes, models: spawnModels } = await loadRoutes().catch(() => ({ routes: {}, models: null }));
+    const { routes: spawnRoutes, models: spawnModels } = await loadRouteCatalog();
     const poolRes = resolveRoleModel(roleSpec, {
       routes: spawnRoutes,
       models: spawnModels,
@@ -1204,7 +1205,7 @@ export async function spawnRole(options) {
       : latestMeta;
     return { preset: { ...latest, roles: nextRoles }, meta: nextMeta, writePreset: true, writeMeta: Boolean(nextMeta) };
   });
-  const { routes: launchRoutes, models: launchModels } = await loadRoutes().catch(() => ({ routes: {}, models: null }));
+  const { routes: launchRoutes, models: launchModels } = await loadRouteCatalog();
   await launchRolePlan(roleSpec, plan, { runId, presetId: presetIdValue, preset: updatedPreset, snapshot, meta, metaPath: join(runDir, 'meta.json'), routes: launchRoutes, models: launchModels, projectRoot, parent, task, locksDir });
   const snapIds = new Set(updatedPreset.roles.map(r => r.id));
   const effectiveAfter = effAfter(roleSpec, snapIds);

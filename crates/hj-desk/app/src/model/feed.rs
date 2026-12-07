@@ -208,7 +208,7 @@ enum Fingerprint {
 #[derive(Clone, Debug)]
 struct Discovered {
     at: i64,
-    assigned_projects: Vec<String>,
+    projects: Vec<String>,
     tickets: Vec<Ticket>,
 }
 
@@ -404,7 +404,8 @@ impl FeedRefresh {
         self.fingerprints.retain(|origin, _| self.bindings.contains_key(&origin.problem_key()));
         let connected = |source: &TrackerSource| self.bindings.contains_key(&FeedOrigin::Tracker(source.clone()).problem_key());
         self.discovered.retain(|source, batch| {
-            connected(source) && (!config.summary.include_assigned_tickets || batch.assigned_projects == tracker_projects(config, source))
+            let scoped = config.summary.include_assigned_tickets || config.summary.include_watched_tickets;
+            connected(source) && (!scoped || batch.projects == tracker_projects(config, source))
         });
         self.ticket_statuses.retain(|source, _| connected(source));
         let slack_connected = |desk: &String| self.bindings.contains_key(&FeedOrigin::Slack(desk.clone()).problem_key());
@@ -702,7 +703,7 @@ fn ticket_scope<'a, T: Borrow<Ticket>>(
         .map(Borrow::borrow)
         .filter(|ticket| in_projects(ticket))
         .map(|ticket| (ticket, false))
-        // Discovery is already scoped per rule; watches and extra Jira JQL can match other Projects.
+        // Discovery is already scoped per rule; only extra Jira JQL can match other Projects.
         .chain(discovered.iter().map(|ticket| (ticket, true)))
     {
         let candidate = Candidate { ticket, at: time::epoch_seconds(&ticket.updated) };
@@ -954,8 +955,8 @@ pub fn load_feed_coalesced<T: Borrow<Ticket>>(
             }
             match backend.trackers.for_summary(source) {
                 Ok(provider) => {
-                    let assigned_projects = if rules.include_assigned_tickets { tracker_projects(config, source) } else { Vec::new() };
-                    reads.push((origin, source, provider, assigned_projects, OnceLock::new()));
+                    let projects = if discover_for_viewer { tracker_projects(config, source) } else { Vec::new() };
+                    reads.push((origin, source, provider, projects, OnceLock::new()));
                 }
                 Err(error) => {
                     discovery_errors.insert(origin.clone());
@@ -973,11 +974,11 @@ pub fn load_feed_coalesced<T: Borrow<Ticket>>(
         each_bounded(FEED_JOBS, &reads, |(_, _, provider, projects, result)| {
             let _ = result.set(provider.recent_summary_tickets(rules, projects, since));
         });
-        for (origin, source, _, assigned_projects, result) in reads {
+        for (origin, source, _, projects, result) in reads {
             match result.into_inner().expect("all planned discovery jobs ran") {
                 Ok(tickets) => {
                     let tickets = tickets.into_iter().take(RECENT_TICKET_LIMIT).collect();
-                    discovered.insert(source.clone(), Discovered { at: now, assigned_projects, tickets });
+                    discovered.insert(source.clone(), Discovered { at: now, projects, tickets });
                     refresh.observe(origin.problem_key(), None);
                     refresh.fetched_at = Some(now);
                 }

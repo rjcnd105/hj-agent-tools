@@ -4,8 +4,13 @@
 //! drop, buttons and the GitKraken parity check all read the same two functions.
 
 mod auto_start;
+mod git_agent;
+mod groups;
 
-pub use auto_start::{AutoWork, AutoWorkInput, AutoWorkLaunch, MAX_PARALLEL_STARTS, auto_work_item, plan_auto_work};
+pub use auto_start::{AutoWork, AutoWorkInput, AutoWorkLaunch, BranchStart, MAX_PARALLEL_STARTS, auto_work_item, plan_auto_work};
+pub use git_agent::GitAgent;
+use groups::{ASK_AGENT_BLOCKED, Opened, agent_launch_items, drop_pr_agent_items, open_with_items, running_agent_items};
+pub use groups::{DROP_PR_AGENT, GIT_AGENT, START_WITH_AGENT};
 
 use crate::config::{Config, ServerSpec};
 use crate::diff::{Rev, Scope};
@@ -427,6 +432,7 @@ pub enum Step {
     },
     StartInHerdr(Box<HerdrStart>),
     StartAuto(Box<AutoWork>),
+    GitAgent(Box<GitAgent>),
     Ticket {
         source: Option<TrackerSource>,
         op: TicketOp,
@@ -474,7 +480,7 @@ pub fn success_class(id: &str, steps: &[Step]) -> Option<SuccessClass> {
         | "work.start" | START_AUTO | "worktree.create" | "worktree.lock" | "worktree.prune" | "worktree.remove" | "worktree.remove-branch"
         | "worktree.unlock" | "review.dismiss" => LastingChange,
         "agent.ask" | "agent.interrupt" | "agent.kill" | "agent.reply" | "agent.send" | "branch.checkout" | "changes.stage-all"
-        | "changes.unstage-all" | "commit.checkout" | "file.mark-resolved" | "file.stage" | "file.take" | "file.unstage" | "herdr.start"
+        | "changes.unstage-all" | "commit.checkout" | "file.mark-resolved" | "file.stage" | "file.take" | "file.unstage" | GIT_AGENT | DROP_PR_AGENT
         | "pr.checkout" | REVIEW_PULL_REQUESTS | "review.start" | "review.commit" | "repo.stash-apply" | "server.start" | "server.stop" | "server.stop-here" | "stash.apply" | "tag.checkout" | "work.checkout" => SmallLocalStep,
         "agent.focus" | "attachment.copy" | "attachment.open" | "branch.diff-wip" | "branch.open-forge" | "branch.rebase-head-interactive"
         | "changes.generate-message" | "commit.diff-wip" | "commit.open-forge" | "commit.rebase-head-interactive" | "copy.address" | "copy.link"
@@ -482,7 +488,7 @@ pub fn success_class(id: &str, steps: &[Step]) -> Option<SuccessClass> {
         | "file.discard-hunks" | "file.history" | "file.stage-hunks" | "file.unstage-hunks" | "herdr.open" | "open.default" | "open.editor"
         | "open.finder" | "open.herdr" | "open.url" | "pr.copy-link" | "remote.fetch" | "repo.fetch" | "ticket.copy-key" | "ticket.copy-link"
         | "ticket.open" | "ticket.unavailable" | "tickets.copy-keys" | "tickets.copy-links" | "view.hide" | "view.reveal" | "view.solo" | "view.pr" | "view.ticket"
-        | "review.open" | "review.focus" => ReadOrOpen,
+        | "review.open" | "review.focus" | START_WITH_AGENT => ReadOrOpen,
         _ => return None,
     };
     Some(
@@ -552,6 +558,8 @@ pub enum ViewOp {
     },
     ShowTicket(TicketKey),
     Review(ReviewView),
+    /// Open the Start with Agent dialog on this branch.
+    StartWithAgent(BranchStart),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -623,14 +631,21 @@ fn folder_items(menu: &mut Menu, env: &Env, dir: &Path) {
         );
     }
     menu.sep();
-    for editor in &env.config.editors {
-        menu.add(format!("open.editor:{}", editor.name), format!("Open in {}", editor.name)).under("Open with");
-    }
-    folder_link_items(menu);
+    open_with_items(menu, env, "", Opened::Folder);
     menu.add("copy.path", "Copy path");
 }
 
+/// The agents that lead a Ticket's work: the root of each live chain. hc-team members can run
+/// without a parent link; while an agent outside the team works there, it leads them.
 fn ticket_parent_agents<'a>(agents: impl Iterator<Item = &'a Terminal> + Clone, all_terminals: &'a [Terminal]) -> Vec<&'a Terminal> {
+    let mut roots = root_agents(agents, all_terminals);
+    if roots.iter().any(|agent| !agent.is_team_member()) {
+        roots.retain(|agent| !agent.is_team_member());
+    }
+    roots
+}
+
+fn root_agents<'a>(agents: impl Iterator<Item = &'a Terminal> + Clone, all_terminals: &'a [Terminal]) -> Vec<&'a Terminal> {
     let live_agents = agents.filter(|agent| agent.state == "live");
     if !live_agents.clone().any(|agent| agent.parent_address().is_some()) {
         // A Ticket usually links only a few direct agents. Deduplicate without a second allocation.
@@ -673,31 +688,6 @@ fn ticket_parent_agents<'a>(agents: impl Iterator<Item = &'a Terminal> + Clone, 
         .collect()
 }
 
-fn focus_agent_items(menu: &mut Menu, agents: &[&Terminal]) {
-    for agent in agents {
-        let status = agent.status.as_deref().unwrap_or("live");
-        let name = agent.agent.as_deref().unwrap_or("agent");
-        let label = if agents.len() == 1 { format!("Go to agent ({name}, {status})") } else { format!("Go to {name} ({}, {status})", agent.address) };
-        menu.add(format!("agent.focus:{}", agent.address), label);
-    }
-}
-
-const ASK_AGENT_BLOCKED: &str = "blocked: reply in Herdr";
-
-fn ask_agent_items(menu: &mut Menu, agents: &[&Terminal]) {
-    for agent in agents {
-        menu.add(format!("agent.ask:{}", agent.address), "Ask agent…")
-            .ask(vec![Field { kind: FieldKind::Multiline, ..text("text", "Message", "") }])
-            .disabled_if((agent.status.as_deref() == Some("blocked")).then_some(ASK_AGENT_BLOCKED));
-    }
-}
-
-fn editor_items(menu: &mut Menu, env: &Env, binding: &str) {
-    for editor in &env.config.editors {
-        menu.add(format!("open.editor:{}{binding}", editor.name), format!("Open in {}", editor.name));
-    }
-}
-
 fn server_items(menu: &mut Menu, item: Option<&WorkItem>, binding: Option<&str>, can_start: bool) {
     let mut servers = item.into_iter().flat_map(|item| &item.servers);
     if let Some(url) = servers.clone().find_map(|t| t.urls().into_iter().next()) {
@@ -726,27 +716,8 @@ fn branch_pr_item(menu: &mut Menu, repo: &RepoEnv, name: &str, kind: &RefKind, i
     }
 }
 
-fn folder_link_items(menu: &mut Menu) {
-    menu.add("open.herdr", "Open terminal in Herdr").under("Open with");
-    menu.add("open.finder", "Reveal in Finder").under("Open with");
-}
-
 fn ticket_binding(repo: &str, branch: &str) -> String {
     format!(":{}", serde_json::json!([repo, branch]))
-}
-
-fn start_in_herdr_items(menu: &mut Menu, env: &Env) {
-    if env.config.agents.is_empty() {
-        menu.add("herdr.start", "Start in Herdr").disabled_if(Some("no agent command in settings"));
-    }
-    for agent in &env.config.agents {
-        let id = format!("herdr.start:{}", agent.name);
-        if env.config.agents.len() == 1 {
-            menu.add(id, "Start in Herdr");
-        } else {
-            menu.add(id, agent.name.clone()).under("Start in Herdr");
-        }
-    }
 }
 
 fn open_in_herdr_item(menu: &mut Menu, env: &Env, binding: &str, folder: Option<&Path>, terminal: Option<&Terminal>, label: &str) {
@@ -908,7 +879,7 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
             let items: Vec<&WorkItem> = env.items.iter().filter(|item| item.tickets.contains(&ticket.key)).collect();
             m.section("Agent & Workspace");
             let agents = ticket_parent_agents(items.iter().flat_map(|item| &item.agents), env.terminals);
-            focus_agent_items(&mut m, &agents);
+            running_agent_items(&mut m, &agents);
             let linked = ticket_navigation_prs(&ticket.key, env);
             for (repo, pr) in &linked {
                 let number = if linked.len() == 1 { format!("#{}", pr.id) } else { format!("#{} ({repo})", pr.id) };
@@ -926,12 +897,11 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
             }
             if let [item] = items.as_slice() {
                 let binding = ticket_binding(&item.repo, &item.branch);
-                ask_agent_items(&mut m, &agents);
                 if let Some(branch) = item.local.as_ref().or(item.remote.as_ref())
                     && let Ok(repo) = env.repo(&item.repo)
                 {
                     if item.worktree_path().is_some() {
-                        editor_items(&mut m, env, &binding);
+                        open_with_items(&mut m, env, &binding, Opened::Folder);
                         if repo.server.is_some() && branch.kind == RefKind::Local {
                             server_items(&mut m, Some(item), Some(&binding), true);
                         }
@@ -1000,11 +970,8 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
             let folder = item.and_then(WorkItem::worktree_path).map(PathBuf::as_path).or(dir);
             m.section("Agent & Workspace");
             let agents: Vec<_> = item.into_iter().flat_map(|item| &item.agents).collect();
-            focus_agent_items(&mut m, &agents);
-            ask_agent_items(&mut m, &agents);
-            if folder.is_some() {
-                editor_items(&mut m, env, "");
-            }
+            running_agent_items(&mut m, &agents);
+            agent_launch_items(&mut m, env, Some(name));
             if is_local {
                 if let Some(dir) = dir {
                     let owner = item.filter(|item| item.worktree_path().is_some_and(|path| path == dir));
@@ -1015,12 +982,11 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
                 }
             }
             branch_pr_item(&mut m, repo_env, name, kind, item, "");
-            start_in_herdr_items(&mut m, env);
             if folder.is_some() || item.is_some() {
                 open_in_herdr_item(&mut m, env, "", folder, None, "Open in Herdr");
             }
             if folder.is_some() {
-                folder_link_items(&mut m);
+                open_with_items(&mut m, env, "", Opened::Folder);
             }
             if is_local && dir.is_none() {
                 m.add("worktree.create", "Create worktree");
@@ -1181,18 +1147,16 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
             m.section("Agent & Workspace");
             let item = work_item_of(target, env);
             let agents: Vec<_> = item.into_iter().flat_map(|item| &item.agents).collect();
-            focus_agent_items(&mut m, &agents);
-            ask_agent_items(&mut m, &agents);
-            editor_items(&mut m, env, "");
+            running_agent_items(&mut m, &agents);
+            agent_launch_items(&mut m, env, tree.branch.as_deref());
             if let Ok(repo) = env.repo(repo) {
                 server_items(&mut m, item, None, repo.server.is_some());
                 if let Some(branch) = &tree.branch {
                     branch_pr_item(&mut m, repo, branch, &RefKind::Local, item, "");
                 }
             }
-            start_in_herdr_items(&mut m, env);
             open_in_herdr_item(&mut m, env, "", Some(&tree.path), None, "Open in Herdr");
-            folder_link_items(&mut m);
+            open_with_items(&mut m, env, "", Opened::Folder);
             if tree.branch.is_some() {
                 m.add("copy.name", "Copy branch name");
             }
@@ -1256,11 +1220,7 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
             m.add("file.blame", "Blame (in Herdr)");
             m.add("file.patch", "Create patch from file changes");
             m.sep();
-            for editor in &env.config.editors {
-                m.add(format!("open.editor:{}", editor.name), format!("Open in {}", editor.name)).under("Open with");
-            }
-            m.add("open.default", "Default program").under("Open with");
-            m.add("open.finder", "Reveal in Finder").under("Open with");
+            open_with_items(&mut m, env, "", Opened::File);
             m.add("copy.path", "Copy path");
             m.add("file.delete", "Delete file").confirm(format!("Delete {path} from disk?"));
         }
@@ -1271,11 +1231,7 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
             m.add("file.history", "File history (in Herdr)");
             m.add("file.blame", "Blame (in Herdr)");
             m.sep();
-            for editor in &env.config.editors {
-                m.add(format!("open.editor:{}", editor.name), format!("Open in {}", editor.name)).under("Open with");
-            }
-            m.add("open.default", "Default program").under("Open with");
-            m.add("open.finder", "Reveal in Finder").under("Open with");
+            open_with_items(&mut m, env, "", Opened::File);
             m.add("copy.path", "Copy path");
         }
         Target::Repo { repo } => {
@@ -1446,6 +1402,7 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
                     m.add("drop.pr", format!("Start a pull request from {from} to {to}…"))
                         .ask(pr_form(repo, &from, from_kind, bare(&to, to_kind), None))
                         .disabled_if(repo_env.forge.is_none().then_some("no Bitbucket or GitHub remote"));
+                    drop_pr_agent_items(&mut m, env, repo_env, &from, &to, to_kind);
                     if *from_kind == RefKind::Local && *to_kind != RefKind::Local {
                         m.add("drop.push", format!("Push {from} to {to}"));
                     }
@@ -1829,44 +1786,6 @@ fn planned_work_item(repo: &RepoEnv, branch: &str, tickets: Vec<TicketKey>, tree
     }
 }
 
-fn start_in_herdr(target: &Target, env: &Env, agent_name: &str) -> Result<Vec<Step>> {
-    let agent = env.config.agents.iter().find(|agent| agent.name == agent_name).ok_or_else(|| anyhow!("no agent {agent_name:?}"))?;
-    let (repo, item, base) = match target {
-        Target::Branch { repo, name, kind, .. } => {
-            let repo = env.repo(repo)?;
-            let branch = bare_branch(name, kind);
-            let item = work_item_of(target, env).cloned().unwrap_or_else(|| planned_work_item(repo, branch, TicketKey::find_all(branch), None));
-            let base = (item.local.is_none() && *kind != RefKind::Local).then_some(name.clone());
-            (repo, item, base)
-        }
-        Target::Worktree { repo, tree } => {
-            let repo = env.repo(repo)?;
-            let branch = tree.branch.as_deref().unwrap_or(&tree.sha);
-            let item = work_item_of(target, env).cloned().unwrap_or_else(|| planned_work_item(repo, branch, TicketKey::find_all(branch), Some(tree.clone())));
-            (repo, item, None)
-        }
-        _ => bail!("a branch or worktree is needed"),
-    };
-    let create = if item.is_detached() {
-        None
-    } else {
-        let Step::Run(cmd) = create_worktree(env, repo, &item.branch, base.as_deref()) else { unreachable!() };
-        Some(cmd)
-    };
-    let context = RepoContext::new(env.config, repo.forge.clone(), &item.tickets);
-    Ok(vec![Step::StartInHerdr(Box::new(HerdrStart {
-        repo: repo.path.clone(),
-        item,
-        agent: StartAgent::Single(agent.clone()),
-        context,
-        tickets: vec![],
-        comments: BTreeMap::new(),
-        siblings: vec![],
-        task: Task::default(),
-        create,
-    }))])
-}
-
 fn open_in_herdr(target: &Target, env: &Env, param: &str) -> Result<Vec<Step>> {
     let folder = match target {
         Target::Agent { terminal } => {
@@ -2007,7 +1926,11 @@ pub fn plan(id: &str, target: &Target, answers: &Answers, env: &Env) -> Result<V
         _ => {}
     }
     match name {
-        "herdr.start" => return start_in_herdr(target, env, param),
+        START_WITH_AGENT => {
+            let start = BranchStart::of(target, env).ok_or_else(|| anyhow!("Start with Agent needs a branch"))?;
+            return Ok(vec![Step::View(ViewOp::StartWithAgent(start))]);
+        }
+        GIT_AGENT => return git_agent::plan(target, env, param, answer(answers, "request")),
         "herdr.open" => return open_in_herdr(target, env, param),
         "open.url" => return Ok(vec![open_url(param)]),
         "agent.focus" => {
@@ -2044,7 +1967,7 @@ pub fn plan(id: &str, target: &Target, answers: &Answers, env: &Env) -> Result<V
         _ => {}
     }
     if let Target::Ticket { ticket, .. } = target
-        && matches!(name, "open.editor" | "server.start" | "pr.start")
+        && matches!(name, "open.editor" | "open.herdr" | "open.finder" | "server.start" | "pr.start")
     {
         let (command, _) = id.split_once(":[").ok_or_else(|| anyhow!("choose a Work Item for this ticket"))?;
         let (item, branch) = ticket_work_ref(env, ticket, &id[command.len() + 1..])?;
@@ -2551,6 +2474,9 @@ pub fn plan(id: &str, target: &Target, answers: &Answers, env: &Env) -> Result<V
                 }
                 ("drop.pr", RefTarget::Branch { kind: from_kind, .. }, RefTarget::Branch { .. }) => {
                     start_pr(env, repo_env, bare(from, from_kind), *from_kind == RefKind::Local, answers)
+                }
+                (DROP_PR_AGENT, RefTarget::Branch { kind: from_kind, .. }, RefTarget::Branch { kind: to_kind, .. }) => {
+                    git_agent::plan_drop_pr(env, repo_env, (from, from_kind), (to, to_kind), answers, param)
                 }
                 ("drop.push", RefTarget::Branch { kind: RefKind::Local, .. }, RefTarget::Branch { kind: RefKind::Remote { remote }, name }) => {
                     let remote_branch = bare(name, &RefKind::Remote { remote: remote.clone() });

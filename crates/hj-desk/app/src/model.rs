@@ -819,7 +819,7 @@ pub fn lane(target: &Target, steps: &[Step], snapshot: &Snapshot) -> Lane {
     if steps.iter().all(|step| match step {
         Step::View(_) | Step::Ticket { .. } | Step::Forge { .. } => true,
         Step::Run(cmd) => matches!(cmd.program.as_str(), "open" | "pbcopy" | "hc" | "herdr-app"),
-        Step::GenerateMessage { .. } | Step::InWorktree { .. } | Step::StartInHerdr(_) | Step::StartAuto(_) => false,
+        Step::GenerateMessage { .. } | Step::InWorktree { .. } | Step::StartInHerdr(_) | Step::StartAuto(_) | Step::GitAgent(_) => false,
     }) {
         return Lane::Free;
     }
@@ -842,6 +842,7 @@ pub fn lane(target: &Target, steps: &[Step], snapshot: &Snapshot) -> Lane {
                 Step::InWorktree { repo, .. } => Some(repo.as_path()),
                 Step::StartInHerdr(start) => Some(start.repo.as_path()),
                 Step::StartAuto(work) => Some(work.repo.as_path()),
+                Step::GitAgent(work) => Some(work.repo.as_path()),
                 Step::Run(cmd) | Step::GenerateMessage { cmd, .. } => match (cmd.program.as_str(), cmd.args.as_slice()) {
                     ("git" | "wt", [flag, path, ..]) if flag == "-C" => Some(Path::new(path)),
                     _ => None,
@@ -1403,7 +1404,13 @@ impl UiState {
                 }
                 self.reveal = Some((repo.to_owned(), rev));
             }
-            ViewOp::Diff { .. } | ViewOp::CopyImage(_) | ViewOp::SaveImage(_) | ViewOp::ShowPr { .. } | ViewOp::ShowTicket(_) | ViewOp::Review(_) => {}
+            ViewOp::Diff { .. }
+            | ViewOp::CopyImage(_)
+            | ViewOp::SaveImage(_)
+            | ViewOp::ShowPr { .. }
+            | ViewOp::ShowTicket(_)
+            | ViewOp::Review(_)
+            | ViewOp::StartWithAgent(_) => {}
         }
     }
 

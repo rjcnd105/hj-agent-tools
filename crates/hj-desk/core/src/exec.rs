@@ -51,6 +51,7 @@ pub fn describe(step: &Step) -> String {
             format!("in the worktree of {branch}: {}", cmd.display())
         }
         Step::StartInHerdr(start) => format!("start {} in Herdr for {}", start.agent.name(), start.item.branch),
+        Step::GitAgent(work) => format!("start {} in Herdr for git on {}", work.agent.name, work.item.branch),
         Step::StartAuto(work) => format!("start {} Herdr {}", work.launches.len(), if work.launches.len() == 1 { "run" } else { "runs" }),
         Step::Ticket { op, .. } => match op {
             TicketOp::Transition { key, id } => format!("move {key} through transition {id}"),
@@ -75,6 +76,7 @@ pub fn describe(step: &Step) -> String {
         Step::View(ViewOp::SaveImage(_)) => "save image".into(),
         Step::View(ViewOp::ShowPr { repo, id }) => format!("view pull request #{id} in {repo}"),
         Step::View(ViewOp::ShowTicket(key)) => format!("view ticket {key}"),
+        Step::View(ViewOp::StartWithAgent(start)) => format!("open Start with Agent on {}", start.branch),
         Step::View(ViewOp::Review(op)) => match op {
             crate::action::ReviewView::Start { agent, .. } => format!("start review with {}", agent.name),
             crate::action::ReviewView::StartBatch { subjects, agent } => format!("start {} reviews with {}", subjects.len(), agent.name),
@@ -216,6 +218,7 @@ fn run_one<'step>(step: &'step Step, services: &Services, report: &mut Report, w
             };
         }
         Step::StartAuto(work) => start_auto(services.runner, work, report)?,
+        Step::GitAgent(work) => report.output = work.launch(services.runner)?,
         Step::Ticket { source, op } => {
             let (TicketOp::Transition { key, .. } | TicketOp::TransitionTo { key, .. } | TicketOp::Comment { key, .. } | TicketOp::AssignToMe { key }) = op;
             let source = services.tickets.source_for_ticket(key, source.as_ref())?;
@@ -445,7 +448,9 @@ fn start_auto_launch(
         item.worktree = trees.iter().find(|tree| tree.branch.as_deref() == Some(&item.branch)).cloned();
         trees
     } else {
-        let live = runner.run(&git::git(&work.repo).args(["symbolic-ref", "--quiet", "HEAD"]))?.ok().context("The current branch is no longer available")?;
+        // Current branch and Branch modes both run in the checkout that already holds the branch.
+        let checkout = item.worktree_path().map_or(work.repo.as_path(), |path| path.as_path());
+        let live = runner.run(&git::git(checkout).args(["symbolic-ref", "--quiet", "HEAD"]))?.ok().context("The current branch is no longer available")?;
         ensure!(live.trim().strip_prefix("refs/heads/") == Some(item.branch.as_str()), "The current branch changed; reopen Start with Agent");
         match &launch.agent {
             StartAgent::Single(_) => git::worktrees(runner, &work.repo).unwrap_or_default(),

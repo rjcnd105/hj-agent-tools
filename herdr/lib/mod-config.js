@@ -344,6 +344,7 @@ export function createModConfig({
     run(watcher = { owner, options, active: true, pending: null, parked: 0, failed: false }, cx);
   }
 
+  /** Keep the view's AsyncContext from init for notifications after an async load. */
   function mount(view, cx, options) {
     if (checking?.()) return;
     views.set(view, { cx, options });
@@ -354,7 +355,6 @@ export function createModConfig({
   function wake(view, cx) {
     const state = watcher, mounted = views.get(view);
     if (!mounted) return;
-    mounted.cx = cx;
     if (!state?.parked || (state.failed && Date.now() - state.parked < (mounted.options.retryMs ?? 30000))) {
       sync(cx);
       return;

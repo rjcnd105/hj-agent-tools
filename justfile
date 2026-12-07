@@ -2,7 +2,8 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 plugin := "hj-agent-tools"
 github := "rjcnd105/hj-agent-tools"
-pi_source := "git:github.com/" + github
+# Pi loads this checkout in place, so it never polls the remote for package updates.
+pi_source := justfile_directory()
 bin_dir := env("HOME") / ".local/bin"
 # Agents with no plugin system that reads this repo. They get a symlink per skill.
 link_dirs := env("HOME") / ".cursor/skills " + env("HOME") / ".gemini/skills " + env("HOME") / ".config/opencode/skills"
@@ -18,7 +19,6 @@ update:
     claude plugin marketplace update {{plugin}}
     claude plugin update {{plugin}}@{{plugin}}
     codex plugin marketplace upgrade {{plugin}}
-    pi update {{pi_source}}
     just link
     just hc-team
     just herdr-mods
@@ -42,6 +42,10 @@ build:
     mv -f "{{bin_dir}}/simple-pr.tmp" "{{bin_dir}}/simple-pr"
     cargo build --release --manifest-path crates/last30/Cargo.toml
     tmp="$(mktemp "{{bin_dir}}/.last30.XXXXXX")" && install -m 755 crates/last30/target/release/last30 "$tmp" && mv -f "$tmp" "{{bin_dir}}/last30"
+    cargo build --release --manifest-path crates/ade/Cargo.toml
+    tmp="$(mktemp "{{bin_dir}}/.ade.XXXXXX")" && install -m 755 crates/ade/target/release/ade "$tmp" && mv -f "$tmp" "{{bin_dir}}/ade"
+    cargo build --release --manifest-path crates/mcp-lazy/Cargo.toml
+    tmp="$(mktemp "{{bin_dir}}/.mcp-lazy.XXXXXX")" && install -m 755 crates/mcp-lazy/target/release/mcp-lazy "$tmp" && mv -f "$tmp" "{{bin_dir}}/mcp-lazy"
     cargo build --release --manifest-path external/chrome-extensions/ego-recorder/Cargo.toml
     install -m 755 external/chrome-extensions/ego-recorder/target/release/ego-rec "{{bin_dir}}/ego-rec.tmp"
     mv -f "{{bin_dir}}/ego-rec.tmp" "{{bin_dir}}/ego-rec"
@@ -79,6 +83,9 @@ hc-team:
         echo "hc-team: rustc is required on Darwin to keep hc-teamd, hc-team-fast, and hc-team at the same revision" >&2
         exit 1
       fi
+      # Refresh embedded MCP tool schema from hc-team-mcp.mjs before compiling hc-team frontdoor.
+      "$NODE_BIN" -e 'import("./skills/hc-team/scripts/hc-team-mcp.mjs").then(({MCP_TOOLS})=>require("node:fs").writeFileSync("skills/hc-team/scripts/hc_team_mcp_tools.json",JSON.stringify(MCP_TOOLS)))'
+
       rustc --edition 2021 -C opt-level=z -C lto=fat -C codegen-units=1 -C panic=abort -C strip=symbols -lsqlite3 \
         "$PWD/skills/hc-team/scripts/hc-teamd.rs" -o "{{bin_dir}}/hc-teamd.tmp"
       chmod 755 "{{bin_dir}}/hc-teamd.tmp"
@@ -177,7 +184,7 @@ register:
     claude plugin install {{plugin}}@{{plugin}}
     codex plugin marketplace add {{github}}
     codex plugin add {{plugin}}@{{plugin}}
-    pi install {{pi_source}}
+    pi install "{{pi_source}}"
 
 link:
     #!/usr/bin/env bash

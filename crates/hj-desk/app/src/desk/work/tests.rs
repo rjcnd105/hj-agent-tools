@@ -979,7 +979,7 @@ fn dropping_a_branch_opens_the_core_menu_and_merges_on_selection(cx: &mut TestAp
         let mut popup = window.within("popup-menu");
         for choice in &choices {
             assert!(choice.disabled.is_none());
-            popup.find_by_label(&choice.label);
+            popup.find_by_label(choice.submenu.unwrap_or(&choice.label));
         }
         let merge = choices.iter().find(|choice| choice.id == "drop.merge").unwrap();
         let item = popup.find_by_label(&merge.label);

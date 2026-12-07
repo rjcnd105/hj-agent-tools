@@ -7,10 +7,10 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, InputState, Input } from "gpui-base";
 import { props, theme, settings, fonts, exec, hc, home, readTextFile, writeTextFile, checking, closeOverlay, focused, spaces, shared, setShared } from "herdr";
-import { isLine, parseDiff, addedRows, parseFiles, painter, pieces, unligature, cells, wrap, range, anchor, anchorRow, moved, place, feedback } from "./model.js";
+import { isLine, parseDiff, addedRows, fileLines, annotateGaps, hasGaps, expandGap, expandAll, parseFiles, painter, pieces, unligature, cells, wrap, range, anchor, anchorRow, moved, place, feedback } from "./model.js";
 import { languageOf, spanner } from "./syntax.js";
+// Copied from herdr/lib/ beside main.js by `just herdr-mods`.
 import { Scroller } from "./scroller.js";
-// Copied from herdr/lib/mod-config.js by `just herdr-mods`.
 import { createModConfig, SETTINGS_REV } from "./mod-config.js";
 import { projectLocation } from "./mod-project.js";
 import { defaultsOf, resolve } from "./mod-settings.js";
@@ -20,7 +20,7 @@ import declaration from "./settings.js";
 // not a pattern (`[id].tsx`), and a blank context line keeps its leading space.
 const READ = ["--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false", "-c", "diff.suppressBlankEmpty=false"];
 const DIFF = ["--no-ext-diff", "--no-textconv", "--no-color"];
-const MAX_FILES = 1000, MAX_ROWS = 5000, MAX_LINE = 2000;
+const MAX_FILES = 1000, MAX_ROWS = 5000, MAX_EXPANDED_ROWS = 20000, MAX_LINE = 2000, EXPAND_STEP = 20;
 // Every file's diff in one scroll, items of fixed heights (metrics). Diffs load for the files within
 // NEAR screens of the view, LOADS at a time.
 const GAP = 12, FILE = 28, NEAR = 1.5, LOADS = 4;
@@ -72,7 +72,8 @@ const sameConfig = (a, b) => Object.keys(DEFAULT_CONFIG).every((k) => a[k] === b
 
 const stop = (_e, cx) => cx.stop_propagation();
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
-const sameText = (a, b) => a.length === b.length && a.every((row, i) => row.kind === b[i].kind && row.text === b[i].text);
+const sameText = (a, b) => a.length === b.length && a.every((row, i) => row.kind === b[i].kind && row.text === b[i].text && row.gap?.count === b[i].gap?.count);
+const rowKey = (row) => (isLine(row) ? `${row.kind}:${row.old ?? ""}:${row.new ?? ""}` : null);
 // A comment box: its margins, border and padding, then a line for its place and one per text line.
 const commentSize = (lines) => 8 + 2 + 16 + M.LINE * (lines + 1) + 4 * lines;
 
@@ -246,11 +247,11 @@ export default class Review extends View {
   loadDiff(file, cx) {
     const { path } = file;
     let d = this.diffs.get(path);
-    if (!d) this.diffs.set(path, d = { rows: null, note: null, cut: 0, widest: 0, done: false, lang: languageOf(path), painter: null, pieces: new Map(), under: new Set(), block: null, first: 0, at: null });
+    if (!d) this.diffs.set(path, d = { rows: null, baseRows: null, sourceLines: null, fullExpanded: false, note: null, cut: 0, widest: 0, done: false, lang: languageOf(path), painter: null, pieces: new Map(), under: new Set(), block: null, first: 0, at: null });
     const token = d.token = {}, base = this.base;
     d.loading = true; d.stale = false; this.loads++;
     cx.spawn(async (cx) => {
-      let diff = null, note = null;
+      let diff = null, note = null, sourceLines = null;
       try {
         if (file.fresh) {
           const text = await readTextFile(`${this.p.root}/${path}`).catch(() => null);
@@ -258,28 +259,119 @@ export default class Review extends View {
           else if (text.includes("\0")) note = "Binary file · no text diff";
           else { diff = addedRows(text, MAX_ROWS, MAX_LINE); file.add = Math.max(0, diff.total - 1); if (!diff.total) note = "Empty file"; }
         } else {
-          diff = parseDiff(await this.git(["diff", base, ...DIFF, "--", path]), MAX_ROWS, MAX_LINE);
+          const wantSource = !file.binary && file.status !== "D" && file.status !== "U";
+          const [stdout, text] = await Promise.all([
+            this.git(["diff", base, ...DIFF, "--", path]),
+            wantSource ? readTextFile(`${this.p.root}/${path}`).catch(() => null) : null,
+          ]);
+          diff = parseDiff(stdout, MAX_ROWS, MAX_LINE);
           if (!diff) note = file.status === "U" ? "Unmerged file · resolve the conflict to see its diff" : file.binary ? "Binary file changed" : "No text diff (mode change only)";
+          else if (text !== null && !text.includes("\0")) sourceLines = fileLines(text);
         }
       } catch (e) { note = `Cannot preview this diff: ${e.message ?? e}`; }
       finally { this.loads--; }
       if (this.closed || d.token !== token || this.diffs.get(path) !== d) return;
-      const next = diff?.rows ?? null;
+      const cut = diff && diff.total > MAX_ROWS ? diff.total : 0;
+      const baseRows = diff?.rows ? annotateGaps(diff.rows, !cut && sourceLines ? sourceLines.length : null) : null;
+      let next = baseRows;
+      if (d.fullExpanded && baseRows && sourceLines && hasGaps(baseRows)) {
+        const expanded = expandAll(baseRows, sourceLines, MAX_LINE, MAX_EXPANDED_ROWS);
+        if (expanded !== baseRows) next = expanded;
+        else d.fullExpanded = false;
+      }
+      const prevRows = d.rows;
       // The same text keeps its colours, so a refresh that changed nothing doesn't flash.
       if (!next || !d.rows || !sameText(next, d.rows)) { d.painter = next && d.lang ? painter(next) : null; d.pieces = new Map(); }
-      d.rows = next; d.note = note; d.cut = diff && diff.total > MAX_ROWS ? diff.total : 0; d.done = true; d.loading = false;
+      d.baseRows = baseRows; d.sourceLines = sourceLines; d.rows = next; d.note = note; d.cut = cut; d.done = true; d.loading = false;
       d.widest = 0;
       for (const row of next ?? []) d.widest = Math.max(d.widest, cells(row.text));
       d.block = null;
-      if (this.sel.path === path) {
-        // Picked lines that are still code stay picked.
-        this.sel.picks = new Set([...this.sel.picks].filter((i) => isLine(next?.[i])));
-        if (!isLine(next?.[this.sel.pivot])) this.sel.pivot = null;
-        this.press = null;
-      }
+      if (this.sel.path === path) this.remapSelection(prevRows, next);
       this.layout();
       cx.notify();
     });
+  }
+
+  remapSelection(prevRows, nextRows) {
+    if (!nextRows?.length) { this.sel.picks = new Set(); this.sel.pivot = null; this.press = null; return; }
+    if (!prevRows?.length) {
+      this.sel.picks = new Set([...this.sel.picks].filter((i) => isLine(nextRows[i])));
+      if (!isLine(nextRows[this.sel.pivot])) this.sel.pivot = null;
+      this.press = null;
+      return;
+    }
+    const indexByKey = new Map();
+    for (let i = 0; i < nextRows.length; i++) {
+      const k = rowKey(nextRows[i]);
+      if (k && !indexByKey.has(k)) indexByKey.set(k, i);
+    }
+    const mapIdx = (i) => {
+      const k = rowKey(prevRows[i]);
+      return k ? indexByKey.get(k) : undefined;
+    };
+    const picks = new Set();
+    for (const i of this.sel.picks) {
+      const mapped = mapIdx(i);
+      if (mapped !== undefined) picks.add(mapped);
+    }
+    this.sel.picks = picks;
+    this.sel.pivot = this.sel.pivot !== null ? (mapIdx(this.sel.pivot) ?? null) : null;
+    this.press = null;
+  }
+
+  applyRows(path, d, next, cx) {
+    if (!next || next === d.rows) return;
+    const prevRows = d.rows;
+    d.rows = next;
+    d.fullExpanded = Boolean(d.sourceLines && hasGaps(d.baseRows) && !hasGaps(next));
+    d.painter = d.lang ? painter(next) : null;
+    d.pieces = new Map();
+    d.widest = 0;
+    for (const row of next) d.widest = Math.max(d.widest, cells(row.text));
+    d.block = null;
+    if (this.sel.path === path) this.remapSelection(prevRows, next);
+    this.layout();
+    cx.notify();
+  }
+
+  expand(path, i, from, cx) {
+    const d = this.diffs.get(path);
+    if (!d?.rows || !d.sourceLines) return;
+    let next = expandGap(d.rows, i, d.sourceLines, { from, count: from === "all" ? Infinity : EXPAND_STEP, long: MAX_LINE });
+    if (next === d.rows) return;
+    if (next.length > MAX_EXPANDED_ROWS && from === "all") {
+      this.notice = { text: `File exceeds ${MAX_EXPANDED_ROWS.toLocaleString()} lines: expand ${EXPAND_STEP} lines at a time.` };
+      cx.notify();
+      return;
+    }
+    if (!hasGaps(next) && next[0]?.kind === "@" && !next[0].gap) next = next.slice(1);
+    this.notice = null;
+    this.applyRows(path, d, next, cx);
+  }
+
+  toggleFull(path, cx) {
+    const d = this.diffs.get(path);
+    if (!d?.baseRows || !d.sourceLines || !hasGaps(d.baseRows)) return;
+    if (hasGaps(d.rows)) {
+      const next = expandAll(d.baseRows, d.sourceLines, MAX_LINE, MAX_EXPANDED_ROWS);
+      if (next === d.baseRows && hasGaps(d.baseRows)) {
+        this.notice = { text: `File exceeds ${MAX_EXPANDED_ROWS.toLocaleString()} lines: expand gaps individually instead.` };
+        cx.notify();
+        return;
+      }
+      this.notice = null;
+      this.applyRows(path, d, next, cx);
+    } else {
+      this.notice = null;
+      this.applyRows(path, d, d.baseRows, cx);
+    }
+  }
+
+  collapseFile(path, cx) {
+    const d = this.diffs.get(path);
+    if (!d?.baseRows || d.rows === d.baseRows) return;
+    this.notice = null;
+    this.applyRows(path, d, d.baseRows, cx);
   }
 
   // Syntax colour comes after the rows, PAINT_ROWS lines at a time so input and frames get through:
@@ -366,9 +458,9 @@ export default class Review extends View {
     const items = [], sizes = [];
     const push = (item, size) => { items.push(item); sizes.push(size); };
     const note = (text) => push({ kind: "note", path, text }, M.NOTE);
-    const comment = (c, outdated) => {
+    const comment = (c, outdated, hidden = false) => {
       const lines = wrap(c.body, cols);
-      push({ kind: "comment", path, c, outdated, lines }, commentSize(lines.length));
+      push({ kind: "comment", path, c, outdated, hidden, lines }, commentSize(lines.length));
     };
     push({ kind: "head", path }, M.HEAD);
     if (!live) {
@@ -378,10 +470,20 @@ export default class Review extends View {
     else {
       if (d.note) note(d.note);
       const rows = d.rows ?? [], under = new Map();
+      let fullRows = null;
       for (const c of comments) {
         const i = anchorRow(rows, c);
-        if (this.base) c.outdated = i < 0;
-        if (i < 0) { comment(c, true); continue; }
+        if (i < 0) {
+          let hidden = false;
+          if (d.sourceLines && hasGaps(rows)) {
+            fullRows ??= expandAll(d.baseRows, d.sourceLines, MAX_LINE, MAX_EXPANDED_ROWS);
+            hidden = anchorRow(fullRows, c) >= 0;
+          }
+          if (this.base) c.outdated = !hidden;
+          comment(c, !hidden, hidden);
+          continue;
+        }
+        if (this.base) c.outdated = false;
         if (rows[i][c.side] !== c.end) Object.assign(c, moved(c, rows[i][c.side]));
         under.set(i, [...(under.get(i) ?? []), c]);
       }
@@ -389,7 +491,7 @@ export default class Review extends View {
       d.at = new Int32Array(rows.length);
       for (let i = 0; i < rows.length; i++) {
         d.at[i] = items.length;
-        push({ kind: "row", path, i, d }, M.ROW);
+        push({ kind: "row", path, i, d, lineKey: rowKey(rows[i]) }, M.ROW);
         for (const c of under.get(i) ?? []) comment(c, false);
       }
       if (d.cut) note(`Showing the first ${MAX_ROWS} of ${d.cut} diff lines`);
@@ -419,16 +521,22 @@ export default class Review extends View {
     const s = this.scroll, i = s.indexAt(0), item = this.items[i];
     if (!item) return null;
     const head = this.heads.get(item.path);
-    return { item, delta: s.top - s.offsets[i], fromHead: s.top - s.offsets[head], toEnd: s.offsets[this.items[head].end] - s.top };
+    const lineKey = item.kind === "row" ? item.lineKey : null;
+    return { item, lineKey, delta: s.top - s.offsets[i], fromHead: s.top - s.offsets[head], toEnd: s.offsets[this.items[head].end] - s.top };
   }
 
-  offsetOf({ item, delta, fromHead, toEnd }) {
+  offsetOf({ item, lineKey, delta, fromHead, toEnd }) {
     const o = this.scroll.offsets, head = this.heads.get(item.path);
     // Its file left the diff: the view stays at the same height.
     if (head === undefined) return this.scroll.top;
     if (item.kind === "head") return o[head] + delta;
     if (item.kind === "row") {
-      const at = this.diffs.get(item.path)?.at?.[item.i];
+      const d = this.diffs.get(item.path);
+      let rowIndex = item.i;
+      if (lineKey && d?.rows && rowKey(d.rows[rowIndex]) !== lineKey) {
+        rowIndex = d.rows.findIndex((r) => rowKey(r) === lineKey);
+      }
+      const at = rowIndex >= 0 ? d?.at?.[rowIndex] : undefined;
       if (at !== undefined && this.items[head + at]?.kind === "row") return o[head + at] + delta;
     }
     if (item.kind === "comment") {
@@ -777,6 +885,14 @@ export default class Review extends View {
   header(path, t, pinned = false) {
     const f = this.byPath.get(path) ?? { status: "?", add: 0, del: 0 }, slash = path.lastIndexOf("/");
     const notes = this.draft.comments.filter((c) => !c.sent && c.path === path).length;
+    const d = this.diffs.get(path);
+    const canExpand = Boolean(d?.done && d.sourceLines && hasGaps(d.baseRows));
+    const hasHidden = canExpand && hasGaps(d.rows);
+    const partial = canExpand && hasHidden && d.rows !== d.baseRows;
+    const pill = (id, label, tip, active, action) => div().id(id).px(6).py(1).flex_none().rounded(4).border_1()
+      .border_color(active ? t.accent : t.border).when(active, (e) => e.bg(t.selected))
+      .text_size(10).text_color(active ? t.foreground : t.muted).cursor_pointer().hover((s) => s.bg(t.hover))
+      .tooltip(tip).on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); action(cx); }).child(label);
     return h_flex().id(pinned ? "review-pin" : `head-${path}`).w_full().h(M.HEAD).flex_none().px(12).gap(8).items_center()
       .bg(t.raised).border_y_1().border_color(t.border)
       .when(pinned, (e) => e.cursor_pointer().on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.jump(path, cx); }))
@@ -784,6 +900,9 @@ export default class Review extends View {
       .child(h_flex().flex_1().min_w(0)
         .child(div().min_w(0).truncate().text_color(t.dim).child(unligature(path.slice(0, slash + 1))))
         .child(div().flex_none().font_semibold().text_color(f.status === "?" ? t.dim : t.foreground).child(unligature(path.slice(slash + 1)))))
+      .when(partial, (e) => e.child(pill(pinned ? "pin-collapse" : `collapse-${path}`, "Collapse", "Collapse back to diff hunks", false, (cx) => this.collapseFile(path, cx))))
+      .when(canExpand, (e) => e.child(pill(pinned ? "pin-full" : `full-${path}`, hasHidden ? "Full file" : "Collapse",
+        hasHidden ? "Expand all hidden lines in this file" : "Collapse back to diff hunks", !hasHidden, (cx) => this.toggleFull(path, cx))))
       .when(notes > 0, (e) => e.child(div().px(5).rounded(4).bg(t.accent).text_size(10).text_color(t.solid_foreground ?? t.background).child(plural(notes, "comment"))))
       .when(f.add > 0, (e) => e.child(div().text_color(t.ansi2).child(`+${f.add}`)))
       .when(f.del > 0, (e) => e.child(div().text_color(t.ansi1).child(`−${f.del}`)));
@@ -798,9 +917,28 @@ export default class Review extends View {
     return div().absolute().left(0).right(0).top(y).child(this.header(this.open, t, true));
   }
 
+  hunkRow(path, i, row, d, t) {
+    const gap = row.gap;
+    if (!gap || !d.sourceLines) {
+      return div().w_full().h(M.ROW).flex_none().px(12).flex().items_center().bg(t.raised).text_color(t.dim).child(div().truncate().child(unligature(row.text)));
+    }
+    const { count, where } = gap, step = count > EXPAND_STEP;
+    const chip = (suffix, label, tip, from) => div().id(`expand-${path}:${i}:${suffix}`).px(6).flex_none().rounded(4).border_1().border_color(t.border)
+      .text_size(Math.max(10, M.size - 2)).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.selected).text_color(t.foreground))
+      .tooltip(tip).on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); this.expand(path, i, from, cx); }).child(label);
+    return h_flex().id(`gap-${path}:${i}`).w_full().h(M.ROW).flex_none().px(12).gap(6).items_center()
+      .bg(t.raised).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover))
+      .tooltip(`Expand all ${plural(count, "hidden line")}`)
+      .on_mouse_down("left", stop).on_click((_e, cx) => this.expand(path, i, "all", cx))
+      .when(step && (where === "between" || where === "bottom"), (e) => e.child(chip("down", `↓ ${EXPAND_STEP}`, `Expand ${EXPAND_STEP} lines down`, "down")))
+      .when(step && (where === "between" || where === "top"), (e) => e.child(chip("up", `↑ ${EXPAND_STEP}`, `Expand ${EXPAND_STEP} lines up`, "up")))
+      .child(div().flex_none().text_size(Math.max(10, M.size - 2)).text_color(t.accent).child(`↕ Expand ${plural(count, "line")}`))
+      .when(Boolean(row.text), (e) => e.child(div().flex_1().min_w(0).truncate().child(unligature(row.text))));
+  }
+
   diffRow({ path, i, d }, t, syntax) {
     const row = d.rows[i];
-    if (row.kind === "@") return div().w_full().h(M.ROW).flex_none().px(12).flex().items_center().bg(t.raised).text_color(t.dim).child(div().truncate().child(unligature(row.text)));
+    if (row.kind === "@") return this.hunkRow(path, i, row, d, t);
     const here = this.sel.path === path, picked = here && this.sel.picks.has(i), line = isLine(row);
     return h_flex().id(`row-${path}:${i}`).w_full().h(M.ROW).flex_none().gap(8).items_center()
       .when(row.kind === "+", (e) => e.bg(t.ansi2 + "18")).when(row.kind === "-", (e) => e.bg(t.ansi1 + "18"))
@@ -826,13 +964,13 @@ export default class Review extends View {
         .children(parts.map(([text, key]) => div().flex_none().text_color(key ? syntax[key] ?? plain : plain).child(text))));
   }
 
-  commentRow({ c, outdated, lines }, t) {
+  commentRow({ c, outdated, hidden, lines }, t) {
     const on = this.editing === c.id, sent = Boolean(c.sent);
     return div().w_full().h(commentSize(lines.length)).flex_none().pl(M.INDENT).pr(12).py(4).overflow_hidden()
       .child(v_flex().id(`comment-${c.id}`).max_w(760).px(10).py(8).gap(4).rounded(7).bg(t.raised).border_1().border_color(on ? t.accent : t.border)
         .cursor_pointer().hover((s) => s.border_color(t.accent)).on_click((_e, cx) => this.edit(c.id, cx))
         .child(h_flex().h(M.LINE).gap(6).items_center().text_color(t.dim)
-          .child(div().flex_1().min_w(0).truncate().child(unligature(`${place(c)}${outdated ? " · outdated: the line changed" : ""}`)))
+          .child(div().flex_1().min_w(0).truncate().child(unligature(`${place(c)}${outdated ? " · outdated: the line changed" : hidden ? " · in collapsed lines" : ""}`)))
           .child(div().text_color(t.muted).child(on ? "editing" : sent ? "sent" : "click to edit")))
         .children(lines.map((line) => div().h(M.LINE).whitespace_nowrap().overflow_hidden().text_color(sent && !on ? t.dim : t.foreground).child(unligature(line) || " "))));
   }

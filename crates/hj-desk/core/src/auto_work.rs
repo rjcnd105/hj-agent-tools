@@ -1,7 +1,10 @@
 //! Pure sizing and Context Packet rules for Start with Agent.
 
-use crate::ticket::Ticket;
+use crate::run::Cmd;
+use crate::ticket::{Ticket, TicketKey};
+use crate::workitem::slug;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -10,13 +13,15 @@ pub enum WorkMode {
     Combined,
     CurrentBranch,
     Parallel,
+    /// An existing branch picked in the Graph, Worktrees or Work, in its own worktree.
+    Branch,
 }
 
 impl WorkMode {
     pub fn creates_worktree(self, combined_choice: bool) -> bool {
         match self {
             Self::Combined => combined_choice,
-            Self::CurrentBranch => false,
+            Self::CurrentBranch | Self::Branch => false,
             Self::Parallel => true,
         }
     }
@@ -139,6 +144,7 @@ fn work_rules(tickets: &[Ticket], mode: WorkMode, branch: &str, create_worktree:
         WorkMode::Parallel => {
             ("Parallel branches", format!("Work only on this ticket in its dedicated branch `{branch}` and worktree. Do not modify sibling worktrees."))
         }
+        WorkMode::Branch => ("Existing branch", format!("Work on the existing branch `{branch}` in its own worktree. Do not create or switch branches.")),
     };
     let mut rules = format!("# Work mode: {heading}\n{instruction}\n");
     if mode == WorkMode::CurrentBranch && tickets.len() > 1 {
@@ -148,7 +154,7 @@ fn work_rules(tickets: &[Ticket], mode: WorkMode, branch: &str, create_worktree:
             "Work all tickets in parallel, not one by one. Dispatch parallel subagents with disjoint file ownership, or use isolated temporary worktrees for workers that need them. Do not let workers stage or commit concurrently in the current checkout. Then land each ticket on `{branch}` as a separate, atomic commit, one after another. Stage only that ticket’s exact files or hunks; never use `git add -A`. Serialize only overlapping-file merges when two tickets touch the same file."
         );
     }
-    if mode != WorkMode::Combined {
+    if mode != WorkMode::Combined && !tickets.is_empty() {
         let examples = tickets.iter().map(|ticket| format!("`[{}] …`", ticket.key)).collect::<Vec<_>>().join(", ");
         let _ = writeln!(rules, "Format commits as `[KEY] <summary>` using the key of the ticket the commit addresses: {examples}.");
     }
@@ -157,7 +163,11 @@ fn work_rules(tickets: &[Ticket], mode: WorkMode, branch: &str, create_worktree:
 
 const READ_ONLY: &str = "Jira, Bitbucket and other remote services are read-only. Work locally only: do not change ticket status, add comments, push, or create or modify pull requests.";
 
+/// Empty without Tickets: a branch started without them takes its task from the prompt alone.
 pub fn ticket_context(tickets: &[Ticket]) -> String {
+    if tickets.is_empty() {
+        return String::new();
+    }
     let mut prompt = String::from("## Tickets\n");
     for ticket in tickets {
         let title = ticket.title.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -171,6 +181,88 @@ pub fn ticket_context(tickets: &[Ticket]) -> String {
     }
     prompt.push_str("\n## Verification\nRun the focused checks for the change and report results or blockers. Preserve unrelated work.\n");
     prompt
+}
+
+/// Branch name summaries the Branch Naming generator wrote from the Tickets' titles and
+/// descriptions: one for a branch that carries every Ticket, and one per Ticket for Parallel.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BranchSummaries {
+    pub all: Option<String>,
+    pub each: BTreeMap<TicketKey, String>,
+}
+
+impl BranchSummaries {
+    /// What names the branch for `group` in `mode`; `None` falls back to the title.
+    pub fn for_group(&self, mode: WorkMode, group: &[Ticket]) -> Option<&str> {
+        match (mode, group) {
+            (WorkMode::Parallel, [ticket]) => self.each.get(&ticket.key).map(String::as_str),
+            _ => self.all.as_deref(),
+        }
+    }
+
+    /// Reads `ALL: <summary>` and `<KEY>: <summary>` lines. A lone unlabelled line is `ALL`.
+    /// Each summary becomes a slug without the Ticket keys an Agent may have repeated.
+    pub fn parse(output: &str, tickets: &[Ticket], max: usize) -> Self {
+        let keys = tickets.iter().map(|ticket| ticket.key.as_str().to_ascii_lowercase()).collect::<Vec<_>>();
+        let clean = |text: &str| {
+            let mut words = slug(text, usize::MAX);
+            while let Some(rest) = keys.iter().find_map(|key| words.strip_prefix(key.as_str()).filter(|rest| rest.is_empty() || rest.starts_with('-'))) {
+                words = rest.trim_start_matches('-').to_owned();
+            }
+            Some(slug(&words, max)).filter(|words| !words.is_empty())
+        };
+        let lines = output.lines().map(|line| line.trim().trim_start_matches(['-', '*', '`']).trim().trim_end_matches('`')).filter(|line| !line.is_empty());
+        let mut summaries = Self::default();
+        let mut unlabelled = Vec::new();
+        for line in lines {
+            let Some((label, text)) = line.split_once(':') else {
+                unlabelled.push(line);
+                continue;
+            };
+            let label = label.trim().trim_matches(['*', '`']);
+            if label.eq_ignore_ascii_case("all") {
+                summaries.all = clean(text);
+            } else if let Some(ticket) = tickets.iter().find(|ticket| ticket.key.as_str().eq_ignore_ascii_case(label)) {
+                if let Some(text) = clean(text) {
+                    summaries.each.insert(ticket.key.clone(), text);
+                }
+            } else {
+                unlabelled.push(line);
+            }
+        }
+        if summaries.all.is_none() && summaries.each.is_empty() && unlabelled.len() == 1 {
+            summaries.all = clean(unlabelled[0]);
+        }
+        summaries
+    }
+}
+
+/// How far into each description the generator reads.
+const SUMMARY_DESCRIPTION_CHARS: usize = 2000;
+
+/// Asks `generator` to summarize the Tickets for a branch name: the Tickets on stdin,
+/// the prompt as the last argument. `None` without a generator or Tickets.
+pub fn branch_summary_cmd(generator: &[String], tickets: &[Ticket], max: usize) -> Option<Cmd> {
+    let (program, args) = generator.split_first()?;
+    if tickets.is_empty() {
+        return None;
+    }
+    let mut prompt = format!(
+        "Name a git branch for the work in the Tickets on stdin. Read each Ticket's title and description, then summarize the change in English as lowercase words joined by dashes, at most {max} characters, without Ticket keys or a prefix. Print `ALL: <summary>` for all Tickets together"
+    );
+    if tickets.len() > 1 {
+        prompt.push_str(", then `<KEY>: <summary>` on its own line for each Ticket");
+    }
+    prompt.push_str(". Print nothing else.");
+    let mut input = String::new();
+    for ticket in tickets {
+        let description = ticket.description.plain_text();
+        let end = description.char_indices().nth(SUMMARY_DESCRIPTION_CHARS).map_or(description.len(), |(index, _)| index);
+        let kind = if ticket.kind.is_empty() { "Unknown type" } else { &ticket.kind };
+        let _ = writeln!(input, "## {}\nTitle: {}\nType: {kind}\n\n{}\n", ticket.key, ticket.title.trim(), description[..end].trim());
+    }
+    Some(Cmd::new(program).args(args).arg(prompt).stdin(input))
 }
 
 /// Handoff to an existing checkout: never imply that this dialog will create a branch.
@@ -198,6 +290,7 @@ pub(crate) fn compose_prompt(context: &str, tickets: &[Ticket], mode: WorkMode, 
 mod tests {
     use super::*;
     use crate::fixture::ticket;
+    use crate::ticket::{BodyBlock, BodySpan, TicketBody};
 
     const TEAM_IDS: &[&str] = &["bugfix-triage", "arch-plan-review", "jira-ticket-delivery", "web-feature-squad"];
 
@@ -246,6 +339,46 @@ mod tests {
             ] {
                 assert!(rec.prompt.contains(protocol), "missing {protocol}: {}", rec.prompt);
             }
+        }
+    }
+
+    #[test]
+    fn branch_summaries_read_labelled_lines_and_drop_repeated_keys() {
+        let tickets = [ticket("GMN-3402", "FE 작업", "할 일", None), ticket("GMN-3403", "BE 작업", "할 일", None)];
+        let output = "Here you go:\n- **ALL**: `Coupon list filter UI and API`\ngmn-3402: gmn-3402-feature/coupon-filter-ui\nGMN-34021: ignored\n";
+        let summaries = BranchSummaries::parse(output, &tickets, 40);
+        assert_eq!(summaries.all.as_deref(), Some("coupon-list-filter-ui-and-api"));
+        assert_eq!(summaries.each.get(&tickets[0].key).map(String::as_str), Some("feature-coupon-filter-ui"));
+        assert_eq!(summaries.each.len(), 1, "a key that only starts like one is not a Ticket");
+        assert_eq!(summaries.for_group(WorkMode::Combined, &tickets), summaries.all.as_deref());
+        assert_eq!(summaries.for_group(WorkMode::Parallel, &tickets[1..]), None, "Parallel never reuses the summary for all Tickets");
+
+        let lone = BranchSummaries::parse("\n  Add coupon filter to the admin list  \n", &tickets[..1], 20);
+        assert_eq!(lone.all.as_deref(), Some("add-coupon-filter-to"));
+        for nothing in ["", "GMN-3402", "ALL: 쿠폰 필터", "one\ntwo"] {
+            assert_eq!(BranchSummaries::parse(nothing, &tickets[..1], 40), BranchSummaries::default(), "{nothing:?}");
+        }
+    }
+
+    #[test]
+    fn branch_summary_cmd_sends_descriptions_on_stdin_and_the_prompt_last() {
+        let mut first = ticket("GMN-3402", "FE 작업", "할 일", None);
+        first.description = TicketBody { blocks: vec![BodyBlock::Paragraph { spans: vec![BodySpan::Text { text: "쿠폰 목록에 필터 추가".into() }] }] };
+        let tickets = [first, ticket("GMN-3403", "BE 작업", "할 일", None)];
+        let generator = ["claude", "-p", "--tools", ""].map(str::to_owned);
+        assert_eq!(branch_summary_cmd(&[], &tickets, 40), None);
+        assert_eq!(branch_summary_cmd(&generator, &[], 40), None);
+        let one = branch_summary_cmd(&generator, &tickets[..1], 40).unwrap();
+        assert!(!one.args.last().unwrap().contains("<KEY>"), "one Ticket needs only ALL");
+        let cmd = branch_summary_cmd(&generator, &tickets, 40).unwrap();
+        assert_eq!(cmd.argv()[..4], ["claude", "-p", "--tools", ""]);
+        let prompt = cmd.args.last().unwrap();
+        for text in ["at most 40 characters", "`ALL: <summary>`", "`<KEY>: <summary>`"] {
+            assert!(prompt.contains(text), "missing {text}: {prompt}");
+        }
+        let stdin = cmd.stdin.as_deref().unwrap();
+        for text in ["## GMN-3402\nTitle: FE 작업\nType: Task", "쿠폰 목록에 필터 추가", "## GMN-3403"] {
+            assert!(stdin.contains(text), "missing {text}: {stdin}");
         }
     }
 

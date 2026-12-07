@@ -1,0 +1,33 @@
+{
+  "as": "band",
+  "ask": "남은 후속 작업에 담당과 기한 정하기 · 3건",
+  "block": {
+    "band": {
+      "groups": [
+        {
+          "count": 4,
+          "items": [],
+          "label": "전부 확인됨",
+          "tone": "gd",
+          "unknown": null
+        }
+      ],
+      "note": "r1 → r2는 4개 모두 됨"
+    },
+    "head": [],
+    "id": "b2",
+    "kind": "states",
+    "ln": [
+      14,
+      21
+    ],
+    "rows": [],
+    "state_cols": [],
+    "title": null
+  },
+  "face": 2,
+  "lead": null,
+  "status_label": "진행 중",
+  "title": "r1의 핀 위치 계약은 뷰어 화면과 어긋났고 r2가 고쳤다",
+  "verdict": "S18 r2가 핀 위치 버그 두 개를 고쳐 ADE 댓글 루프가 끝까지 돈다. 남은 일은 Herdr mod가 --version과 block.md 오프셋을 쓰게 하는 것이다."
+}

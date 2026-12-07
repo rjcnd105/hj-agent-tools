@@ -234,7 +234,7 @@ function renderRow(t, row, now) {
 }
 
 export default class Usage extends View {
-  init() {
+  init(_props, cx) {
     this.isStatus = props()?.part === "status" || checking();
     this.states = Object.fromEntries(PROVIDERS.map(({ id }) => [id, initialState()]));
     this.stats = { fetch: 0, exec: 0, read: 0, cacheReads: 0, cacheWrites: 0, panelBuilds: 0, ticks: 0 };
@@ -246,11 +246,7 @@ export default class Usage extends View {
     this.cacheLoaded = false;
     this.cacheDirty = false;
     this.lastManualAt = -Infinity;
-  }
-
-  mountConfig(cx) {
-    if (checking() || this.configMounted) return;
-    this.configMounted = true;
+    if (checking() || !this.isStatus) return;
     const syncPanel = ({ config }, cx) => {
       this.setPanelOpen(this.wantOpen && config.enabled, cx);
       cx.notify();
@@ -276,7 +272,7 @@ export default class Usage extends View {
     if (checking() || this.listening) return;
     this.listening = true;
     // The command inbox suspends on events; it does not poll, start IO, or
-    // schedule a timer. Keep init free of tasks and register on first render.
+    // schedule a timer.
     cx.spawn(async (cx) => {
       for (;;) {
         const command = await nextCommand();
@@ -399,7 +395,6 @@ export default class Usage extends View {
 
   setOpen(open, cx) {
     this.wantOpen = open;
-    this.mountConfig(cx);
     this.setPanelOpen(open && modConfig.isCurrent() && usageConfig?.enabled === true, cx);
   }
 
@@ -483,25 +478,23 @@ export default class Usage extends View {
 
   render(cx) {
     if (!this.isStatus) return div();
-    this.mountConfig(cx);
     modConfig.wake(this, cx);
     this.listen(cx);
-    if (!checking() && !modConfig.isCurrent()) return div();
     const t = theme();
-    const config = usageConfig ?? (checking() ? usageDefaults : null);
-    if (!config) return div();
-    if (!config.enabled) return div().px(4).text_size(10).text_color(t.muted)
+    const config = checking() ? usageDefaults : modConfig.isCurrent() ? usageConfig : null;
+    if (config && !config.enabled) return div().px(4).text_size(10).text_color(t.muted)
       .tooltip("Usage is disabled.").accessibility_label("Usage is disabled.").child("Off");
     const now = Date.now();
-    const max = peak(this.states, now);
-    if (this.open && this.paused && window()?.visible !== false) {
+    const max = config ? peak(this.states, now) : null;
+    if (config && this.open && this.paused && window()?.visible !== false) {
       this.paused = false;
       this.refresh(cx);
       this.schedule(cx);
     }
-    const banked = this.states.codex?.section?.banked ?? 0;
+    const banked = config ? this.states.codex?.section?.banked ?? 0 : 0;
     const label = banked ? `Usage limits · ${banked} Codex ${banked === 1 ? "reset" : "resets"} banked` : "Usage limits";
-    const tooltip = [summary(this.states, now), banked && `${banked} Codex ${banked === 1 ? "reset" : "resets"} banked`].filter(Boolean).join(" · ");
+    const tooltip = config ? [summary(this.states, now), banked && `${banked} Codex ${banked === 1 ? "reset" : "resets"} banked`].filter(Boolean).join(" · ")
+      : "Loading settings…";
     const gauge = h_flex().id("usage-gauge").relative().w(24).h(24).items_center().justify_center().rounded(4)
       .cursor_pointer().role("button").accessibility_label(label).tooltip(tooltip)
       .hover((el) => el.bg(t.hover)).child(svg(`${ICONS}/gauge.svg`).size(16)
@@ -509,9 +502,11 @@ export default class Usage extends View {
       .when(banked > 0, (el) => el.child(h_flex().absolute().right(0).bottom(0).size(12)
         .items_center().justify_center().rounded(6).bg(t.solid).text_color(t.solid_foreground)
         .text_size(8).font_weight(600).child(banked > 9 ? "9+" : String(banked))));
+    const open = config ? this.open : this.wantOpen;
     return h_flex().size_full().items_center().justify_start().pr(12).bg(t.chrome).border_t(1).border_color(t.border)
-      .child(Popover.new("usage-details").open(this.open).anchor("bottom_right").trigger(gauge)
+      .child(Popover.new("usage-details").open(open).anchor("bottom_right").trigger(gauge)
         .on_open_change((open, cx) => this.setOpen(open, cx))
-        .when(this.open, (el) => el.content(this.renderPanel(t, now))));
+        .when(open, (el) => el.content(config ? this.renderPanel(t, now)
+          : div().w(324).p(12).bg(t.popover).text_color(t.muted).text_size(12).child("Loading settings…"))));
   }
 }

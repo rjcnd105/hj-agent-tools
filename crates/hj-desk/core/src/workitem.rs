@@ -183,17 +183,23 @@ pub struct BranchNaming {
     /// Between ticket keys. Git allows `,`; set `_` or `+` if a tool of yours does not.
     pub separator: String,
     pub slug_max: usize,
+    /// A command that answers one prompt and exits, such as an Agent's `oneshot`. Start with
+    /// Agent gives it the Tickets' titles and descriptions on stdin and the prompt as its last
+    /// argument, and slugs its summary in place of the title. Empty names branches by title.
+    pub generator: Vec<String>,
 }
 
 impl Default for BranchNaming {
     fn default() -> Self {
-        Self { prefix: "feature/".into(), separator: ",".into(), slug_max: 40 }
+        let generator = crate::config::CLAUDE_ONESHOT.iter().map(|word| (*word).to_owned()).collect();
+        Self { prefix: "feature/".into(), separator: ",".into(), slug_max: 40, generator }
     }
 }
 
 impl BranchNaming {
     /// `feature/ABC-134,ABC-135-short-title`. The slug is dropped when the
     /// title has nothing a branch name can carry (a title in Korean, say).
+    /// `title` may also be a summary the generator wrote.
     pub fn name(&self, keys: &[TicketKey], title: &str) -> String {
         let keys = keys.iter().map(TicketKey::as_str).collect::<Vec<_>>().join(&self.separator);
         let slug = slug(title, self.slug_max);

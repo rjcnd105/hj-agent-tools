@@ -1,9 +1,11 @@
-import { AbstractInputSuggest, type App, type ButtonComponent, Notice, Platform, PluginSettingTab, type Setting, type SettingDefinitionItem } from "obsidian";
+import { AbstractInputSuggest, type App, type ButtonComponent, Modal, Notice, Platform, PluginSettingTab, Setting, type SettingDefinitionItem, type SettingDefinitionList, setIcon } from "obsidian";
 import type VoiceContextPlugin from "./main";
 import { modelSuggestions } from "./markdown";
+import { confirmModal } from "./modals";
 import { explainError } from "./openai";
 import { type PhrasePreset, parsePhrases } from "./presets";
 import type { TranscribeStyle } from "./protocol";
+import { DEFAULT_TEMPLATES, availableTemplates, resolveTemplate, type SummaryTemplate } from "./templates";
 
 export interface VoiceContextSettings {
 	recordingsFolder: string;
@@ -23,7 +25,11 @@ export interface VoiceContextSettings {
 	/** Name of the preset new recordings use. Empty means none. */
 	activePreset: string;
 	summaryModel: string;
-	summaryPrompt: string;
+	summaryTemplates: SummaryTemplate[];
+	recordingTemplate: string;
+	selectionTemplate: string;
+	selectionOutput: "below" | "replace";
+	selectionExpandLinks: boolean;
 	/** SecretStorage id of the OpenAI API key, not the key itself. */
 	openaiSecret: string;
 	includeExternalUrls: boolean;
@@ -33,37 +39,20 @@ export interface VoiceContextSettings {
 	chatgpt: { hostId: string; clientId: string; email: string | null } | null;
 }
 
-export const DEFAULT_SUMMARY_PROMPT = `녹음을 받아쓴 글과 참고 자료를 바탕으로 노트에 넣을 정리를 한국어로 작성하세요.
-- 핵심 내용, 결정 사항, 할 일(- [ ] 체크리스트), 남은 질문 순서로 정리하고, 내용이 없는 항목은 생략합니다.
-- 참고 자료는 받아쓴 글을 이해하고 용어와 맥락을 보완하는 데만 쓰고, 받아쓴 글이나 자료에 없는 사실을 지어내지 않습니다.
-- 사용자가 녹음 중에 남긴 메모에 정리 방식에 관한 지시가 있으면 그 지시를 우선합니다.`;
-
 export const DEFAULT_SECRET_ID = "voice-context-openai";
 export const DEFAULT_AZURE_SECRET_ID = "voice-context-azure";
 
-export const DEFAULT_SETTINGS: VoiceContextSettings = {
-	recordingsFolder: "Recordings",
-	segmentMinutes: 3,
-	transcriptionModel: "gpt-transcribe",
-	transcriptionLanguages: "ko",
-	transcriptionProvider: "openai",
-	azureEndpoint: "",
-	azureModel: "MAI-Transcribe-2",
-	azureSecret: "",
-	azureTranscribeStyle: "verbatim",
-	azureUsageMs: {},
-	phrasePresets: [],
-	activePreset: "",
-	summaryModel: "gpt-6.1-sol",
-	summaryPrompt: DEFAULT_SUMMARY_PROMPT,
-	openaiSecret: "",
-	includeExternalUrls: true,
-	maxCharsPerSource: 6000,
-	maxContextChars: 40000,
-	chatgpt: null,
-};
-
 type ModelKey = "transcriptionModel" | "summaryModel";
+
+function templateField(key: string) {
+	const match = /^summaryTemplates\.(.+)\.(name|instructions|format)$/.exec(key);
+	if (!match) return null;
+	const [, id, field] = match;
+	if (field === "name" || field === "instructions" || field === "format") return { id, field } as const;
+	return null;
+}
+
+const emptyTemplate = ({ instructions, format }: SummaryTemplate) => !instructions.trim() && !format.trim();
 
 class ModelSuggest extends AbstractInputSuggest<string> {
 	constructor(
@@ -102,14 +91,36 @@ export class VoiceContextSettingTab extends PluginSettingTab {
 		super(app, plugin);
 	}
 
+	override getControlValue(key: string): unknown {
+		const { settings } = this.plugin;
+		if (key === "recordingTemplate") return resolveTemplate(settings, "recording").id;
+		if (key === "selectionTemplate") return resolveTemplate(settings, "selection").id;
+		const target = templateField(key);
+		if (target) return settings.summaryTemplates.find(({ id }) => id === target.id)?.[target.field];
+		return super.getControlValue(key);
+	}
+
 	override async setControlValue(key: string, value: unknown) {
+		const target = templateField(key);
+		if (target) {
+			if (typeof value !== "string") return;
+			const { id, field } = target;
+			const templates = this.plugin.settings.summaryTemplates;
+			const template = templates.find((item) => item.id === id);
+			if (!template) return;
+			const next = field === "name" ? value.trim() : value;
+			if (next === template[field] || (field === "name" && this.templateNameProblem(id, next))) return;
+			await this.saveTemplates(templates.map((item) => (item === template ? { ...item, [field]: next } : item)));
+			return;
+		}
 		await super.setControlValue(key, value);
-		if (key === "transcriptionProvider") this.update();
+		if (key === "transcriptionProvider" || key === "recordingTemplate" || key === "selectionTemplate") this.update();
 		this.plugin.refreshPanels();
 	}
 
 	override getSettingDefinitions(): SettingDefinitionItem[] {
 		const usesAzure = () => this.plugin.settings.transcriptionProvider === "azure";
+		const templateOptions = Object.fromEntries(availableTemplates(this.plugin.settings).map(({ id, name }) => [id, name]));
 		return [
 			{
 				type: "group",
@@ -220,12 +231,27 @@ export class VoiceContextSettingTab extends PluginSettingTab {
 						render: (setting) => this.renderModel(setting, "summaryModel"),
 					},
 					{
-						name: "정리 프롬프트",
-						desc: "녹음별 지시는 녹음 중 context 입력란에 적으면 됩니다.",
-						control: { type: "textarea", key: "summaryPrompt", rows: 6, defaultValue: DEFAULT_SUMMARY_PROMPT },
+						name: "녹음에 쓸 템플릿",
+						desc: "녹음, 가져오기, 정리 다시 쓰기에 적용합니다. 녹음별 지시는 녹음 중 context 입력란에 적으면 됩니다.",
+						control: { type: "dropdown", key: "recordingTemplate", options: templateOptions },
+					},
+					{
+						name: "선택 영역에 쓸 템플릿",
+						desc: "'선택 영역 정리' 창에서 고른 템플릿이 여기에 기억됩니다.",
+						control: { type: "dropdown", key: "selectionTemplate", options: templateOptions },
+					},
+					{
+						name: "선택 영역 정리를 넣을 위치",
+						control: { type: "dropdown", key: "selectionOutput", options: { below: "선택 영역 아래에 넣기", replace: "선택 영역을 바꾸기" } },
+					},
+					{
+						name: "선택 영역의 링크 본문 참고",
+						desc: "선택 영역 속 노트와 웹 링크의 본문을 함께 보냅니다. 글자 수 한도는 Context 설정을 따릅니다.",
+						control: { type: "toggle", key: "selectionExpandLinks" },
 					},
 				],
 			},
+			this.templateList(),
 			{
 				type: "group",
 				heading: "녹음",
@@ -248,6 +274,151 @@ export class VoiceContextSettingTab extends PluginSettingTab {
 				],
 			},
 		];
+	}
+
+	private templateList(): SettingDefinitionList {
+		const { settings } = this.plugin;
+		return {
+			type: "list",
+			heading: "정리 템플릿",
+			// In Obsidian 1.14.4 a page opens, but its list row has no drag or delete affordance.
+			items: settings.summaryTemplates.map((template) => this.templateRow(template)),
+			addItem: { name: "템플릿 추가", action: () => void this.addTemplate() },
+			onReorder: (oldIndex, newIndex) => {
+				const reordered = [...settings.summaryTemplates];
+				const [template] = reordered.splice(oldIndex, 1);
+				if (!template) return;
+				reordered.splice(newIndex, 0, template);
+				void this.saveTemplates(reordered);
+			},
+			onDelete: (index) => void this.deleteTemplate(index),
+			extraButtons: [(button) => button.setIcon("rotate-ccw").setTooltip("기본 템플릿 다시 추가").onClick(() => void this.restoreTemplates())],
+			emptyState: "템플릿이 없으면 내장 '컴팩트 요약'을 씁니다.",
+		};
+	}
+
+	private templateRow(template: SummaryTemplate) {
+		const { id, name, instructions } = template;
+		const { settings } = this.plugin;
+		const pointers = [
+			resolveTemplate(settings, "recording").id === id ? "녹음" : "",
+			resolveTemplate(settings, "selection").id === id ? "선택 영역" : "",
+		].filter(Boolean);
+		return {
+			name,
+			desc: instructions.trim().split("\n", 1)[0].slice(0, 60),
+			render: (row: Setting) => {
+				if (pointers.length) row.controlEl.createSpan({ cls: "vc-template-usage", text: pointers.join(" · ") });
+				if (emptyTemplate(template)) {
+					const message = "지침과 형식이 비어 있습니다.";
+					const warning = row.controlEl.createSpan({ cls: "vc-template-warning", attr: { role: "img", "aria-label": message, title: message } });
+					setIcon(warning, "triangle-alert");
+				}
+				row.addButton((button) => button.setButtonText("편집").setTooltip(`'${name}' 템플릿 편집`).onClick(() => this.editTemplate(template)));
+			},
+		};
+	}
+
+	private editTemplate(template: SummaryTemplate) {
+		const { id, name } = template;
+		const modal = new Modal(this.app);
+		modal.setTitle(name);
+		const { contentEl } = modal;
+		contentEl.addClass("vc-template-editor");
+		const key = `summaryTemplates.${id}`;
+		const read = (field: string) => String(this.getControlValue(`${key}.${field}`) ?? "");
+		const write = (field: string, value: string) => void this.setControlValue(`${key}.${field}`, value);
+
+		const nameRow = new Setting(contentEl).setName("이름");
+		nameRow.addText((text) => {
+			const input = text.setValue(read("name")).inputEl;
+			const error = nameRow.descEl;
+			error.id = "vc-template-name-error";
+			error.addClass("vc-template-error");
+			error.setAttr("aria-live", "polite");
+			input.setAttr("aria-label", "이름");
+			input.setAttr("aria-describedby", error.id);
+			input.addEventListener("change", () => {
+				const value = input.value.trim();
+				const problem = this.templateNameProblem(id, value);
+				error.setText(problem ?? "");
+				input.setAttr("aria-invalid", String(Boolean(problem)));
+				if (problem) return;
+				input.value = value;
+				modal.setTitle(value);
+				write("name", value);
+			});
+		});
+
+		const area = (field: "instructions" | "format", label: string, desc: string) => {
+			const row = new Setting(contentEl).setName(label).setDesc(desc).setClass("vc-template-field");
+			if (field === "format") row.setClass("is-format");
+			row.addTextArea((text) => {
+				const input = text.setValue(read(field)).inputEl;
+				input.rows = 8;
+				input.setAttr("aria-label", label);
+				input.addEventListener("change", () => write(field, input.value));
+			});
+		};
+		area("instructions", "지침", "무엇을 남기고 버릴지, 분량, 말투를 적습니다.");
+		area("format", "형식", "출력 뼈대를 마크다운으로 적습니다. 괄호 안은 내용으로 바뀝니다. 비우면 지침만으로 자유롭게 씁니다.");
+		new Setting(contentEl).setName("복제").addButton((button) => button.setButtonText("복제").onClick(async () => {
+			await this.addTemplate(id);
+			modal.close();
+		}));
+		modal.open();
+	}
+
+	private templateNameProblem(id: string, value: string): string | undefined {
+		const name = value.trim();
+		if (!name) return "이름을 입력하세요.";
+		if (this.plugin.settings.summaryTemplates.some((item) => item.id !== id && item.name.trim() === name)) return `'${name}' 템플릿이 이미 있습니다.`;
+	}
+
+	private async saveTemplates(templates: SummaryTemplate[]) {
+		this.plugin.settings.summaryTemplates = templates;
+		await this.plugin.saveSettings();
+		this.update();
+	}
+
+	private async addTemplate(sourceId?: string) {
+		const templates = this.plugin.settings.summaryTemplates;
+		const index = sourceId === undefined ? templates.length : templates.findIndex(({ id }) => id === sourceId);
+		if (index < 0) return;
+		const source = sourceId === undefined ? undefined : templates[index];
+		const base = source ? `${source.name} 복사` : "새 템플릿";
+		const names = new Set(templates.map(({ name }) => name.trim()));
+		let name = base;
+		for (let n = 2; names.has(name); n++) name = `${base} ${n}`;
+		const ids = new Set(templates.map(({ id }) => id));
+		let time = Date.now();
+		let id = `t-${time.toString(36)}`;
+		while (ids.has(id)) id = `t-${(++time).toString(36)}`;
+		const next = [...templates];
+		next.splice(source ? index + 1 : index, 0, { id, name, instructions: source?.instructions ?? "", format: source?.format ?? "" });
+		await this.saveTemplates(next);
+	}
+
+	private async deleteTemplate(index: number) {
+		const { settings } = this.plugin;
+		const template = settings.summaryTemplates[index];
+		if (!template) return;
+		if (!emptyTemplate(template) && !(await confirmModal(this.app, `'${template.name}' 템플릿을 삭제합니다. 되돌릴 수 없습니다. 계속할까요?`, "삭제"))) return;
+		await this.saveTemplates(settings.summaryTemplates.filter(({ id }) => id !== template.id));
+	}
+
+	private async restoreTemplates() {
+		const templates = this.plugin.settings.summaryTemplates;
+		const builtIns = DEFAULT_TEMPLATES.filter(({ id }) => !templates.some((template) => template.id === id));
+		if (!builtIns.length) return void new Notice("기본 템플릿이 모두 있습니다.");
+		const names = new Set(templates.map(({ name }) => name.trim()));
+		const restored = builtIns.map((template) => {
+			let name: string = template.name;
+			for (let n = 2; names.has(name); n++) name = `${template.name} ${n}`;
+			names.add(name);
+			return { ...template, name };
+		});
+		await this.saveTemplates([...templates, ...restored]);
 	}
 
 	private async savePresets(presets: PhrasePreset[], activePreset = this.plugin.settings.activePreset) {

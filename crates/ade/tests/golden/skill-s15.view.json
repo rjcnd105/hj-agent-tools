@@ -1,0 +1,959 @@
+{
+  "author": {
+    "address": null,
+    "app": null,
+    "created_ms": null,
+    "cwd": "/fixture",
+    "machine": null,
+    "model": "qa",
+    "name": null
+  },
+  "feedback": [],
+  "head": {
+    "ask": null,
+    "gaps": [
+      {
+        "t": "GPU 표시와 wheel 프레임 시간은 재지 않았다"
+      },
+      {
+        "t": "첫 표시 렌더부터 카드 레이아웃 콜백까지 걸린 시간에는 기준이 없다"
+      },
+      {
+        "md": true,
+        "t": "가시성 판정을 `true`로 고정하지 않은 창에서 확인한 기록이 없다"
+      }
+    ],
+    "risk": {
+      "t": "r2 뒤 grid 비용을 다시 재지 않았다. r1 계측은 stats 카드만 대상이었고 카드당 비용은 이미 기준선에 붙어 있다"
+    },
+    "status": "done",
+    "status_label": "완료",
+    "title": {
+      "t": "S15 카드는 보고서 윗부분을 뷰어와 같은 렌더러로 그리고 수용 3–6과 r2 검사를 통과했다"
+    },
+    "verdict": {
+      "t": "S15 카드 표시는 수용 3–6, 뷰어 회귀, r2 좁은 배치 검사를 모두 통과했다. 받아들여도 되지만 r2 뒤 grid 비용은 다시 재지 않았다."
+    }
+  },
+  "history": [],
+  "id": "skill-s15",
+  "overview": {
+    "sections": [
+      {
+        "folded": [
+          "글 접힘",
+          "표 접힘"
+        ],
+        "lead": {
+          "md": true,
+          "t": "카드는 `ade list`의 `row.face`에서 상태·제목·결론·첫 요약 블록을 뷰어와 같은 `renderBlock`으로 그리고, 블록이 없으면 lead를 쓴다."
+        },
+        "rank": 3,
+        "section": "s1",
+        "show": [
+          {
+            "as": "band",
+            "block": "b2"
+          }
+        ]
+      },
+      {
+        "folded": [
+          "글 접힘"
+        ],
+        "lead": {
+          "t": "기준 16 ms와 카드당 0.50 ms를 충족해 CLI가 준 행 수를 더 줄이지 않았지만, 카드당 비용의 상단이 기준과 같다."
+        },
+        "rank": 1,
+        "section": "s2",
+        "show": [
+          {
+            "as": "full",
+            "block": "b4"
+          }
+        ]
+      },
+      {
+        "folded": [
+          "글 접힘",
+          "7행 접힘"
+        ],
+        "lead": {
+          "md": true,
+          "t": "S14 release binary가 `list`의 `--cache`를 거부하므로 mod는 `--cache`를 `ade view`에만 넘기고, `list`는 24장 뒤 48장씩 이어 받아 끝까지 간다."
+        },
+        "rank": 4,
+        "section": "s3",
+        "show": [
+          {
+            "as": "bad",
+            "block": "b6"
+          }
+        ]
+      },
+      {
+        "folded": [
+          "글 접힘",
+          "2행 접힘"
+        ],
+        "lead": {
+          "t": "S12 후처리가 패널을 엉뚱한 위치에서 잘라서 왼쪽이 잘려 보였고, 그래서 스크롤/폭 코드는 우회 수정하지 않았다."
+        },
+        "rank": 2,
+        "section": "s4",
+        "show": [
+          {
+            "as": "bad",
+            "block": "b8"
+          }
+        ]
+      },
+      {
+        "folded": [
+          "글 접힘",
+          "표 접힘"
+        ],
+        "lead": {
+          "t": "뷰어 회귀 두 테스트는 S12 블록 렌더러로 돌리면 깨지고, r2의 수정 전 테스트도 두 경우를 모두 재현했다."
+        },
+        "rank": 5,
+        "section": "s5",
+        "show": [
+          {
+            "as": "band",
+            "block": "b10"
+          }
+        ]
+      }
+    ],
+    "todo": null
+  },
+  "pins": [],
+  "published_ms": 1796712345000,
+  "schema": 1,
+  "sections": [
+    {
+      "blocks": [
+        {
+          "id": "b1",
+          "kind": "prose",
+          "ln": [
+            12,
+            12
+          ],
+          "marks": [],
+          "md": "카드는 `ade list`의 `row.face`에서 상태·제목·결론·첫 요약 블록을 뷰어와 같은 `renderBlock`으로 그리고, 블록이 없으면 lead를 쓴다. 네 검사가 모두 됐으므로 수용 3–6은 닫을 수 있다.",
+          "sub": "p",
+          "title": null
+        },
+        {
+          "band": {
+            "groups": [
+              {
+                "count": 4,
+                "items": [
+                  {
+                    "name": {
+                      "t": "골든 8장, 폭 160/188/300"
+                    },
+                    "odd": false,
+                    "what": []
+                  },
+                  {
+                    "name": {
+                      "t": "6열 grid, end/home 5회"
+                    },
+                    "odd": false,
+                    "what": []
+                  },
+                  {
+                    "name": {
+                      "t": "6열 판독"
+                    },
+                    "odd": false,
+                    "what": []
+                  },
+                  {
+                    "name": {
+                      "t": "A-ade2 카드와 뷰어"
+                    },
+                    "odd": false,
+                    "what": []
+                  }
+                ],
+                "label": "전부 확인됨",
+                "tone": "gd",
+                "unknown": null
+              }
+            ],
+            "note": "결과는 4개 모두 됨"
+          },
+          "head": [
+            {
+              "t": "검사"
+            },
+            {
+              "t": "결과"
+            },
+            {
+              "t": "근거"
+            }
+          ],
+          "id": "b2",
+          "kind": "states",
+          "ln": [
+            14,
+            21
+          ],
+          "rows": [
+            {
+              "cells": [
+                {
+                  "t": "골든 8장, 폭 160/188/300",
+                  "tone": null
+                },
+                {
+                  "t": "됨",
+                  "tone": "gd"
+                },
+                {
+                  "t": "Node 29/29, Herdr check 통과. 생성된 글자 크기 최솟값 11 px. 카드 블록에 이미지·TextView·ID·가로 스크롤·배율 변환 없음",
+                  "tone": null
+                }
+              ],
+              "group": 0
+            },
+            {
+              "cells": [
+                {
+                  "md": true,
+                  "t": "6열 grid, `end`/`home` 5회",
+                  "tone": null
+                },
+                {
+                  "t": "됨",
+                  "tone": "gd"
+                },
+                {
+                  "t": "매회 18장. 시간은 다음 절",
+                  "tone": null
+                }
+              ],
+              "group": 0
+            },
+            {
+              "cells": [
+                {
+                  "t": "6열 판독",
+                  "tone": null
+                },
+                {
+                  "t": "됨",
+                  "tone": "gd"
+                },
+                {
+                  "md": true,
+                  "t": "실창 8장 PNG만 받은 처음 보는 Pi reader의 주제·상태가 실제 `list` 출력과 8/8 일치. 빈 카드 없음. 두 v2.41.0 카드는 제목·상태가 같아 reader가 세부 지표로 구분",
+                  "tone": null
+                }
+              ],
+              "group": 0
+            },
+            {
+              "cells": [
+                {
+                  "md": true,
+                  "t": "`A-ade2` 카드와 뷰어",
+                  "tone": null
+                },
+                {
+                  "t": "됨",
+                  "tone": "gd"
+                },
+                {
+                  "md": true,
+                  "t": "둘 다 첫 `stats`에서 `결제 API p95` 180 ms → 1,240 ms → 195 ms. 블록 id와 mode가 `list`와 viewer dump에서 일치",
+                  "tone": null
+                }
+              ],
+              "group": 0
+            }
+          ],
+          "state_cols": [
+            false,
+            true,
+            false
+          ],
+          "title": null
+        }
+      ],
+      "id": "s1",
+      "level": 2,
+      "title": {
+        "t": "수용 3–6의 네 검사가 모두 됐다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b3",
+          "kind": "prose",
+          "ln": [
+            24,
+            24
+          ],
+          "marks": [],
+          "md": "기준 16 ms와 카드당 0.50 ms를 충족해 CLI가 준 행 수를 더 줄이지 않았지만, 카드당 비용의 상단이 기준과 같다. 세 수치 모두 JS 구성과 레이아웃 콜백이며 GPU 표시나 wheel 프레임 시간이 아니고, r1에서 stats 카드로만 쟀다.",
+          "sub": "p",
+          "title": null
+        },
+        {
+          "axis": null,
+          "id": "b4",
+          "kind": "stats",
+          "ln": [
+            26,
+            30
+          ],
+          "rows": [
+            {
+              "bars": null,
+              "label": {
+                "t": "JS 구성 중앙값"
+              },
+              "note": {
+                "t": "범위 3–4 ms"
+              },
+              "series": [
+                {
+                  "v": "3 ms"
+                }
+              ]
+            },
+            {
+              "bars": null,
+              "label": {
+                "t": "구성 시작부터 첫 레이아웃 콜백"
+              },
+              "note": {
+                "t": "범위 8–9 ms"
+              },
+              "series": [
+                {
+                  "v": "9 ms"
+                }
+              ]
+            },
+            {
+              "bars": null,
+              "label": {
+                "t": "카드당"
+              },
+              "note": {
+                "t": "범위 0.44–0.50 ms"
+              },
+              "series": [
+                {
+                  "m": "!",
+                  "v": "0.50 ms"
+                }
+              ]
+            }
+          ],
+          "title": null
+        }
+      ],
+      "id": "s2",
+      "level": 2,
+      "title": {
+        "t": "6열 grid는 기준을 지켰지만 카드당 비용은 기준선에 붙어 있다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b5",
+          "kind": "prose",
+          "ln": [
+            33,
+            33
+          ],
+          "marks": [],
+          "md": "S14 release binary가 `list`의 `--cache`를 거부하므로 mod는 `--cache`를 `ade view`에만 넘기고, `list`는 24장 뒤 48장씩 이어 받아 끝까지 간다. 실제 Herdr 0.1.20·zoom 1의 격리 창에서 확인했고, 창이 가려져 있어 QA 설치본에서만 가시성 판정을 `true`로 고정했다.",
+          "sub": "p",
+          "title": null
+        },
+        {
+          "id": "b6",
+          "kind": "trace",
+          "ln": [
+            35,
+            46
+          ],
+          "path": {
+            "edges": [
+              [
+                0,
+                1,
+                false
+              ],
+              [
+                1,
+                2,
+                false
+              ],
+              [
+                2,
+                3,
+                false
+              ],
+              [
+                0,
+                4,
+                false
+              ]
+            ],
+            "nodes": [
+              {
+                "bad": false,
+                "muted": false,
+                "name": "Herdr mod",
+                "times": []
+              },
+              {
+                "bad": false,
+                "muted": false,
+                "name": "ade list",
+                "times": []
+              },
+              {
+                "bad": false,
+                "muted": false,
+                "name": "row.face",
+                "times": []
+              },
+              {
+                "bad": false,
+                "muted": false,
+                "name": "card",
+                "times": []
+              },
+              {
+                "bad": false,
+                "muted": false,
+                "name": "ade view",
+                "times": []
+              }
+            ]
+          },
+          "phases": [],
+          "rows": [
+            {
+              "bad": false,
+              "datum": {
+                "md": true,
+                "t": "`unexpected argument '--cache' found`"
+              },
+              "node": 1,
+              "text": {
+                "md": true,
+                "t": "S14 release binary가 이전 인수 `--cache`를 거부"
+              },
+              "time": null
+            },
+            {
+              "bad": false,
+              "datum": {
+                "t": "cli-args.tsv"
+              },
+              "node": 0,
+              "text": {
+                "md": true,
+                "t": "`--cache`를 `ade view`에만 전달. 실제 인수는 실행을 그대로 넘기는 기록용 wrapper가 받음"
+              },
+              "time": null
+            },
+            {
+              "bad": false,
+              "datum": {
+                "t": "24/300"
+              },
+              "node": 1,
+              "text": {
+                "md": true,
+                "t": "첫 요청 `--limit 24`"
+              },
+              "time": null
+            },
+            {
+              "bad": false,
+              "datum": null,
+              "node": 1,
+              "text": {
+                "t": "두 번째 요청은 첫 dump 전에 prefetch로 시작"
+              },
+              "time": null
+            },
+            {
+              "bad": false,
+              "datum": {
+                "t": "72 → 120 → 168 → 216 → 264 → 300"
+              },
+              "node": 1,
+              "text": {
+                "md": true,
+                "t": "이어지는 6개 요청 `--after … --limit 48`"
+              },
+              "time": null
+            },
+            {
+              "bad": false,
+              "datum": {
+                "md": true,
+                "t": "`next=null`"
+              },
+              "node": 1,
+              "text": {
+                "t": "300번째에서 끝"
+              },
+              "time": null
+            },
+            {
+              "bad": false,
+              "datum": {
+                "t": "8장 fixture 101 ms, 300장 fixture 102 ms"
+              },
+              "node": 3,
+              "text": {
+                "t": "첫 표시 렌더부터 카드 레이아웃 콜백까지"
+              },
+              "time": null
+            }
+          ],
+          "title": null,
+          "total": null
+        }
+      ],
+      "id": "s3",
+      "level": 2,
+      "title": {
+        "md": true,
+        "t": "S14 binary가 `list --cache`를 거부해서 `--cache`는 `ade view`에만 넘기고, 목록은 300장까지 이어 받는다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b7",
+          "kind": "prose",
+          "ln": [
+            49,
+            49
+          ],
+          "marks": [],
+          "md": "S12 후처리가 패널을 엉뚱한 위치에서 잘라서 왼쪽이 잘려 보였고, 그래서 스크롤/폭 코드는 우회 수정하지 않았다.",
+          "sub": "p",
+          "title": null
+        },
+        {
+          "id": "b8",
+          "kind": "trace",
+          "ln": [
+            51,
+            56
+          ],
+          "path": {
+            "edges": [
+              [
+                0,
+                1,
+                false
+              ],
+              [
+                1,
+                2,
+                false
+              ]
+            ],
+            "nodes": [
+              {
+                "bad": false,
+                "muted": false,
+                "name": "S12 원본 캡처",
+                "times": []
+              },
+              {
+                "bad": true,
+                "muted": false,
+                "name": "후처리",
+                "times": []
+              },
+              {
+                "bad": false,
+                "muted": false,
+                "name": "S12 보고 이미지",
+                "times": []
+              }
+            ]
+          },
+          "phases": [],
+          "rows": [
+            {
+              "bad": false,
+              "datum": {
+                "t": "패널 x=428"
+              },
+              "node": 0,
+              "text": {
+                "t": "패널에 왼쪽 1열과 Live/Ended가 있음"
+              },
+              "time": null
+            },
+            {
+              "bad": true,
+              "datum": {
+                "t": "x=548"
+              },
+              "node": 1,
+              "text": {
+                "t": "패널을 다른 위치에서 자름"
+              },
+              "time": null
+            },
+            {
+              "bad": false,
+              "datum": {
+                "t": "폭 1262 px, 스크롤 0"
+              },
+              "node": null,
+              "text": {
+                "t": "S15 back 직후 원본이 열기 직전 원본과 바이트가 같음"
+              },
+              "time": null
+            }
+          ],
+          "title": null,
+          "total": null
+        }
+      ],
+      "id": "s4",
+      "level": 2,
+      "title": {
+        "t": "이전 왼쪽 잘림은 제품 스크롤이 아니라 S12 캡처 후처리였다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b9",
+          "kind": "prose",
+          "ln": [
+            59,
+            59
+          ],
+          "marks": [],
+          "md": "뷰어 회귀 두 테스트는 S12 블록 렌더러로 돌리면 깨지고, r2의 수정 전 테스트도 두 경우를 모두 재현했다. 지금은 Node 30/30과 Herdr check가 통과하고, 실창에서 보지 않은 것은 r2 행 선택뿐이다.",
+          "sub": "p",
+          "title": null
+        },
+        {
+          "band": {
+            "groups": [
+              {
+                "count": 1,
+                "items": [
+                  {
+                    "name": {
+                      "t": "pick 요약은 폭과 무관하게 권고 행만, trace bad 요약은 이상 행이 없으면 0행"
+                    },
+                    "odd": false,
+                    "what": [
+                      {
+                        "t": "실창"
+                      }
+                    ]
+                  }
+                ],
+                "label": "일부 미확인",
+                "tone": "wn",
+                "unknown": 1
+              },
+              {
+                "count": 4,
+                "items": [
+                  {
+                    "name": {
+                      "t": "states의 odd:true 항목 바로 뒤에 느낌표"
+                    },
+                    "odd": false,
+                    "what": []
+                  },
+                  {
+                    "name": {
+                      "t": "todo에서 담당이나 기한이 없는 행에 미정을 한 번 (compact와 전체)"
+                    },
+                    "odd": false,
+                    "what": []
+                  },
+                  {
+                    "name": {
+                      "t": "폭 300 px 미만 compare를 같은 행 집합으로 세로 배치"
+                    },
+                    "odd": false,
+                    "what": []
+                  },
+                  {
+                    "name": {
+                      "t": "S18 최신 CLI로 재발행한 final의 결정 행"
+                    },
+                    "odd": false,
+                    "what": []
+                  }
+                ],
+                "label": "전부 확인됨",
+                "tone": "gd",
+                "unknown": null
+              }
+            ],
+            "note": "테스트는 5개 모두 됨"
+          },
+          "head": [
+            {
+              "t": "항목"
+            },
+            {
+              "t": "테스트"
+            },
+            {
+              "t": "실창"
+            },
+            {
+              "t": "근거"
+            }
+          ],
+          "id": "b10",
+          "kind": "states",
+          "ln": [
+            61,
+            69
+          ],
+          "rows": [
+            {
+              "cells": [
+                {
+                  "md": true,
+                  "t": "`states`의 `odd:true` 항목 바로 뒤에 느낌표",
+                  "tone": null
+                },
+                {
+                  "t": "됨",
+                  "tone": "gd"
+                },
+                {
+                  "t": "됨",
+                  "tone": "gd"
+                },
+                {
+                  "md": true,
+                  "t": "`final` 실창 이미지",
+                  "tone": null
+                }
+              ],
+              "group": 1
+            },
+            {
+              "cells": [
+                {
+                  "md": true,
+                  "t": "`todo`에서 담당이나 기한이 없는 행에 `미정`을 한 번 (compact와 전체)",
+                  "tone": null
+                },
+                {
+                  "t": "됨",
+                  "tone": "gd"
+                },
+                {
+                  "t": "됨",
+                  "tone": "gd"
+                },
+                {
+                  "md": true,
+                  "t": "`final` 실창의 미정 4행",
+                  "tone": null
+                }
+              ],
+              "group": 1
+            },
+            {
+              "cells": [
+                {
+                  "t": "폭 300 px 미만 compare를 같은 행 집합으로 세로 배치",
+                  "tone": null
+                },
+                {
+                  "t": "됨",
+                  "tone": "gd"
+                },
+                {
+                  "t": "됨",
+                  "tone": "gd"
+                },
+                {
+                  "md": true,
+                  "t": "pane 313.5 px(블록 281.5 px) 본문에서 `제한 재시도`와 `무제한 재시도`가 모두 보임. 전체 본문은 모든 행과 Pin ID 유지",
+                  "tone": null
+                }
+              ],
+              "group": 1
+            },
+            {
+              "cells": [
+                {
+                  "md": true,
+                  "t": "`pick` 요약은 폭과 무관하게 권고 행만, trace `bad` 요약은 이상 행이 없으면 0행",
+                  "tone": null
+                },
+                {
+                  "t": "됨",
+                  "tone": "gd"
+                },
+                {
+                  "t": "미확인",
+                  "tone": "wn"
+                },
+                {
+                  "t": "카드는 CLI가 고른 행만 그리며, 이 배열에 정상 fallback 2행이 들어올 수 있음",
+                  "tone": null
+                }
+              ],
+              "group": 0
+            },
+            {
+              "cells": [
+                {
+                  "md": true,
+                  "t": "S18 최신 CLI로 재발행한 `final`의 결정 행",
+                  "tone": null
+                },
+                {
+                  "t": "됨",
+                  "tone": "gd"
+                },
+                {
+                  "t": "됨",
+                  "tone": "gd"
+                },
+                {
+                  "t": "CLI와 골든이 일치하고 실창에 더하기 표시가 보임. S15는 CLI·골든을 수정하지 않음",
+                  "tone": null
+                }
+              ],
+              "group": 1
+            }
+          ],
+          "state_cols": [
+            false,
+            true,
+            true,
+            false
+          ],
+          "title": null
+        }
+      ],
+      "id": "s5",
+      "level": 2,
+      "title": {
+        "t": "뷰어 회귀 2건과 r2 좁은 배치·행 선택은 수정 전 실패를 재현한 뒤 통과했다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b11",
+          "kind": "prose",
+          "ln": [
+            72,
+            73
+          ],
+          "marks": [],
+          "md": "- S15 evidence README: /Users/hj/.local/state/hc-team/runs/0f31b5/slices/S15/evidence/README.md\n- README가 링크한 같은 폴더의 증거 파일들 (직접 열지 않고 README의 서술만 옮김)",
+          "sub": "list",
+          "title": null
+        }
+      ],
+      "id": "s6",
+      "level": 3,
+      "title": {
+        "t": "출처"
+      }
+    }
+  ],
+  "version": 1,
+  "warnings": [
+    {
+      "code": "ko-punct",
+      "ln": 12,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 12,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 12,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 17,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 17,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 17,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 17,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 19,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 19,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "dup-number",
+      "ln": 29,
+      "msg": "\"0.50ms\" is also stated at line 24"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 33,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 58,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 68,
+      "msg": "punctuation \"·\" in report text"
+    }
+  ]
+}

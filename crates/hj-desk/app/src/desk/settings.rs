@@ -270,6 +270,7 @@ struct Draft {
     prefix: Field,
     separator: Field,
     slug_max: Field,
+    branch_generator: Generator,
     repos: Vec<RepoDraft>,
     desks: BTreeMap<String, DeskDraft>,
     projects: BTreeMap<String, ProjectDraft>,
@@ -295,6 +296,13 @@ enum Generator {
     Off,
     Agent(usize),
     Custom,
+}
+
+impl Generator {
+    /// The Agent whose one-shot form this command is, else Custom; Off when empty.
+    fn of(agents: &[hj_desk_core::herdr::AgentSpec], argv: &[String]) -> Self {
+        if argv.is_empty() { Self::Off } else { agents.iter().position(|agent| agent.oneshot == argv).map_or(Self::Custom, Self::Agent) }
+    }
 }
 
 struct CommandField {
@@ -635,11 +643,7 @@ impl Draft {
                 editors.push(EditorDraft { name: name.into(), enabled: false, app: Field::text(app, "", window, cx) });
             }
         }
-        let generator = if config.commit.generator.is_empty() {
-            Generator::Off
-        } else {
-            config.agents.iter().position(|agent| agent.oneshot == config.commit.generator).map_or(Generator::Custom, Generator::Agent)
-        };
+        let generator = Generator::of(&config.agents, &config.commit.generator);
         Self {
             template: Field::text(config.commit.template.clone(), "", window, cx),
             instructions: Field::long(config.commit.instructions.clone(), "Added to the generator prompt", (3, 8), window, cx),
@@ -650,6 +654,7 @@ impl Draft {
             prefix: Field::text(config.branch.prefix.clone(), "", window, cx),
             separator: Field::text(config.branch.separator.clone(), "", window, cx),
             slug_max: Field::text(config.branch.slug_max.to_string(), "", window, cx),
+            branch_generator: Generator::of(&config.agents, &config.branch.generator),
             repos,
             desks: config.desks.iter().map(|desk| (desk.name.clone(), DeskDraft::new(desk, window, cx))).collect(),
             projects: config
@@ -812,8 +817,16 @@ impl Settings {
 
         let draft = &self.draft;
         let slug_max = draft.slug_max.value(cx).trim().parse::<usize>().ok().filter(|&count| count > 0);
-        let branch =
-            BranchNaming { prefix: draft.prefix.value(cx), separator: draft.separator.value(cx), slug_max: slug_max.unwrap_or(self.base.branch.slug_max) };
+        let branch = BranchNaming {
+            prefix: draft.prefix.value(cx),
+            separator: draft.separator.value(cx),
+            slug_max: slug_max.unwrap_or(self.base.branch.slug_max),
+            generator: match draft.branch_generator {
+                Generator::Off => Vec::new(),
+                Generator::Agent(index) => self.base.agents[index].oneshot.clone(),
+                Generator::Custom => self.base.branch.generator.clone(),
+            },
+        };
         let branch_previews = preview(&branch).map(|name| {
             let problem = branch_name_problem(&name).map(|reason| format!("Not a valid branch name: {reason}"));
             (name, problem)
@@ -2214,9 +2227,25 @@ impl SettingsView<'_> {
 
     fn branch(&self) -> AnyElement {
         let draft = &self.state.draft;
+        let cx = self.cx;
         let branch = &self.review.config.branch;
         let [(one, one_problem), (two, two_problem)] = &self.review.branch_previews;
-        let pattern = format!("{}<KEY>{}<KEY>-<title>", branch.prefix, branch.separator);
+        let tail = if branch.generator.is_empty() { "<title>" } else { "<summary>" };
+        let pattern = format!("{}<KEY>{}<KEY>-{tail}", branch.prefix, branch.separator);
+        let toggle = |id: SharedString, label: SharedString, mode| {
+            choice(id, label, draft.branch_generator == mode).on_click(cx.listener(move |state, _, _, cx| {
+                if state.draft.branch_generator != mode {
+                    state.draft.branch_generator = mode;
+                    state.draft_changed(cx);
+                }
+            }))
+        };
+        let custom = Generator::of(&self.state.base.agents, &self.state.base.branch.generator) == Generator::Custom;
+        let helper = match draft.branch_generator {
+            Generator::Off => "Start with Agent names a new branch by the first Ticket’s title.",
+            Generator::Agent(_) => "Start with Agent asks this Agent to summarize the Tickets’ titles and descriptions in English.",
+            Generator::Custom => "Edit this command in the settings file.",
+        };
         let theme = self.cx.theme();
         let row = |id: &'static str, name: &'static str, text: String, problem: Option<String>| {
             v_flex()
@@ -2245,6 +2274,22 @@ impl SettingsView<'_> {
                 Presentation { mono: true, width: Some(64.), ..Presentation::default() },
             ))
             .child(self.field("settings-branch-slug-max", "Title length", &draft.slug_max, Presentation { width: Some(96.), ..Presentation::default() }))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(muted("Named by", cx))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .flex_wrap()
+                            .child(toggle("settings-branch-generator-off".into(), "Title".into(), Generator::Off))
+                            .children(self.state.base.agents.iter().enumerate().filter(|(_, agent)| !agent.oneshot.is_empty()).map(|(ix, agent)| {
+                                toggle(SharedString::from(format!("settings-branch-generator-{}", agent.name)), agent.name.clone().into(), Generator::Agent(ix))
+                            }))
+                            .when(custom, |row| row.child(toggle("settings-branch-generator-custom".into(), "Custom".into(), Generator::Custom))),
+                    )
+                    .child(muted(helper, cx)),
+            )
             .child(
                 v_flex()
                     .text_size(ROW_META_FONT)

@@ -403,13 +403,19 @@ impl Http for ScopedDiscoveryProbe {
         if request.url.ends_with("/search/jql") {
             let jql = body["jql"].as_str().unwrap();
             self.discoveries.fetch_add(1, Relaxed);
-            let scoped = jql.contains("assignee = currentUser() AND project in (\"SYN\", \"ZED\")");
+            let matches = |rule: &str, key: &str| {
+                if jql.contains(&format!("({rule} AND project in (\"SYN\", \"ZED\"))")) {
+                    key.starts_with("SYN-") || key.starts_with("ZED-")
+                } else {
+                    jql.contains(rule)
+                }
+            };
             let issues: Vec<_> = self
                 .by_recency()
                 .filter(|&(key, _)| match key {
-                    "WATCH-1" => jql.contains("watcher = currentUser()"),
+                    "WATCH-1" => matches("watcher = currentUser()", key),
                     "JQL-1" => jql.contains("(project = JQL)"),
-                    _ => !scoped || key.starts_with("SYN-") || key.starts_with("ZED-"),
+                    _ => matches("assignee = currentUser()", key),
                 })
                 .take(body["maxResults"].as_u64().unwrap() as usize)
                 .map(|(key, updated)| {
@@ -430,10 +436,12 @@ impl Http for ScopedDiscoveryProbe {
                 .filter(|&(key, _)| {
                     let (team, _) = key.split_once('-').unwrap();
                     rules.iter().any(|rule| {
-                        (team == "WATCH" && rule["subscribers"]["some"]["isMe"]["eq"] == true)
-                            || (!matches!(team, "WATCH" | "JQL")
-                                && rule["assignee"]["isMe"]["eq"] == true
-                                && rule["team"]["key"]["in"].as_array().is_none_or(|teams| teams.iter().any(|value| value == team)))
+                        rule["team"]["key"]["in"].as_array().is_none_or(|teams| teams.iter().any(|value| value == team))
+                            && match team {
+                                "WATCH" => rule["subscribers"]["some"]["isMe"]["eq"] == true,
+                                "JQL" => false,
+                                _ => rule["assignee"]["isMe"]["eq"] == true,
+                            }
                     })
                 })
                 .take(limit)
@@ -470,12 +478,12 @@ impl Http for ScopedDiscoveryProbe {
     }
 }
 
-fn summary_discovery_project_scope(tracker: Tracker, outsiders: usize, watches: bool, extra: bool, expected: &[&str]) {
+fn summary_discovery_project_scope(tracker: Tracker, outsiders: usize, (assigned, watches): (bool, bool), extra: bool, expected: &[&str]) {
     let (mut config, mut backend) = demo::build().unwrap();
     let id = "tracker";
     let source = TrackerSource::new("fixture", id);
     config.repos.clear();
-    config.summary.include_assigned_tickets = true;
+    config.summary.include_assigned_tickets = assigned;
     config.summary.include_watched_tickets = watches;
     config.summary.extra_jql = extra.then(|| "project = JQL".into());
     config.desks = vec![Desk {
@@ -539,7 +547,7 @@ fn jira_summary_scopes_assignments_before_the_page_limit() {
     summary_discovery_project_scope(
         Tracker::jira("https://tracker.example.test", "fixture@example.test"),
         RECENT_TICKET_LIMIT,
-        false,
+        (true, false),
         false,
         &["SYN-1", "ZED-1"],
     );
@@ -547,19 +555,21 @@ fn jira_summary_scopes_assignments_before_the_page_limit() {
 
 #[test]
 fn linear_summary_scopes_assignments_before_the_page_limit() {
-    summary_discovery_project_scope(Tracker::Linear { workspace: "fixture".into() }, RECENT_TICKET_LIMIT, false, false, &["SYN-1", "ZED-1"]);
+    summary_discovery_project_scope(Tracker::Linear { workspace: "fixture".into() }, RECENT_TICKET_LIMIT, (true, false), false, &["SYN-1", "ZED-1"]);
 }
 
 #[test]
-fn jira_summary_allows_outside_watches_and_jql_but_not_outside_assignments() {
+fn jira_summary_allows_outside_jql_but_not_outside_watches_or_assignments() {
     let tracker = Tracker::jira("https://tracker.example.test", "fixture@example.test");
-    summary_discovery_project_scope(tracker.clone(), 1, true, true, &["JQL-1", "SYN-1", "WATCH-1", "ZED-1"]);
-    summary_discovery_project_scope(tracker, 1, false, true, &["JQL-1", "SYN-1", "ZED-1"]);
+    summary_discovery_project_scope(tracker.clone(), 1, (true, true), true, &["JQL-1", "SYN-1", "ZED-1"]);
+    summary_discovery_project_scope(tracker, 1, (false, true), true, &["JQL-1"]);
 }
 
 #[test]
-fn linear_summary_allows_outside_subscriptions_but_not_outside_assignments() {
-    summary_discovery_project_scope(Tracker::Linear { workspace: "fixture".into() }, 1, true, false, &["SYN-1", "WATCH-1", "ZED-1"]);
+fn linear_summary_excludes_outside_subscriptions_and_assignments() {
+    let tracker = Tracker::Linear { workspace: "fixture".into() };
+    summary_discovery_project_scope(tracker.clone(), 1, (true, true), false, &["SYN-1", "ZED-1"]);
+    summary_discovery_project_scope(tracker, 1, (false, true), false, &[]);
 }
 
 #[test]

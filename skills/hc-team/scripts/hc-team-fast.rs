@@ -17,10 +17,13 @@ use std::path::Path;
 use std::process::{self, Command};
 use std::time::Duration;
 
+#[path = "hc_team_mcp.rs"]
+mod hc_team_mcp;
+
 const COMPILED_FALLBACK_SCRIPT: Option<&str> = option_env!("HC_TEAM_BUILD_FALLBACK_SCRIPT");
 const COMPILED_NODE_BIN: Option<&str> = option_env!("HC_TEAM_BUILD_NODE_BIN");
 
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
@@ -60,7 +63,7 @@ fn default_socket() -> String {
     format!("{home}/.local/state/hc-team/broker.sock")
 }
 
-enum SendErr {
+pub(crate) enum SendErr {
     NotConnected(String),
     AfterSend(String),
 }
@@ -512,24 +515,31 @@ fn find_in_path(bin: &str) -> Option<String> {
     None
 }
 
-fn exec_node_fallback(script: &str, raw_args: &[String]) -> ! {
+pub(crate) fn resolve_node_bin() -> String {
+    // Honor an explicit HC_TEAM_NODE_BIN verbatim (never silently fall back to PATH if set).
+    if let Ok(explicit) = env::var("HC_TEAM_NODE_BIN") {
+        if !explicit.is_empty() {
+            return explicit;
+        }
+    }
     let home = env::var("HOME").unwrap_or_default();
     let mise_shim = if !home.is_empty() {
         Some(format!("{home}/.local/share/mise/shims/node"))
     } else {
         None
     };
-    let node_bin = env::var("HC_TEAM_NODE_BIN")
-        .ok()
+    // Prefer the build-pinned / mise Node (>=22 with node:sqlite) before PATH, which in
+    // GUI/Herdr holders may resolve an older system /usr/local/bin/node (v20).
+    COMPILED_NODE_BIN
         .filter(|p| !p.is_empty() && Path::new(p).exists())
-        .or_else(|| find_in_path("node"))
+        .map(String::from)
         .or_else(|| mise_shim.filter(|p| Path::new(p).exists()))
-        .or_else(|| {
-            COMPILED_NODE_BIN
-                .filter(|p| !p.is_empty() && Path::new(p).exists())
-                .map(String::from)
-        })
-        .unwrap_or_else(|| "node".to_string());
+        .or_else(|| find_in_path("node"))
+        .unwrap_or_else(|| "node".to_string())
+}
+
+fn exec_node_fallback(script: &str, raw_args: &[String]) -> ! {
+    let node_bin = resolve_node_bin();
     let err = Command::new(&node_bin).arg(script).args(raw_args).exec();
     eprintln!("hc-team: failed to exec {node_bin} {script}: {err}");
     process::exit(127);
@@ -1102,6 +1112,12 @@ fn main() {
                 .map(String::from)
         });
     if let Some(script) = fallback_script {
+        if raw_args.len() == 1
+            && raw_args[0] == "mcp"
+            && env::var("HC_TEAM_MCP_NODE").ok().as_deref() != Some("1")
+        {
+            process::exit(hc_team_mcp::run_mcp_stdio(&sock_path, &script));
+        }
         if let Some(code) = frontdoor_dispatch(&sock_path, &raw_args) {
             process::exit(code);
         }

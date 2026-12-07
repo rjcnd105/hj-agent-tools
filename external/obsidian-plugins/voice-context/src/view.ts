@@ -2,6 +2,7 @@ import { ItemView, Notice, type TFile, type WorkspaceLeaf, debounce, setIcon } f
 import type VoiceContextPlugin from "./main";
 import { formatClock } from "./markdown";
 import { listSessions } from "./session";
+import { availableTemplates, resolveTemplate } from "./templates";
 
 export const VIEW_TYPE = "voice-context-recorder";
 
@@ -16,10 +17,13 @@ export class RecorderView extends ItemView {
 	private startBtn!: HTMLButtonElement;
 	private importBtn!: HTMLButtonElement;
 	private insertBtn!: HTMLButtonElement;
+	private summarizeSelectionBtn!: HTMLButtonElement;
 	private pauseBtn!: HTMLButtonElement;
 	private stopBtn!: HTMLButtonElement;
 	private discardBtn!: HTMLButtonElement;
 	private cancelBtn!: HTMLButtonElement;
+	private templateRow!: HTMLElement;
+	private templateSelect!: HTMLSelectElement;
 	private presetRow!: HTMLElement;
 	private presetSelect!: HTMLSelectElement;
 	private liveEl!: HTMLElement;
@@ -66,10 +70,21 @@ export class RecorderView extends ItemView {
 		this.startBtn = this.button(controls, "mic", "새 녹음", () => void this.plugin.startRecording(), "mod-cta");
 		this.importBtn = this.button(controls, "file-audio", "가져오기", () => this.plugin.pickImport());
 		this.insertBtn = this.button(controls, "file-input", "현재 노트에 넣기", () => this.plugin.pickInsert());
+		this.summarizeSelectionBtn = this.button(controls, this.plugin.selectionIcon, "선택 영역 정리…", () => void this.plugin.summarizeSelection());
 		this.pauseBtn = this.button(controls, "pause", "일시정지", () => this.controller.togglePause());
 		this.stopBtn = this.button(controls, "square", "정지 후 정리", () => void this.controller.stop(), "mod-warning");
 		this.discardBtn = this.button(controls, "trash-2", "폐기", () => void this.controller.discard());
 		this.cancelBtn = this.button(controls, "x", "취소", () => this.controller.cancel());
+
+		this.templateRow = root.createEl("label", "vc-preset-pick");
+		this.templateRow.createSpan({ text: "녹음 템플릿" });
+		this.templateSelect = this.templateRow.createEl("select", { cls: "dropdown", attr: { "aria-label": "녹음 정리에 쓸 템플릿" } });
+		this.templateSelect.addEventListener("change", () => {
+			if (this.templateSelect.disabled) return;
+			this.plugin.settings.recordingTemplate = this.templateSelect.value;
+			void this.plugin.saveSettings();
+			this.plugin.settingTab.update();
+		});
 
 		this.presetRow = root.createEl("label", "vc-preset-pick");
 		this.presetRow.createSpan({ text: "프리셋" });
@@ -132,7 +147,8 @@ export class RecorderView extends ItemView {
 
 	private render() {
 		const { status, run, stage } = this.controller;
-		this.statusEl.setText(status === "processing" ? stage : STATUS_LABEL[status]);
+		const busy = status === "starting" || status === "processing";
+		this.statusEl.setText(busy ? stage : STATUS_LABEL[status]);
 		this.statusEl.dataset.status = status;
 		this.tick();
 
@@ -140,10 +156,12 @@ export class RecorderView extends ItemView {
 		this.startBtn.toggle(status === "idle");
 		this.importBtn.toggle(status === "idle");
 		this.insertBtn.toggle(status === "idle");
+		this.summarizeSelectionBtn.toggle(status === "idle");
 		this.pauseBtn.toggle(active);
 		this.stopBtn.toggle(active);
 		this.discardBtn.toggle(active);
 		this.cancelBtn.toggle(status === "processing");
+		this.renderTemplates();
 		this.renderPresets();
 		const pauseLabel = status === "paused" ? "재개" : "일시정지";
 		this.pauseBtn.setAttr("aria-label", pauseLabel);
@@ -153,7 +171,7 @@ export class RecorderView extends ItemView {
 		const live = run?.texts.join("\n\n") ?? "";
 		this.liveEl.setText(live.length > LIVE_TAIL_CHARS ? `…${live.slice(-LIVE_TAIL_CHARS)}` : live);
 		this.liveEl.toggleClass("is-empty", !live);
-		if (!live) this.liveEl.setText(run ? "첫 녹음 조각이 끝나면 받아쓴 글이 표시됩니다." : status === "processing" ? stage : "녹음을 시작하면 받아쓴 글이 여기에 표시됩니다.");
+		if (!live) this.liveEl.setText(run ? "첫 녹음 조각이 끝나면 받아쓴 글이 표시됩니다." : busy ? stage : "녹음을 시작하면 받아쓴 글이 여기에 표시됩니다.");
 		this.liveEl.scrollTop = this.liveEl.scrollHeight;
 		const notes = [run?.pendingSegments ? `받아쓰는 중 ${run.pendingSegments}개` : "", run?.failed ? `실패 ${run.failed}개` : ""].filter(Boolean);
 		this.pendingEl.setText(notes.join(" · "));
@@ -164,6 +182,21 @@ export class RecorderView extends ItemView {
 		for (const title of run?.contexts ?? []) this.contextList.createEl("li", { text: title });
 
 		for (const btn of Array.from(this.sessionList.querySelectorAll("button"))) btn.disabled = status !== "idle";
+	}
+
+	/** The template is chosen when summarizing starts, not when recording starts. */
+	renderTemplates() {
+		const { settings } = this.plugin;
+		const templates = availableTemplates(settings);
+		const select = this.templateSelect;
+		if (select.options.length !== templates.length || templates.some(({ id, name }, i) => select.options[i].value !== id || select.options[i].text !== name)) {
+			select.empty();
+			for (const { id, name } of templates) select.createEl("option", { value: id, text: name });
+		}
+		select.value = resolveTemplate(settings, "recording").id;
+		const { status } = this.controller;
+		select.disabled = status === "starting" || status === "processing";
+		this.templateRow.toggle(templates.length >= 2);
 	}
 
 	/** Phrase hints apply per segment, so the choice is offered only before a recording starts. */

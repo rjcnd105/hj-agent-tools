@@ -1,0 +1,718 @@
+{
+  "author": {
+    "address": null,
+    "app": null,
+    "created_ms": null,
+    "cwd": "/fixture",
+    "machine": null,
+    "model": "qa",
+    "name": null
+  },
+  "feedback": [],
+  "head": {
+    "ask": {
+      "t": "남은 후속 작업에 담당과 기한 정하기 · 3건"
+    },
+    "gaps": [
+      {
+        "t": "S18 전 바이너리에서 실패한 CLI 통합 테스트가 지금 통과하는지 적혀 있지 않다"
+      },
+      {
+        "t": "같은 픽스처인데 두 차례의 블록 ID가 다른 이유가 없다"
+      },
+      {
+        "md": true,
+        "t": "게시한 아티팩트가 `list`의 ended 쪽에 나오는 이유가 없다"
+      }
+    ],
+    "risk": {
+      "t": "mod가 --version 없이 --row를 보내면 r2 CLI는 뷰어에서 단 행 핀을 받지 않는다"
+    },
+    "status": "partial",
+    "status_label": "진행 중",
+    "title": {
+      "t": "r1의 핀 위치 계약은 뷰어 화면과 어긋났고 r2가 고쳤다"
+    },
+    "verdict": {
+      "t": "S18 r2가 핀 위치 버그 두 개를 고쳐 ADE 댓글 루프가 끝까지 돈다. 남은 일은 Herdr mod가 --version과 block.md 오프셋을 쓰게 하는 것이다."
+    }
+  },
+  "history": [],
+  "id": "skill-s18",
+  "overview": {
+    "sections": [
+      {
+        "folded": [
+          "글 접힘",
+          "표 접힘"
+        ],
+        "lead": {
+          "t": "r2부터 인용 핀은 화면 Markdown 기준 오프셋으로, 행 핀은 뷰어가 본 버전과 함께 받아서 핀이 다른 글자나 다른 행에 붙지 않는다."
+        },
+        "rank": 2,
+        "section": "s1",
+        "show": [
+          {
+            "as": "band",
+            "block": "b2"
+          }
+        ]
+      },
+      {
+        "folded": [
+          "글 접힘",
+          "8행 접힘"
+        ],
+        "lead": {
+          "t": "에이전트는 원문 대신 개요와 열린 댓글만 읽고 블록 하나를 고칠 수 있어, 읽는 양이 원문의 절반쯤이다 .",
+          "tag": "추정"
+        },
+        "rank": 3,
+        "section": "s2",
+        "show": [
+          {
+            "as": "bad",
+            "block": "b4"
+          }
+        ]
+      },
+      {
+        "folded": [
+          "글 접힘"
+        ],
+        "lead": {
+          "t": "화면 출력이 바뀌지 않았다는 증거는 r2 결과에만 있다 .",
+          "tag": "추정"
+        },
+        "rank": 1,
+        "section": "s3",
+        "show": [
+          {
+            "as": "full",
+            "block": "b6"
+          }
+        ]
+      },
+      {
+        "folded": [
+          "글 접힘"
+        ],
+        "lead": {
+          "t": "CLI 계약은 r2로 끝났고, 남은 일은 뷰어가 그 계약대로 보내게 하는 것과 전달 경로다."
+        },
+        "rank": 4,
+        "section": "s4",
+        "show": []
+      }
+    ],
+    "todo": "b9"
+  },
+  "pins": [],
+  "published_ms": 1796712345000,
+  "schema": 1,
+  "sections": [
+    {
+      "blocks": [
+        {
+          "id": "b1",
+          "kind": "prose",
+          "ln": [
+            12,
+            12
+          ],
+          "marks": [
+            [
+              79,
+              161,
+              "추정"
+            ]
+          ],
+          "md": "r2부터 인용 핀은 화면 Markdown 기준 오프셋으로, 행 핀은 뷰어가 본 버전과 함께 받아서 핀이 다른 글자나 다른 행에 붙지 않는다. 화면 Markdown은 `->`를 한 글자로 줄이고 `!` 표시를 지우며 `pick=` 행을 맨 앞에 그리므로 원문 오프셋과 옛 행 번호가 어긋난다 (추정).",
+          "sub": "p",
+          "title": null
+        },
+        {
+          "band": {
+            "groups": [
+              {
+                "count": 4,
+                "items": [
+                  {
+                    "name": {
+                      "t": "화면 Markdown 오프셋으로 단 인용 핀"
+                    },
+                    "odd": false,
+                    "what": []
+                  },
+                  {
+                    "name": {
+                      "t": "재게시로 밀린 인용 다시 붙이기"
+                    },
+                    "odd": false,
+                    "what": []
+                  },
+                  {
+                    "name": {
+                      "t": "버전이 바뀐 뒤 옛 행 번호로 단 핀"
+                    },
+                    "odd": false,
+                    "what": []
+                  },
+                  {
+                    "name": {
+                      "t": "블록 하나를 패치한 뒤 두 핀 유지"
+                    },
+                    "odd": false,
+                    "what": []
+                  }
+                ],
+                "label": "전부 확인됨",
+                "tone": "gd",
+                "unknown": null
+              }
+            ],
+            "note": "r1 → r2는 4개 모두 됨"
+          },
+          "head": [
+            {
+              "t": "경우"
+            },
+            {
+              "t": "r1 → r2"
+            },
+            {
+              "t": "증명"
+            }
+          ],
+          "id": "b2",
+          "kind": "states",
+          "ln": [
+            14,
+            21
+          ],
+          "rows": [
+            {
+              "cells": [
+                {
+                  "t": "화면 Markdown 오프셋으로 단 인용 핀",
+                  "tone": null
+                },
+                {
+                  "t": "실패 → 됨",
+                  "tone": "gd"
+                },
+                {
+                  "md": true,
+                  "t": "`📌 90ms -> !30ms today.`에서 화면 [10,14)는 받고 원문 [12,16)은 거부. r1 오류: `quote does not match its block's UTF-16 range`",
+                  "tone": null
+                }
+              ],
+              "group": 0
+            },
+            {
+              "cells": [
+                {
+                  "t": "재게시로 밀린 인용 다시 붙이기",
+                  "tone": null
+                },
+                {
+                  "t": "? → 됨",
+                  "tone": "gd"
+                },
+                {
+                  "md": true,
+                  "t": "앞에 `New: `가 붙으면 [15,19)로 옮겨 붙음",
+                  "tone": null
+                }
+              ],
+              "group": 0
+            },
+            {
+              "cells": [
+                {
+                  "t": "버전이 바뀐 뒤 옛 행 번호로 단 핀",
+                  "tone": null
+                },
+                {
+                  "t": "실패 → 됨",
+                  "tone": "gd"
+                },
+                {
+                  "md": true,
+                  "t": "`pick=A`로 버전이 바뀌면 B 행 선택을 거부해 핀 0개, 새 번호로 다시 고르면 B 행(2ms). r1 오류: `unexpected argument '--version' found`",
+                  "tone": null
+                }
+              ],
+              "group": 0
+            },
+            {
+              "cells": [
+                {
+                  "t": "블록 하나를 패치한 뒤 두 핀 유지",
+                  "tone": null
+                },
+                {
+                  "t": "됨 → 됨",
+                  "tone": "gd"
+                },
+                {
+                  "md": true,
+                  "t": "두 핀 모두 `outdated: false`",
+                  "tone": null
+                }
+              ],
+              "group": 0
+            }
+          ],
+          "state_cols": [
+            false,
+            true,
+            false
+          ],
+          "title": null
+        }
+      ],
+      "id": "s1",
+      "level": 2,
+      "title": {
+        "t": "뷰어는 화면 Markdown에서 고르는데 r1은 원문 위치를 받았다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b3",
+          "kind": "prose",
+          "ln": [
+            24,
+            24
+          ],
+          "marks": [
+            [
+              0,
+              57,
+              "추정"
+            ]
+          ],
+          "md": "에이전트는 원문 대신 개요와 열린 댓글만 읽고 블록 하나를 고칠 수 있어, 읽는 양이 원문의 절반쯤이다 (추정).",
+          "sub": "p",
+          "title": null
+        },
+        {
+          "id": "b4",
+          "kind": "trace",
+          "ln": [
+            26,
+            39
+          ],
+          "path": {
+            "edges": [
+              [
+                0,
+                1,
+                false
+              ],
+              [
+                1,
+                2,
+                false
+              ],
+              [
+                2,
+                3,
+                false
+              ],
+              [
+                3,
+                4,
+                false
+              ],
+              [
+                4,
+                5,
+                false
+              ],
+              [
+                5,
+                6,
+                false
+              ],
+              [
+                6,
+                7,
+                false
+              ]
+            ],
+            "nodes": [
+              {
+                "bad": false,
+                "muted": false,
+                "name": "publish",
+                "times": []
+              },
+              {
+                "bad": false,
+                "muted": false,
+                "name": "comment add",
+                "times": []
+              },
+              {
+                "bad": false,
+                "muted": false,
+                "name": "comments --open",
+                "times": []
+              },
+              {
+                "bad": false,
+                "muted": false,
+                "name": "outline",
+                "times": []
+              },
+              {
+                "bad": false,
+                "muted": false,
+                "name": "patch",
+                "times": []
+              },
+              {
+                "bad": false,
+                "muted": false,
+                "name": "view",
+                "times": []
+              },
+              {
+                "bad": false,
+                "muted": false,
+                "name": "comment resolve",
+                "times": []
+              },
+              {
+                "bad": false,
+                "muted": false,
+                "name": "list",
+                "times": []
+              }
+            ]
+          },
+          "phases": [],
+          "rows": [
+            {
+              "bad": false,
+              "datum": {
+                "t": "6297 B"
+              },
+              "node": 0,
+              "text": {
+                "md": true,
+                "t": "격리 저장소에 픽스처 `D-ade2.ade.md` 게시"
+              },
+              "time": null
+            },
+            {
+              "bad": false,
+              "datum": {
+                "t": "핀 2개"
+              },
+              "node": 1,
+              "text": {
+                "md": true,
+                "t": "문단 인용 핀 하나와 행 0의 `근거` 핀 하나"
+              },
+              "time": null
+            },
+            {
+              "bad": false,
+              "datum": {
+                "t": "1178 B",
+                "tag": "추정"
+              },
+              "node": 2,
+              "text": {
+                "t": "핀마다 블록 ID, 소제목, 인용, 요청, \"Change only this block.\"을 출력"
+              },
+              "time": null
+            },
+            {
+              "bad": false,
+              "datum": {
+                "t": "1929 B"
+              },
+              "node": 3,
+              "text": {
+                "t": "헤더와 소제목, 블록 ID만 출력"
+              },
+              "time": null
+            },
+            {
+              "bad": false,
+              "datum": {
+                "t": "v1 → v2"
+              },
+              "node": 4,
+              "text": {
+                "t": "인용 핀이 달린 블록 하나만 교체"
+              },
+              "time": null
+            },
+            {
+              "bad": false,
+              "datum": {
+                "t": "resolved false"
+              },
+              "node": 5,
+              "text": {
+                "t": "두 핀 모두 같은 블록에 붙은 채 열려 있음"
+              },
+              "time": null
+            },
+            {
+              "bad": false,
+              "datum": {
+                "t": "resolved true 1개"
+              },
+              "node": 6,
+              "text": {
+                "t": "인용 핀만 해결"
+              },
+              "time": null
+            },
+            {
+              "bad": false,
+              "datum": {
+                "t": "open_pins 1"
+              },
+              "node": 7,
+              "text": {
+                "t": "ended 첫 행에 열린 핀이 남음"
+              },
+              "time": null
+            }
+          ],
+          "title": null,
+          "total": null
+        }
+      ],
+      "id": "s2",
+      "level": 2,
+      "title": {
+        "t": "게시에서 해결까지 댓글 루프는 두 차례 모두 끝까지 돌았다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b5",
+          "kind": "prose",
+          "ln": [
+            42,
+            42
+          ],
+          "marks": [
+            [
+              0,
+              30,
+              "추정"
+            ]
+          ],
+          "md": "화면 출력이 바뀌지 않았다는 증거는 r2 결과에만 있다 (추정).",
+          "sub": "p",
+          "title": null
+        },
+        {
+          "axis": [
+            "r1",
+            "r2"
+          ],
+          "id": "b6",
+          "kind": "stats",
+          "ln": [
+            44,
+            49
+          ],
+          "rows": [
+            {
+              "bars": [
+                0.7142857142857143,
+                1.0
+              ],
+              "label": {
+                "t": "comments 테스트"
+              },
+              "note": null,
+              "series": [
+                {
+                  "v": "5"
+                },
+                {
+                  "m": "+",
+                  "v": "7"
+                }
+              ]
+            },
+            {
+              "bars": [
+                0.9411764705882352,
+                1.0
+              ],
+              "label": {
+                "t": "뷰 테스트 (node)"
+              },
+              "note": {
+                "t": "r1은 다시 만든 골든, r2는 바꾸지 않은 골든"
+              },
+              "series": [
+                {
+                  "m": "!",
+                  "v": "16"
+                },
+                {
+                  "v": "17"
+                }
+              ]
+            },
+            {
+              "bars": [
+                1.0,
+                1.0
+              ],
+              "label": {
+                "t": "unit 테스트"
+              },
+              "note": null,
+              "series": [
+                {
+                  "v": "16"
+                },
+                {
+                  "v": "16"
+                }
+              ]
+            },
+            {
+              "bars": [
+                1.0,
+                1.0
+              ],
+              "label": {
+                "t": "contract 테스트"
+              },
+              "note": null,
+              "series": [
+                {
+                  "v": "7"
+                },
+                {
+                  "v": "7"
+                }
+              ]
+            }
+          ],
+          "title": null
+        },
+        {
+          "id": "b7",
+          "kind": "prose",
+          "ln": [
+            51,
+            51
+          ],
+          "marks": [],
+          "md": "두 차례 모두 고치기 전에 실패를 먼저 확인했다. r1은 CLI 통합 테스트 4개(`unrecognized subcommand`)와 표시 파서 테스트 두 개, r2는 핀 회귀 테스트 두 개다.",
+          "sub": "p",
+          "title": null
+        }
+      ],
+      "id": "s3",
+      "level": 2,
+      "title": {
+        "t": "r1의 뷰 테스트는 다시 만든 골든에 맞춰 통과했고 r2는 골든을 그대로 두고 통과했다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b8",
+          "kind": "prose",
+          "ln": [
+            54,
+            54
+          ],
+          "marks": [],
+          "md": "CLI 계약은 r2로 끝났고, 남은 일은 뷰어가 그 계약대로 보내게 하는 것과 전달 경로다.",
+          "sub": "p",
+          "title": null
+        },
+        {
+          "id": "b9",
+          "kind": "todo",
+          "ln": [
+            56,
+            60
+          ],
+          "open": 3,
+          "rows": [
+            {
+              "due": null,
+              "owner": null,
+              "what": {
+                "md": true,
+                "t": "mod가 선택 스냅샷의 버전을 `--version`으로 넘기기 (`--row`에 필수)"
+              }
+            },
+            {
+              "due": null,
+              "owner": null,
+              "what": {
+                "md": true,
+                "t": "mod가 인용 오프셋과 `location.range`에 `block.md` 쓰기"
+              }
+            },
+            {
+              "due": null,
+              "owner": null,
+              "what": {
+                "md": true,
+                "t": "`deliver claim` 이후 Herdr 라우팅 (S18 범위 밖)"
+              }
+            }
+          ],
+          "title": null
+        }
+      ],
+      "id": "s4",
+      "level": 2,
+      "title": {
+        "t": "mod 쪽 두 건과 Herdr 전달은 아직 맡은 사람이 없다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b10",
+          "kind": "prose",
+          "ln": [
+            63,
+            64
+          ],
+          "marks": [],
+          "md": "- r1 검증 기록: `/Users/hj/.local/state/hc-team/runs/0f31b5/slices/S18/r1/ade-s18-evidence.md`\n- r2 검증 기록: `/Users/hj/.local/state/hc-team/runs/0f31b5/slices/S18/r2/ade-s18-r2-evidence.md`",
+          "sub": "list",
+          "title": null
+        }
+      ],
+      "id": "s5",
+      "level": 3,
+      "title": {
+        "t": "출처"
+      }
+    }
+  ],
+  "version": 1,
+  "warnings": [
+    {
+      "code": "ko-punct",
+      "ln": 4,
+      "msg": "punctuation \"·\" in report text"
+    }
+  ]
+}

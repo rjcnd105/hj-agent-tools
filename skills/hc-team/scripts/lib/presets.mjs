@@ -15,7 +15,7 @@ import {
 import { homedir, userInfo } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { resolveRoleModel } from '../model-pool.mjs';
+import { bindPiRoutes, buildModelCatalog, catalogModelsOf, findCatalogEntries, resolveRoleModel, syncedModelsFrom } from '../model-pool.mjs';
 import {
   CliError,
   assertPresetId,
@@ -475,7 +475,9 @@ export function applyModelPoolToPreset(preset, { routes = {}, models = {}, allow
   return { preset: { ...preset, roles }, substitutions, errors };
 }
 
-export function checkedRoutes(raw) {
+// Fallback `model` references are checked against the whole catalog only when a table is written
+// (pass `syncedModels`): a model later dropped from a harness's settings must not make loading fail.
+export function checkedRoutes(raw, { syncedModels } = {}) {
   const issues = [];
   validateShape(ROUTES_SCHEMA, raw, '', issues);
   if (!issues.length) {
@@ -483,14 +485,15 @@ export function checkedRoutes(raw) {
     if (!Number.isFinite(+reviewed) || reviewed.toISOString().slice(0, 10) !== raw.reviewed) {
       issues.push({ path: '/reviewed', message: 'Expected a calendar date (YYYY-MM-DD)' });
     }
-    const models = raw.models ?? null;
+    const catalog = syncedModels ? buildModelCatalog(raw.routes, catalogModelsOf({ models: raw.models, syncedModels })) : null;
     for (const [routeName, spec] of Object.entries(raw.routes ?? {})) {
       for (const [i, fb] of (spec?.fallbacks ?? []).entries()) {
         const at = `/routes/${routeName}/fallbacks/${i}`;
         if (!fb.model && !fb.command) {
           issues.push({ path: at, message: 'Specify model or command' });
-        } else if (fb.model && !fb.command && models && !Object.hasOwn(models, fb.model)) {
-          issues.push({ path: `${at}/model`, message: `Unknown model ${fb.model}; available models: ${Object.keys(models).sort().join(', ') || '(none)'}` });
+        } else if (fb.model && !fb.command && catalog && !findCatalogEntries(catalog, fb.model, fb.harness ?? null).length) {
+          const available = [...new Set(Object.values(catalog).map(def => def.id))].sort().join(', ');
+          issues.push({ path: `${at}/model`, message: `Unknown model ${fb.model}; available models: ${available || '(none)'}` });
         }
       }
     }
@@ -499,11 +502,33 @@ export function checkedRoutes(raw) {
   return raw;
 }
 
-export async function loadRoutes(path = routesPath()) {
+// Models each harness's own settings name (Pi `enabledModels`, Claude Code `settings.json`). They join the
+// catalog on every load and are never written to `_routes.json`; unreadable settings contribute nothing.
+export async function loadSyncedModels() {
+  const piDir = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), '.pi', 'agent');
+  const claudeDir = process.env.CLAUDE_CONFIG_DIR?.trim() || join(homedir(), '.claude');
+  const [pi, claude] = await Promise.all([piDir, claudeDir].map(dir => readJson(join(dir, 'settings.json'), true).catch(() => null)));
+  return syncedModelsFrom({ pi, claude });
+}
+
+/** `_routes.json` as stored, for display and editing. */
+export async function readRouteTable(path = routesPath()) {
   const bytes = await readBytes(path, true);
   if (bytes === undefined) return { reviewed: null, models: null, routes: {}, routesSha: null };
   const { reviewed, models, routes } = checkedRoutes(parseJson(bytes, path));
   return { reviewed, models: models ?? null, routes, routesSha: sha256(bytes) };
+}
+
+/** Route table as launched: synced models attached and Pi commands bound to Pi's scope (`bindPiRoutes`). */
+export async function loadRoutes(path = routesPath()) {
+  const [table, syncedModels] = await Promise.all([readRouteTable(path), loadSyncedModels()]);
+  return { ...table, syncedModels, routes: bindPiRoutes(table.routes, syncedModels) };
+}
+
+/** Routes and full catalog input for model resolution; an unreadable route table resolves to none. */
+export async function loadRouteCatalog() {
+  const doc = await loadRoutes().catch(() => ({ routes: {}, models: null }));
+  return { routes: doc.routes, models: catalogModelsOf(doc) };
 }
 
 export function resolveRoutes(preset, routes) {

@@ -78,6 +78,105 @@ export function buildClosePlan(rootAddr, allTerminals = [], allPanes = []) {
   return { descendants, commands };
 }
 
+/** Walk up displayParent from `ownerAddr` to find the owning live agent terminal, or null. */
+export function resolveParentAgent(ownerAddr, allTerminals = [], allAgents = []) {
+  if (!ownerAddr) return null;
+  const byAddr = new Map((allTerminals ?? []).filter((t) => t?.address).map((t) => [t.address, t]));
+  const liveAddrs = new Set((allTerminals ?? []).filter((t) => t?.state === "live" && t.address).map((t) => t.address));
+  const agentAddrs = new Set((allAgents ?? []).map((a) => a?.address).filter(Boolean));
+  const isLiveAgent = (addr) => {
+    const t = byAddr.get(addr);
+    if (agentAddrs.has(addr)) return !t || t.state === "live";
+    return Boolean(t?.state === "live" && (t.program?.agent || t.status?.app));
+  };
+  const visited = new Set();
+  let cur = ownerAddr;
+  while (cur && !visited.has(cur)) {
+    visited.add(cur);
+    if (isLiveAgent(cur)) return cur;
+    const t = byAddr.get(cur);
+    cur = t ? displayParent(t, liveAddrs) : null;
+  }
+  return null;
+}
+
+/** Plans how to stop a server row safely (never killing an agent or user shell) and what minimal
+ *  notice to deliver to its parent agent, if one owns it. */
+export function buildStopServerPlan(target, { agents = [], terminals = [] } = {}) {
+  const ownerAddr = target?.ownerAddr ?? null;
+  const srv = target?.srv ?? null;
+  const ownerTerm = ownerAddr ? (terminals ?? []).find((t) => t?.address === ownerAddr) ?? null : null;
+  const ownerIsAgent = Boolean(ownerAddr && (ownerTerm?.program?.agent || ownerTerm?.status?.app || (agents ?? []).some((a) => a?.address === ownerAddr)));
+  const parentAgent = resolveParentAgent(ownerAddr, terminals, agents);
+
+  let kill = null;
+  let redundantHcSend = false;
+  const isRemote = Boolean(ownerAddr?.includes("/"));
+  const isDedicatedServerTerm = Boolean(!isRemote && !ownerIsAgent && ownerTerm?.state === "live" && ownerTerm.labels?.["hc.team.server"]);
+
+  if (isDedicatedServerTerm) {
+    kill = { kind: "terminal", terminal: ownerAddr };
+    // herdr-core emits an exit note to the process parent when a child terminal ends.
+    redundantHcSend = Boolean(parentAgent && ownerTerm.parent === parentAgent);
+  } else if (!isRemote && Number.isInteger(srv?.pid) && srv.pid > 1) {
+    if (!(ownerIsAgent && ownerTerm?.pid === srv.pid)) {
+      kill = { kind: "pid", pid: srv.pid, ownerPid: ownerTerm?.pid ?? null };
+    }
+  }
+
+  const url = shortUrl(srv?.url ?? "");
+  const port = Number.isInteger(srv?.port) ? srv.port : null;
+  const pid = Number.isInteger(srv?.pid) ? srv.pid : null;
+  const where = `${url}${port ? ` (port ${port})` : ""}`;
+  const notice = parentAgent && url ? {
+    event: "server_stopped",
+    url,
+    port,
+    pid,
+    text: `[herdr] 사용자가 서버를 종료했습니다: ${where}. 재실행하지 말고 종료된 상태로 인지하세요.`,
+    fallbackText: `[herdr] 서버 종료됨(사용자): ${where}. 재실행·확인 불필요. '확인' 한 단어만 답해 주세요.`,
+  } : null;
+
+  return { kill, parentAgent, redundantHcSend, notice };
+}
+
+export function buildServerMenuItems(target, { agents = [], terminals = [] } = {}) {
+  const srv = target?.srv ?? null;
+  const url = shortUrl(srv?.url ?? "");
+  if (!url) return [];
+  const ownerAddr = target?.ownerAddr ?? null;
+  const plan = buildStopServerPlan(target, { agents, terminals });
+  const items = [
+    { id: "copy-url", label: "Copy URL", icon: "files", action: "copy-url", value: url },
+  ];
+  if (ownerAddr) {
+    items.push({ id: "focus-terminal", label: "Focus terminal", hint: ownerAddr, icon: "terminal", action: "focus-terminal", value: ownerAddr });
+  }
+  if (plan.kill) {
+    items.push({
+      id: "stop-server",
+      label: "Stop server",
+      hint: srv?.port ? `:${srv.port}` : (srv?.pid ? `pid ${srv.pid}` : ""),
+      icon: "x",
+      separator: true,
+      action: "stop-server",
+    });
+  }
+  return items;
+}
+
+/** Optimistically remove a stopped server from the cached snapshot so the row clears immediately. */
+export function pruneStoppedServer(snap, { pid = null, terminal = null } = {}) {
+  const byTerminal = {};
+  for (const [addr, rows] of Object.entries(snap?.byTerminal ?? {})) {
+    if (terminal && addr === terminal) continue;
+    const kept = (rows ?? []).filter((r) => !(pid && r?.pid === pid));
+    if (kept.length) byTerminal[addr] = kept;
+  }
+  const detached = (snap?.detached ?? []).filter((r) => !(pid && r?.pid === pid));
+  return { byTerminal, detached };
+}
+
 export function buildAgentMenuItems(target, { agents = [], terminals = [], panes = [] } = {}) {
   const address = target?.address;
   if (!address) return [];

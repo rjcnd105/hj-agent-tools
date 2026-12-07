@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
+/// The default `claude` Agent's one-shot form, without tools: it only reads its prompt.
+pub(crate) const CLAUDE_ONESHOT: &[&str] = &["claude", "-p", "--tools", "", "--strict-mcp-config"];
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -476,7 +479,7 @@ impl Config {
     fn fill_defaults(&mut self) {
         if self.agents.is_empty() {
             self.agents = [
-                ("claude", "claude", &["claude", "-p", "--tools", "", "--strict-mcp-config"][..], ViewAgentLimit::Claude),
+                ("claude", "claude", CLAUDE_ONESHOT, ViewAgentLimit::Claude),
                 ("gpt", "codex", &["codex", "exec"][..], ViewAgentLimit::TaskOnly),
                 ("agy", "agy", &["agy", "-p"][..], ViewAgentLimit::TaskOnly),
                 ("pi", "pi", &["pi", "-p"][..], ViewAgentLimit::BashOnly),
@@ -724,25 +727,20 @@ impl Desk {
     /// The first view a newly connected desk shows, so its tab shows tickets at once.
     pub fn starter_view(&self) -> View {
         let id = self.trackers.first().map_or("", |entry| entry.id.as_str());
-        let keys: Vec<&str> = self.projects.iter().filter(|project| project.tracker == id).map(|project| project.key.as_str()).collect();
-        let scope = match keys.as_slice() {
-            [] => String::new(),
-            [key] => format!("project = {key} AND "),
-            keys => format!("project in ({}) AND ", keys.join(", ")),
-        };
         View {
             id: "mine".into(),
             name: "My open issues".into(),
             tracker: id.into(),
             query: match self.tracker(id) {
                 Some(Tracker::Linear { .. }) => r#"{"assignee":{"isMe":{"eq":true}},"state":{"type":{"nin":["completed","canceled"]}}}"#.into(),
-                _ => format!("{scope}assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC"),
+                _ => format!("{}assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC", self.project_scope(id)),
             },
             group_by: GroupBy::Status,
         }
     }
 
-    /// Open Tickets watched by the current user across all projects on the Tracker.
+    /// Open Tickets watched by the current user in this Desk's Projects on the Tracker,
+    /// or anywhere on it when the Desk lists none.
     pub fn watching_view(&self, tracker_id: &str) -> View {
         let id = if tracker_id.is_empty() { self.trackers.first().map_or("", |entry| entry.id.as_str()) } else { tracker_id };
         let name = "Watching";
@@ -751,11 +749,20 @@ impl Desk {
             name: name.into(),
             tracker: id.into(),
             query: match self.tracker(id) {
-                Some(Tracker::Linear { .. }) => r#"{"subscribers":{"some":{"isMe":{"eq":true}}},"state":{"type":{"nin":["completed","canceled"]}}}"#,
-                _ => "watcher = currentUser() AND statusCategory != Done ORDER BY updated DESC",
-            }
-            .into(),
+                Some(Tracker::Linear { .. }) => r#"{"subscribers":{"some":{"isMe":{"eq":true}}},"state":{"type":{"nin":["completed","canceled"]}}}"#.into(),
+                _ => format!("{}watcher = currentUser() AND statusCategory != Done ORDER BY updated DESC", self.project_scope(id)),
+            },
             group_by: GroupBy::Status,
+        }
+    }
+
+    /// The JQL prefix limiting a starter View to this Desk's Projects on the Tracker; empty when it lists none.
+    fn project_scope(&self, tracker_id: &str) -> String {
+        let keys: Vec<&str> = self.projects.iter().filter(|project| project.tracker == tracker_id).map(|project| project.key.as_str()).collect();
+        match keys.as_slice() {
+            [] => String::new(),
+            [key] => format!("project = {key} AND "),
+            keys => format!("project in ({}) AND ", keys.join(", ")),
         }
     }
 
@@ -1064,12 +1071,10 @@ mod tests {
                 ]
             );
         }
-        let rest = "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC";
-        assert_eq!(config.desks[0].views[0].query, format!("project in (ABC, XYZ) AND {rest}"));
-        assert_eq!(config.desks[1].views[0].query, format!("project = OPS AND {rest}"));
-        assert_eq!(config.desks[2].views[0].query, rest, "no project listed: everything of mine on the site");
-        for desk in &config.desks[..3] {
-            assert_eq!(desk.views[1].query, "watcher = currentUser() AND statusCategory != Done ORDER BY updated DESC");
+        // Both starter Views share the Desk's project scope; with no project listed they cover the whole site.
+        for (desk, scope) in config.desks[..3].iter().zip(["project in (ABC, XYZ) AND ", "project = OPS AND ", ""]) {
+            let rest = "currentUser() AND statusCategory != Done ORDER BY updated DESC";
+            assert_eq!([&desk.views[0].query, &desk.views[1].query], [&format!("{scope}assignee = {rest}"), &format!("{scope}watcher = {rest}")]);
         }
         assert!(config.desks[3].views.is_empty(), "no tracker, no view");
         let linear = &config.desks[4];
@@ -1085,7 +1090,7 @@ mod tests {
                 DeskTracker::new("jira", Tracker::jira("example.atlassian.net", "demo@example.test")),
                 DeskTracker::new("linear", Tracker::Linear { workspace: "test".into() }),
             ],
-            projects: vec![Project { tracker: "jira".into(), ..project("OPS") }],
+            projects: vec![Project { tracker: "jira".into(), ..project("OPS") }, Project { tracker: "linear".into(), ..project("LIN") }],
             ..Default::default()
         };
         let jira = desk.watching_view("");
@@ -1095,7 +1100,7 @@ mod tests {
                 id: "watching".into(),
                 name: "Watching".into(),
                 tracker: "jira".into(),
-                query: "watcher = currentUser() AND statusCategory != Done ORDER BY updated DESC".into(),
+                query: "project = OPS AND watcher = currentUser() AND statusCategory != Done ORDER BY updated DESC".into(),
                 group_by: GroupBy::Status,
             }
         );

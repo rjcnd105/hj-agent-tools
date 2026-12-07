@@ -64,6 +64,11 @@ impl Terminal {
         self.is_agent() && self.state == "live" && !self.labels.contains_key(REVIEW_LABEL)
     }
 
+    /// A member of an hc-team run. It works for the agent or person that started the team.
+    pub fn is_team_member(&self) -> bool {
+        self.labels.contains_key(TEAM_ROLE_LABEL)
+    }
+
     /// True when this terminal works inside `dir` (a worktree root).
     pub fn is_in(&self, dir: &Path) -> bool {
         self.cwd.as_deref().is_some_and(|cwd| cwd.starts_with(dir))
@@ -283,6 +288,8 @@ fn foreground_cwd(runner: &dyn Runner, address: &str) -> Option<PathBuf> {
 pub(crate) const BRANCH_LABEL: &str = "hj-desk.branch";
 pub(crate) const TICKETS_LABEL: &str = "hj-desk.tickets";
 pub const REVIEW_LABEL: &str = "hj-desk.review";
+/// hc-team labels each member of a team run with its role.
+pub const TEAM_ROLE_LABEL: &str = "hc.team.role";
 
 pub fn parse_spaces(text: &str) -> Result<Vec<Space>> {
     #[derive(Deserialize)]

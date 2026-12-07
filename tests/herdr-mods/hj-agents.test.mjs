@@ -1,11 +1,18 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import { runInNewContext } from "node:vm";
+
+const execFileAsync = promisify(execFile);
 import { HJ_CONFIG, modifiersMatch, openInApp } from "../../herdr/lib/hj-config.js";
 import { createModConfig, SETTINGS_REV } from "../../herdr/lib/mod-config.js";
 import { projectLocation } from "../../herdr/lib/mod-project.js";
 import { defaultsOf } from "../../herdr/lib/mod-settings.js";
+import { createAgentNotices, supportsNoticeAddress } from "../../herdr/lib/agent-notice.js";
 import declaration from "../../herdr/hj-agents/settings.js";
 
 // Load the mod's ESM as-is on Node 20, without a package.json in the mod folder.
@@ -14,11 +21,15 @@ const {
   buildAgentMenuItems,
   buildAgentRows,
   buildClosePlan,
+  buildServerMenuItems,
   buildShellServerGroups,
+  buildStopServerPlan,
   collectDescendantAddresses,
   countServerRows,
   liveChildren,
   openUrlCommand,
+  pruneStoppedServer,
+  resolveParentAgent,
   shortUrl,
   worktreeName,
 } = await import(`data:text/javascript;base64,${source.toString("base64")}`);
@@ -39,6 +50,7 @@ test("Agents server clicks follow the active Project's Links fields, but use the
   } });
   const Agents = runInNewContext(source.replace(/^import [^;]*;\n/gm, "").replace("export default class", "class") + "\nAgents", {
     HJ_CONFIG, modifiersMatch, openInApp, createModConfig, SETTINGS_REV, projectLocation, defaultsOf, declaration,
+    createAgentNotices, supportsNoticeAddress,
     openUrlCommand, shortUrl, View: class {}, h_flex: () => ui, v_flex: () => ui, div: () => ui, Scrollbar: { vertical: () => ui },
     home: () => "/home/user", checking: () => false, window: () => ({ platform: "macos" }),
     spaces: () => [{ id: "space", active: true, folder: "/fallback" }],
@@ -352,4 +364,143 @@ test("liveChildren groups reparented hc.team.parent terminals under the new live
 
   // Process-lifetime close plan still follows t.parent (herdr-core die_with_parent ownership).
   assert.deepEqual(collectDescendantAddresses("t26r", all, panes), ["build1", "role1", "stale-role", "other"]);
+});
+
+test("resolveParentAgent finds direct agent, walks up through server terminals, and returns null for standalone shells", () => {
+  const all = [
+    terminal("t260", { pid: 71095, program: { agent: true, name: "Claude Code" } }),
+    terminal("t-srv", { pid: 72000, parent: "t260", labels: { "hc.team.server": "web" } }),
+    terminal("t-reparented", { pid: 72100, parent: "t-dead", labels: { "hc.team.parent": "t260", "hc.team.server": "api" } }),
+    terminal("t-dead", { state: "finished" }),
+    terminal("t-shell", { pid: 73000, name: "fish" }),
+  ];
+  const agentList = [{ address: "t260" }];
+  assert.equal(resolveParentAgent("t260", all, agentList), "t260");
+  assert.equal(resolveParentAgent("t-srv", all, agentList), "t260");
+  assert.equal(resolveParentAgent("t-reparented", all, agentList), "t260");
+  assert.equal(resolveParentAgent("t-shell", all, agentList), null);
+  assert.equal(resolveParentAgent(null, all, agentList), null);
+});
+
+test("buildStopServerPlan never kills an agent process, kills dedicated hc-team server terminals, and builds minimal notices", () => {
+  const all = [
+    terminal("t260", { pid: 71095, program: { agent: true, name: "Claude Code" } }),
+    terminal("t-srv", { pid: 72000, parent: "t260", labels: { "hc.team.server": "web" } }),
+    terminal("t-reparented", { pid: 72100, parent: "t-old", labels: { "hc.team.parent": "t260", "hc.team.server": "api" } }),
+    terminal("t-shell", { pid: 73000, name: "fish" }),
+  ];
+  const agentList = [{ address: "t260" }];
+
+  // Server running as a child process of a Claude agent: kill only its PID (guarding ownerPid), notify t260.
+  const childOfAgent = buildStopServerPlan(
+    { ownerAddr: "t260", srv: server(443, { pid: 99001, url: "https://productservice-local.systemiic.com" }) },
+    { agents: agentList, terminals: all },
+  );
+  assert.deepEqual(childOfAgent.kill, { kind: "pid", pid: 99001, ownerPid: 71095 });
+  assert.equal(childOfAgent.parentAgent, "t260");
+  assert.equal(childOfAgent.redundantHcSend, false);
+  assert.ok(childOfAgent.notice.text.includes("https://productservice-local.systemiic.com"));
+  assert.ok(childOfAgent.notice.fallbackText.includes("확인"));
+
+  // Safety guard: if srv.pid ever equals the agent terminal's own PID, refuse to kill it.
+  const samePidAsAgent = buildStopServerPlan(
+    { ownerAddr: "t260", srv: server(443, { pid: 71095, url: "https://local.test" }) },
+    { agents: agentList, terminals: all },
+  );
+  assert.equal(samePidAsAgent.kill, null);
+
+  // Dedicated hc-team server terminal directly parented by t260: kill terminal, mark hc send redundant.
+  const dedicated = buildStopServerPlan(
+    { ownerAddr: "t-srv", srv: server(3000, { pid: 72005 }) },
+    { agents: agentList, terminals: all },
+  );
+  assert.deepEqual(dedicated.kill, { kind: "terminal", terminal: "t-srv" });
+  assert.equal(dedicated.parentAgent, "t260");
+  assert.equal(dedicated.redundantHcSend, true);
+
+  // Reparented hc-team server terminal: parentAgent differs from process parent, so fallback send is not redundant.
+  const reparented = buildStopServerPlan(
+    { ownerAddr: "t-reparented", srv: server(3001, { pid: 72105 }) },
+    { agents: agentList, terminals: all },
+  );
+  assert.deepEqual(reparented.kill, { kind: "terminal", terminal: "t-reparented" });
+  assert.equal(reparented.parentAgent, "t260");
+  assert.equal(reparented.redundantHcSend, false);
+
+  // User shell server & detached server: kill PID, no agent to notify.
+  const shellSrv = buildStopServerPlan({ ownerAddr: "t-shell", srv: server(5173, { pid: 73050 }) }, { agents: agentList, terminals: all });
+  assert.deepEqual(shellSrv.kill, { kind: "pid", pid: 73050, ownerPid: 73000 });
+  assert.equal(shellSrv.parentAgent, null);
+  assert.equal(shellSrv.notice, null);
+
+  const detachedSrv = buildStopServerPlan({ ownerAddr: null, srv: server(9931, { pid: 64392 }) }, { agents: agentList, terminals: all });
+  assert.deepEqual(detachedSrv.kill, { kind: "pid", pid: 64392, ownerPid: null });
+  assert.equal(detachedSrv.parentAgent, null);
+});
+
+test("buildServerMenuItems and pruneStoppedServer handle owned and detached servers", () => {
+  const all = [terminal("t260", { pid: 71095, program: { agent: true } })];
+  const ownedItems = buildServerMenuItems(
+    { ownerAddr: "t260", srv: server(443, { pid: 99001, url: "https://productservice-local.systemiic.com" }) },
+    { agents: [{ address: "t260" }], terminals: all },
+  );
+  assert.deepEqual(ownedItems.map((i) => [i.id, i.label, i.hint ?? "", Boolean(i.separator)]), [
+    ["copy-url", "Copy URL", "", false],
+    ["focus-terminal", "Focus terminal", "t260", false],
+    ["stop-server", "Stop server", ":443", true],
+  ]);
+
+  const detachedItems = buildServerMenuItems({ ownerAddr: null, srv: server(9931, { pid: 64392 }) }, { agents: [], terminals: [] });
+  assert.deepEqual(detachedItems.map((i) => i.id), ["copy-url", "stop-server"]);
+
+  const pruned = pruneStoppedServer(
+    {
+      byTerminal: { t260: [server(443, { pid: 99001 }), server(3000, { pid: 99002 })], t261: [server(4000, { pid: 99001 })] },
+      detached: [server(9931, { pid: 64392 }), server(9932, { pid: 64392 }), server(14002, { pid: 43118 })],
+    },
+    { pid: 99001 },
+  );
+  assert.deepEqual(Object.keys(pruned.byTerminal), ["t260"]);
+  assert.deepEqual(pruned.byTerminal.t260.map((s) => s.port), [3000]);
+  assert.deepEqual(pruneStoppedServer(pruned, { pid: 64392 }).detached.map((s) => s.port), [14002]);
+});
+
+test("agent-notices.sh registers hook marker and atomically drains notices once", async () => {
+  const fakeHome = await mkdtemp(join(tmpdir(), "hj-notice-test-"));
+  const script = new URL("../../hooks/agent-notices.sh", import.meta.url).pathname;
+  const env = { ...process.env, HOME: fakeHome, HC_TERMINAL_ID: "t260" };
+  const notices = createAgentNotices({
+    home: () => fakeHome,
+    readTextFile: (path) => readFile(path, "utf8"),
+    exec: async (...args) => ({ code: 0, ...await execFileAsync(...args) }),
+  });
+  try {
+    // Register writes .hooked/t260 with a numeric timestamp.
+    await execFileAsync("/bin/sh", [script, "register"], { env });
+    const marker = JSON.parse(await readFile(join(fakeHome, ".local/state/herdr/agent-notices/.hooked/t260"), "utf8"));
+    assert.equal(typeof marker.at, "number");
+    assert.equal(await notices.isHooked("t260", marker.at + 5000), true);
+    assert.equal(await notices.isHooked("t260", marker.at + 5001), false);
+    assert.equal(await notices.isHooked("other/t260"), false);
+    await assert.rejects(notices.append("../t260", { text: "must not write" }), /Unsupported local/);
+
+    // Draining with no pending notices is a silent no-op.
+    const empty = await execFileAsync("/bin/sh", [script, "drain", "UserPromptSubmit"], { env });
+    assert.equal(empty.stdout, "");
+
+    // Write a pending notice, drain once -> receives hookSpecificOutput JSON; second drain -> empty.
+    const noticePath = join(fakeHome, ".local/state/herdr/agent-notices/t260.jsonl");
+    const text = "[herdr] 사용자가 서버를 종료했습니다: https://local.test (port 443).";
+    await notices.append("t260", { text });
+    const drained = await execFileAsync("/bin/sh", [script, "drain", "PreToolUse"], { env });
+    const parsed = JSON.parse(drained.stdout);
+    assert.equal(parsed.hookSpecificOutput.hookEventName, "PreToolUse");
+    assert.ok(parsed.hookSpecificOutput.additionalContext.includes("https://local.test"));
+    await assert.rejects(stat(noticePath));
+
+    const again = await execFileAsync("/bin/sh", [script, "drain", "PreToolUse"], { env });
+    assert.equal(again.stdout, "");
+  } finally {
+    await rm(fakeHome, { recursive: true, force: true });
+  }
 });

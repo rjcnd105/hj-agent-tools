@@ -308,16 +308,16 @@ impl TicketProvider for Tickets {
         self.with(key, |t| t.clone())
     }
 
-    fn recent_summary_tickets(&self, rules: &SummaryRules, assigned_projects: &[String], since: i64) -> Result<Vec<Ticket>> {
+    fn recent_summary_tickets(&self, rules: &SummaryRules, projects: &[String], since: i64) -> Result<Vec<Ticket>> {
         let tickets = self.tickets.lock().unwrap();
-        let assigned = tickets.iter().filter(|ticket| {
-            rules.include_assigned_tickets
-                && ticket.assignee.as_deref() == Some("me")
-                && (assigned_projects.is_empty() || assigned_projects.iter().any(|project| project == ticket.key.project()))
-        });
+        let assigned = tickets.iter().filter(|ticket| rules.include_assigned_tickets && ticket.assignee.as_deref() == Some("me"));
         let watched = self.watched.iter().filter(|_| rules.include_watched_tickets);
-        let mut recent: Vec<_> =
-            assigned.chain(watched).filter_map(|ticket| time::epoch_seconds(&ticket.updated).filter(|at| *at >= since).map(|at| (at, ticket))).collect();
+        let in_projects = |ticket: &&Ticket| projects.is_empty() || projects.iter().any(|project| project == ticket.key.project());
+        let mut recent: Vec<_> = assigned
+            .chain(watched)
+            .filter(in_projects)
+            .filter_map(|ticket| time::epoch_seconds(&ticket.updated).filter(|at| *at >= since).map(|at| (at, ticket)))
+            .collect();
         recent.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
         Ok(recent.into_iter().take(crate::feed::RECENT_TICKET_LIMIT).map(|(_, ticket)| ticket.clone()).collect())
     }

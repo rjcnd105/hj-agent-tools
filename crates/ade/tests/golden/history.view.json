@@ -1,0 +1,228 @@
+{
+  "author": {
+    "address": null,
+    "app": null,
+    "created_ms": null,
+    "cwd": "/fixture",
+    "machine": null,
+    "model": null,
+    "name": null
+  },
+  "feedback": [
+    {
+      "body": "이 선택을 왜 했는지 더 풀어서 설명해 주세요.",
+      "created_ms": 1796712345006,
+      "entry": "history-fixture.00000000000000000000000000000002",
+      "id": "history-fixture.00000000000000000000000000000006",
+      "intent": "ask",
+      "kind": "feedback",
+      "replies": [
+        {
+          "body": "응답이 늦은 상황에서 재시도를 거듭하면 서버에 같은 요청이 쌓입니다.",
+          "created_ms": 1796712345007,
+          "id": "history-fixture.00000000000000000000000000000007"
+        }
+      ],
+      "resolved": true,
+      "version": 1
+    }
+  ],
+  "head": {
+    "ask": null,
+    "gaps": [],
+    "risk": null,
+    "status": "info",
+    "status_label": "설명",
+    "title": {
+      "t": "결제 재시도는 한 번만 한다"
+    },
+    "verdict": {
+      "t": "지연을 줄이면서 부하를 더 늘리지 않는 방법을 골랐다."
+    }
+  },
+  "history": [
+    {
+      "changed": [],
+      "changed_n": 0,
+      "created_ms": 1796712345001,
+      "id": "history-fixture.00000000000000000000000000000001",
+      "kind": "version",
+      "version": 1,
+      "via": "publish"
+    },
+    {
+      "block": "b-00000000000000000000000000000001",
+      "by": null,
+      "created_ms": 1796712345002,
+      "id": "history-fixture.00000000000000000000000000000002",
+      "kind": "choice",
+      "over": [
+        {
+          "name": "세 번",
+          "why_not": "장애가 길어지면 부하가 커진다"
+        },
+        {
+          "name": "안 함",
+          "why_not": "순간 지연에도 응답을 잃는다"
+        }
+      ],
+      "pick": "한 번",
+      "version": 1,
+      "what": "재시도 횟수",
+      "why": "한 번이면 순간 지연 뒤에 응답을 받을 수 있다"
+    },
+    {
+      "block": "b-00000000000000000000000000000002",
+      "by": null,
+      "created_ms": 1796712345003,
+      "id": "history-fixture.00000000000000000000000000000003",
+      "kind": "choice",
+      "over": [
+        {
+          "name": "요청 본문",
+          "why_not": "기존 요청 형식이 달라진다"
+        }
+      ],
+      "pick": "요청 헤더",
+      "version": 1,
+      "what": "멱등 키 위치",
+      "why": "요청 형식은 그대로 둔다"
+    },
+    {
+      "a": "**중복 결제를 막는다.**\n\n같은 키를 보내면 서버는 새로 결제하지 않고 첫 요청의 결과를 돌려준다.",
+      "block": "b-00000000000000000000000000000002",
+      "by": null,
+      "created_ms": 1796712345004,
+      "id": "history-fixture.00000000000000000000000000000004",
+      "kind": "qa",
+      "q": "왜 같은 키를 다시 보내?",
+      "version": 1
+    },
+    {
+      "changed": [
+        "b-00000000000000000000000000000003"
+      ],
+      "changed_n": 1,
+      "created_ms": 1796712345008,
+      "id": "history-fixture.00000000000000000000000000000008",
+      "kind": "version",
+      "version": 2,
+      "via": "publish"
+    }
+  ],
+  "id": "history-fixture",
+  "overview": {
+    "sections": [
+      {
+        "folded": [
+          "글 접힘"
+        ],
+        "lead": {
+          "t": "재시도 한 번으로 응답을 받았다."
+        },
+        "rank": 1,
+        "section": "s1",
+        "show": []
+      },
+      {
+        "folded": [
+          "글 접힘"
+        ],
+        "lead": {
+          "t": "멱등 키는 헤더에 넣었다."
+        },
+        "rank": 2,
+        "section": "s2",
+        "show": []
+      },
+      {
+        "folded": [
+          "글 접힘"
+        ],
+        "lead": {
+          "t": "별도 환경에서 지연을 재현한다."
+        },
+        "rank": 3,
+        "section": "s3",
+        "show": []
+      }
+    ],
+    "todo": null
+  },
+  "pins": [],
+  "published_ms": 1796712345008,
+  "schema": 1,
+  "sections": [
+    {
+      "blocks": [
+        {
+          "id": "b-00000000000000000000000000000001",
+          "kind": "prose",
+          "ln": [
+            9,
+            9
+          ],
+          "marks": [
+            [
+              19,
+              25,
+              "!"
+            ]
+          ],
+          "md": "재시도 한 번으로 응답을 받았다. 480ms가 걸렸다.",
+          "sub": "p",
+          "title": null
+        }
+      ],
+      "id": "s1",
+      "level": 2,
+      "title": {
+        "t": "재시도는 한 번으로 제한했다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b-00000000000000000000000000000002",
+          "kind": "prose",
+          "ln": [
+            12,
+            12
+          ],
+          "marks": [],
+          "md": "멱등 키는 헤더에 넣었다.",
+          "sub": "p",
+          "title": null
+        }
+      ],
+      "id": "s2",
+      "level": 2,
+      "title": {
+        "t": "결과는 같은 키로 대조했다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b-00000000000000000000000000000003",
+          "kind": "prose",
+          "ln": [
+            15,
+            15
+          ],
+          "marks": [],
+          "md": "별도 환경에서 지연을 재현한다.",
+          "sub": "p",
+          "title": null
+        }
+      ],
+      "id": "s3",
+      "level": 2,
+      "title": {
+        "t": "다음 점검에서는 다시 걸리는 시간을 잰다"
+      }
+    }
+  ],
+  "version": 2,
+  "warnings": []
+}

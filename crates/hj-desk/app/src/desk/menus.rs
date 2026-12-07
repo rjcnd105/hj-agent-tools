@@ -640,11 +640,21 @@ impl HjDesk {
         });
         self.menus.activity.truncate(500);
         self.menus.message = Some(Status::Failed(message.clone()));
-        self.push_action_failure(seq, message, fetch_repo, window, cx);
+        self.push_action_failure(seq, message, fetch_repo, None, window, cx);
         cx.notify();
     }
 
-    fn push_action_failure(&self, seq: u64, message: SharedString, fetch_repo: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+    /// `existing` is a branch the action could not create because it is already there:
+    /// the toast then selects it in place of linking to Activity.
+    fn push_action_failure(
+        &self,
+        seq: u64,
+        message: SharedString,
+        fetch_repo: Option<&str>,
+        existing: Option<(String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Each failed Repository fetch gets its own Activity link. Other action errors
         // still share one slot, and repeat failures in a slot replace its link.
         struct LatestActionFailure;
@@ -657,6 +667,11 @@ impl HjDesk {
         window.push_notification(
             toast.action(move |_, _, cx| {
                 let owner = owner.clone();
+                if let Some((repo, branch)) = existing.clone() {
+                    return Button::new("action-toast-branch").ghost().desk_label("Select branch").on_click(cx.listener(move |_, _, window, cx| {
+                        let _ = owner.update(cx, |desk, cx| desk.reveal_branch(&repo, branch.clone(), window, cx));
+                    }));
+                }
                 Button::new("action-toast-activity").ghost().desk_label("Activity").on_click(cx.listener(move |_, _, _, cx| {
                     let _ = owner.update(cx, |desk, cx| {
                         desk.show_activity(cx);
@@ -827,6 +842,7 @@ impl HjDesk {
                         ViewOp::CopyImage(file) => self.write_ticket_image(file.clone(), false, success_toast, window, cx),
                         ViewOp::SaveImage(file) => self.write_ticket_image(file.clone(), true, success_toast, window, cx),
                         ViewOp::Review(intent) => self.apply_review_action(intent.clone(), window, cx),
+                        ViewOp::StartWithAgent(start) => self.open_branch_start_work(start.clone(), window, cx),
                         _ => self.apply_view_op(job.prepared.view_repo.as_deref(), op.clone(), window, cx),
                     }
                     report.views.push(op);
@@ -1010,6 +1026,19 @@ impl HjDesk {
             .collect()
     }
 
+    /// The Repository whose local `branch` an action ran into: its own Repository first, then the Desk's.
+    fn repository_with_branch(&self, running: &Running, branch: &str) -> Option<String> {
+        let own = match &running.lane {
+            Lane::Repo(repo) => Some(repo.as_str()),
+            Lane::Free | Lane::Shared => None,
+        };
+        let desk = self.desk().into_iter().flat_map(|desk| desk.repos.iter().map(String::as_str));
+        let has = |id: &&str| {
+            self.snapshot.repos.iter().any(|repo| repo.id == *id && repo.branches.iter().any(|ours| ours.kind == git::RefKind::Local && ours.name == branch))
+        };
+        own.into_iter().chain(desk).find(has).or(own).map(str::to_owned)
+    }
+
     fn finish_action(&mut self, seq: u64, report: Report, completion: ActionCompletion, window: &mut Window, cx: &mut Context<Self>) {
         let ActionCompletion { fetch_forge, view_repo, success_toast, on_done } = completion;
         let Some(running) = self.menus.running.remove(&seq) else {
@@ -1036,7 +1065,8 @@ impl HjDesk {
                 format!("{subject} {numbers} created; could not {step}: {line}")
             }
             .into();
-            self.push_action_failure(seq, message.clone(), fetch_repository(&running.target, &running.action), window, cx);
+            let existing = git::existing_branch(error).and_then(|branch| Some((self.repository_with_branch(&running, branch)?, branch.to_owned())));
+            self.push_action_failure(seq, message.clone(), fetch_repository(&running.target, &running.action), existing, window, cx);
             Status::Failed(message)
         } else if let Some(warning) = report.warnings.first() {
             let message: SharedString = format!("{} — {}", running.label, headline(warning)).into();

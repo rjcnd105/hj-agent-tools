@@ -397,8 +397,9 @@ pub trait TicketProvider: Send + Sync {
     /// Comments in thread order (oldest first).
     fn comments(&self, key: &TicketKey) -> Result<Vec<Comment>>;
     /// Extra Summary candidates from at most one bounded, read-only query.
-    /// Restrict only the assignment rule to `assigned_projects` (empty means all) before applying the query limit.
-    fn recent_summary_tickets(&self, _rules: &SummaryRules, _assigned_projects: &[String], _since: i64) -> Result<Vec<Ticket>> {
+    /// Restrict the assignment and watch rules to `projects` (empty means all) before applying the query limit;
+    /// extra JQL keeps the reach its author wrote.
+    fn recent_summary_tickets(&self, _rules: &SummaryRules, _projects: &[String], _since: i64) -> Result<Vec<Ticket>> {
         Ok(Vec::new())
     }
     /// A viewer ID already available without network access.
@@ -491,8 +492,8 @@ impl TicketProvider for ReadOnlyTicketProvider {
     fn comments(&self, key: &TicketKey) -> Result<Vec<Comment>> {
         self.inner.comments(key)
     }
-    fn recent_summary_tickets(&self, rules: &SummaryRules, assigned_projects: &[String], since: i64) -> Result<Vec<Ticket>> {
-        self.inner.recent_summary_tickets(rules, assigned_projects, since)
+    fn recent_summary_tickets(&self, rules: &SummaryRules, projects: &[String], since: i64) -> Result<Vec<Ticket>> {
+        self.inner.recent_summary_tickets(rules, projects, since)
     }
     fn recent_comments(&self, scope: &RecentTicketScope, since: i64, limit: usize) -> Result<Vec<TicketCommentEntry>> {
         self.inner.recent_comments(scope, since, limit)
@@ -774,9 +775,9 @@ mod tests {
             fn attachment(&self, file: &Attachment) -> Result<Vec<u8>> {
                 Ok(self.called("attachment", file.name.as_bytes().to_vec()))
             }
-            fn recent_summary_tickets(&self, rules: &SummaryRules, assigned_projects: &[String], since: i64) -> Result<Vec<Ticket>> {
+            fn recent_summary_tickets(&self, rules: &SummaryRules, projects: &[String], since: i64) -> Result<Vec<Ticket>> {
                 assert!(rules.include_watched_tickets);
-                assert_eq!(assigned_projects, ["ABC"]);
+                assert_eq!(projects, ["ABC"]);
                 assert_eq!(since, 120);
                 Ok(self.called("recent_summary_tickets", vec![]))
             }

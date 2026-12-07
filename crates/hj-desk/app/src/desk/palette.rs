@@ -632,7 +632,7 @@ mod tests {
             let palette = view(&desk, cx);
             let groups = &palette.read(cx).groups;
             assert!(groups[0].title.ends_with(" — Agent & Workspace"));
-            let expected = ["Go to agent (pi, blocked)", "Ask agent… (blocked: reply in Herdr)", "Open in Zed", "Open in Cursor"];
+            let expected = ["Go to agent (pi, blocked)", "Ask agent… (blocked: reply in Herdr)", "Start with Agent…"];
             for (index, label) in expected.into_iter().enumerate() {
                 let row = window.within("desk-palette").find(IndexPath::new(index));
                 assert_eq!(row.label(), Some(label));

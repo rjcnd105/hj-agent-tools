@@ -176,7 +176,7 @@ export function describeTerminalHarness(term) {
   else { chosen = fg.length ? fg : root; fromCmd = chosen.length ? describeRoleCommand(chosen) : null; }
   const progKey = String(term.program?.key ?? "").toLowerCase();
   const progName = term.program?.name ?? "";
-  const progMap = { claude: ["Claude", "claude"], codex: ["Codex", "codex"], pi: ["Pi", "pi"], "pi-bolt": ["Pi-Bolt", "pi"], agy: ["Antigravity", "antigravity"], antigravity: ["Antigravity", "antigravity"] };
+  const progMap = { claude: ["Claude", "claude"], codex: ["Codex", "codex"], pi: ["Pi", "pi"], agy: ["Antigravity", "antigravity"], antigravity: ["Antigravity", "antigravity"] };
   const cmdText = chosen.length ? [chosen[0].split(/[\\/]/).pop(), ...chosen.slice(1)].join(" ").slice(0, 120) : "";
   if (fromCmd && !fromCmd.error) {
     const knownProg = Object.hasOwn(progMap, progKey) ? progMap[progKey] : null;
@@ -903,7 +903,6 @@ export function describeRoleCommand(command, routeError) {
   const basename = executable.split(/[\\/]/).pop();
   const harness = {
     claude: ["Claude", "claude"], codex: ["Codex", "codex"], pi: ["Pi", "pi"],
-    "pi-bolt": ["Pi-Bolt", "pi"],
     agy: ["Antigravity", "antigravity"],
   };
   const [name, icon] = Object.hasOwn(harness, basename) ? harness[basename] : [basename, null];

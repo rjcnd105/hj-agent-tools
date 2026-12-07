@@ -1,0 +1,22 @@
+{
+  "mcpServers": {
+    "e2e": {
+      "type": "stdio",
+      "command": "mcp-lazy",
+      "args": [
+        "--idle-secs",
+        "0",
+        "--cache-file",
+        "./crates/hj-desk/e2e/e2e.config.ts",
+        "--",
+        "./crates/hj-desk/e2e/node_modules/.bin/e2e",
+        "mcp",
+        "--config",
+        "./crates/hj-desk/e2e/e2e.config.ts"
+      ],
+      "env": {
+        "E2E_TELEMETRY_DISABLED": "1"
+      }
+    }
+  }
+}

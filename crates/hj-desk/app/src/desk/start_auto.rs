@@ -11,14 +11,17 @@ use gpui_kit::component::{
     checkbox::Checkbox,
     input::{Textarea, TextareaState},
 };
-use hj_desk_core::action::{AutoWork, AutoWorkInput, AutoWorkLaunch, MAX_PARALLEL_STARTS, StartAgent};
-use hj_desk_core::auto_work::{self, ExecutionChoice, WorkMode};
+use hj_desk_core::action::{AutoWork, AutoWorkInput, AutoWorkLaunch, BranchStart, MAX_PARALLEL_STARTS, StartAgent};
+use hj_desk_core::auto_work::{self, BranchSummaries, ExecutionChoice, WorkMode};
 use hj_desk_core::herdr::{self, TeamPreset};
-use hj_desk_core::run::Runner;
+use hj_desk_core::run::{Output, Runner};
+use hj_desk_core::workitem::BranchNaming;
 
 const TITLE: &str = "Start with Agent";
 const WIDTH: f32 = 540.;
 const OVERLAY_FONT: gpui_kit::Pixels = px(12.);
+/// How long Start waits for the Branch Naming generator before naming by title.
+const NAMING_TIMEOUT: Duration = Duration::from_secs(45);
 
 struct StartAutoForm {
     desk: WeakEntity<HjDesk>,
@@ -39,20 +42,54 @@ struct StartAutoForm {
     preview: Result<AutoWork, String>,
     submitted: bool,
     loader: Option<Task<()>>,
+    /// The Branch Naming generator at work; a new branch waits for it.
+    naming: Option<Task<()>>,
+    /// Why the new branches are named by title after all.
+    naming_note: Option<String>,
 }
 
 impl HjDesk {
     pub(super) fn open_auto_start_work(&mut self, tickets: Vec<Ticket>, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(session), Some(desk), false) = (&self.session, self.desk(), tickets.is_empty()) else { return };
+        if !tickets.is_empty() {
+            self.open_start_with_agent(tickets, None, window, cx);
+        }
+    }
+
+    /// Start with Agent on a branch picked in the Graph, Worktrees or Work. Its Repository and
+    /// branch are fixed; the Tickets named in the branch, when loaded, give the prompt its context.
+    pub(super) fn open_branch_start_work(&mut self, start: BranchStart, window: &mut Window, cx: &mut Context<Self>) {
+        if self.snapshot.repo_env(&start.repo).is_none() {
+            self.action_error(format!("{} is no longer in this Desk", start.repo), window, cx);
+            return;
+        }
+        let views = self.summary_views();
+        let tickets = TicketKey::find_all(&start.branch)
+            .into_iter()
+            .filter_map(|key| {
+                let mut known = self.tickets.all().iter().chain(views.iter().flat_map(|(_, view)| view.tickets.iter()));
+                known.find(|ticket| ticket.key == key).cloned()
+            })
+            .collect();
+        self.open_start_with_agent(tickets, Some(start), window, cx);
+    }
+
+    fn open_start_with_agent(&mut self, tickets: Vec<Ticket>, branch: Option<BranchStart>, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(session), Some(desk)) = (&self.session, self.desk()) else { return };
         let env = self.snapshot.env(&session.config);
-        let repos = desk.repos.iter().filter(|id| self.snapshot.repo_env(id).is_some()).cloned().collect::<Vec<_>>();
+        let repos = match &branch {
+            Some(start) => vec![start.repo.clone()],
+            None => desk.repos.iter().filter(|id| self.snapshot.repo_env(id).is_some()).cloned().collect::<Vec<_>>(),
+        };
         let matches = action::start_repos(&env, &tickets);
         let active = self.active_repository().filter(|repo| repos.contains(&repo.id));
-        let repo = active
-            .filter(|repo| matches.iter().any(|candidate| candidate.id == repo.id))
-            .or_else(|| matches.into_iter().find(|repo| repos.contains(&repo.id)))
-            .or(active)
-            .or_else(|| self.snapshot.repo_env(repos.first()?));
+        let repo = match &branch {
+            Some(start) => self.snapshot.repo_env(&start.repo),
+            None => active
+                .filter(|repo| matches.iter().any(|candidate| candidate.id == repo.id))
+                .or_else(|| matches.into_iter().find(|repo| repos.contains(&repo.id)))
+                .or(active)
+                .or_else(|| self.snapshot.repo_env(repos.first()?)),
+        };
         let running = running_agents::for_tickets(&self.snapshot, &session.config, desk, tickets.iter().map(|ticket| (&ticket.key, ticket.source.as_ref())));
         if repo.is_none() && !running.iter().any(RunningAgent::can_send) {
             self.action_error("Add a Repository or open a running Agent in Herdr", window, cx);
@@ -61,11 +98,12 @@ impl HjDesk {
         let agents = session.config.agents.iter().filter(|agent| agent.name != "none").map(|agent| agent.name.clone()).collect();
         let base = StartAutoForm::base_picker(&self.snapshot, repo, window, cx);
         let preset_source = repo.map(|repo| (session.backend.runner.clone(), repo.path.clone()));
+        let namer = (session.backend.clone(), session.config.branch.clone(), repo.map(|repo| repo.path.clone()));
         let (create_worktree, start_server) = launch_defaults(repo.and_then(|repo| session.config.repo(&repo.id)));
         let input = AutoWorkInput {
             desk: desk.name.clone(),
             repo: repo.map(|repo| repo.id.clone()).unwrap_or_default(),
-            mode: WorkMode::Combined,
+            mode: if branch.is_some() { WorkMode::Branch } else { WorkMode::Combined },
             create_worktree,
             start_server,
             base: repo.map(|repo| repo.base.clone()).unwrap_or_default(),
@@ -73,6 +111,8 @@ impl HjDesk {
             available_presets: vec![],
             manual: None,
             edited_prompts: vec![],
+            branch,
+            summaries: BranchSummaries::default(),
         };
         let preview = action::plan_auto_work(&env, &tickets, &input).map_err(|error| error.to_string());
         let displayed = if repo.is_none() {
@@ -102,9 +142,15 @@ impl HjDesk {
             preview,
             submitted: false,
             loader: None,
+            naming: None,
+            naming_note: None,
         });
-        form.update(cx, |form, cx| form.load_presets(preset_source, window, cx));
-        let focus = if repo.is_some() { form.read(cx).base.focus_handle(cx) } else { form.read(cx).prompt.read(cx).focus_handle(cx) };
+        form.update(cx, |form, cx| {
+            form.load_presets(preset_source, window, cx);
+            form.name_branches(namer, window, cx);
+        });
+        let base_first = repo.is_some() && form.read(cx).input.mode != WorkMode::Branch;
+        let focus = if base_first { form.read(cx).base.focus_handle(cx) } else { form.read(cx).prompt.read(cx).focus_handle(cx) };
         window.open_dialog(cx, move |dialog, _, cx| {
             let disabled = !form.read(cx).can_submit();
             let verb = if form.read(cx).existing_route() { "Send to Herdr" } else { "Start" };
@@ -169,6 +215,61 @@ impl StartAutoForm {
         }));
     }
 
+    /// Asks the Branch Naming generator to summarize the Tickets, reading the descriptions the
+    /// Snapshot lacks from their Trackers. Without an answer the branches keep their titles.
+    fn name_branches(&mut self, (backend, naming, cwd): (Arc<Backend>, BranchNaming, Option<PathBuf>), window: &mut Window, cx: &mut Context<Self>) {
+        let BranchNaming { generator, slug_max: max, .. } = naming;
+        let Some(namer) = generator.first().cloned().filter(|_| self.input.branch.is_none() && !self.repos.is_empty() && !self.tickets.is_empty()) else {
+            return;
+        };
+        let mut tickets = self.tickets.clone();
+        self.naming = Some(cx.spawn_in(window, async move |form, cx| {
+            let work = cx.background_spawn(async move {
+                for ticket in tickets.iter_mut().filter(|ticket| ticket.description.is_empty()).take(MAX_PARALLEL_STARTS) {
+                    if let Ok(full) = backend.trackers.for_ticket(&ticket.key, ticket.source.as_ref()).and_then(|tracker| tracker.ticket(&ticket.key)) {
+                        ticket.description = full.description;
+                    }
+                }
+                let cmd = auto_work::branch_summary_cmd(&generator, &tickets, max).context("no Branch Naming generator")?;
+                let cmd = match cwd {
+                    Some(dir) => cmd.cwd(dir),
+                    None => cmd,
+                };
+                backend.runner.run(&cmd).and_then(Output::ok).map(|output| BranchSummaries::parse(&output, &tickets, max))
+            });
+            let timeout = cx.background_executor().timer(NAMING_TIMEOUT);
+            let result = smol::future::or(async { Some(work.await) }, async {
+                timeout.await;
+                None
+            })
+            .await;
+            let _ = form.update_in(cx, |form, window, cx| {
+                let (summaries, note) = match result {
+                    Some(Ok(summaries)) if summaries != BranchSummaries::default() => (summaries, None),
+                    Some(Ok(_)) => (BranchSummaries::default(), Some(format!("{namer} gave no branch summary · Named by title"))),
+                    Some(Err(error)) => {
+                        let reason = format!("{error:#}");
+                        (
+                            BranchSummaries::default(),
+                            Some(format!("{namer} could not name the branch: {} · Named by title", reason.lines().next().unwrap_or_default())),
+                        )
+                    }
+                    None => (BranchSummaries::default(), Some(format!("{namer} took too long to name the branch · Named by title"))),
+                };
+                form.naming = None;
+                form.naming_note = note;
+                form.store_edit(cx);
+                form.input.summaries = summaries;
+                form.update_preview(window, cx);
+            });
+        }));
+    }
+
+    /// A new branch is named only once the generator answers.
+    fn naming_branches(&self) -> bool {
+        self.naming.is_some() && matches!(self.input.mode, WorkMode::Combined | WorkMode::Parallel)
+    }
+
     fn edit_slots(&mut self) -> &mut [Option<String>] {
         if self.input.mode == WorkMode::Parallel { &mut self.ticket_edits } else { &mut self.edits }
     }
@@ -224,7 +325,9 @@ impl StartAutoForm {
             && if self.existing_route() {
                 self.selected_agent().is_some()
             } else {
-                self.preview.is_ok() && (self.presets.is_some() || matches!(self.input.manual, Some(ExecutionChoice::SingleAgent(_))))
+                self.preview.is_ok()
+                    && !self.naming_branches()
+                    && (self.presets.is_some() || matches!(self.input.manual, Some(ExecutionChoice::SingleAgent(_))))
             }
     }
 
@@ -303,11 +406,15 @@ impl StartAutoForm {
 
     fn launch_options(&self, cx: &Context<Self>) -> impl IntoElement {
         let mode = self.input.mode;
-        let worktree = mode.creates_worktree(self.input.create_worktree);
+        let mut worktree = mode.creates_worktree(self.input.create_worktree);
         let worktree_reason = match mode {
             WorkMode::Combined => None,
             WorkMode::CurrentBranch => Some("Uses the current branch’s checkout"),
             WorkMode::Parallel => Some("Parallel branches require separate worktrees"),
+            WorkMode::Branch => {
+                worktree = self.preview.as_ref().ok().and_then(|plan| plan.launches.first()).is_some_and(|launch| launch.item.worktree.is_none());
+                Some(if worktree { "This branch gets its own worktree" } else { "Uses this branch’s worktree" })
+            }
         };
         let has_server = self.desk.upgrade().is_some_and(|desk| desk.read(cx).snapshot.repo_env(&self.input.repo).is_some_and(|repo| repo.server.is_some()));
         let server_reason = (!has_server).then_some("No local dev server is configured for this repository");
@@ -502,6 +609,7 @@ impl Render for StartAutoForm {
         let existing = self.existing_route();
         let parallel = !existing && self.input.mode == WorkMode::Parallel;
         let current = !existing && self.input.mode == WorkMode::CurrentBranch;
+        let picked = self.input.branch.as_ref().filter(|_| self.input.mode == WorkMode::Branch);
         let auto = self.input.manual.is_none();
         let recommendation = if existing {
             "Use the Agent’s checkout · No new branch or Worktree".into()
@@ -517,7 +625,12 @@ impl Render for StartAutoForm {
                 format!("{} → {} · {rationale}", if auto { "Auto" } else { "Manual" }, agent_label(launch))
             })
         };
-        let subtitle = if self.tickets.len() == 1 { self.tickets[0].key.to_string() } else { format!("{} tickets selected", self.tickets.len()) };
+        let subtitle = match (picked, self.tickets.len()) {
+            (Some(start), 0) => start.branch.clone(),
+            (Some(start), _) => format!("{} · {}", start.branch, self.tickets.iter().map(|ticket| ticket.key.as_str()).collect::<Vec<_>>().join(", ")),
+            (None, 1) => self.tickets[0].key.to_string(),
+            (None, count) => format!("{count} tickets selected"),
+        };
         let muted = theme.muted_foreground;
         v_flex()
             .id("start-auto-dialog")
@@ -529,13 +642,26 @@ impl Render for StartAutoForm {
             .gap_3()
             .text_size(OVERLAY_FONT)
             .child(div().text_color(muted).child(subtitle))
-            .when(!existing, |form| form.child(v_flex().gap_1().child(field_label("Work mode", cx)).child(self.modes(cx))))
+            .when(!existing && picked.is_none(), |form| form.child(v_flex().gap_1().child(field_label("Work mode", cx)).child(self.modes(cx))))
             .when(!existing, |form| {
                 form.child(
                     h_flex()
                         .items_start()
                         .gap_2()
-                        .child(v_flex().flex_1().min_w_0().gap_1().child(field_label("Repository", cx)).child(self.repo_picker(cx)))
+                        .child(v_flex().flex_1().min_w_0().gap_1().child(field_label("Repository", cx)).map(|column| match picked {
+                            Some(start) => column.child(div().h_6().flex().items_center().child(start.repo.clone())),
+                            None => column.child(self.repo_picker(cx)),
+                        }))
+                        .when_some(picked, |row, start| {
+                            row.child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(field_label("Branch", cx))
+                                    .child(div().h_6().flex().items_center().child(branch_text(&start.branch, cx))),
+                            )
+                        })
                         .when(current, |row| {
                             row.child(
                                 v_flex()
@@ -546,7 +672,7 @@ impl Render for StartAutoForm {
                                     .child(div().h_6().flex().items_center().child(branch_text(self.input.head.as_deref().unwrap_or("Detached HEAD"), cx))),
                             )
                         })
-                        .when(!current, |row| {
+                        .when(!current && picked.is_none(), |row| {
                             row.child(v_flex().flex_1().min_w_0().gap_1().child(field_label("Base", cx)).child(div().h_6().child(self.base.control(
                                 "start-auto-base",
                                 "Base branch",
@@ -570,7 +696,10 @@ impl Render for StartAutoForm {
                     .text_color(muted),
                 )
             })
-            .when(!existing && !current && !launches.is_empty(), |form| {
+            .when(!existing && self.naming_branches(), |form| {
+                form.child(label_line("start-auto-naming", "Naming the branch from the Tickets…".into()).text_color(muted))
+            })
+            .when(!existing && !current && picked.is_none() && !launches.is_empty() && !self.naming_branches(), |form| {
                 form.child(
                     v_flex()
                         .id("start-auto-branches")
@@ -595,6 +724,9 @@ impl Render for StartAutoForm {
                                 })
                         })),
                 )
+            })
+            .when_some(self.naming_note.clone().filter(|_| !existing && !current && picked.is_none()), |form, note| {
+                form.child(label_line("start-auto-naming-note", note).text_color(muted))
             })
             .child(
                 v_flex()

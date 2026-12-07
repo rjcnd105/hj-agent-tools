@@ -99,9 +99,9 @@ Design principle:
   }
   ```
 - Route keys match `/^[a-z0-9][a-z0-9-]{0,31}$/`; each entry has non-empty `command: string[]`, optional `why: string`, optional `readOnly: boolean`, and optional `fallbacks: [{ model?, effort?, command?, note? }]`. Optional top-level `models` maps curated model IDs to `{ harness, command, effortFlag?, efforts?, readOnlyArgs?, tier?, note? }`.
-- `hc-team routes [--json]`: returns `{ routesPath, reviewed, models? (when defined), routes, usage: { <routeName>: ["<preset>.<role>", ...] }, literalRoles: ["<preset>.<role>", ...] }`.
+- `hc-team routes [--json]`: returns `{ routesPath, reviewed, models? (when defined), syncedModels, routes, usage: { <routeName>: ["<preset>.<role>", ...] }, literalRoles: ["<preset>.<role>", ...] }`. `routes` is the table as stored; `syncedModels` maps `provider/model` (Pi) or `claude-*` IDs to `models`-shaped entries read from the harnesses' own settings ([schema](schema.md#model-routing-file)).
 - `hc-team routes save (--json <str> | --file <path> | --stdin) [--expected-sha <sha>]`: validates and writes `_routes.json` atomically.
-- `hc-team preset list` / `preset get --merged`: resolves each role's `route` into `command` (preserving `route` name; if unresolved, sets `routeError: "unknown route: <name>"` instead of crashing the whole list). `preset list --json` also returns `routesReviewed`, `routes`, `routesSha`, `errors: [{ id, path, message }]`, and each item includes `globalSha` (sha256 of raw global file for conflict checks).
+- `hc-team preset list` / `preset get --merged`: resolves each role's `route` into `command`, with a bare-model Pi command bound to Pi's scope (preserving `route` name; if unresolved, sets `routeError: "unknown route: <name>"` instead of crashing the whole list). `preset list --json` also returns `routesReviewed`, `routes`, `routesSha`, `errors: [{ id, path, message }]`, and each item includes `globalSha` (sha256 of raw global file for conflict checks).
 
 ### Overlay Merge (`docs/agent-presets/<id>/preset.json`)
 

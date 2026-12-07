@@ -1,0 +1,9 @@
+[Artifact pin] Review fixture (v1) · <artifact>
+Comment: <comment>
+Block: <block>
+Block starts: "First."
+Clarify this.
+Change only this block.
+Read: ade --store '<store>' read --block '<block>' -- '<artifact>'
+Patch: ade --store '<store>' patch --block '<block>' --version '1' -- '<artifact>' '-'
+Reply: ade --store '<store>' comment reply --body '<what changed>' -- '<comment>'

@@ -1,0 +1,182 @@
+{
+  "author": {
+    "address": null,
+    "app": null,
+    "created_ms": null,
+    "cwd": "/fixture",
+    "machine": null,
+    "model": "qa",
+    "name": null
+  },
+  "feedback": [],
+  "head": {
+    "ask": null,
+    "gaps": [],
+    "risk": null,
+    "status": "partial",
+    "status_label": "진행 중",
+    "title": {
+      "t": "미확인 항목 집계"
+    },
+    "verdict": {
+      "t": "남은 확인 2개다."
+    }
+  },
+  "history": [],
+  "id": "f6-unknown",
+  "overview": {
+    "sections": [
+      {
+        "folded": [
+          "표 접힘"
+        ],
+        "lead": null,
+        "rank": 1,
+        "section": "s1",
+        "show": [
+          {
+            "as": "band",
+            "block": "b1"
+          }
+        ]
+      }
+    ],
+    "todo": null
+  },
+  "pins": [],
+  "published_ms": 1796712345000,
+  "schema": 1,
+  "sections": [
+    {
+      "blocks": [
+        {
+          "band": {
+            "groups": [
+              {
+                "count": 2,
+                "items": [
+                  {
+                    "name": {
+                      "t": "첫째"
+                    },
+                    "odd": false,
+                    "what": [
+                      {
+                        "t": "상태"
+                      },
+                      {
+                        "t": "로그인"
+                      }
+                    ]
+                  },
+                  {
+                    "name": {
+                      "t": "둘째"
+                    },
+                    "odd": false,
+                    "what": [
+                      {
+                        "t": "상태"
+                      },
+                      {
+                        "t": "결제"
+                      }
+                    ]
+                  }
+                ],
+                "label": "일부 미확인",
+                "tone": "wn",
+                "unknown": 2
+              }
+            ],
+            "note": "결과는 2개 모두 됨"
+          },
+          "head": [
+            {
+              "t": "항목"
+            },
+            {
+              "t": "상태"
+            },
+            {
+              "t": "결과"
+            },
+            {
+              "t": "미확인"
+            }
+          ],
+          "id": "b1",
+          "kind": "states",
+          "ln": [
+            9,
+            14
+          ],
+          "rows": [
+            {
+              "cells": [
+                {
+                  "t": "첫째",
+                  "tone": null
+                },
+                {
+                  "t": "미확인",
+                  "tone": "wn"
+                },
+                {
+                  "t": "됨",
+                  "tone": "gd"
+                },
+                {
+                  "t": "로그인",
+                  "tone": "wn"
+                }
+              ],
+              "group": 0
+            },
+            {
+              "cells": [
+                {
+                  "t": "둘째",
+                  "tone": null
+                },
+                {
+                  "t": "미확인",
+                  "tone": "wn"
+                },
+                {
+                  "t": "됨",
+                  "tone": "gd"
+                },
+                {
+                  "t": "결제",
+                  "tone": "wn"
+                }
+              ],
+              "group": 0
+            }
+          ],
+          "state_cols": [
+            false,
+            true,
+            true,
+            true
+          ],
+          "title": null
+        }
+      ],
+      "id": "s1",
+      "level": 2,
+      "title": {
+        "t": "두 항목을 아직 확인하지 못했다"
+      }
+    }
+  ],
+  "version": 1,
+  "warnings": [
+    {
+      "code": "no-mark",
+      "ln": 8,
+      "msg": "no anomaly is marked in the body"
+    }
+  ]
+}

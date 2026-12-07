@@ -6,7 +6,7 @@ import vm from "node:vm";
 
 // The mod imports nothing from herdr in model.js, so it loads as a plain module.
 const source = await readFile(new URL("../../herdr/hj-review/model.js", import.meta.url));
-const { FEEDBACK_CHARS, unligature, cells, wrap, diffRows, parseDiff, addedRows, parseFiles, painter, segments, pieces, spans, range, anchor, anchorRow, moved, place, feedback } =
+const { FEEDBACK_CHARS, unligature, cells, wrap, diffRows, parseDiff, addedRows, fileLines, annotateGaps, hasGaps, expandGap, expandAll, parseFiles, painter, segments, pieces, spans, range, anchor, anchorRow, moved, place, feedback } =
   await import(`data:text/javascript;base64,${source.toString("base64")}`);
 
 const DIFF = [
@@ -402,4 +402,109 @@ test("feedback fences excerpts past their backticks and drops them when too long
   assert.ok(short.includes("big.txt:1\ntoo big"));
   assert.ok(!short.includes("xxxx"));
   assert.equal(feedback({ ...REVIEW, comments: [{ ...big, body: "y".repeat(FEEDBACK_CHARS) }] }), null);
+});
+
+test("annotateGaps finds leading, between-hunk, and trailing hidden line ranges", () => {
+  const diff = [
+    "@@ -4,3 +4,4 @@ fn a",
+    " line4",
+    "+added",
+    " line5",
+    " line6",
+    "@@ -10,2 +11,2 @@ fn b",
+    " line10",
+    "-old11",
+    "+new11",
+  ].join("\n");
+  const base = parseDiff(diff).rows;
+  const annotated = annotateGaps(base, 14);
+  assert.equal(hasGaps(annotated), true);
+  assert.deepEqual(annotated[0].gap, { oldStart: 1, newStart: 1, count: 3, where: "top" });
+  assert.deepEqual(annotated[5].gap, { oldStart: 7, newStart: 8, count: 3, where: "between" });
+  assert.deepEqual(annotated.at(-1).gap, { oldStart: 12, newStart: 13, count: 2, where: "bottom" });
+
+  // No trailing gap when totalNewLines is null or already reached.
+  assert.equal(annotateGaps(base, null).at(-1).gap, undefined);
+  assert.equal(annotateGaps(base, 12).at(-1).gap, undefined);
+
+  // First hunk starting at line 1 has no top gap.
+  const fromOne = annotateGaps(diffRows(["@@ -1,2 +1,2 @@", "-a", "+b", " c"]), 2);
+  assert.equal(fromOne[0].gap, undefined);
+  assert.equal(hasGaps(fromOne), false);
+});
+
+test("expandGap supports full, upward, and downward expansion and untabs expanded lines", () => {
+  const src = fileLines([
+    "l1", "l2", "l3", "line4", "added", "line5", "line6",
+    "\tl7", "l8", "l9", "line10", "new11", "l13", "l14",
+  ].join("\n") + "\n");
+  const diff = [
+    "@@ -4,3 +4,4 @@ fn a",
+    " line4",
+    "+added",
+    " line5",
+    " line6",
+    "@@ -10,2 +11,2 @@ fn b",
+    " line10",
+    "-old11",
+    "+new11",
+  ].join("\n");
+  const annotated = annotateGaps(parseDiff(diff).rows, src.length);
+
+  // Partial downward expansion on middle gap (1 of 3 lines).
+  const down1 = expandGap(annotated, 5, src, { from: "down", count: 1 });
+  assert.deepEqual(down1[5], { kind: " ", old: 7, new: 8, text: "    l7" });
+  assert.deepEqual(down1[6].gap, { oldStart: 8, newStart: 9, count: 2, where: "between" });
+
+  // Partial upward expansion on remaining middle gap (1 of 2 lines).
+  const up1 = expandGap(down1, 6, src, { from: "up", count: 1 });
+  assert.deepEqual(up1[6].gap, { oldStart: 8, newStart: 9, count: 1, where: "between" });
+  assert.deepEqual(up1[7], { kind: " ", old: 9, new: 10, text: "l9" });
+
+  // Expanding remaining 1 line removes the hunk separator completely.
+  const doneMid = expandGap(up1, 6, src, { from: "all" });
+  assert.deepEqual(doneMid[6], { kind: " ", old: 8, new: 9, text: "l8" });
+  assert.equal(doneMid.filter((r) => r.kind === "@").length, 2); // only top and bottom remain
+
+  // Out-of-bounds sourceLines leaves rows untouched.
+  assert.equal(expandGap(annotated, 5, ["short"]), annotated);
+});
+
+test("expandAll reveals the entire file continuously so syntax painting crosses former hunks", () => {
+  const src = fileLines([
+    "/* start", "mid", "end */", "line4", "added", "line5", "line6",
+    "l7", "l8", "l9", "line10", "new11", "l13", "l14",
+  ].join("\n"));
+  const diff = [
+    "@@ -4,3 +4,4 @@",
+    " line4",
+    "+added",
+    " line5",
+    " line6",
+    "@@ -10,2 +11,2 @@",
+    " line10",
+    "-old11",
+    "+new11",
+  ].join("\n");
+  const annotated = annotateGaps(parseDiff(diff).rows, src.length);
+  const full = expandAll(annotated, src);
+  assert.equal(hasGaps(full), false);
+  assert.equal(full.some((r) => r.kind === "@"), false);
+  // New side lines are contiguous 1..14 (with one removed old11 row alongside new11).
+  assert.deepEqual(full.filter((r) => r.new !== undefined).map((r) => r.new), Array.from({ length: 14 }, (_, k) => k + 1));
+  assert.deepEqual(full.filter((r) => r.old !== undefined).map((r) => r.old), Array.from({ length: 13 }, (_, k) => k + 1));
+
+  // Leading `@@ -1,… +1,… @@` with no top gap is also dropped on expandAll.
+  const fromOne = annotateGaps(diffRows(["@@ -1,1 +1,1 @@", "-a", "+b"]), 3);
+  const fullFromOne = expandAll(fromOne, ["b", "c", "d"]);
+  assert.equal(fullFromOne.some((r) => r.kind === "@"), false);
+  assert.deepEqual(fullFromOne.map((r) => [r.kind, r.old, r.new, r.text]), [
+    ["-", 1, undefined, "a"],
+    ["+", undefined, 1, "b"],
+    [" ", 2, 2, "c"],
+    [" ", 3, 3, "d"],
+  ]);
+
+  // Exceeding maxRows leaves rows unchanged.
+  assert.equal(expandAll(annotated, src, Infinity, 5), annotated);
 });

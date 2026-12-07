@@ -3,12 +3,49 @@
   "hooks": {
     "SessionStart": [
       {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/agent-notices.sh\" register 2>/dev/null || true",
+            "timeout": 5
+          }
+        ]
+      },
+      {
         "matcher": "compact|resume|clear",
         "hooks": [
           {
             "type": "command",
             "command": "if command -v hc-team >/dev/null 2>&1; then hc-team po-brief --hook claude; elif [ -x \"$HOME/.local/bin/hc-team\" ]; then \"$HOME/.local/bin/hc-team\" po-brief --hook claude; else node \"${CLAUDE_PLUGIN_ROOT}/skills/hc-team/scripts/hc-team.mjs\" po-brief --hook claude; fi 2>/dev/null || true",
             "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -n \"${HC_TERMINAL_ID:-}\" ] && [ -s \"$HOME/.local/state/herdr/agent-notices/$HC_TERMINAL_ID.jsonl\" ] && sh \"${CLAUDE_PLUGIN_ROOT}/hooks/agent-notices.sh\" drain UserPromptSubmit 2>/dev/null || true",
+            "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "[ -n \"${HC_TERMINAL_ID:-}\" ] && command -v ade >/dev/null 2>&1 && ade log remind --hook claude 2>/dev/null || true",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -n \"${HC_TERMINAL_ID:-}\" ] && [ -s \"$HOME/.local/state/herdr/agent-notices/$HC_TERMINAL_ID.jsonl\" ] && sh \"${CLAUDE_PLUGIN_ROOT}/hooks/agent-notices.sh\" drain PreToolUse 2>/dev/null || true",
+            "timeout": 5
           }
         ]
       }

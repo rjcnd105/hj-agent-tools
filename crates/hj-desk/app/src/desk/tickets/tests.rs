@@ -452,7 +452,7 @@ fn watching_view_is_added_selected_and_disabled_without_a_settings_watch(cx: &mu
     let saved = Config::load(&path).unwrap();
     let view = saved.desk(SHOP).unwrap().views.last().unwrap();
     assert_eq!((view.id.as_str(), view.name.as_str(), view.tracker.as_str()), ("watching", "Watching", "jira"));
-    assert_eq!(view.query, "watcher = currentUser() AND statusCategory != Done ORDER BY updated DESC");
+    assert_eq!(view.query, "project = ABC AND watcher = currentUser() AND statusCategory != Done ORDER BY updated DESC");
     assert_eq!(view.group_by, GroupBy::Status);
 }
 
@@ -1557,7 +1557,7 @@ fn a_ticket_right_click_opens_with_agent_and_workspace(cx: &mut TestAppContext) 
         let first = popup.find_by_label("Go to agent (pi, blocked)").bounds();
         let ticket = popup.find_by_label("Ticket").bounds();
         assert!(heading.bottom() <= first.top() && first.bottom() <= ticket.top());
-        popup.find_by_label("Open in Zed");
+        popup.find_by_label("Open with");
     });
 }
 

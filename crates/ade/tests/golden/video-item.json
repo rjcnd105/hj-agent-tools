@@ -1,0 +1,16 @@
+{
+  "alt": "Recorded run",
+  "h": 96,
+  "id": "<block-id>",
+  "kind": "image",
+  "ln": [8, 8],
+  "src": "<sha256>.png",
+  "title": null,
+  "video": {
+    "duration_ms": 7000,
+    "file": "<sha256>.mp4",
+    "poster": "<sha256>.png",
+    "preview": "<sha256>.webp"
+  },
+  "w": 1344
+}

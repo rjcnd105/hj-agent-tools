@@ -521,7 +521,7 @@ export async function status(runId, { light = false, openOnly = false } = {}) {
       role.latestIncoming = run.events.findLast(event => event?.to === role.id) ?? null;
       const statusState = typeof role.status === 'string' ? role.status : role.status?.state;
       const needQuotaCheck = Boolean(meta?.dynamicModels && (statusState === 'blocked' || statusState === 'error'));
-      // Check context usage for ALL live roles (not just turn >= 5) so low-turn multi-tool harnesses like pi-bolt (0..4t at 70-85% ctx) are never missed.
+      // Check context usage for ALL live roles (not just turn >= 5) so low-turn multi-tool harnesses like pi (0..4t at 70-85% ctx) are never missed.
       const needContextCheck = role.state === 'live';
       if (needQuotaCheck || needContextCheck) {
         const screen = await readTerminalScreen(role.address);

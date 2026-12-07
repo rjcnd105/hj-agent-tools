@@ -32,7 +32,7 @@ Global presets and `_routes.json` live in `~/.herdr/hj-team/` (synced across mac
 
 ## Refresh model routing
 
-Use `presetsDir` from `hc-team preset list --json`. `<presetsDir>/_models.md` logs model strengths, invocation, and observations; `_routes.json` controls launches.
+Use `presetsDir` from `hc-team preset list --json`. `<presetsDir>/_models.md` logs model strengths, invocation, and observations; `_routes.json` controls launches. Models in Pi `enabledModels` and Claude Code `settings.json` join the catalog on their own (`syncedModels` in `hc-team routes --json`), and a Pi route written without `--provider` follows Pi's scope, so add `models` entries only to override a synced one or to list a model no harness setting names.
 
 1. Verify locally available models/flags via `pi --list-models`, `agy models`, and CLI `--help`.
 2. Check current dated benchmarks/community feedback against `<presetsDir>/_models.md`.

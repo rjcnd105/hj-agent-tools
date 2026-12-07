@@ -1,0 +1,40 @@
+{
+  "as": "band",
+  "ask": "버리는 mod 하나로 호스트 한계 4개 스파이크 · 반나절",
+  "block": {
+    "band": {
+      "groups": [
+        {
+          "count": 1,
+          "items": [],
+          "label": "안 된 것",
+          "tone": "hi",
+          "unknown": null
+        },
+        {
+          "count": 3,
+          "items": [],
+          "label": "일부 미확인",
+          "tone": "wn",
+          "unknown": 3
+        }
+      ],
+      "note": null
+    },
+    "head": [],
+    "id": "b5",
+    "kind": "states",
+    "ln": [
+      28,
+      35
+    ],
+    "rows": [],
+    "state_cols": [],
+    "title": null
+  },
+  "face": 2,
+  "lead": null,
+  "status_label": "진행 중",
+  "title": "ADE 초안은 형식 핵심만 남기고 저장·뷰어·도구를 Herdr mod 호스트에 맞게 바꿔야 한다",
+  "verdict": "6개 결정 모두 손봐야 하고 저장·뷰어·도구는 통째로 바뀐다. 설계 확정 전에 호스트 한계 4개를 반나절 스파이크로 먼저 확인한다."
+}

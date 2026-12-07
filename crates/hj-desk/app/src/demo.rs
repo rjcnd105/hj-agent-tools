@@ -23,6 +23,9 @@ pub use demo_keys::{MAIL, PAGING};
 pub const SHOP: &str = "Shop";
 pub const PAY: &str = "Pay";
 const GENERATOR: [&str; 2] = ["printf", "Update the staged changes\n"];
+/// A test's Branch Naming generator; it prints what `set_branch_summary` gave.
+#[cfg(test)]
+pub const BRANCH_NAMER: &str = "demo-branch-namer";
 const DEMO_TEAMS: [(&str, &str); 5] = [
     ("arch-plan-review", "Architecture plan review"),
     ("bugfix-triage", "Bugfix triage"),
@@ -154,6 +157,8 @@ pub(crate) struct DemoRunner {
     #[cfg(test)]
     generated_message: Mutex<Option<String>>,
     #[cfg(test)]
+    branch_summary: Mutex<Option<String>>,
+    #[cfg(test)]
     skip_view_write: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     terminal_screens: Mutex<BTreeMap<String, String>>,
@@ -205,6 +210,12 @@ impl DemoRunner {
     #[cfg(test)]
     pub fn set_generated_message(&self, message: &str) {
         *self.generated_message.lock().unwrap() = Some(message.to_owned());
+    }
+
+    /// What the fixture Branch Naming generator, `BRANCH_NAMER`, prints.
+    #[cfg(test)]
+    pub fn set_branch_summary(&self, output: &str) {
+        *self.branch_summary.lock().unwrap() = Some(output.to_owned());
     }
 
     #[cfg(test)]
@@ -519,6 +530,12 @@ impl Runner for DemoRunner {
             }
             return Ok(Output { code: 0, stdout: String::new(), stderr: String::new() });
         }
+        #[cfg(test)]
+        if cmd.program == BRANCH_NAMER
+            && let Some(stdout) = self.branch_summary.lock().unwrap().clone()
+        {
+            return Ok(Output { code: 0, stdout, stderr: String::new() });
+        }
         // `gh` is signed in as the demo account.
         let stdout = if cmd.program == "gh" && matches!(cmd.args.first().map(String::as_str), Some("auth" | "api")) { "demo\n".into() } else { String::new() };
         Ok(Output { code: 0, stdout, stderr: String::new() })
@@ -794,11 +811,15 @@ fn build_in(state: Option<&PersistentState>, inbox_fixture: bool, batch_fixture:
         ],
         ..Config::default()
     };
+    // The demo starts no Agent to name a branch, so new branches are named by title.
+    config.branch.generator.clear();
     if !seeded {
         config.commit.generator = GENERATOR.map(str::to_owned).to_vec();
         config.save(&config_path)?;
     }
-    let config = Config::load(&config_path)?;
+    let mut config = Config::load(&config_path)?;
+    // A demo seeded before Branch Naming had a generator reads the default one.
+    config.branch.generator.clear();
     if !seeded && let Some(state) = state {
         state.mark_seeded(root)?;
         sandbox.persistent = true;
@@ -929,6 +950,8 @@ fn build_in(state: Option<&PersistentState>, inbox_fixture: bool, batch_fixture:
             seen: Mutex::new(Vec::new()),
             #[cfg(test)]
             generated_message: Mutex::default(),
+            #[cfg(test)]
+            branch_summary: Mutex::default(),
             #[cfg(test)]
             skip_view_write: Default::default(),
             #[cfg(test)]

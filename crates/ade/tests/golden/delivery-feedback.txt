@@ -1,0 +1,8 @@
+[Artifact feedback] Review fixture (v1) · <artifact>
+Comment: <comment>
+Describe the results.
+Outline: ade --store '<store>' outline -- '<artifact>'
+Draft: <draft>
+Publish: ade --store '<store>' publish --id='<artifact>' -- '<draft>'
+New draft: recovery=$(mktemp -d "${TMPDIR:-/tmp}/ade-recovery.XXXXXX") && ade --store '<store>' read --to "$recovery/report.ade.md" -- '<artifact>' # after merging: ade --store '<store>' publish -- "$recovery/report.ade.md"
+Reply: ade --store '<store>' comment reply --body '<what changed>' -- '<comment>'

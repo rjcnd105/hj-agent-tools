@@ -23,6 +23,7 @@ export function closeSharedBrokerClient() {
   }
 }
 async function tryBrokerCall(op, params, env = process.env, { mutating = false, timeoutMs = 5000 } = {}) {
+  if (env.HC_TEAM_NO_BROKER === '1') return null;
   const sock = env.HC_TEAM_BROKER_SOCKET || DEFAULT_SOCKET_PATH;
   if (!existsSync(sock)) return null;
   try {
@@ -682,5 +683,24 @@ export async function runMcpServer({ stdin = process.stdin, stdout = process.std
 }
 
 if (import.meta.main) {
-  await runMcpServer();
+  if (process.argv.includes('--call-once')) {
+    const chunks = [];
+    for await (const chunk of process.stdin) chunks.push(chunk);
+    const raw = Buffer.concat(chunks).toString('utf8').trim();
+    try {
+      const req = JSON.parse(raw || '{}');
+      const data = await dispatchToolCall(req.name, req.arguments ?? {});
+      process.stdout.write(`${JSON.stringify({ ok: true, data })}\n`);
+    } catch (err) {
+      process.stdout.write(`${JSON.stringify({
+        ok: false,
+        error: err?.message ?? 'Tool execution failed',
+        ...(err?.data ? { detail: err.data } : {}),
+      })}\n`);
+    } finally {
+      closeSharedBrokerClient();
+    }
+  } else {
+    await runMcpServer();
+  }
 }

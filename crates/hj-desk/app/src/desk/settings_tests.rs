@@ -203,6 +203,29 @@ fn shortcut_opens_all_seven_sections(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn branch_naming_saves_the_agent_that_names_new_branches(cx: &mut TestAppContext) {
+    let (handle, desk) = crate::tests::open_demo(cx);
+    crate::tests::wait_for_first_snapshot(cx, &desk);
+    let path = settings_file(cx, &desk);
+    open(cx, handle);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-nav-branch", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("settings-branch-pattern").label(), Some("feature/<KEY>,<KEY>-<title>"), "the demo names by title");
+        assert!(window.try_find("settings-branch-generator-custom").is_none());
+        window.click("settings-branch-generator-claude", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("settings-branch-pattern").label(), Some("feature/<KEY>,<KEY>-<summary>"));
+        window.click("settings-save", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["branch"]["generator"], json!(["claude", "-p", "--tools", "", "--strict-mcp-config"]));
+}
+
+#[gpui_kit::test]
 fn repaint_and_navigation_reuse_validation_but_draft_edits_invalidate_it(cx: &mut TestAppContext) {
     let (handle, desk) = crate::tests::open_demo(cx);
     crate::tests::wait_for_first_snapshot(cx, &desk);
@@ -364,7 +387,7 @@ fn jira_connect_rejects_wrong_token_then_saves_and_disconnects(cx: &mut TestAppC
         id: "watching".into(),
         name: "Watching".into(),
         tracker: "jira".into(),
-        query: "watcher = currentUser() AND statusCategory != Done ORDER BY updated DESC".into(),
+        query: "project = XYZ AND watcher = currentUser() AND statusCategory != Done ORDER BY updated DESC".into(),
         group_by: hj_desk_core::ticket::GroupBy::Status,
     });
     assert_eq!(Config::load(&path).unwrap(), expected, "a first connection persists both starter views");

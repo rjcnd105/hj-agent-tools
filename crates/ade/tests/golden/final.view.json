@@ -1,0 +1,849 @@
+{
+  "author": {
+    "address": null,
+    "app": null,
+    "created_ms": null,
+    "cwd": "/fixture",
+    "machine": null,
+    "model": "qa",
+    "name": null
+  },
+  "feedback": [],
+  "head": {
+    "ask": {
+      "t": "갤러리에서 사례 A·B·D 좌우 비교를 보고 방향 확정 · 5분"
+    },
+    "gaps": [
+      {
+        "t": "Herdr 모드에서 텍스트 선택 콜백, 카드 클릭, 실제 스크롤이 되는지 확인하지 못했다"
+      },
+      {
+        "t": "본문을 절 단위로 넘길지 연속 스크롤로 둘지는 연구가 엇갈린다"
+      },
+      {
+        "t": "영상을 보고서 안에서 재생해야 하는지 정해지지 않았다"
+      }
+    ],
+    "risk": {
+      "t": "독해 시험의 독자가 모델이고 사례가 넷뿐이다. 실제 읽는 속도는 본인이 써 봐야 안다"
+    },
+    "status": "needs-decision",
+    "status_label": "결정 필요",
+    "title": {
+      "t": "의도만 적는 작은 원본과 한 화면 지도가 자유 HTML만큼 읽히고, 훨씬 작고 깨지지 않는다"
+    },
+    "verdict": {
+      "t": "7블록 문법과 한 화면 지도는 자유 HTML과 첫 화면 이해가 비슷하거나 낫고 원본은 3~5배 작다. 구현 전에 Herdr 입력 3가지만 직접 확인하면 된다."
+    }
+  },
+  "history": [],
+  "id": "final",
+  "overview": {
+    "sections": [
+      {
+        "folded": [
+          "글 접힘",
+          "다른 안 2개 접힘"
+        ],
+        "lead": {
+          "t": "크기와 결함은 시안이 확실히 앞서고, 이해도는 처음 본 사례에서 비슷한 수준이므로 시안 v2로 진행한다."
+        },
+        "rank": 4,
+        "section": "s1",
+        "show": [
+          {
+            "as": "pick",
+            "block": "b2"
+          }
+        ]
+      },
+      {
+        "folded": [
+          "글 접힘",
+          "표 접힘"
+        ],
+        "lead": {
+          "t": "스킬은 30줄이고, 쓰기 전에 다섯 가지(무엇이 무엇을 일으켰나, 시간이 어디로 갔나, 무엇이 이상한가, 누가 안 맡았나, 자료가 못 답한 것)를 적게 한다."
+        },
+        "rank": 5,
+        "section": "s2",
+        "show": []
+      },
+      {
+        "folded": [
+          "글 접힘",
+          "5행 접힘"
+        ],
+        "lead": {
+          "t": "추측을 빼고 작성 에이전트가 의도를 선언하게 바꿀 때마다 문제가 사라졌으므로, 자동 요약은 선언된 블록에만 붙인다."
+        },
+        "rank": 2,
+        "section": "s3",
+        "show": [
+          {
+            "as": "bad",
+            "block": "b7"
+          }
+        ]
+      },
+      {
+        "folded": [
+          "글 접힘",
+          "표 접힘"
+        ],
+        "lead": {
+          "t": "그림 블록을 네이티브로 그릴 수 있어 웹 뷰가 필요 없고, 남은 확인은 직접 한 번씩 조작해 보면 끝난다."
+        },
+        "rank": 3,
+        "section": "s4",
+        "show": [
+          {
+            "as": "band",
+            "block": "b9"
+          }
+        ]
+      },
+      {
+        "folded": [],
+        "lead": null,
+        "rank": 1,
+        "section": "s5",
+        "show": [
+          {
+            "as": "full",
+            "block": "b11"
+          }
+        ]
+      }
+    ],
+    "todo": "b12"
+  },
+  "pins": [],
+  "published_ms": 1796712345000,
+  "schema": 1,
+  "sections": [
+    {
+      "blocks": [
+        {
+          "id": "b1",
+          "kind": "prose",
+          "ln": [
+            12,
+            12
+          ],
+          "marks": [],
+          "md": "크기와 결함은 시안이 확실히 앞서고, 이해도는 처음 본 사례에서 비슷한 수준이므로 시안 v2로 진행한다.",
+          "sub": "p",
+          "title": null
+        },
+        {
+          "cols": [
+            {
+              "decision": false,
+              "head": {
+                "t": "원본 (사례 D)"
+              },
+              "num": false
+            },
+            {
+              "decision": false,
+              "head": {
+                "t": "전체 높이 (사례 D)"
+              },
+              "num": false
+            },
+            {
+              "decision": false,
+              "head": {
+                "t": "첫 화면 답 (사례 D, 6문항)"
+              },
+              "num": false
+            },
+            {
+              "decision": false,
+              "head": {
+                "t": "레이아웃 결함"
+              },
+              "num": false
+            },
+            {
+              "decision": true,
+              "head": {
+                "t": "결정"
+              },
+              "num": false
+            }
+          ],
+          "corner": {
+            "t": "방식"
+          },
+          "id": "b2",
+          "kind": "compare",
+          "ln": [
+            14,
+            20
+          ],
+          "rows": [
+            {
+              "cells": [
+                {
+                  "t": "6.3KB"
+                },
+                {
+                  "t": "2,186px"
+                },
+                {
+                  "t": "온전 4, 일부 2"
+                },
+                {
+                  "t": "없음"
+                },
+                {
+                  "chip": "now",
+                  "t": "바로"
+                }
+              ],
+              "name": {
+                "t": "시안 v2"
+              },
+              "pick": true
+            },
+            {
+              "cells": [
+                {
+                  "t": "20.9KB"
+                },
+                {
+                  "t": "3,822px"
+                },
+                {
+                  "t": "온전 3, 일부 2, 없음 1"
+                },
+                {
+                  "t": "사례 A·B에서 발생"
+                },
+                {
+                  "chip": "no",
+                  "t": "안 함"
+                }
+              ],
+              "name": {
+                "t": "자유 HTML"
+              },
+              "pick": false
+            },
+            {
+              "cells": [
+                {
+                  "t": "3.3KB (사례 A)"
+                },
+                {
+                  "t": "1,974px (사례 A)"
+                },
+                {
+                  "t": "5문항 중 4 (사례 A)"
+                },
+                {
+                  "t": "없음"
+                },
+                {
+                  "chip": "no",
+                  "t": "안 함"
+                }
+              ],
+              "name": {
+                "t": "Markdown만"
+              },
+              "pick": false
+            }
+          ],
+          "title": null
+        },
+        {
+          "id": "b3",
+          "kind": "prose",
+          "ln": [
+            22,
+            22
+          ],
+          "marks": [],
+          "md": "사례 D는 스킬과 렌더러를 고정한 뒤 처음 본 자료다. 사례 A는 질문이 시안에 유리했고 사례 B는 틀린 문항을 보고 고친 뒤 다시 잰 것이라 근거로는 약하다.",
+          "sub": "p",
+          "title": null
+        }
+      ],
+      "id": "s1",
+      "level": 2,
+      "title": {
+        "t": "시안 v2는 첫 화면 이해에서 밀리지 않으면서 원본이 가장 작다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b4",
+          "kind": "prose",
+          "ln": [
+            25,
+            25
+          ],
+          "marks": [],
+          "md": "스킬은 30줄이고, 쓰기 전에 다섯 가지(무엇이 무엇을 일으켰나, 시간이 어디로 갔나, 무엇이 이상한가, 누가 안 맡았나, 자료가 못 답한 것)를 적게 한다. 이 단계 덕에 작성 에이전트가 원자료에 없던 지적을 스스로 찾았다.",
+          "sub": "p",
+          "title": null
+        },
+        {
+          "id": "b5",
+          "kind": "prose",
+          "ln": [
+            27,
+            32
+          ],
+          "marks": [],
+          "md": "| 층 | 누가 정하나 |\n|---|---|\n| 무엇을 어떤 순서로 | `into`의 칸, 없으면 스킬의 다섯 질문 |\n| 어떤 형태로 | 작성 에이전트가 7블록 중에서 의도로 고름 |\n| 배치와 강조 | 렌더러와 고정 스킨 하나 |\n| 발행 가능 여부 | 검사: 상태와 남은 일의 모순, 없는 노드 참조, 길이 초과 |",
+          "sub": "table",
+          "title": null
+        }
+      ],
+      "id": "s2",
+      "level": 2,
+      "title": {
+        "t": "품질은 문법이 아니라 먼저 생각하게 한 단계와 발행 검사에서 나왔다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b6",
+          "kind": "prose",
+          "ln": [
+            35,
+            35
+          ],
+          "marks": [],
+          "md": "추측을 빼고 작성 에이전트가 의도를 선언하게 바꿀 때마다 문제가 사라졌으므로, 자동 요약은 선언된 블록에만 붙인다.",
+          "sub": "p",
+          "title": null
+        },
+        {
+          "id": "b7",
+          "kind": "trace",
+          "ln": [
+            37,
+            48
+          ],
+          "path": null,
+          "phases": [],
+          "rows": [
+            {
+              "bad": false,
+              "datum": {
+                "t": "타임라인과 사슬이 높이를 낭비"
+              },
+              "node": null,
+              "text": {
+                "t": "v0"
+              },
+              "time": null
+            },
+            {
+              "bad": false,
+              "datum": {
+                "t": "머리가 같은 말을 세 번 반복, 할 일이 남았는데 상태를 완료로 씀"
+              },
+              "node": null,
+              "text": {
+                "t": "v1"
+              },
+              "time": null
+            },
+            {
+              "bad": false,
+              "datum": {
+                "t": "블록 13종을 줄이고 타임라인·사슬·흐름도를 하나로 합침"
+              },
+              "node": null,
+              "text": {
+                "t": "v2"
+              },
+              "time": null
+            },
+            {
+              "bad": true,
+              "datum": {
+                "t": "놀람 표시를 실패로 분류해 제목과 어긋남"
+              },
+              "node": null,
+              "text": {
+                "t": "v2"
+              },
+              "time": null
+            },
+            {
+              "bad": true,
+              "datum": {
+                "t": "열 이름만 보고 변경 목록을 상태표로 오인"
+              },
+              "node": null,
+              "text": {
+                "t": "v2"
+              },
+              "time": null
+            },
+            {
+              "bad": false,
+              "datum": {
+                "t": "검사를 통과하려고 틀린 상태를 씀"
+              },
+              "node": null,
+              "text": {
+                "t": "v2"
+              },
+              "time": null
+            },
+            {
+              "bad": false,
+              "datum": {
+                "md": true,
+                "t": "상태 요약은 선언된 `states` 블록에만, 설명용 상태 추가"
+              },
+              "node": null,
+              "text": {
+                "t": "v2"
+              },
+              "time": null
+            }
+          ],
+          "title": null,
+          "total": null
+        }
+      ],
+      "id": "s3",
+      "level": 2,
+      "title": {
+        "t": "틀린 곳은 매번 렌더러나 검사가 추측한 자리였다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b8",
+          "kind": "prose",
+          "ln": [
+            51,
+            51
+          ],
+          "marks": [],
+          "md": "그림 블록을 네이티브로 그릴 수 있어 웹 뷰가 필요 없고, 남은 확인은 직접 한 번씩 조작해 보면 끝난다.",
+          "sub": "p",
+          "title": null
+        },
+        {
+          "band": {
+            "groups": [
+              {
+                "count": 3,
+                "items": [
+                  {
+                    "name": {
+                      "t": "문서 300블록"
+                    },
+                    "odd": false,
+                    "what": [
+                      {
+                        "t": "텍스트 선택 콜백"
+                      }
+                    ]
+                  },
+                  {
+                    "name": {
+                      "t": "그리드 3,000장"
+                    },
+                    "odd": false,
+                    "what": [
+                      {
+                        "t": "카드 클릭, 실제 스크롤"
+                      }
+                    ]
+                  },
+                  {
+                    "name": {
+                      "t": "큰 SVG"
+                    },
+                    "odd": false,
+                    "what": [
+                      {
+                        "t": "드래그 이동"
+                      }
+                    ]
+                  }
+                ],
+                "label": "일부 미확인",
+                "tone": "wn",
+                "unknown": 4
+              },
+              {
+                "count": 3,
+                "items": [
+                  {
+                    "name": {
+                      "t": "이미지"
+                    },
+                    "odd": true,
+                    "what": []
+                  },
+                  {
+                    "name": {
+                      "t": "애니메이션"
+                    },
+                    "odd": false,
+                    "what": []
+                  },
+                  {
+                    "name": {
+                      "t": "도형 직접 그리기"
+                    },
+                    "odd": false,
+                    "what": []
+                  }
+                ],
+                "label": "전부 확인됨",
+                "tone": "gd",
+                "unknown": null
+              }
+            ],
+            "note": null
+          },
+          "head": [
+            {
+              "t": "항목"
+            },
+            {
+              "t": "표시"
+            },
+            {
+              "t": "미확인"
+            },
+            {
+              "t": "근거"
+            }
+          ],
+          "id": "b9",
+          "kind": "states",
+          "ln": [
+            53,
+            62
+          ],
+          "rows": [
+            {
+              "cells": [
+                {
+                  "t": "이미지",
+                  "tone": null
+                },
+                {
+                  "t": "앱 기준 상대 경로만 됨",
+                  "tone": null
+                },
+                {
+                  "t": "",
+                  "tone": null
+                },
+                {
+                  "m": "!",
+                  "t": "절대 경로는 오류 없이 빈칸",
+                  "tone": null
+                }
+              ],
+              "group": 1
+            },
+            {
+              "cells": [
+                {
+                  "t": "애니메이션",
+                  "tone": null
+                },
+                {
+                  "t": "움직이는 WebP, 불투명도 반복",
+                  "tone": null
+                },
+                {
+                  "t": "",
+                  "tone": null
+                },
+                {
+                  "t": "",
+                  "tone": null
+                }
+              ],
+              "group": 1
+            },
+            {
+              "cells": [
+                {
+                  "t": "문서 300블록",
+                  "tone": null
+                },
+                {
+                  "t": "표시와 범위 강조",
+                  "tone": null
+                },
+                {
+                  "t": "텍스트 선택 콜백",
+                  "tone": "wn"
+                },
+                {
+                  "t": "전환 중앙값 48ms",
+                  "tone": null
+                }
+              ],
+              "group": 0
+            },
+            {
+              "cells": [
+                {
+                  "t": "그리드 3,000장",
+                  "tone": null
+                },
+                {
+                  "t": "가상 스크롤",
+                  "tone": null
+                },
+                {
+                  "t": "카드 클릭, 실제 스크롤",
+                  "tone": "wn"
+                },
+                {
+                  "t": "",
+                  "tone": null
+                }
+              ],
+              "group": 0
+            },
+            {
+              "cells": [
+                {
+                  "t": "도형 직접 그리기",
+                  "tone": null
+                },
+                {
+                  "t": "상자·화살표·막대·스테퍼",
+                  "tone": null
+                },
+                {
+                  "t": "",
+                  "tone": null
+                },
+                {
+                  "t": "",
+                  "tone": null
+                }
+              ],
+              "group": 1
+            },
+            {
+              "cells": [
+                {
+                  "t": "큰 SVG",
+                  "tone": null
+                },
+                {
+                  "t": "5배 확대까지 선명",
+                  "tone": null
+                },
+                {
+                  "t": "드래그 이동",
+                  "tone": "wn"
+                },
+                {
+                  "t": "",
+                  "tone": null
+                }
+              ],
+              "group": 0
+            }
+          ],
+          "state_cols": [
+            false,
+            true,
+            true,
+            false
+          ],
+          "title": null
+        },
+        {
+          "id": "b10",
+          "kind": "prose",
+          "ln": [
+            64,
+            64
+          ],
+          "marks": [],
+          "md": "Mermaid는 pele로 발행 때 SVG를 만든다. 200노드 흐름도 9.8ms이고, 색 변수를 실제 색으로 치환하는 단계가 필요하다.",
+          "sub": "p",
+          "title": null
+        }
+      ],
+      "id": "s4",
+      "level": 2,
+      "title": {
+        "t": "Herdr는 표시는 전부 되고 입력 세 가지가 남았다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "defer": null,
+          "id": "b11",
+          "kind": "decision",
+          "ln": [
+            67,
+            71
+          ],
+          "opts": [
+            {
+              "cons": {
+                "t": "떨어진 절을 오가며 대조하기 쉽다. 교차 검토가 권한 쪽이고 한 화면 지도가 안내 역할을 맡는다"
+              },
+              "name": {
+                "t": "연속 스크롤 + 절 건너뛰기 키"
+              },
+              "pick": true
+            },
+            {
+              "cons": {
+                "t": "성인 ADHD 연구가 지지하지만 전문가의 대조 읽기를 끊는다"
+              },
+              "name": {
+                "t": "절 단위로 한 화면씩"
+              },
+              "pick": false
+            }
+          ],
+          "q": {
+            "t": "본문을 어떻게 넘길까"
+          },
+          "title": null
+        },
+        {
+          "id": "b12",
+          "kind": "todo",
+          "ln": [
+            73,
+            78
+          ],
+          "open": 4,
+          "rows": [
+            {
+              "due": null,
+              "owner": {
+                "t": "사용자"
+              },
+              "what": {
+                "t": "Herdr에서 드래그 선택, 카드 클릭, 스크롤을 한 번씩 직접 해 보기"
+              }
+            },
+            {
+              "due": null,
+              "owner": null,
+              "what": {
+                "t": "판정처럼 단계가 있는 표를 한 화면 지도에 펼치기"
+              }
+            },
+            {
+              "due": null,
+              "owner": null,
+              "what": {
+                "md": true,
+                "t": "발행 도구 `ade`와 Herdr 모드 뷰어 구현 순서 정하기"
+              }
+            },
+            {
+              "due": null,
+              "owner": null,
+              "what": {
+                "md": true,
+                "t": "`/into` 4단계에 연결 규칙 넣기"
+              }
+            }
+          ],
+          "title": null
+        }
+      ],
+      "id": "s5",
+      "level": 2,
+      "title": {
+        "t": "정할 것은 본문 넘김 방식 하나, 나머지는 순서대로 하면 된다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b13",
+          "kind": "prose",
+          "ln": [
+            81,
+            84
+          ],
+          "marks": [],
+          "md": "- 문법과 스킬: spec-v2.md, skill-v2.md, into-handoff.md\n- 사례와 독해 기록: cases/, readers/, decisions.tsv\n- 교차 검토: critic-review.md (agy neon xhigh), research/archify.md\n- 호스트 확인: spike/RESULTS.md, 속도 측정: bench/",
+          "sub": "list",
+          "title": null
+        }
+      ],
+      "id": "s6",
+      "level": 3,
+      "title": {
+        "t": "출처"
+      }
+    }
+  ],
+  "version": 1,
+  "warnings": [
+    {
+      "code": "ko-punct",
+      "ln": 4,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 4,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 4,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 18,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 42,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 42,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 60,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 60,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 60,
+      "msg": "punctuation \"·\" in report text"
+    }
+  ]
+}

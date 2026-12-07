@@ -40,8 +40,10 @@ import {
   jsonFiles,
   listError,
   loadRoutes,
+  loadSyncedModels,
   positiveInt,
   presetViews,
+  readRouteTable,
   removeOverlay,
   resolveRoutes,
   saveMachineConfig,
@@ -420,7 +422,7 @@ async function main(rawArgs) {
         break;
       }
       case 'routes': {
-        const { reviewed, models, routes, routesSha } = await loadRoutes();
+        const [{ reviewed, models, routes, routesSha }, syncedModels] = await Promise.all([readRouteTable(), loadSyncedModels()]);
         const modelsFile = modelsPath();
         const modelsBytes = await readBytes(modelsFile, true);
         const { presets } = await presetViews('', routes, false);
@@ -433,7 +435,7 @@ async function main(rawArgs) {
           else literalRoles.push(reference);
         }
         result = {
-          routesPath: routesPath(), reviewed, ...(models ? { models } : {}), routes, routesSha,
+          routesPath: routesPath(), reviewed, ...(models ? { models } : {}), syncedModels, routes, routesSha,
           modelsPath: modelsFile,
           modelsText: modelsBytes ? modelsBytes.toString('utf8') : '',
           modelsSha: modelsBytes ? sha256(modelsBytes) : null,
@@ -442,7 +444,7 @@ async function main(rawArgs) {
         break;
       }
       case 'routes save': {
-        const table = checkedRoutes(await presetInput(options, false));
+        const table = checkedRoutes(await presetInput(options, false), { syncedModels: await loadSyncedModels() });
         const path = routesPath();
         const data = pretty(table);
         await atomicWrite(path, data, { replace: true, expectedSha: options['expected-sha'] });

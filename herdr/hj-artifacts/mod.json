@@ -1,0 +1,7 @@
+{
+  "place": "none",
+  "title": "보고서",
+  "focusable": true,
+  "overlay": { "kind": "popup", "width": 1, "height": 1, "frame": "none" },
+  "palette": [{ "title": "보고서", "command": "mod.open", "args": { "name": "hj-artifacts" }, "words": "ADE 에이전트 보고서" }]
+}

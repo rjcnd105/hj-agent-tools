@@ -155,7 +155,7 @@ remote	Remove {0}	remote.remove
 remote	Add a remote	remote.add	
 remote	Hide	skip:hide and solo work per branch	
 remote	Solo	skip:hide and solo work per branch	
-wip	*	herdr.start	start an agent in a new tab in the Repository's Herdr space, with the Worktree as its folder
+wip	*	work.start-agent	open Start with Agent on the Worktree's branch, which runs in that Worktree
 jira-issue	Create a Branch for This Issue	work.start	one branch name for the ticked tickets in each selected repository
 jira-issue	Checkout branch from {0}	work.checkout	
 jira-issue	View issue in Jira	ticket.open	
@@ -255,8 +255,8 @@ commit	Cherry pick {0} commits	commits.cherry-pick
 *	Squash*	commit.rebase-head-interactive	
 *	Drop*	commit.rebase-head-interactive	
 *	Move*	commit.rebase-head-interactive	
-*	Recompose*	herdr.start	
-*	Explain*	herdr.start	start an agent in a new tab in the Repository's Herdr space, with the Worktree as its folder
+*	Recompose*	git.agent	
+*	Explain*	git.agent	start a git agent in the Repository's Herdr space, briefed with the branch's live graph and status
 *	Compare commit against working directory	commit.diff-wip	
 *	Create patch from commit*	commit.patch	
 *	Copy branch name	copy.name	

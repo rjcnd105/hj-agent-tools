@@ -51,6 +51,114 @@ export function parseDiff(stdout, max = Infinity, long = Infinity) {
   return first < 0 ? null : { rows: diffRows(lines.slice(first, first + max), long), total: lines.length - first };
 }
 
+/** Split a file's text into lines the same way `addedRows` does; empty text gives []. */
+export function fileLines(text) {
+  return text ? text.replace(/\n$/, "").split("\n") : [];
+}
+
+/** Annotate hunk headers with the hidden unchanged lines they collapse (`gap: { oldStart, newStart,
+ *  count, where }`), and append a trailing gap row when `totalNewLines` continues past the last hunk.
+ *  When `totalNewLines` is null (deleted, truncated, or unreadable), trailing lines are omitted. */
+export function annotateGaps(rows, totalNewLines = null) {
+  if (!rows?.length) return rows ?? [];
+  const out = [];
+  let endOld = 0, endNew = 0, seenHunk = false;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (row.kind === "@") {
+      const m = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(row.text);
+      if (m) {
+        const hunkOld = +m[1], hunkNew = +m[2];
+        let gap = null;
+        if (!seenHunk) {
+          if (hunkOld > 1 && hunkNew > 1 && hunkOld === hunkNew) {
+            gap = { oldStart: 1, newStart: 1, count: hunkNew - 1, where: "top" };
+          }
+        } else {
+          const count = hunkNew - endNew;
+          if (count > 0 && hunkOld - endOld === count) {
+            gap = { oldStart: endOld, newStart: endNew, count, where: "between" };
+          }
+        }
+        endOld = hunkOld;
+        endNew = hunkNew;
+        seenHunk = true;
+        out.push(gap ? { ...row, gap } : row);
+        continue;
+      }
+    }
+    if (row.kind === "-") endOld++;
+    else if (row.kind === "+") endNew++;
+    else if (row.kind === " ") { endOld++; endNew++; }
+    out.push(row);
+  }
+  if (seenHunk && totalNewLines != null && endNew >= 1 && endNew <= totalNewLines) {
+    out.push({ kind: "@", text: "", gap: { oldStart: endOld, newStart: endNew, count: totalNewLines - endNew + 1, where: "bottom" } });
+  }
+  return out;
+}
+
+/** True when `rows` still has at least one collapsed gap of unchanged lines. */
+export const hasGaps = (rows) => Boolean(rows?.some((r) => r.kind === "@" && r.gap));
+
+const contextRows = (sourceLines, oldStart, newStart, count, long) => {
+  const cut = (text) => text.length > long ? `${text.slice(0, long)}… (line truncated)` : text;
+  const rows = [];
+  for (let j = 0; j < count; j++) {
+    rows.push({ kind: " ", old: oldStart + j, new: newStart + j, text: untab(cut(sourceLines[newStart + j - 1] ?? "")) });
+  }
+  return rows;
+};
+
+/** Expand one collapsed gap row at `index` using `sourceLines` (1-based new-side file lines).
+ *  `from`: "all" (default) expands the whole gap and removes the header; "down" reveals `count`
+ *  lines from the top of the gap; "up" reveals `count` lines from the bottom of the gap. */
+export function expandGap(rows, index, sourceLines, { count = Infinity, from = "all", long = Infinity } = {}) {
+  const row = rows?.[index];
+  if (!row || row.kind !== "@" || !row.gap || !sourceLines) return rows;
+  const { oldStart, newStart, count: total, where } = row.gap;
+  if (newStart < 1 || newStart + total - 1 > sourceLines.length) return rows;
+  const n = from === "all" ? total : Math.max(0, Math.min(total, count));
+  if (n <= 0) return rows;
+  let replacement;
+  if (n >= total) {
+    replacement = contextRows(sourceLines, oldStart, newStart, total, long);
+  } else if (from === "up") {
+    const rem = total - n;
+    const revealed = contextRows(sourceLines, oldStart + rem, newStart + rem, n, long);
+    replacement = [{ ...row, gap: { oldStart, newStart, count: rem, where } }, ...revealed];
+  } else {
+    const rem = total - n;
+    const revealed = contextRows(sourceLines, oldStart, newStart, n, long);
+    replacement = [...revealed, { ...row, gap: { oldStart: oldStart + n, newStart: newStart + n, count: rem, where } }];
+  }
+  return [...rows.slice(0, index), ...replacement, ...rows.slice(index + 1)];
+}
+
+/** Expand every collapsed gap in `rows` and drop any leftover top `@@` header so the whole file
+ *  reads continuously from line 1 to EOF. Respects `maxRows` if expanding would exceed it. */
+export function expandAll(rows, sourceLines, long = Infinity, maxRows = Infinity) {
+  if (!rows?.length || !sourceLines) return rows;
+  let added = 0;
+  for (const row of rows) if (row.kind === "@" && row.gap) added += row.gap.count - 1;
+  if (rows.length + added > maxRows) return rows;
+  const out = [];
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (row.kind === "@" && row.gap) {
+      const { oldStart, newStart, count } = row.gap;
+      if (newStart >= 1 && newStart + count - 1 <= sourceLines.length) {
+        out.push(...contextRows(sourceLines, oldStart, newStart, count, long));
+        continue;
+      }
+    }
+    // Once every gap is expanded, a leading `@@ -1,… +1,… @@` header hides nothing; drop it too.
+    if (i === 0 && row.kind === "@" && !row.gap) continue;
+    out.push(row);
+  }
+  return out;
+}
+
 /** A new file's text → { rows, total } as parseDiff gives, every line added; no rows for an empty file. */
 export function addedRows(text, max = Infinity, long = Infinity) {
   if (!text) return { rows: [], total: 0 };

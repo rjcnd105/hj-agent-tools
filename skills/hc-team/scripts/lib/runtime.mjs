@@ -377,7 +377,7 @@ export async function ensureWorktree(projectRoot, runId, instanceId) {
 export function parseContextUsage(screen) {
   if (typeof screen !== 'string' || !screen.trim()) return null;
   const tail = screen.split(/\r?\n/).slice(-14).join('\n');
-  // Pi / Pi-Bolt footer: "76.2%/272k (auto)"
+  // Pi footer: "76.2%/272k (auto)"
   const piMatch = tail.match(/\b(\d{1,3}(?:\.\d+)?)%\s*\/\s*\d+(?:\.\d+)?[kKmM]\b/);
   if (piMatch) {
     const pct = Math.round(Number(piMatch[1]));

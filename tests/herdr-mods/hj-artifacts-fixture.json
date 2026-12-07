@@ -1,0 +1,14 @@
+{
+  "templates": [
+    { "title": "Checkout no longer retries a declined payment", "status": "done", "status_label": "완료", "verdict": "The retry now stops on a decline. The bank sees one charge request instead of three.", "ask": null, "name": "Checkout review", "app": "pi", "model": "gpt-6.1", "open_pins": 0 },
+    { "title": "The slowest part of the build is the dependency cache", "status": "needs-decision", "status_label": "결정 필요", "verdict": "A changed cache key doubled build time. Reverting it recovers most of the loss.", "ask": "Approve the cache-key revert · 5 min", "name": "Build audit", "app": "claude-code", "model": "opus", "open_pins": 2 },
+    { "title": "Search results still miss renamed files", "status": "partial", "status_label": "진행 중", "verdict": "Exact matches work again, but results for renamed files still use the old index.", "ask": "Review index migration · 2 steps", "name": "Search migration", "app": "codex", "model": "gpt-5.4", "open_pins": 1 },
+    { "title": "The release cannot ship before the backup check", "status": "blocked", "status_label": "막힘", "verdict": "The retention policy is verified; restoring from the newest backup has not been tested.", "ask": "Run one test restore", "name": "Release readiness", "app": "claude-code", "model": "sonnet", "open_pins": 0 },
+    { "title": "Three states decide what the user sees after login", "status": "info", "status_label": "설명", "verdict": "The device session decides whether to continue, refresh, or ask the user to sign in again.", "ask": null, "name": "Auth contracts", "app": "pi", "model": "gpt-6.1", "open_pins": 0 },
+    { "title": "Feed pagination can resume without missing posts", "status": "done", "status_label": "완료", "verdict": "Paging from the last timestamp and id keeps ties stable when another item arrives.", "ask": null, "name": "Feed verification", "app": "codex", "model": "gpt-5.4", "open_pins": 0 }
+  ],
+  "count": 300,
+  "liveCandidates": 3,
+  "firstEnded": 24,
+  "nextEnded": 48
+}

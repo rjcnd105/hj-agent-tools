@@ -8,6 +8,9 @@ import {
 	demoteHeadings,
 	diffRange,
 	extractLinks,
+	findSelectionAnchor,
+	pendingInsertionLine,
+	selectionReplaceProblem,
 	extractSection,
 	findBlock,
 	findPending,
@@ -163,6 +166,53 @@ describe("insertions", () => {
 		]);
 		expect(result).toBe("맨 앞\n### 정리\n- 핵심\n  - 세부\n- 할 일\n- x\n- y");
 		for (const line of body.split("\n")) expect(result.split("\n")).toContain(line);
+	});
+});
+
+describe("safe pending insertion", () => {
+	test.each([
+		["ordinary line", ["앞", "선택 끝", "뒤"], 1, 1, 2, 1],
+		["selection ending at column zero", ["앞", "선택 끝", "다음"], 0, 2, 0, 1],
+		["YAML frontmatter", ["---", "tags: [a]", "---", "본문"], 1, 1, 3, 2],
+		["indented dashes in YAML content", ["---", "example: |", "  ---", "  yaml", "---", "본문"], 2, 3, 3, 4],
+		["summary block", [startMarker("1"), "- 기존 요약", "> 인용", END_MARKER, "본문"], 1, 1, 3, 3],
+		["backtick fence", ["```js", "내용", "~~~", "````", "본문"], 1, 1, 3, 3],
+		["tilde fence length", ["~~~~", "내용", "~~~", "본문", "~~~~", "다음"], 1, 1, 3, 4],
+		["quoted callout", ["> [!note]", "> 첫 줄", ">", "> 마지막 줄", "다음"], 1, 1, 3, 3],
+		["pipe table", ["| 왼쪽 | 오른쪽 |", "| --- | --- |", "| a | b |", "뒤"], 0, 0, 3, 2],
+		["table without leading pipes", ["왼쪽 | 오른쪽", "--- | ---", "a | b", "뒤"], 1, 2, 2, 2],
+		["list is not deferred", ["- 먼저", "- 다음", "끝"], 0, 0, 2, 0],
+	] as const)("inserts after %s", (_name, lines, from, to, ch, expected) => {
+		expect(pendingInsertionLine(lines, from, to, ch)).toBe(expected);
+	});
+});
+
+describe("selection replacement anchors", () => {
+	test("finds the captured range with the rest of its line and a blank line before the pending marker", () => {
+		const text = `앞 선택한\n두 줄 뒤\n\n${pendingMarker("sel-1")}\n`;
+		const selection = "선택한\n두 줄";
+		const from = text.indexOf(selection);
+		expect(findSelectionAnchor(text, text.indexOf("%%"), selection)).toEqual({ from, to: from + selection.length });
+	});
+
+	test("handles a drag ending at column zero and rejects displaced, edited, ambiguous or blank text", () => {
+		const marker = pendingMarker("sel-1");
+		const text = `선택\n\n${marker}\n다음`;
+		expect(findSelectionAnchor(text, text.indexOf(marker), "선택\n")).toEqual({ from: 0, to: 3 });
+		for (const body of ["고침\n\n", "선택\n다른 줄\n\n", "선택 선택\n\n"]) {
+			expect(findSelectionAnchor(`${body}${marker}`, body.length, "선택")).toBeNull();
+		}
+		expect(findSelectionAnchor(text, text.indexOf(marker), "")).toBeNull();
+	});
+
+	test("blocks replace even when the capture touches only part of a marker or frontmatter line", () => {
+		const text = `---\ntags: [a]\n---\n\n본문\n${startMarker("1")}\n요약\n${END_MARKER}`;
+		const property = text.indexOf("[a]");
+		const marker = text.indexOf("start");
+		const body = text.indexOf("본문");
+		expect(selectionReplaceProblem(text, { from: property, to: property + 3 })).toBe("frontmatter");
+		expect(selectionReplaceProblem(text, { from: marker, to: marker + 1 })).toBe("marker");
+		expect(selectionReplaceProblem(text, { from: body, to: body + 2 })).toBeNull();
 	});
 });
 

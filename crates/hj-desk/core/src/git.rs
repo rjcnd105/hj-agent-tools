@@ -62,6 +62,13 @@ impl Branch {
 const BRANCH_FORMAT: &str =
     "%(refname)%00%(objectname)%00%(upstream:short)%00%(upstream:track,nobracket)%00%(worktreepath)%00%(HEAD)%00%(committerdate:unix)%00%(subject)";
 
+/// The branch git refused to create because it already exists, read from git's error text.
+pub fn existing_branch(error: &str) -> Option<&str> {
+    let (_, rest) = error.split_once("a branch named '")?;
+    let (name, rest) = rest.split_once('\'')?;
+    (!name.is_empty() && rest.starts_with(" already exists")).then_some(name)
+}
+
 pub fn branches(runner: &dyn Runner, repo: &Path) -> Result<Vec<Branch>> {
     let out = runner.run(&read(repo).args(["for-each-ref", "--format", BRANCH_FORMAT, "refs/heads", "refs/remotes"]))?.ok()?;
     Ok(out.lines().filter_map(parse_branch).collect())
@@ -538,6 +545,15 @@ fn local_default_branch(refs: &[Branch]) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn existing_branch_is_read_only_from_git_refusing_to_create_it() {
+        let refusal = "fatal: a branch named 'feature/ABC-1-a' already exists (exit 255)";
+        assert_eq!(super::existing_branch(refusal), Some("feature/ABC-1-a"));
+        for other in ["fatal: 'x' is already checked out at '/w'", "fatal: a branch named 'x' not found", "fatal: a branch named '' already exists"] {
+            assert_eq!(super::existing_branch(other), None, "{other}");
+        }
+    }
+
     use super::*;
 
     #[test]

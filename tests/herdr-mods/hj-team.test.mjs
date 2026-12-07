@@ -1527,13 +1527,13 @@ test("Launch modal filters models by checked providers, previews role fallbacks,
     models: {
       "claude-fable-5-2": { harness: "claude", command: ["claude", "--model", "claude-fable-5-2"], effortFlag: "--effort", efforts: ["low", "medium", "high", "xhigh"], tier: 3 },
       "claude-opus-5-5": { harness: "claude", command: ["claude", "--model", "claude-opus-5-5"], effortFlag: "--effort", efforts: ["low", "medium", "high", "xhigh"], tier: 2 },
-      "gpt-6.2-astra": { harness: "pi", command: ["pi-bolt", "--provider", "openai", "--model", "gpt-6.2-astra"], effortFlag: "--thinking", efforts: ["low", "medium", "high", "xhigh"], readOnlyArgs: ["--exclude-tools", "edit,write"], tier: 3 },
-      "gpt-6.2-sol": { harness: "pi", command: ["pi-bolt", "--provider", "openai", "--model", "gpt-6.2-sol"], effortFlag: "--thinking", efforts: ["low", "medium", "high", "xhigh"], readOnlyArgs: ["--exclude-tools", "edit,write"], tier: 2 },
+      "gpt-6.2-astra": { harness: "pi", command: ["pi", "--provider", "openai", "--model", "gpt-6.2-astra"], effortFlag: "--thinking", efforts: ["low", "medium", "high", "xhigh"], readOnlyArgs: ["--exclude-tools", "edit,write"], tier: 3 },
+      "gpt-6.2-sol": { harness: "pi", command: ["pi", "--provider", "openai", "--model", "gpt-6.2-sol"], effortFlag: "--thinking", efforts: ["low", "medium", "high", "xhigh"], readOnlyArgs: ["--exclude-tools", "edit,write"], tier: 2 },
       "gemini-4-neon": { harness: "agy", command: ["agy", "--model", "gemini-4-neon-{effort}"], efforts: ["low", "medium", "high", "xhigh"], tier: 3 },
     },
     routes: {
       plan: { command: ["claude", "--model", "claude-fable-5-2", "--effort", "xhigh"], fallbacks: [{ model: "claude-opus-5-5", effort: "xhigh" }, { model: "gemini-4-neon", effort: "xhigh" }, { model: "gpt-6.2-astra", effort: "xhigh" }, { model: "gpt-6.2-sol", effort: "xhigh" }] },
-      implement: { command: ["pi-bolt", "--provider", "openai", "--model", "gpt-6.2-sol", "--thinking", "high"], fallbacks: [{ model: "gpt-6.2-astra", effort: "medium" }] },
+      implement: { command: ["pi", "--provider", "openai", "--model", "gpt-6.2-sol", "--thinking", "high"], fallbacks: [{ model: "gpt-6.2-astra", effort: "medium" }] },
       "browser-qa": { command: ["agy", "--model", "gemini-4-neon-medium"], fallbacks: [{ model: "gpt-6.2-sol", effort: "medium" }] },
       report: { command: ["claude", "--model", "claude-opus-5-5", "--effort", "medium"], fallbacks: [{ model: "gpt-6.2-sol", effort: "medium", note: "Claude Artifact 미지원 · 마크다운 보고" }] },
     },
@@ -1558,12 +1558,12 @@ test("Launch modal filters models by checked providers, previews role fallbacks,
     describeCommand: describeRoleCommand,
   });
   assert.deepEqual(piOnly.allowHarnesses, ["pi"]);
-  assert.deepEqual(piOnly.allowModels, ["pi:gpt-6.2-astra", "pi:gpt-6.2-sol"]);
+  assert.deepEqual(piOnly.allowModels, ["pi:openai/gpt-6.2-astra", "pi:openai/gpt-6.2-sol"]);
   assert.equal(piOnly.changedCount, 3);
   const byId = Object.fromEntries(piOnly.entries.map(e => [e.role.id, e.result]));
-  assert.deepEqual(byId.advisor.command, ["pi-bolt", "--provider", "openai", "--model", "gpt-6.2-astra", "--thinking", "xhigh"]);
+  assert.deepEqual(byId.advisor.command, ["pi", "--provider", "openai", "--model", "gpt-6.2-astra", "--thinking", "xhigh"]);
   assert.equal(byId.dev.replaced, false);
-  assert.deepEqual(byId["web-qa"].command, ["pi-bolt", "--provider", "openai", "--model", "gpt-6.2-sol", "--thinking", "medium", "--exclude-tools", "edit,write"]);
+  assert.deepEqual(byId["web-qa"].command, ["pi", "--provider", "openai", "--model", "gpt-6.2-sol", "--thinking", "medium", "--exclude-tools", "edit,write"]);
   assert.equal(byId.reporter.note, "Claude Artifact 미지원 · 마크다운 보고");
 
   // UI flow: Presets Launch opens modal -> uncheck Claude & Antigravity -> non-Pi models disabled -> Launch sends flags.
@@ -1612,19 +1612,19 @@ test("Launch modal filters models by checked providers, previews role fallbacks,
   modal.dialog(ui.theme, dialogProps, ui.cx);
   assert.equal(ui.nodes.find(n => n.id === "launch-model-claude-claude-fable-5-2").disabled, true);
   assert.equal(ui.nodes.find(n => n.id === "launch-model-agy-gemini-4-neon").disabled, true);
-  assert.equal(ui.nodes.find(n => n.id === "launch-model-pi-gpt-6.2-astra").disabled, false);
-  assert.equal(ui.nodes.find(n => n.id === "launch-model-pi-gpt-6.2-sol").disabled, false);
+  assert.equal(ui.nodes.find(n => n.id === "launch-model-pi-openai/gpt-6.2-astra").disabled, false);
+  assert.equal(ui.nodes.find(n => n.id === "launch-model-pi-openai/gpt-6.2-sol").disabled, false);
 
   // Unchecking every Pi model disables Launch confirmation until a model is checked again.
-  ui.nodes.find(n => n.id === "launch-model-pi-gpt-6.2-astra").click(null, ui.cx);
-  ui.nodes.find(n => n.id === "launch-model-pi-gpt-6.2-sol").click(null, ui.cx);
+  ui.nodes.find(n => n.id === "launch-model-pi-openai/gpt-6.2-astra").click(null, ui.cx);
+  ui.nodes.find(n => n.id === "launch-model-pi-openai/gpt-6.2-sol").click(null, ui.cx);
   ui.nodes.length = 0;
   modal.dialog(ui.theme, dialogProps, ui.cx);
   assert.equal(ui.nodes.find(n => n.id === "launch-confirm").disabled, true);
 
   // Re-check Astra and Sol, opt in to Dynamic models, and confirm Launch.
-  ui.nodes.find(n => n.id === "launch-model-pi-gpt-6.2-astra").click(null, ui.cx);
-  ui.nodes.find(n => n.id === "launch-model-pi-gpt-6.2-sol").click(null, ui.cx);
+  ui.nodes.find(n => n.id === "launch-model-pi-openai/gpt-6.2-astra").click(null, ui.cx);
+  ui.nodes.find(n => n.id === "launch-model-pi-openai/gpt-6.2-sol").click(null, ui.cx);
   ui.nodes.find(n => n.id === "launch-dynamic-models").click(null, ui.cx);
   ui.nodes.length = 0;
   // Pass parent:null for confirmLaunchInDialog space check (mockTeamView spaces() is empty); verify dynamicModels via direct state + args.
@@ -1638,7 +1638,7 @@ test("Launch modal filters models by checked providers, previews role fallbacks,
 
   const launchCall = ui.calls.at(-1).args;
   assert.equal(launchCall[launchCall.indexOf("--allow-harnesses") + 1], "pi");
-  assert.equal(launchCall[launchCall.indexOf("--allow-models") + 1], "pi:gpt-6.2-astra,pi:gpt-6.2-sol");
+  assert.equal(launchCall[launchCall.indexOf("--allow-models") + 1], "pi:openai/gpt-6.2-astra,pi:openai/gpt-6.2-sol");
   assert.equal(launchCall.includes("--dynamic-models"), false, "no-parent launch omits --dynamic-models");
   assert.deepEqual(ui.closed, ["launch-ov"]);
   assert.equal(ui.store.get("hj-team.launch-result").success, true);
@@ -1714,7 +1714,7 @@ test("deriveSliceBoard preserves parallel rework, handles awaiting-po & explicit
   // Per-instance command override in metasByRun updates only dev-2 node harness, leaving dev on template command.
   const graph = parentRunsToFlowGraph({
     parent: "tpo", parentTerm: poTerm, runs, sliceBoards: new Map([["run001", board]]),
-    presetsById: { "web-squad": { roles: [{ id: "dev", scalable: true, command: ["pi-bolt", "--model", "gpt-6.2-sol"] }] } },
+    presetsById: { "web-squad": { roles: [{ id: "dev", scalable: true, command: ["pi", "--model", "gpt-6.2-sol"] }] } },
     metasByRun: new Map([["run001", { parent: "tpo", instanceCommands: { "dev-2": ["claude", "--model", "claude-fable-5-2"] } }]]),
     endedHumanItems: [endedItem],
   });

@@ -62,7 +62,7 @@ export function parseTask(value) {
   return from && kind && summary.length ? { from, kind, summary: summary.join("|") } : null;
 }
 
-const GENERIC_AGENT_NAME_RE = /^(claude\s*code|claude|codex|pi(?:-bolt)?|antigravity|agy|opencode|terminal|shell)$/i;
+const GENERIC_AGENT_NAME_RE = /^(claude\s*code|claude|codex|pi|antigravity|agy|opencode|terminal|shell)$/i;
 
 function isGenericAgentName(name, prog = "", progKey = "") {
   const s = String(name ?? "").trim();

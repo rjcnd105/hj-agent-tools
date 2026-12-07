@@ -324,13 +324,18 @@ impl HjDesk {
     #[allow(dead_code, reason = "The N3 Herdr mod will call this entry point")]
     pub fn select_work_item_by_folder(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(item) = self.snapshot.items.iter().find(|item| item.worktree_path().is_some_and(|folder| folder == path)) else { return false };
+        let (repo, branch) = (item.repo.clone(), item.branch.clone());
+        self.reveal_branch(&repo, branch, window, cx)
+    }
+
+    /// Select a branch in Work and the Graph, switching to a Desk that holds its Repository.
+    pub(super) fn reveal_branch(&mut self, repo: &str, branch: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(session) = &self.session else { return false };
-        let Some(repo) = session.config.repo(&item.repo) else { return false };
-        let desk = self.desk().filter(|desk| repo.in_desk(desk)).or_else(|| session.config.desks.iter().find(|desk| repo.in_desk(desk)));
-        let Some(desk) = desk else { return false };
-        let (repo, branch, desk) = (item.repo.clone(), item.branch.clone(), desk.name.clone());
+        let Some(settings) = session.config.repo(repo) else { return false };
+        let desk = self.desk().filter(|desk| settings.in_desk(desk)).or_else(|| session.config.desks.iter().find(|desk| settings.in_desk(desk)));
+        let Some(desk) = desk.map(|desk| desk.name.clone()) else { return false };
         self.switch_desk(&desk, window, cx);
-        self.apply_view(&repo, ViewOp::Reveal(branch), window, cx);
+        self.apply_view(repo, ViewOp::Reveal(branch), window, cx);
         true
     }
 }
@@ -473,8 +478,17 @@ mod tests {
         cx.run_until_parked();
     }
 
+    fn submit_menu_form(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("menu-form-submit", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
     #[gpui_kit::test]
-    fn two_work_items_reuse_the_live_repository_space_without_focusing_it(cx: &mut TestAppContext) {
+    fn git_agents_for_two_work_items_reuse_the_live_repository_space_without_focusing_it(cx: &mut TestAppContext) {
         let (handle, desk) = open_demo_with_refs_visible(cx);
         wait_for_first_snapshot(cx, &desk);
         configure_only_pi(cx, handle, &desk);
@@ -485,10 +499,11 @@ mod tests {
             let mail = desk.snapshot.items.iter().find(|item| item.branch == MAIL).unwrap().worktree_path().unwrap().clone();
             (main, mail)
         });
-        runner.add_herdr_space("demo-repo", main);
+        runner.add_herdr_space("demo-repo", main.clone());
         let before = runner.commands().len();
         for branch in [MAIL, PAGING] {
-            click_work_menu(cx, handle, branch, "Start in Herdr");
+            click_work_menu(cx, handle, branch, "Git with Agent…");
+            submit_menu_form(cx, handle);
         }
         let commands = runner.commands();
         let layout_writes: Vec<_> = commands[before..].iter().filter(|cmd| cmd.program == "herdr-app" && cmd.args[0] == "do").collect();
@@ -499,11 +514,11 @@ mod tests {
             assert_eq!(args["space"], "demo-mail", "the live Worktree beats the empty space with a matching folder");
             assert_eq!(args["name"], branch);
             assert_eq!(args["focus"], false);
-            let folder = Path::new(args["folder"].as_str().unwrap());
-            if branch == MAIL {
-                assert_eq!(folder, mail);
-            } else {
-                assert!(folder.join("src/paging.ts").is_file());
+            // A branch without a worktree is read from the repository's own checkout; none is created.
+            assert_eq!(Path::new(args["folder"].as_str().unwrap()), if branch == MAIL { &mail } else { &main });
+            let task = args["task"].as_str().unwrap();
+            for text in [format!("Target: {branch} (local branch)"), "## Graph".into(), "None yet. Reply only \"Ready.\"".into()] {
+                assert!(task.contains(&text), "missing {text:?}:\n{task}");
             }
         }
         for (tab, branch, ticket) in [(2, MAIL, "ABC-136"), (3, PAGING, "ABC-140")] {
@@ -522,14 +537,28 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn start_in_herdr_builds_the_missing_worktree_and_repository_space_and_sends_the_packet(cx: &mut TestAppContext) {
+    fn start_with_agent_on_a_branch_builds_its_missing_worktree_and_repository_space(cx: &mut TestAppContext) {
         let (handle, desk) = open_demo_with_refs_visible(cx);
         wait_for_first_snapshot(cx, &desk);
         configure_only_pi(cx, handle, &desk);
         let runner = demo_runner(cx, &desk);
         let main = cx.read(|cx| desk.read(cx).session.as_ref().unwrap().config.repo("shop").unwrap().path.clone());
         runner.clear_herdr_spaces();
-        click_work_menu(cx, handle, PAGING, "Start in Herdr");
+        click_work_menu(cx, handle, PAGING, "Start with Agent…");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("start-auto-mode").is_none(), "the branch is fixed, so there is no Work mode");
+            assert_eq!(window.find("start-auto-worktree").description(), Some("This branch gets its own worktree"));
+            window.click("start-auto-agent-pi", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("start-auto-submit", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
         let commands = runner.commands();
         let writes: Vec<_> = commands.iter().filter(|cmd| cmd.program == "herdr-app" && cmd.args[0] == "do").collect();
         assert_eq!(writes.iter().map(|cmd| cmd.args[1].as_str()).collect::<Vec<_>>(), ["space.new", "tab.new"]);
@@ -541,8 +570,8 @@ mod tests {
         assert_eq!(args["argv"], json!(["pi"]));
         assert_eq!(args["focus"], false);
         let packet = args["task"].as_str().unwrap();
-        assert!(packet.contains("ABC-140: Product list paging skips a row [리뷰 중]"));
-        assert!(packet.contains("/pull-requests/7"));
+        assert!(packet.contains(&format!("Work on the existing branch `{PAGING}` in its own worktree")), "{packet}");
+        assert!(packet.contains("**ABC-140**: Product list paging skips a row"), "{packet}");
         cx.read(|cx| {
             let desk = desk.read(cx);
             let space = desk.snapshot.herdr_spaces.iter().find(|space| space.id == "demo-space-1").unwrap();

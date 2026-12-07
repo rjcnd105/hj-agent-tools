@@ -50,6 +50,10 @@
 	font-size: var(--font-ui-small);
 }
 
+.voice-context-view .vc-preset-pick > span {
+	flex: 0 0 5.5em;
+}
+
 .voice-context-view .vc-preset-pick select {
 	flex: 1;
 	min-width: 0;
@@ -164,6 +168,69 @@
 	flex: 1;
 	width: 100%;
 	font-family: var(--font-monospace);
+}
+
+.setting-item.vc-template-field {
+	flex-wrap: wrap;
+	gap: var(--size-4-2);
+}
+
+.setting-item.vc-template-field :is(.setting-item-info, .setting-item-control) {
+	flex: 1 1 100%;
+	margin-inline-end: 0;
+	min-width: 0;
+}
+
+.setting-item.vc-template-field textarea {
+	width: 100%;
+	resize: vertical;
+}
+
+.setting-item.vc-template-field.is-format textarea {
+	font-family: var(--font-monospace);
+}
+
+.vc-template-usage {
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+}
+
+.vc-template-warning {
+	display: inline-flex;
+	color: var(--text-warning);
+}
+
+.vc-template-error {
+	color: var(--text-error);
+}
+
+.vc-selection-modal .vc-sel-meta {
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+}
+
+.vc-selection-modal .vc-sel-meta.is-large {
+	color: var(--text-warning);
+}
+
+.vc-selection-modal .vc-sel-preview {
+	display: -webkit-box;
+	-webkit-box-orient: vertical;
+	-webkit-line-clamp: 3;
+	overflow: hidden;
+	overflow-wrap: anywhere;
+	margin: var(--size-4-2) 0 var(--size-4-3);
+	padding: var(--size-4-2);
+	border-radius: var(--radius-s);
+	background: var(--background-secondary);
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+	white-space: pre-wrap;
+}
+
+.vc-selection-modal textarea {
+	width: 100%;
+	resize: vertical;
 }
 
 .internal-embed:has(> .vc-segment-delete) {

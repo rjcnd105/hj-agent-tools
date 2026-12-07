@@ -413,7 +413,13 @@ export default class Changes extends View {
 
   render(cx) {
     modConfig.wake(this, cx);
-    if (!checking() && !modConfig.isCurrent()) { this.stopPolling(); return div(); }
+    if (!checking() && !modConfig.isCurrent()) {
+      this.stopPolling();
+      const t = theme();
+      return v_flex().id("changes").size_full().bg(t.background).p(14).gap(8).text_color(t.foreground).text_size(13)
+        .child(div().font_semibold().child("Changes"))
+        .child(div().text_size(12).text_color(t.muted).child("Loading settings…"));
+    }
     if (!changesConfig.enabled) return div().p(8).text_color(theme().muted).child("Changes is disabled.");
     if (key() !== this.context || this.stale) this.refresh(cx);
     if (!this.pollTimer && !checking()) this.poll(cx);

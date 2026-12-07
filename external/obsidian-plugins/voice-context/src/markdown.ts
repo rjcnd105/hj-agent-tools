@@ -203,6 +203,78 @@ export function findBlock(text: string, id: string): Block | null {
 
 export const findPending = (text: string, id: string) => findLine(text, pendingMarker(id));
 
+function frontmatterEnd(lines: readonly string[]): number {
+	const delimiter = /^---[ \t]*\r?$/;
+	return delimiter.test(lines[0]?.replace(/^\uFEFF/, "") ?? "") ? lines.findIndex((line, i) => i > 0 && delimiter.test(line)) : -1;
+}
+
+export function selectionReplaceProblem(text: string, selection: Range): "marker" | "frontmatter" | null {
+	for (const marker of text.matchAll(ANY_MARKER_RE)) {
+		if (selection.from < marker.index + marker[0].length && selection.to > marker.index) return "marker";
+	}
+	const lines = text.split("\n");
+	const end = frontmatterEnd(lines);
+	return end >= 0 && selection.from < lines.slice(0, end + 1).join("\n").length ? "frontmatter" : null;
+}
+
+/** Moves an insertion out of Markdown or plugin blocks that must stay contiguous. */
+export function pendingInsertionLine(lines: readonly string[], from: number, to: number, toCh: number): number {
+	// A drag ending at column zero selects the previous line, not the next one.
+	const target = toCh === 0 && to > from ? to - 1 : to;
+	const frontmatter = frontmatterEnd(lines);
+	if (target <= frontmatter) return frontmatter;
+
+	for (let i = frontmatter + 1; i <= target; i++) {
+		const line = lines[i];
+		if (/^%% voice-context:start \S+ %%$/.test(line)) {
+			const end = lines.indexOf(END_MARKER, i + 1);
+			if (end >= target) return end;
+			if (end >= 0) i = end;
+			continue;
+		}
+		const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+		if (!fence || (fence[1][0] === "`" && fence[2].includes("`"))) continue;
+		const close = new RegExp(`^ {0,3}${fence[1][0]}{${fence[1].length},}[ \\t]*$`);
+		let end = i + 1;
+		while (end < lines.length && !close.test(lines[end])) end++;
+		if (end >= target) return Math.min(end, lines.length - 1);
+		i = end;
+	}
+
+	const quoteLine = (line: string) => /^ {0,3}>/.test(line);
+	const tableLine = (line: string) => /(?<!\\)\|/.test(line);
+	const tableDivider = (line: string) => /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/.test(line);
+	let end = target;
+	if (quoteLine(lines[target])) {
+		while (end + 1 < lines.length && quoteLine(lines[end + 1])) end++;
+	} else if (tableLine(lines[target])) {
+		let start = target;
+		while (start > frontmatter + 1 && tableLine(lines[start - 1])) start--;
+		while (end + 1 < lines.length && tableLine(lines[end + 1])) end++;
+		if (!lines.slice(start, end + 1).some(tableDivider) && !/^\s*\|/.test(lines[target])) return target;
+	}
+	return end;
+}
+
+/** Find one unchanged selection ending on the last content line before the pending marker. */
+export function findSelectionAnchor(text: string, pendingFrom: number, selection: string): Range | null {
+	if (!selection || pendingFrom < selection.length || pendingFrom > text.length) return null;
+	let end = pendingFrom;
+	while (end > 0 && text[end - 1] === "\n") end--;
+	const lineStart = end > 0 ? text.lastIndexOf("\n", end - 1) + 1 : 0;
+	let anchor: Range | null = null;
+	for (let from = text.lastIndexOf(selection, pendingFrom - selection.length); from >= 0; from = text.lastIndexOf(selection, from - 1)) {
+		const to = from + selection.length;
+		if (to < lineStart) break;
+		if (/^[^\n]*\n*$/.test(text.slice(to, pendingFrom))) {
+			if (anchor) return null;
+			anchor = { from, to };
+		}
+		if (from === 0) break;
+	}
+	return anchor;
+}
+
 /** Session id of the block or pending marker that contains `offset`. */
 export function blockIdAt(text: string, offset: number): string | null {
 	for (const m of text.matchAll(/^%% voice-context:(start|pending) (\S+) %%$/gm)) {

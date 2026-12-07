@@ -1,6 +1,10 @@
 import { type App, FuzzySuggestModal, Modal, Setting, type TFile } from "obsidian";
+import type { SelectionCapture, SelectionOptions } from "./controller";
+import { extractLinks, stripMarkers } from "./markdown";
 import type { PresetPlan } from "./presets";
 import { SECTION } from "./session";
+import type { VoiceContextSettings } from "./settings";
+import { availableTemplates, resolveTemplate } from "./templates";
 
 export class FilePicker extends FuzzySuggestModal<TFile> {
 	constructor(
@@ -58,6 +62,77 @@ export function presetDecisionModal(app: App, reason: string, recommended: boole
 				if (recommended) b.setCta();
 			});
 		}
+		modal.onClose = () => resolve(choice);
+		modal.open();
+	});
+}
+
+export function summarizeSelectionModal(app: App, capture: SelectionCapture, settings: VoiceContextSettings, large: boolean): Promise<SelectionOptions | null> {
+	return new Promise((resolve) => {
+		const modal = new Modal(app);
+		const { contentEl } = modal;
+		const { file, text, bytes, replaceProblem } = capture;
+		const templates = availableTemplates(settings);
+		let template = resolveTemplate(settings, "selection");
+		let output: SelectionOptions["output"] = replaceProblem ? "below" : settings.selectionOutput;
+		let expandLinks = settings.selectionExpandLinks;
+		let choice: SelectionOptions | null = null;
+		modal.setTitle("선택 영역 정리");
+		contentEl.addClass("vc-selection-modal");
+		const form = contentEl.createEl("form");
+		form.createDiv({ cls: "vc-sel-meta", text: `[[${file.basename}]] · ${text.length.toLocaleString("ko-KR")}자` });
+		if (large) form.createDiv({ cls: ["vc-sel-meta", "is-large"], text: `선택 영역이 큽니다(약 ${Math.round(bytes / 1024)}KB). 전체를 정리 모델로 보냅니다.` });
+		form.createDiv({ cls: "vc-sel-preview", text: text.slice(0, 500) });
+
+		new Setting(form).setName("템플릿").addDropdown((dropdown) => {
+			for (const item of templates) dropdown.addOption(item.id, item.name);
+			dropdown.selectEl.setAttr("aria-label", "템플릿");
+			dropdown.setValue(template.id).onChange((id) => {
+				template = templates.find((item) => item.id === id) ?? template;
+			});
+		});
+		const placement = new Setting(form).setName("넣을 위치");
+		if (replaceProblem) placement.setDesc(`${replaceProblem === "marker" ? "녹음 정리 블록" : "속성"}이 포함되어 있어 바꿀 수 없습니다.`);
+		placement.addDropdown((dropdown) => {
+			dropdown.selectEl.setAttr("aria-label", "넣을 위치");
+			dropdown.addOption("below", "선택 영역 아래에 넣기").addOption("replace", "선택 영역을 바꾸기")
+				.setValue(output).setDisabled(Boolean(replaceProblem)).onChange((value) => { output = value === "replace" ? "replace" : "below"; });
+		});
+		const { internal, urls } = extractLinks(stripMarkers(text));
+		const links = [internal.length ? `노트 링크 ${internal.length}개` : "", settings.includeExternalUrls && urls.length ? `웹 링크 ${urls.length}개` : ""].filter(Boolean);
+		if (links.length) {
+			new Setting(form).setName("링크 본문 참고").setDesc(`${links.join(", ")}의 본문을 함께 보냅니다.`)
+				.addToggle((toggle) => toggle.setTooltip("링크 본문 참고").setValue(expandLinks).onChange((value) => { expandLinks = value; }));
+		}
+		const request = form.createEl("textarea", {
+			attr: { rows: "2", "aria-label": "이번만 적용할 지시", placeholder: "이번만 적용할 지시 (선택). 예: 표로, 3줄 이내" },
+		});
+		request.addEventListener("keydown", (event) => {
+			if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !event.isComposing) {
+				event.preventDefault();
+				form.requestSubmit();
+			}
+		});
+		const buttons = new Setting(form).addButton((button) => {
+			button.buttonEl.type = "button";
+			button.setButtonText("취소").onClick(() => modal.close());
+		});
+		buttons.addButton((button) => {
+			button.setButtonText("정리").setCta();
+			const submit = button.buttonEl;
+			submit.type = "submit";
+			submit.autofocus = true;
+			modal.onOpen = () => {
+				submit.ownerDocument.defaultView?.requestAnimationFrame(() => {
+					if (submit.isConnected) submit.focus();
+				});
+			};
+		});
+		form.addEventListener("submit", (event) => {
+			event.preventDefault();
+			choice = { template, output, expandLinks, request: request.value };
+			modal.close();
+		});
 		modal.onClose = () => resolve(choice);
 		modal.open();
 	});

@@ -22,6 +22,10 @@ _Avoid_: Project preset, local patch, fork
 A named model and harness assignment resolved for a **Role** at launch or fallback time.
 _Avoid_: Profile, backend, alias
 
+**Synced model**:
+A model catalog entry read from a harness's own settings (Pi `enabledModels`, Claude Code `settings.json`) on every load rather than declared in `_routes.json`.
+_Avoid_: Auto model, discovered model, scoped model
+
 **Verifier**:
 A downstream review or QA **Role** that checks a completed **Slice** and emits a pass or fail verdict.
 _Avoid_: Reviewer (when naming any QA role), checker, gatekeeper

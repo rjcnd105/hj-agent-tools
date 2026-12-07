@@ -19,18 +19,18 @@ if ((await evalCode(`app.plugins.plugins['voice-context']?.controller.status`)) 
 
 // Taken from the running app: a missing $VAULT would skip the copy and silently test a stale bundle.
 const VAULT = await evalCode("app.vault.adapter.getBasePath()");
-if ((await Bun.spawn(["bun", "run", "deploy"], { stdout: "inherit", stderr: "inherit", env: { ...process.env, VAULT } }).exited) !== 0) process.exit(2);
+if ((await Bun.spawn(["bun", "--no-env-file", "run", "deploy"], { stdout: "inherit", stderr: "inherit", env: { ...process.env, VAULT } }).exited) !== 0) process.exit(2);
 await cli("plugin:reload", "id=voice-context");
 
 const page = await Bun.file(new URL("./e2e-page.js", import.meta.url)).text();
 // Base64 keeps the CLI from rewriting `\n` and quotes inside the script.
 const b64 = Buffer.from(page).toString("base64");
 await evalCode(
-	`window.__vcE2E=null;window.__vcE2ELive=${live};(0,eval)(new TextDecoder().decode(Uint8Array.from(atob("${b64}"),c=>c.charCodeAt(0))));"started"`,
+	`window.__vcE2E=null;window.__vcE2EOwnsRoot=false;window.__vcE2ELive=${live};(0,eval)(new TextDecoder().decode(Uint8Array.from(atob("${b64}"),c=>c.charCodeAt(0))));"started"`,
 );
 
 // A stuck page script never reaches its own cleanup.
-const RECOVER = `(async()=>{delete navigator.mediaDevices.getUserMedia;app.workspace.iterateAllLeaves(l=>{if(l.view?.file?.path?.startsWith("_vc-e2e/"))l.detach()});await app.plugins.disablePlugin("voice-context");await app.plugins.enablePlugin("voice-context");const f=app.vault.getAbstractFileByPath("_vc-e2e");if(f)await app.vault.delete(f,true)})();"recovering"`;
+const RECOVER = `(async()=>{delete navigator.mediaDevices.getUserMedia;app.workspace.iterateAllLeaves(l=>{if(l.view?.file?.path?.startsWith("_vc-e2e/"))l.detach()});await app.plugins.disablePlugin("voice-context");await app.plugins.enablePlugin("voice-context");const f=app.vault.getAbstractFileByPath("_vc-e2e");if(f&&window.__vcE2EOwnsRoot)await app.vault.delete(f,true)})();"recovering"`;
 
 const deadline = Date.now() + 240_000;
 let report: { done: boolean; results: { name: string; ok: boolean; detail?: string }[]; error?: string } | null = null;

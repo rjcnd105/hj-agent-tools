@@ -1,0 +1,10 @@
+{
+  "as": null,
+  "ask": null,
+  "block": null,
+  "face": 2,
+  "lead": "digest(PO 알림 모음)와 mailbox(동료 메시지 보관함) 큐는 Rust hc-teamd의 idle-boundary flush만 비우고, Node 브로커는 그 op을 거부한다.",
+  "status_label": "설명",
+  "title": "새 hc-team 런은 큐 flusher가 있을 때만 digest·mailbox를 기본값으로 쓰고, 스냅샷 실패를 숨기지 않는다",
+  "verdict": "cf31eb4는 hc-team 새 런의 기본값을 hc-teamd 유무로 정하고, 트리 스냅샷을 빠르게·실패를 보이게 하고, herdr mod 설정이 빈 채로 멈추던 것을 고친다."
+}

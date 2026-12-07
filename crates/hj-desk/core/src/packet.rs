@@ -83,7 +83,7 @@ fn format_context(
     text
 }
 
-fn tools_line(repo: &RepoContext) -> String {
+pub(crate) fn tools_line(repo: &RepoContext) -> String {
     let tracker = if repo.trackers.is_empty() { "none configured".into() } else { repo.trackers.join(", ") };
     let forge = match &repo.forge {
         Some(ForgeRef::Bitbucket { .. }) => "simple-pr (Bitbucket)",

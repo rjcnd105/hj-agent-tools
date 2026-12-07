@@ -28,8 +28,14 @@
 
 	const dataPath = `${app.vault.configDir}/plugins/voice-context/data.json`;
 	const dataBefore = await app.vault.adapter.read(dataPath);
-	const keyBefore = plugin.apiKey();
 	const folderBefore = plugin.settings.recordingsFolder;
+	const selectionBefore = {
+		summaryTemplates: plugin.settings.summaryTemplates,
+		recordingTemplate: plugin.settings.recordingTemplate,
+		selectionTemplate: plugin.settings.selectionTemplate,
+		selectionOutput: plugin.settings.selectionOutput,
+		selectionExpandLinks: plugin.settings.selectionExpandLinks,
+	};
 	const azureBefore = {
 		transcriptionProvider: plugin.settings.transcriptionProvider,
 		azureEndpoint: plugin.settings.azureEndpoint,
@@ -40,13 +46,23 @@
 		phrasePresets: plugin.settings.phrasePresets,
 		activePreset: plugin.settings.activePreset,
 	};
-	const azureKeyBefore = plugin.azureKey();
 	const shown = (el) => el.offsetParent !== null;
 	plugin.settings.transcriptionProvider = "openai";
 	const activeBefore = app.workspace.getActiveFile()?.path;
 	const panelBefore = app.workspace.getLeavesOfType("voice-context-recorder").length;
 	const realGetUserMedia = navigator.mediaDevices.getUserMedia;
 	const realSummaryToken = plugin.summaryToken;
+	const mockApiKey = () => "vc-e2e-fake";
+	const mockAzureKey = () => null;
+	const volatileSave = async () => {};
+	let keyWrites = 0;
+	const rejectKeyWrite = () => { keyWrites++; throw new Error("e2e must not write to the keychain"); };
+	plugin.apiKey = mockApiKey;
+	plugin.azureKey = mockAzureKey;
+	plugin.setApiKey = rejectKeyWrite;
+	plugin.setAzureKey = rejectKeyWrite;
+	plugin.saveData = volatileSave;
+	plugin.modelOptions = async () => ["gpt-transcribe"];
 
 	const noticeNodes = [];
 	const observer = new MutationObserver((ms) => {
@@ -131,6 +147,24 @@
 
 	const trashList = () => app.vault.adapter.list(".trash").catch(() => ({ files: [], folders: [] }));
 	const trashBefore = new Set(Object.values(await trashList()).flat());
+	const ownTrash = [];
+	const realTrash = app.fileManager.trashFile;
+	app.fileManager.trashFile = async function (file) {
+		if (!file.path.startsWith(`${ROOT}/`)) return realTrash.call(this, file);
+		const { name, basename, extension } = file;
+		const before = new Set(Object.values(await trashList()).flat());
+		await realTrash.call(this, file);
+		const listing = await trashList();
+		const matches = (extension ? listing.files : listing.folders).filter((path) => {
+			const leaf = path.split("/").at(-1);
+			if (before.has(path)) return false;
+			if (leaf === name) return true;
+			const stem = extension ? basename : name;
+			const suffix = extension ? `.${extension}` : "";
+			return leaf.startsWith(`${stem} `) && leaf.endsWith(suffix) && /^\d+$/.test(leaf.slice(stem.length + 1, leaf.length - suffix.length));
+		});
+		if (matches.length === 1) ownTrash.push({ path: matches[0], folder: !extension });
+	};
 	let ownsRoot = false;
 	try {
 		// iCloud can bring back the empty folders of a deleted run.
@@ -140,6 +174,7 @@
 		if (leftover) await app.vault.delete(leftover, true);
 		await app.vault.createFolder(ROOT);
 		ownsRoot = true;
+		window.__vcE2EOwnsRoot = true;
 		plugin.settings.recordingsFolder = RECORDINGS;
 		leaf = app.workspace.getLeaf("tab");
 
@@ -474,8 +509,8 @@
 		check("empty model restores the saved value", modelInput.value === "gpt-typo" && plugin.settings.transcriptionModel === "gpt-typo", modelInput.value);
 		plugin.settings.transcriptionModel = modelBefore;
 		await closeSettings();
-		delete plugin.setApiKey;
-		delete plugin.setAzureKey;
+		plugin.setApiKey = rejectKeyWrite;
+		plugin.setAzureKey = rejectKeyWrite;
 		delete plugin.saveSettings;
 
 		// Insert an existing session into the current note.
@@ -610,7 +645,13 @@
 		await openAs(plain, "preview");
 		check("ordinary note gets no button", buttons().length === 0, buttons().length);
 		await openAs(segSession, "source");
-		await until(() => buttons().length === 2, "live preview buttons").catch(() => null);
+		// Live Preview only mounts embeds in the editor viewport.
+		const segmentLines = noteText().split("\n");
+		leaf.view.editor.scrollIntoView({
+			from: { line: segmentLines.findIndex((line) => line === `![[${seg1.path}]]`), ch: 0 },
+			to: { line: segmentLines.findIndex((line) => line === `![[${seg2.path}]]`), ch: 0 },
+		}, true);
+		await until(() => buttons().length === 2, "live preview buttons");
 		check("live preview: only own segments get a button", buttons().length === 2, buttons().length);
 		const down = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
 		const cursorBefore = leaf.view.editor.getCursor().line;
@@ -663,7 +704,7 @@
 		delete c.transcribeAudio;
 		try {
 			plugin.azureKey = () => "e2e-azure-key";
-			Object.assign(plugin.settings, { transcriptionProvider: "azure", azureEndpoint: "", azureModel: "MAI-Transcribe-2" });
+			Object.assign(plugin.settings, { transcriptionProvider: "azure", azureEndpoint: "", azureModel: "MAI-Transcribe-2.5" });
 			check("azure needs an endpoint", plugin.transcriptionProblem()?.includes("엔드포인트"), plugin.transcriptionProblem());
 			plugin.settings.azureEndpoint = `http://127.0.0.1:${server.address().port}/`;
 			check("azure is ready with an endpoint and key", plugin.transcriptionProblem() === null, plugin.transcriptionProblem());
@@ -691,7 +732,7 @@
 			const head = sent?.body.toString("latin1") ?? "";
 			check("azure posts to the documented route", sent?.url === "/speechtotext/transcriptions:transcribe?api-version=2025-10-15", sent?.url);
 			check("azure sends its key header", sent?.key === "e2e-azure-key");
-			check("azure sends the model and locale", head.includes('"locales":["ko"]') && head.includes('"enhancedMode":{"enabled":true,"model":"MAI-Transcribe-2","modelOptions":{"transcribeStyle":"verbatim"}}') && !head.includes("phraseList"), head.slice(0, 400));
+			check("azure sends the model and locale", head.includes('"locales":["ko"]') && head.includes('"enhancedMode":{"enabled":true,"model":"MAI-Transcribe-2.5","modelOptions":{"transcribeStyle":"verbatim"}}') && !head.includes("phraseList"), head.slice(0, 400));
 			check("azure uploads real webm as wav", head.includes('name="audio"; filename="001.wav"') && head.includes("Content-Type: audio/wav") && /RIFF.{4}WAVEfmt /s.test(head), head.slice(0, 500));
 			const samples = (() => {
 				const at = sent.body.indexOf("data", sent.body.indexOf("WAVEfmt "));
@@ -804,7 +845,7 @@
 			select.dispatchEvent(new Event("change", { bubbles: true }));
 			await until(() => names().includes("Azure 키"), "azure fields").catch(() => null);
 			check("settings: choosing azure shows its fields", names().includes("Azure 엔드포인트") && names().includes("Azure 키") && names().includes("Azure 모델") && !names().includes("받아쓰기 모델"), names().join());
-			const pick = () => app.workspace.getLeavesOfType("voice-context-recorder")[0]?.view.contentEl.querySelector(".vc-preset-pick");
+			const pick = () => app.workspace.getLeavesOfType("voice-context-recorder")[0]?.view.contentEl.querySelector('select[aria-label="새 녹음에 쓸 프리셋"]')?.closest("label");
 			check("panel: the preset choice shows for azure", pick()?.style.display !== "none" && pick()?.querySelector("select")?.value === "회의", pick()?.outerHTML.slice(0, 300));
 			const usageRow = [...panel.querySelectorAll(".setting-item")].find((e) => e.querySelector(".setting-item-name")?.textContent === "Azure 사용량");
 			check("settings: usage shows this month and the total", usageRow?.textContent.includes("이번 달(UTC) 2.0분") && usageRow?.textContent.includes("전체 3.0분"), usageRow?.textContent);
@@ -880,12 +921,217 @@
 			Object.assign(plugin.settings, { ...azureBefore, transcriptionProvider: "openai" });
 			delete plugin.saveSettings;
 			stubLlm();
-			delete plugin.azureKey;
-			delete plugin.setAzureKey;
-			delete plugin.saveData;
+			plugin.azureKey = mockAzureKey;
+			plugin.setAzureKey = rejectKeyWrite;
+		}
+
+		// Selection summary commands use a template but never create a recording session.
+		{
+			const summarize = app.commands.commands["voice-context:summarize-selection"];
+			const summarizeNow = app.commands.commands["voice-context:summarize-selection-now"];
+			const enabled = (command = summarize) => command.editorCheckCallback(true, leaf.view.editor, leaf.view);
+			const pickText = (subtext) => {
+				const editor = leaf.view.editor;
+				const start = editor.getValue().indexOf(subtext);
+				if (start < 0) throw new Error(`Missing e2e selection: ${subtext}`);
+				editor.setSelection(editor.offsetToPos(start), editor.offsetToPos(start + subtext.length));
+			};
+			const original = "앞 선택한 글 뒤\n다음 줄\n";
+			const result = "- 선택 핵심";
+			const template = { id: "qa-selection", name: "QA 선택", instructions: "선택 QA 지침", format: "- QA 선택 뼈대" };
+			const other = { id: "qa-recording", name: "QA 녹음", instructions: "녹음 QA 지침", format: "- QA 녹음 뼈대" };
+			const sessionsBefore = sessions().length;
+			Object.assign(plugin.settings, { summaryTemplates: [template, other], selectionTemplate: template.id, recordingTemplate: template.id, selectionOutput: "below", selectionExpandLinks: false });
+			plugin.refreshPanels();
+			await newWorkNote("선택 영역 QA", original);
+			check("selection: command hidden without a selection", !enabled());
+			pickText("선택한 글");
+			check("selection: both commands are offered in a source note", enabled() && enabled(summarizeNow));
+
+			stubLlm(() => `\`\`\`md\n${result}\n\`\`\``);
+			const beforeModal = llmCalls.length;
+			clearNotices();
+			summarize.editorCheckCallback(false, leaf.view.editor, leaf.view);
+			const modalEl = await until(() => document.querySelector(".vc-selection-modal"), "selection options modal");
+			const submit = modalEl.querySelector('button[type="submit"]');
+			const focused = await until(() => submit === modalEl.ownerDocument.activeElement, "selection modal primary focus", 1500).catch(() => false);
+			check("selection: options show preview and focus the default action", modalEl.querySelector(".vc-sel-preview").textContent === "선택한 글" && focused, modalEl.ownerDocument.activeElement?.tagName);
+			check("selection: link toggle is absent when the selection has no links", !modalEl.textContent.includes("링크 본문 참고"));
+			modalEl.querySelector('select[aria-label="템플릿"]').value = other.id;
+			modalEl.querySelector('select[aria-label="템플릿"]').dispatchEvent(new Event("change", { bubbles: true }));
+			modalEl.querySelector("textarea").value = "한 줄로";
+			submit.click();
+			await until(() => llmCalls.length > beforeModal && c.status === "idle", "selection summary finished");
+			check("selection: below keeps the original and adds standalone Markdown", noteText() === `앞 선택한 글 뒤\n\n${result}\n\n다음 줄\n` && noticed("정리를 선택 영역 아래에 넣었습니다."), noteText());
+			const sent = llmCalls.at(-1);
+			check("selection: chosen template, selection and one-off request reach the LLM", sent.rules.includes(other.instructions) && sent.rules.includes(other.format) && sent.input.includes("<selection>\n선택한 글\n</selection>") && sent.input.includes("<request>\n한 줄로\n</request>") && !sent.input.includes("<transcript>"));
+			check("selection: modal remembers the selected template independently", plugin.settings.selectionTemplate === other.id && plugin.settings.recordingTemplate === template.id);
+
+			leaf.view.editor.setValue(original);
+			pickText("선택한 글");
+			plugin.settings.selectionOutput = "replace";
+			const beforeReplace = llmCalls.length;
+			summarizeNow.editorCheckCallback(false, leaf.view.editor, leaf.view);
+			await until(() => llmCalls.length > beforeReplace && c.status === "idle", "selection replaced");
+			check("selection: replace preserves both sides of a mid-line selection", noteText() === `앞 \n\n${result}\n\n 뒤\n다음 줄\n`, noteText());
+			leaf.view.editor.undo();
+			check("selection: one undo restores the original", noteText().includes("앞 선택한 글 뒤\n") && !noteText().includes(result), noteText());
+
+			leaf.view.editor.setValue(original);
+			pickText("선택한 글");
+			stubLlm(() => hang());
+			clearNotices();
+			let inFlight = plugin.summarizeSelection(leaf.view, true);
+			await until(() => noteText().includes("voice-context:pending sel-"), "selection pending marker");
+			const cancel = await until(() => document.querySelector(".notice button"), "progress cancel button");
+			cancel.click();
+			await inFlight;
+			check("selection: cancel removes only the marker", noteText() === original && noticed("취소했습니다. 노트는 그대로입니다."), noteText());
+
+			const typeBelowPending = async () => {
+				const editor = leaf.view.editor;
+				const line = await until(() => {
+					const i = noteText().split("\n").findIndex((text) => text.startsWith("%% voice-context:pending sel-"));
+					return i >= 0 ? i + 1 : null;
+				}, "pending line before new typing");
+				editor.replaceRange("New", { line, ch: 0 });
+			};
+			leaf.view.editor.setValue("A\nB");
+			pickText("A");
+			inFlight = plugin.summarizeSelection(leaf.view, true);
+			await typeBelowPending();
+			c.cancel();
+			await inFlight;
+			check("selection: cancel preserves the line typed immediately below the marker", noteText() === "A\nNew\nB", JSON.stringify(noteText()));
+
+			leaf.view.editor.setValue("A\nB");
+			pickText("A");
+			let completeAfterTyping;
+			stubLlm(() => new Promise((resolve) => { completeAfterTyping = resolve; }));
+			inFlight = plugin.summarizeSelection(leaf.view, true);
+			await typeBelowPending();
+			await until(() => completeAfterTyping, "selection LLM is waiting");
+			completeAfterTyping(result);
+			await inFlight;
+			check("selection: replace keeps the next line typed during generation", noteText() === `${result}\nNew\nB`, JSON.stringify(noteText()));
+
+			leaf.view.editor.setValue(original);
+			pickText("선택한 글");
+			stubLlm(() => { throw new Error("e2e selection failure"); });
+			clearNotices();
+			await plugin.summarizeSelection(leaf.view, true);
+			check("selection: failed replace restores the note and logs the error", noteText() === original && noticed("선택 영역 정리 실패") && logged.some(t => t.includes("e2e selection failure")), notices().join(" | "));
+			pickText("선택한 글");
+			stubLlm(() => "   ");
+			clearNotices();
+			await plugin.summarizeSelection(leaf.view, true);
+			check("selection: empty replace never erases the original", noteText() === original && noticed("정리 결과가 비어 있습니다."), noteText());
+
+			pickText("선택한 글");
+			let finish;
+			stubLlm(() => new Promise((resolve) => { finish = resolve; }));
+			clearNotices();
+			inFlight = plugin.summarizeSelection(leaf.view, true);
+			await until(() => finish, "selection summarization started");
+			const editor = leaf.view.editor;
+			editor.replaceRange("사용자가 고친 글", { line: 0, ch: 2 }, { line: 0, ch: 7 });
+			finish(result);
+			await inFlight;
+			check("selection: edited source falls back to below without overwriting it", noteText().includes("사용자가 고친 글") && noteText().includes(result) && noticed("선택 영역이 바뀌어 바꾸지 않고 아래에 넣었습니다."), noteText());
+
+			leaf.view.editor.setValue(original);
+			pickText("선택한 글");
+			finish = null;
+			clearNotices();
+			inFlight = plugin.summarizeSelection(leaf.view, true);
+			await until(() => finish, "selection summary before marker removal");
+			leaf.view.editor.setValue(original);
+			finish(result);
+			await inFlight;
+			check("selection: missing marker appends at the end without replacing the source", noteText() === `${original}\n${result}\n` && noticed("넣을 자리를 찾지 못해"), noteText());
+
+			stubLlm(() => result);
+			const properties = "---\ntags: [test]\n---\n";
+			leaf.view.editor.setValue(`${properties}다음 줄\n`);
+			pickText("tags: [test]");
+			clearNotices();
+			await plugin.summarizeSelection(leaf.view, true);
+			check("selection: frontmatter cannot be replaced and the output goes after it", noteText() === `${properties}\n${result}\n\n다음 줄\n` && noticed("속성이 포함되어 있어 아래에 넣었습니다."), noteText());
+
+			const linked = await app.vault.create(`${ROOT}/선택 QA 참고.md`, "링크 본문 QA\n");
+			await until(() => app.metadataCache.getFileCache(linked), "selection link indexed");
+			const withLink = `선택 원문 [[${linked.basename}]]`;
+			leaf.view.editor.setValue(`${withLink}\n`);
+			pickText(withLink);
+			plugin.settings.selectionOutput = "below";
+			plugin.settings.selectionExpandLinks = true;
+			await plugin.summarizeSelection(leaf.view, true);
+			const context = /<context>\n([\s\S]*?)\n<\/context>/.exec(llmCalls.at(-1).input)?.[1];
+			check("selection: context contains only linked material, not another copy of the selection", context?.includes("링크 본문 QA") && !context?.includes("선택 원문"), context);
+
+			leaf.view.editor.setValue(original);
+			pickText("선택한 글");
+			await flush();
+			await until(async () => (await read(work)) === original, "selection fixture saved before changing mode");
+			await openAs(work, "preview");
+			check("selection: command hidden in reading view", !enabled());
+			await openAs(work, "source");
+			pickText("선택한 글");
+			c.setStatus("recording");
+			check("selection: command hidden during recording", !enabled());
+			c.setStatus("idle");
+			const existing = sessions()[0];
+			await openAs(existing, "source");
+			leaf.view.editor.setSelection({ line: 0, ch: 0 }, { line: 0, ch: 3 });
+			check("selection: command hidden in a recording session note", !enabled());
+			check("selection: no recording session was created", sessions().length === sessionsBefore, sessions().length);
+
+			await nextSecond();
+			await openAs(work, "source");
+			pickText("선택한 글");
+			const capturedBeforeRecording = c.captureSelection(leaf.view);
+			const micCtx = new AudioContext();
+			const stream = micCtx.createMediaStreamDestination().stream;
+			let allowMicrophone;
+			navigator.mediaDevices.getUserMedia = () => new Promise((resolve) => { allowMicrophone = resolve; });
+			try {
+				const recording = c.start();
+				await until(() => allowMicrophone, "microphone permission pending");
+				check("recording startup: reserves the controller before microphone access returns", c.status === "starting" && !enabled(), c.status);
+				const beforeStartRace = llmCalls.length;
+				const noteBeforeStartRace = noteText();
+				stubLlm(() => result);
+				await c.summarizeSelection(capturedBeforeRecording, { template, output: "below", expandLinks: false, request: "" });
+				check("recording startup: rejects even a selection captured before the reservation", llmCalls.length === beforeStartRace && noteText() === noteBeforeStartRace && c.status === "starting", c.status);
+				allowMicrophone(stream);
+				await recording;
+				check("recording startup: delayed microphone transitions from reserved to recording", c.status === "recording" && c.run && !enabled(), c.status);
+				const discarded = c.discard();
+				await clickModal("폐기");
+				await discarded;
+				pickText("선택한 글");
+				check("recording startup: ending the recording restores idle and selection access", c.status === "idle" && enabled(), c.status);
+			} finally {
+				delete navigator.mediaDevices.getUserMedia;
+				for (const track of stream.getTracks()) track.stop();
+				await micCtx.close();
+			}
+
+			await nextSecond();
+			const transcript = await app.vault.create(`${ROOT}/템플릿 전환 원문.md`, "녹음 템플릿 QA 원문\n");
+			await until(() => app.metadataCache.getFileCache(transcript), "template source indexed");
+			await openAs(work, "source");
+			plugin.settings.recordingTemplate = other.id;
+			stubLlm();
+			clearNotices();
+			await c.importExisting(transcript);
+			check("templates: recording template switch reaches import and the completion notice", llmCalls.at(-1).rules.includes(other.instructions) && llmCalls.at(-1).rules.includes(other.format) && llmCalls.at(-1).input.includes("<transcript>") && noticed(`(${other.name})`));
+			Object.assign(plugin.settings, selectionBefore);
+			plugin.refreshPanels();
 		}
 
 		if (window.__vcE2ELive) {
+			delete plugin.apiKey;
 			delete c.llm;
 			delete c.transcribeAudio;
 			let liveTranscribe = null;
@@ -929,12 +1175,14 @@
 		delete plugin.summaryToken;
 		delete navigator.mediaDevices.getUserMedia;
 		plugin.settings.recordingsFolder = folderBefore;
-		Object.assign(plugin.settings, azureBefore);
+		Object.assign(plugin.settings, azureBefore, selectionBefore);
 		plugin.settingTab.update();
 		plugin.refreshPanels();
+		delete plugin.apiKey;
 		delete plugin.azureKey;
 		delete plugin.setAzureKey;
 		delete plugin.saveData;
+		delete plugin.modelOptions;
 		console.error = realConsoleError;
 		observer.disconnect();
 		await leaf?.view?.save?.();
@@ -942,29 +1190,30 @@
 		await sleep(300);
 		if (!panelBefore) for (const l of app.workspace.getLeavesOfType("voice-context-recorder")) l.detach();
 		const folder = app.vault.getAbstractFileByPath(ROOT);
-		if (folder && ownsRoot) await app.vault.delete(folder, true);
-		const trashAfter = await trashList();
-		for (const f of trashAfter.files) {
-			if (!trashBefore.has(f) && (/ 작업\d/.test(f) || /\/\d{3}( \d+)?\.(wav|webm|m4a)$/.test(f))) await app.vault.adapter.remove(f);
+		if (folder && ownsRoot) {
+			const probe = await app.vault.create(`${ROOT}/resolver-probe.md`, "");
+			await until(() => app.metadataCache.getFileCache(probe), "probe index");
+			const drained = await until(() => app.metadataCache.resolvedLinks[probe.path], "link resolver").catch(() => null);
+			check("cleanup: link resolver still runs", drained, "linkResolverQueue stopped");
+			await app.vault.delete(folder, true);
 		}
-		for (const d of trashAfter.folders) if (!trashBefore.has(d) && / 작업\d/.test(d)) await app.vault.adapter.rmdir(d, true);
+		window.__vcE2EOwnsRoot = false;
+		app.fileManager.trashFile = realTrash;
+		for (const { path, folder } of ownTrash) {
+			if (folder) await app.vault.adapter.rmdir(path, true);
+			else await app.vault.adapter.remove(path);
+		}
 		if (activeBefore) app.workspace.iterateRootLeaves((l) => l.view?.file?.path === activeBefore && app.workspace.setActiveLeaf(l, { focus: false }));
 		check("cleanup: temp folder is gone", !ownsRoot || !app.vault.getAbstractFileByPath(ROOT));
-		const pickOptions = [...(app.workspace.getLeavesOfType("voice-context-recorder")[0]?.view.contentEl.querySelectorAll(".vc-preset-pick option") ?? [])].map((o) => o.value).filter(Boolean);
+		const pickOptions = [...(app.workspace.getLeavesOfType("voice-context-recorder")[0]?.view.contentEl.querySelectorAll('select[aria-label="새 녹음에 쓸 프리셋"] option') ?? [])].map((o) => o.value).filter(Boolean);
 		check("cleanup: the panel lists the real presets", !pickOptions.length || pickOptions.join() === plugin.settings.phrasePresets.map((p) => p.name).join(), pickOptions.join());
 		const listed = [...(app.workspace.getLeavesOfType("voice-context-recorder")[0]?.view.contentEl.querySelectorAll(".vc-session-name") ?? [])].map((a) => a.textContent);
 		check("cleanup: the panel lists only real sessions", listed.every((n) => app.vault.getMarkdownFiles().some((f) => f.basename === n)), listed.join());
 		check("cleanup: data.json is unchanged", (await app.vault.adapter.read(dataPath)) === dataBefore);
-		check("cleanup: API key is unchanged", plugin.apiKey() === keyBefore);
-		check("cleanup: Azure key is unchanged", plugin.azureKey() === azureKeyBefore);
+		check("cleanup: no keychain writes", keyWrites === 0);
 		await sleep(1000);
 		window.removeEventListener("unhandledrejection", onRejection);
 		check("cleanup: no unhandled rejections", rejections.length === 0, rejections.join(" || "));
-		const probe = await app.vault.create("_vc-e2e-resolver-probe.md", "");
-		await until(() => app.metadataCache.getFileCache(probe), "probe index");
-		const drained = await until(() => app.metadataCache.resolvedLinks[probe.path], "link resolver").catch(() => null);
-		await app.vault.delete(probe);
-		check("cleanup: link resolver still runs", drained, "linkResolverQueue stopped");
 		check("cleanup: active note is restored", app.workspace.getActiveFile()?.path === activeBefore, app.workspace.getActiveFile()?.path);
 		report.done = true;
 	}

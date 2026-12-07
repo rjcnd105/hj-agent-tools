@@ -1,0 +1,12 @@
+[package]
+name = "mcp-lazy"
+version = "0.1.0"
+edition = "2021"
+description = "Per-client lazy-spawn and idle-reap stdio wrapper for MCP servers"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

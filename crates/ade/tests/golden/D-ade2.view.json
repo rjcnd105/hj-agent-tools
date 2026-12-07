@@ -1,0 +1,965 @@
+{
+  "author": {
+    "address": null,
+    "app": null,
+    "created_ms": null,
+    "cwd": "/fixture",
+    "machine": null,
+    "model": "qa",
+    "name": null
+  },
+  "feedback": [],
+  "head": {
+    "ask": {
+      "t": "버리는 mod 하나로 호스트 한계 4개 스파이크 · 반나절"
+    },
+    "gaps": [
+      {
+        "t": "markdown-rs 1.0에 일반 directive 구문이 없다는 것은 리뷰어도 \"아는 한\"으로만 말했다"
+      },
+      {
+        "t": "idle 에이전트에 핀 N개를 보낼 때 묶을지는 디자이너와 아직 정하지 않았다"
+      },
+      {
+        "t": "대시보드를 여러 컴퓨터에서 여는지 주인 답이 없다"
+      }
+    ],
+    "risk": {
+      "t": "스파이크에서 TextView 선택이 list 안에서 막히면 문서 뷰어 구조가 바뀐다"
+    },
+    "status": "partial",
+    "status_label": "진행 중",
+    "title": {
+      "t": "ADE 초안은 형식 핵심만 남기고 저장·뷰어·도구를 Herdr mod 호스트에 맞게 바꿔야 한다"
+    },
+    "verdict": {
+      "t": "6개 결정 모두 손봐야 하고 저장·뷰어·도구는 통째로 바뀐다. 설계 확정 전에 호스트 한계 4개를 반나절 스파이크로 먼저 확인한다."
+    }
+  },
+  "history": [],
+  "id": "D-ade2",
+  "overview": {
+    "sections": [
+      {
+        "folded": [
+          "글 접힘",
+          "표 접힘"
+        ],
+        "lead": {
+          "t": "결정별 변경은 아래와 같고, 이벤트 로그·Postgres·SQLite·웹뷰는 v1에서 모두 빠진다."
+        },
+        "rank": 2,
+        "section": "s1",
+        "show": []
+      },
+      {
+        "folded": [
+          "글 접힘",
+          "표 접힘"
+        ],
+        "lead": {
+          "t": "스파이크 결과에 따라 이미지 위치, 카드 클릭 방식, 문서 스크롤 구조가 정해진다."
+        },
+        "rank": 3,
+        "section": "s2",
+        "show": [
+          {
+            "as": "band",
+            "block": "b5"
+          }
+        ]
+      },
+      {
+        "folded": [
+          "글 접힘",
+          "표 접힘"
+        ],
+        "lead": {
+          "md": true,
+          "t": "알림은 Claude Code의 `UserPromptSubmit`·`PreToolUse`에서만 비워지므로 idle인 hooked 에이전트는 비우지 않고, 그래서 코멘트가 주인이 무언가 칠 때까지 기다린다."
+        },
+        "rank": 1,
+        "section": "s3",
+        "show": []
+      },
+      {
+        "folded": [
+          "글 접힘"
+        ],
+        "lead": {
+          "t": "v1은 이 답 없이 진행할 수 있다."
+        },
+        "rank": 4,
+        "section": "s4",
+        "show": [
+          {
+            "as": "full",
+            "block": "b10"
+          }
+        ]
+      },
+      {
+        "folded": [
+          "글 접힘"
+        ],
+        "lead": {
+          "t": "웹뷰 확인은 빠진다."
+        },
+        "rank": 5,
+        "section": "s5",
+        "show": []
+      }
+    ],
+    "todo": "b13"
+  },
+  "pins": [],
+  "published_ms": 1796712345000,
+  "schema": 1,
+  "sections": [
+    {
+      "blocks": [
+        {
+          "id": "b1",
+          "kind": "prose",
+          "ln": [
+            12,
+            12
+          ],
+          "marks": [],
+          "md": "결정별 변경은 아래와 같고, 이벤트 로그·Postgres·SQLite·웹뷰는 v1에서 모두 빠진다.",
+          "sub": "p",
+          "title": null
+        },
+        {
+          "id": "b2",
+          "kind": "prose",
+          "ln": [
+            14,
+            21
+          ],
+          "marks": [],
+          "md": "| 결정 | 판정 | 바꾸는 것 |\n|---|---|---|\n| D1 형식 | 핵심 유지, 4곳 변경 | 블록 id를 본문 밖 `blocks.json`으로, 쓰기 가능한 사본은 store 하나, directive는 image·callout·stats·details·video·html로 축소, 메타데이터는 CLI 플래그와 첫 H1 |\n| D2 저장 | 변경 | `<store>/a/<id>/` 디렉터리가 진실, 코멘트는 파일 하나씩, `meta.json`, 원격은 같은 키의 나중 미러 |\n| D3 뷰어 | 변경 (호스트가 결정) | 네이티브만. html·video는 외부 앱으로 열기, 차트는 보류 |\n| D4 전달 | 원칙 유지, 라우팅 변경 | 에이전트 상태부터 보고 라우팅 |\n| D5 identity | 유지, 사실 수정 | `hc get --json`으로 도장, `machine` 추가, 모델은 `argv`의 `--model` |\n| D6 도구 | 변경 | hj-desk 하위 명령 대신 `crates/`의 독립 CLI, 이름 2~4자 |",
+          "sub": "table",
+          "title": null
+        },
+        {
+          "id": "b3",
+          "kind": "prose",
+          "ln": [
+            23,
+            23
+          ],
+          "marks": [],
+          "md": "경계 규칙: mod는 Markdown 구조를 파싱하지 않고 store에 쓰지 않는다. CLI는 Herdr UI를 움직이지 않는다.",
+          "sub": "p",
+          "title": null
+        }
+      ],
+      "id": "s1",
+      "level": 2,
+      "title": {
+        "t": "저장은 평범한 디렉터리, 도구는 독립 Rust CLI로 바꾸고 형식은 주소 API만 유지한다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b4",
+          "kind": "prose",
+          "ln": [
+            26,
+            26
+          ],
+          "marks": [],
+          "md": "스파이크 결과에 따라 이미지 위치, 카드 클릭 방식, 문서 스크롤 구조가 정해진다.",
+          "sub": "p",
+          "title": null
+        },
+        {
+          "band": {
+            "groups": [
+              {
+                "count": 1,
+                "items": [
+                  {
+                    "name": {
+                      "t": "uniform_list 행 안 카드별 on_click"
+                    },
+                    "odd": false,
+                    "what": []
+                  }
+                ],
+                "label": "안 된 것",
+                "tone": "hi",
+                "unknown": null
+              },
+              {
+                "count": 3,
+                "items": [
+                  {
+                    "name": {
+                      "t": "image(path)가 앱 디렉터리 밖 절대 경로를 받는가"
+                    },
+                    "odd": false,
+                    "what": [
+                      {
+                        "t": "결과"
+                      }
+                    ]
+                  },
+                  {
+                    "name": {
+                      "t": "list 안 TextView의 on_selection_change"
+                    },
+                    "odd": false,
+                    "what": [
+                      {
+                        "t": "결과"
+                      }
+                    ]
+                  },
+                  {
+                    "name": {
+                      "t": "300블록 문서와 3000카드 fling의 프레임 비용"
+                    },
+                    "odd": false,
+                    "what": [
+                      {
+                        "t": "결과"
+                      }
+                    ]
+                  }
+                ],
+                "label": "일부 미확인",
+                "tone": "wn",
+                "unknown": 3
+              }
+            ],
+            "note": null
+          },
+          "head": [
+            {
+              "t": "호스트 한계"
+            },
+            {
+              "t": "결과"
+            },
+            {
+              "t": "막히면"
+            }
+          ],
+          "id": "b5",
+          "kind": "states",
+          "ln": [
+            28,
+            35
+          ],
+          "rows": [
+            {
+              "cells": [
+                {
+                  "md": true,
+                  "t": "`image(path)`가 앱 디렉터리 밖 절대 경로를 받는가",
+                  "tone": null
+                },
+                {
+                  "t": "미확인",
+                  "tone": "wn"
+                },
+                {
+                  "md": true,
+                  "t": "썸네일과 문서 이미지를 `~/.config/herdr-app/data/<mod>/` 아래에 둔다",
+                  "tone": null
+                }
+              ],
+              "group": 1
+            },
+            {
+              "cells": [
+                {
+                  "md": true,
+                  "t": "`uniform_list` 행 안 카드별 `on_click`",
+                  "tone": null
+                },
+                {
+                  "t": "안 됨",
+                  "tone": "hi"
+                },
+                {
+                  "t": "포인터 x로 열을 계산하거나 키보드 선택을 기본으로",
+                  "tone": null
+                }
+              ],
+              "group": 0
+            },
+            {
+              "cells": [
+                {
+                  "md": true,
+                  "t": "`list` 안 TextView의 `on_selection_change`",
+                  "tone": null
+                },
+                {
+                  "t": "미확인",
+                  "tone": "wn"
+                },
+                {
+                  "t": "문서를 일반 스크롤 영역으로, 블록 수 예산 필요",
+                  "tone": null
+                }
+              ],
+              "group": 1
+            },
+            {
+              "cells": [
+                {
+                  "t": "300블록 문서와 3000카드 fling의 프레임 비용",
+                  "tone": null
+                },
+                {
+                  "t": "미확인",
+                  "tone": "wn"
+                },
+                {
+                  "t": "",
+                  "tone": null
+                }
+              ],
+              "group": 1
+            }
+          ],
+          "state_cols": [
+            false,
+            true,
+            false
+          ],
+          "title": null
+        }
+      ],
+      "id": "s2",
+      "level": 2,
+      "title": {
+        "t": "뷰어 설계는 아직 확인하지 않은 호스트 한계 4개에 걸려 있다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b6",
+          "kind": "prose",
+          "ln": [
+            38,
+            38
+          ],
+          "marks": [],
+          "md": "알림은 Claude Code의 `UserPromptSubmit`·`PreToolUse`에서만 비워지므로 idle인 hooked 에이전트는 비우지 않고, 그래서 코멘트가 주인이 무언가 칠 때까지 기다린다. 상태부터 보고 라우팅한다.",
+          "sub": "p",
+          "title": null
+        },
+        {
+          "id": "b7",
+          "kind": "prose",
+          "ln": [
+            40,
+            45
+          ],
+          "marks": [
+            [
+              68,
+              70,
+              "!"
+            ]
+          ],
+          "md": "| 에이전트 상태 | 처리 | 도착 시점 |\n|---|---|---|\n| idle 또는 done | `hc send` | 즉시 (초안은 hooked면 append만 해서 주인 입력까지 멈춤) |\n| working, hooked | 알림 append | 다음 tool call |\n| working, hook 없음 (pi, agy, codex) | 큐에 넣고 turn 끝에 send | turn 끝 |\n| blocked | 큐에 넣고 이유 표시 | 풀릴 때 |",
+          "sub": "table",
+          "title": null
+        },
+        {
+          "id": "b8",
+          "kind": "prose",
+          "ln": [
+            47,
+            47
+          ],
+          "marks": [],
+          "md": "idle·done으로 바뀔 때마다 flusher가 남은 알림을 `mv`로 잡아 `hc send`한다. `hc send`는 사람이 쓰던 draft가 있으면 멈추므로 fire-and-forget으로 보내고 전달 기록이 생길 때까지 \"pending\"을 보인다. 전달 코드는 hj-desk Rust가 아니라 `herdr/hj-agents/main.js:409-427`을 `herdr/lib/`로 옮겨 재사용한다.",
+          "sub": "p",
+          "title": null
+        }
+      ],
+      "id": "s3",
+      "level": 2,
+      "title": {
+        "t": "초안 순서대로면 idle 상태의 hooked 에이전트는 코멘트를 받지 못한다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b9",
+          "kind": "prose",
+          "ln": [
+            50,
+            50
+          ],
+          "marks": [],
+          "md": "v1은 이 답 없이 진행할 수 있다.",
+          "sub": "p",
+          "title": null
+        },
+        {
+          "defer": null,
+          "id": "b10",
+          "kind": "decision",
+          "ln": [
+            52,
+            56
+          ],
+          "opts": [
+            {
+              "cons": {
+                "md": true,
+                "t": "중앙 사본(S3 호환 버킷)과 `changes/` 힌트 마커, 주기적 전체 reconcile 필요"
+              },
+              "name": {
+                "t": "여러 컴퓨터에서 연다"
+              },
+              "pick": false
+            },
+            {
+              "cons": {
+                "md": true,
+                "t": "herdr-core(`hc exec --on`)로 당겨오면 충분, 새 인프라 없음"
+              },
+              "name": {
+                "t": "에이전트만 다른 곳"
+              },
+              "pick": false
+            }
+          ],
+          "q": {
+            "t": "대시보드를 여러 컴퓨터에서 여는가, 아니면 에이전트만 다른 곳에서 도는가"
+          },
+          "title": null
+        },
+        {
+          "id": "b11",
+          "kind": "prose",
+          "ln": [
+            58,
+            58
+          ],
+          "marks": [],
+          "md": "회사 저장소에서 만든 보고서를 홈랩으로 미러할지도 주인 결정이다. 리뷰어는 동기화를 opt-in, 기본 꺼짐으로 두자고 한다.",
+          "sub": "p",
+          "title": null
+        }
+      ],
+      "id": "s4",
+      "level": 2,
+      "title": {
+        "t": "원격 사본 방식은 대시보드를 어디서 여느냐 하나로 정해진다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b12",
+          "kind": "prose",
+          "ln": [
+            61,
+            61
+          ],
+          "marks": [],
+          "md": "웹뷰 확인은 빠진다.",
+          "sub": "p",
+          "title": null
+        },
+        {
+          "id": "b13",
+          "kind": "todo",
+          "ln": [
+            63,
+            69
+          ],
+          "open": 5,
+          "rows": [
+            {
+              "due": null,
+              "owner": null,
+              "what": {
+                "md": true,
+                "t": "앵커: `patch replace` id 유지 100% 확인, 실제 개정본으로 전체 재게시 id 이월 일치율 측정"
+              }
+            },
+            {
+              "due": null,
+              "owner": null,
+              "what": {
+                "t": "그리드 fling: mod 안에서 실제 썸네일·차가운 이미지 캐시로 3000카드"
+              }
+            },
+            {
+              "due": null,
+              "owner": null,
+              "what": {
+                "md": true,
+                "t": "작성 오류율: fence-info 블록(arm B)과 `:::` 구문 비교"
+              }
+            },
+            {
+              "due": null,
+              "owner": null,
+              "what": {
+                "t": "idle 에이전트 핀 묶음 방식 디자이너와 결정 (리뷰어 안: Enter 한 번에 하나)"
+              }
+            },
+            {
+              "due": null,
+              "owner": null,
+              "what": {
+                "md": true,
+                "t": "전달 코드를 `herdr/lib/`로 옮기고 `extensions/hc-team-po.ts` 사본 정리"
+              }
+            }
+          ],
+          "title": null
+        }
+      ],
+      "id": "s5",
+      "level": 2,
+      "title": {
+        "t": "스파이크 뒤 프로토타입 3개를 측정 기준을 바꿔 다시 돌린다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b14",
+          "kind": "prose",
+          "ln": [
+            72,
+            72
+          ],
+          "marks": [],
+          "md": "초안이 기댄 코드 주장 검증 결과다.",
+          "sub": "p",
+          "title": null
+        },
+        {
+          "band": {
+            "groups": [
+              {
+                "count": 4,
+                "items": [
+                  {
+                    "name": {
+                      "t": "Snapshot.terminals에 created_ms, harness는 status.app"
+                    },
+                    "odd": false,
+                    "what": []
+                  },
+                  {
+                    "name": {
+                      "t": "TextView·gpui-kit 차트"
+                    },
+                    "odd": false,
+                    "what": []
+                  },
+                  {
+                    "name": {
+                      "t": "gpui-webview/wry 웹뷰"
+                    },
+                    "odd": false,
+                    "what": []
+                  },
+                  {
+                    "name": {
+                      "t": "SQLite"
+                    },
+                    "odd": false,
+                    "what": []
+                  }
+                ],
+                "label": "안 된 것",
+                "tone": "hi",
+                "unknown": null
+              },
+              {
+                "count": 6,
+                "items": [
+                  {
+                    "name": {
+                      "t": "action::send_to_running_agent가 hc send 실행"
+                    },
+                    "odd": false,
+                    "what": []
+                  },
+                  {
+                    "name": {
+                      "t": "running_agents::classify 순서 Linked, Project, Other"
+                    },
+                    "odd": false,
+                    "what": []
+                  },
+                  {
+                    "name": {
+                      "t": ".hooked/<addr> 마커와 알림 파일"
+                    },
+                    "odd": false,
+                    "what": []
+                  },
+                  {
+                    "name": {
+                      "t": "hc send --if idle"
+                    },
+                    "odd": false,
+                    "what": []
+                  },
+                  {
+                    "name": {
+                      "t": "TextView 범위 선택과 하이라이트"
+                    },
+                    "odd": false,
+                    "what": []
+                  },
+                  {
+                    "name": {
+                      "t": "기존 hj-desk CLI"
+                    },
+                    "odd": false,
+                    "what": []
+                  }
+                ],
+                "label": "전부 확인됨",
+                "tone": "gd",
+                "unknown": null
+              }
+            ],
+            "note": null
+          },
+          "head": [
+            {
+              "t": "초안 주장"
+            },
+            {
+              "t": "결과"
+            },
+            {
+              "t": "비고"
+            }
+          ],
+          "id": "b15",
+          "kind": "states",
+          "ln": [
+            74,
+            87
+          ],
+          "rows": [
+            {
+              "cells": [
+                {
+                  "md": true,
+                  "t": "`action::send_to_running_agent`가 `hc send` 실행",
+                  "tone": null
+                },
+                {
+                  "t": "됨",
+                  "tone": "gd"
+                },
+                {
+                  "t": "mod에서 부를 수 없음",
+                  "tone": null
+                }
+              ],
+              "group": 1
+            },
+            {
+              "cells": [
+                {
+                  "md": true,
+                  "t": "`running_agents::classify` 순서 Linked, Project, Other",
+                  "tone": null
+                },
+                {
+                  "t": "됨",
+                  "tone": "gd"
+                },
+                {
+                  "t": "private, mod에서 부를 수 없음",
+                  "tone": null
+                }
+              ],
+              "group": 1
+            },
+            {
+              "cells": [
+                {
+                  "md": true,
+                  "t": "`.hooked/<addr>` 마커와 알림 파일",
+                  "tone": null
+                },
+                {
+                  "t": "됨",
+                  "tone": "gd"
+                },
+                {
+                  "t": "Claude Code만, 커밋 안 됨",
+                  "tone": null
+                }
+              ],
+              "group": 1
+            },
+            {
+              "cells": [
+                {
+                  "md": true,
+                  "t": "`hc send --if idle`",
+                  "tone": null
+                },
+                {
+                  "t": "됨",
+                  "tone": "gd"
+                },
+                {
+                  "t": "hj-desk는 안 씀",
+                  "tone": null
+                }
+              ],
+              "group": 1
+            },
+            {
+              "cells": [
+                {
+                  "md": true,
+                  "t": "`Snapshot.terminals`에 `created_ms`, harness는 `status.app`",
+                  "tone": null
+                },
+                {
+                  "t": "안 됨",
+                  "tone": "hi"
+                },
+                {
+                  "md": true,
+                  "t": "hj-desk `Terminal`에는 없음, `hc get --json`과 mod `terminals()`에는 있음",
+                  "tone": null
+                }
+              ],
+              "group": 0
+            },
+            {
+              "cells": [
+                {
+                  "t": "TextView 범위 선택과 하이라이트",
+                  "tone": null
+                },
+                {
+                  "t": "됨",
+                  "tone": "gd"
+                },
+                {
+                  "t": "hj-desk 앱은 아직 안 씀",
+                  "tone": null
+                }
+              ],
+              "group": 1
+            },
+            {
+              "cells": [
+                {
+                  "t": "TextView·gpui-kit 차트",
+                  "tone": null
+                },
+                {
+                  "t": "안 됨",
+                  "tone": "hi"
+                },
+                {
+                  "t": "Rust 전용, mod d.ts에 없음",
+                  "tone": null
+                }
+              ],
+              "group": 0
+            },
+            {
+              "cells": [
+                {
+                  "t": "gpui-webview/wry 웹뷰",
+                  "tone": null
+                },
+                {
+                  "t": "안 됨",
+                  "tone": "hi"
+                },
+                {
+                  "t": "hj-desk 의존성 아님, mod에는 무관",
+                  "tone": null
+                }
+              ],
+              "group": 0
+            },
+            {
+              "cells": [
+                {
+                  "t": "기존 hj-desk CLI",
+                  "tone": null
+                },
+                {
+                  "t": "됨",
+                  "tone": "gd"
+                },
+                {
+                  "t": "GUI 바이너리 안, PATH에 없음",
+                  "tone": null
+                }
+              ],
+              "group": 1
+            },
+            {
+              "cells": [
+                {
+                  "t": "SQLite",
+                  "tone": null
+                },
+                {
+                  "t": "안 됨",
+                  "tone": "hi"
+                },
+                {
+                  "t": "어디에도 의존성 없음",
+                  "tone": null
+                }
+              ],
+              "group": 0
+            }
+          ],
+          "state_cols": [
+            false,
+            true,
+            false
+          ],
+          "title": null
+        }
+      ],
+      "id": "s6",
+      "level": 3,
+      "title": {
+        "t": "부록"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b16",
+          "kind": "prose",
+          "ln": [
+            90,
+            91
+          ],
+          "marks": [],
+          "md": "- `cases/D-raw.md`: ADE Artifact 초안 advisor 리뷰 (이 보고서의 유일한 자료)\n- 리뷰가 읽은 자료: 초안, `~/.config/herdr-app/{herdr.d.ts,gpui-kit.d.ts,AGENTS.md}`, `hooks/`, `herdr/hj-agents/main.js`, `crates/hj-desk`",
+          "sub": "list",
+          "title": null
+        }
+      ],
+      "id": "s7",
+      "level": 3,
+      "title": {
+        "t": "출처"
+      }
+    }
+  ],
+  "version": 1,
+  "warnings": [
+    {
+      "code": "ko-punct",
+      "ln": 1,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 1,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 2,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 2,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 4,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 12,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 12,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 12,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 16,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 16,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 16,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 16,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 16,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 18,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 38,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 47,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 65,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "ko-punct",
+      "ln": 83,
+      "msg": "punctuation \"·\" in report text"
+    }
+  ]
+}

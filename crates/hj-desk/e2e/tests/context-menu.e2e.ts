@@ -19,7 +19,7 @@ test('the selected ticket\'s actions are its right-click menu', async ({ screen 
   await expect(palette.getByText('Copy key', { exact: true })).toBeVisible();
 });
 
-test('the Work row menu leads with its agent and editors and ends with delete', async ({ screen, desktop }) => {
+test('the Work row menu leads with its agent, keeps editors under Open with and ends with delete', async ({ screen, desktop }) => {
   const work = screen.getByRole('list', 'Work items and refs');
   const row = work.getByRole('group', /^feature\/[^,]+-password-reset-mail, blocked agent(?:,|$)/);
   await expect(row).toBeVisible();
@@ -30,7 +30,9 @@ test('the Work row menu leads with its agent and editors and ends with delete', 
   await expect(menu.getByText('Agent & Workspace', { exact: true })).toBeVisible();
   const actions = menu.getByRole('menuitem', /^(?!Agent & Workspace$|Links$|Git$|View and copy$|Destructive$).+/);
   await expect(actions.first()).toHaveAccessibleName('Go to agent (pi, blocked)');
-  await expect(menu.getByRole('menuitem', 'Open in Zed')).toBeVisible();
+  await expect(menu.getByRole('menuitem', 'Start with Agent…')).toBeVisible();
+  await expect(menu.getByRole('menuitem', 'Open with')).toBeVisible();
+  await expect(menu.getByRole('menuitem', 'Open in Zed')).toHaveCount(0);
   await expect(actions.last()).toHaveAccessibleName(/^Delete/);
 });
 

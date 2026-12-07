@@ -1,0 +1,764 @@
+{
+  "author": {
+    "address": null,
+    "app": null,
+    "created_ms": null,
+    "cwd": "/fixture",
+    "machine": null,
+    "model": "qa",
+    "name": null
+  },
+  "feedback": [],
+  "head": {
+    "ask": {
+      "t": "점진 배포 승인 · 5분"
+    },
+    "gaps": [
+      {
+        "t": "실제 운영 트래픽에서 재시도 비율을 확인하지 못했다"
+      }
+    ],
+    "risk": {
+      "t": "쓰기 요청에 중복 방지 키가 없다면 결제가 중복될 수 있다"
+    },
+    "status": "needs-decision",
+    "status_label": "결정 필요",
+    "title": {
+      "t": "재시도를 한 번만 허용하면 정상 요청을 살릴 수 있다"
+    },
+    "verdict": {
+      "marks": [
+        [
+          8,
+          11,
+          "!"
+        ]
+      ],
+      "t": "검증 환경에서 장애가 7분 동안 이어졌고, 제한된 재시도로 성공률을 회복했다. 운영 반영에는 선택이 필요하다."
+    }
+  },
+  "history": [],
+  "id": "all-kinds-v2",
+  "overview": {
+    "sections": [
+      {
+        "folded": [
+          "글 접힘",
+          "그림 접힘",
+          "표 접힘"
+        ],
+        "lead": {
+          "t": "지연이 커진 구간에서 검증을 멈췄다."
+        },
+        "rank": 2,
+        "section": "s1",
+        "show": [
+          {
+            "as": "full",
+            "block": "b2"
+          }
+        ]
+      },
+      {
+        "folded": [
+          "3행 접힘",
+          "그림 접힘"
+        ],
+        "lead": null,
+        "rank": 3,
+        "section": "s2",
+        "show": [
+          {
+            "as": "bad",
+            "block": "b5"
+          }
+        ]
+      },
+      {
+        "folded": [
+          "다른 안 1개 접힘"
+        ],
+        "lead": null,
+        "rank": 5,
+        "section": "s3",
+        "show": [
+          {
+            "as": "pick",
+            "block": "b7"
+          }
+        ]
+      },
+      {
+        "folded": [],
+        "lead": null,
+        "rank": 1,
+        "section": "s4",
+        "show": [
+          {
+            "as": "full",
+            "block": "b8"
+          }
+        ]
+      },
+      {
+        "folded": [
+          "표 접힘"
+        ],
+        "lead": null,
+        "rank": 4,
+        "section": "s5",
+        "show": [
+          {
+            "as": "band",
+            "block": "b9"
+          }
+        ]
+      }
+    ],
+    "todo": "b10"
+  },
+  "pins": [],
+  "published_ms": 1796712345000,
+  "schema": 1,
+  "sections": [
+    {
+      "blocks": [
+        {
+          "id": "b1",
+          "kind": "prose",
+          "ln": [
+            10,
+            10
+          ],
+          "marks": [],
+          "md": "지연이 커진 구간에서 검증을 멈췄다. 아래 그림은 검증 환경의 화면이다.",
+          "sub": "p",
+          "title": null
+        },
+        {
+          "axis": [
+            "평소",
+            "장애",
+            "복구"
+          ],
+          "id": "b2",
+          "kind": "stats",
+          "ln": [
+            12,
+            15
+          ],
+          "rows": [
+            {
+              "bars": [
+                0.0875,
+                1.0,
+                0.08958333333333333
+              ],
+              "label": {
+                "md": true,
+                "t": "`GET /orders`"
+              },
+              "note": {
+                "t": "같은 환경에서 측정"
+              },
+              "series": [
+                {
+                  "v": "420ms"
+                },
+                {
+                  "m": "!",
+                  "v": "4.8s"
+                },
+                {
+                  "m": "+",
+                  "v": "430ms"
+                }
+              ]
+            },
+            {
+              "bars": [
+                1.0,
+                0.7575757575757576,
+                0.98989898989899
+              ],
+              "label": {
+                "t": "응답 성공률"
+              },
+              "note": {
+                "t": "",
+                "tag": "예시"
+              },
+              "series": [
+                {
+                  "v": "99%"
+                },
+                {
+                  "m": "!",
+                  "v": "75%"
+                },
+                {
+                  "m": "+",
+                  "v": "98%"
+                }
+              ]
+            }
+          ],
+          "title": null
+        },
+        {
+          "alt": "검증 화면의 단색 표본",
+          "h": 800,
+          "id": "b3",
+          "kind": "image",
+          "ln": [
+            17,
+            17
+          ],
+          "src": "fe785b65f4957eb6cf718ce1eb0c38b1dae8096e42457d4d7637514eb6835d3a.png",
+          "title": null,
+          "w": 1280
+        },
+        {
+          "id": "b4",
+          "kind": "prose",
+          "ln": [
+            19,
+            23
+          ],
+          "marks": [
+            [
+              29,
+              31,
+              "!"
+            ],
+            [
+              22,
+              34,
+              "추정"
+            ],
+            [
+              49,
+              50,
+              "+"
+            ],
+            [
+              63,
+              66,
+              "?"
+            ]
+          ],
+          "md": "| 항목 | 결과 |\n|---|---|\n| 쓰기 | 중복 가능 (추정) |\n| 조회 | 됨 |\n| 대량 호출 | 미확인 |",
+          "sub": "table",
+          "title": null
+        }
+      ],
+      "id": "s1",
+      "level": 2,
+      "title": {
+        "t": "지연은 악화됐지만 설정 변경 뒤 회복했다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b5",
+          "kind": "trace",
+          "ln": [
+            26,
+            34
+          ],
+          "path": {
+            "edges": [
+              [
+                0,
+                1,
+                false
+              ],
+              [
+                1,
+                2,
+                false
+              ],
+              [
+                0,
+                3,
+                true
+              ]
+            ],
+            "nodes": [
+              {
+                "bad": false,
+                "muted": false,
+                "name": "요청",
+                "times": [
+                  [
+                    "14:02",
+                    false
+                  ]
+                ]
+              },
+              {
+                "bad": true,
+                "muted": false,
+                "name": "연결 풀",
+                "times": [
+                  [
+                    "14:09",
+                    true
+                  ],
+                  [
+                    "14:10",
+                    false
+                  ]
+                ]
+              },
+              {
+                "bad": false,
+                "muted": false,
+                "name": "응답",
+                "times": [
+                  [
+                    "14:14",
+                    false
+                  ]
+                ]
+              },
+              {
+                "bad": false,
+                "muted": true,
+                "name": "캐시",
+                "times": []
+              }
+            ]
+          },
+          "phases": [
+            {
+              "dur": "8분",
+              "from": "14:02",
+              "longest": true,
+              "name": "탐지",
+              "rows": [
+                0,
+                2
+              ],
+              "share": 0.6666666666666666,
+              "to": "14:10"
+            },
+            {
+              "dur": "4분",
+              "from": "14:10",
+              "longest": false,
+              "name": "복구",
+              "rows": [
+                2,
+                4
+              ],
+              "share": 0.3333333333333333,
+              "to": "14:14"
+            }
+          ],
+          "rows": [
+            {
+              "bad": false,
+              "datum": {
+                "t": "101회"
+              },
+              "node": 0,
+              "text": {
+                "t": "오류 감지"
+              },
+              "time": "14:02"
+            },
+            {
+              "bad": true,
+              "datum": {
+                "m": "!",
+                "t": "92%"
+              },
+              "node": 1,
+              "text": {
+                "t": "연결 풀 고갈"
+              },
+              "time": "14:09"
+            },
+            {
+              "bad": false,
+              "datum": {
+                "t": "1회"
+              },
+              "node": 1,
+              "text": {
+                "t": "재시도 제한"
+              },
+              "time": "14:10"
+            },
+            {
+              "bad": false,
+              "datum": {
+                "m": "+",
+                "t": "정상",
+                "tag": "추정"
+              },
+              "node": 2,
+              "text": {
+                "t": "응답 회복"
+              },
+              "time": "14:14"
+            }
+          ],
+          "title": null,
+          "total": "12분"
+        },
+        {
+          "alt": "한국어 노드가 있는 요청 흐름",
+          "code": "flowchart LR\n  A[\"요청 접수\"] --> B[\"재시도 판단\"] --> C[\"응답 완료\"]",
+          "h": 0,
+          "id": "b6",
+          "kind": "figure",
+          "lang": "mermaid",
+          "ln": [
+            36,
+            39
+          ],
+          "note": "pelers not found",
+          "src": null,
+          "title": null,
+          "w": 0
+        }
+      ],
+      "id": "s2",
+      "level": 2,
+      "title": {
+        "t": "요청이 밀리자 연결 풀이 막혔다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "cols": [
+            {
+              "decision": false,
+              "head": {
+                "t": "대기 시간"
+              },
+              "num": true
+            },
+            {
+              "decision": true,
+              "head": {
+                "t": "결정"
+              },
+              "num": false
+            }
+          ],
+          "corner": {
+            "t": "방법"
+          },
+          "id": "b7",
+          "kind": "compare",
+          "ln": [
+            42,
+            47
+          ],
+          "rows": [
+            {
+              "cells": [
+                {
+                  "bar": 0.4,
+                  "t": "600ms"
+                },
+                {
+                  "chip": "now",
+                  "t": "바로"
+                }
+              ],
+              "name": {
+                "t": "제한 재시도"
+              },
+              "pick": true
+            },
+            {
+              "cells": [
+                {
+                  "bar": 1.0,
+                  "t": "1.5s"
+                },
+                {
+                  "chip": "no",
+                  "t": "안 함"
+                }
+              ],
+              "name": {
+                "t": "무제한 재시도"
+              },
+              "pick": false
+            }
+          ],
+          "title": null
+        }
+      ],
+      "id": "s3",
+      "level": 2,
+      "title": {
+        "t": "한 번만 재시도하는 안을 권한다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "defer": {
+            "what": {
+              "t": "변경 없이 유지",
+              "tag": "예시"
+            },
+            "when": "12/12"
+          },
+          "id": "b8",
+          "kind": "decision",
+          "ln": [
+            50,
+            54
+          ],
+          "opts": [
+            {
+              "cons": {
+                "t": "읽기 요청부터 반영하고 쓰기 요청은 보류"
+              },
+              "name": {
+                "t": "점진 배포"
+              },
+              "pick": true
+            },
+            {
+              "cons": {
+                "t": "지연이 개선되지 않는다"
+              },
+              "name": {
+                "t": "보류"
+              },
+              "pick": false
+            }
+          ],
+          "q": {
+            "t": "어떤 방식으로 적용할까"
+          },
+          "title": null
+        }
+      ],
+      "id": "s4",
+      "level": 2,
+      "title": {
+        "t": "지연 개선과 중복 위험을 비교해 배포를 결정한다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "band": {
+            "groups": [
+              {
+                "count": 1,
+                "items": [
+                  {
+                    "name": {
+                      "t": "조회"
+                    },
+                    "odd": false,
+                    "what": []
+                  }
+                ],
+                "label": "유지",
+                "tone": null,
+                "unknown": null
+              },
+              {
+                "count": 1,
+                "items": [
+                  {
+                    "name": {
+                      "t": "쓰기"
+                    },
+                    "odd": false,
+                    "what": []
+                  }
+                ],
+                "label": "일부 변경",
+                "tone": null,
+                "unknown": null
+              },
+              {
+                "count": 1,
+                "items": [
+                  {
+                    "name": {
+                      "t": "재시도"
+                    },
+                    "odd": true,
+                    "what": []
+                  }
+                ],
+                "label": "변경",
+                "tone": null,
+                "unknown": null
+              }
+            ],
+            "note": null
+          },
+          "head": [
+            {
+              "t": "기능"
+            },
+            {
+              "t": "판정"
+            },
+            {
+              "t": "근거"
+            }
+          ],
+          "id": "b9",
+          "kind": "states",
+          "ln": [
+            57,
+            63
+          ],
+          "rows": [
+            {
+              "cells": [
+                {
+                  "t": "조회",
+                  "tone": null
+                },
+                {
+                  "t": "유지",
+                  "tone": null
+                },
+                {
+                  "m": "+",
+                  "t": "정상",
+                  "tone": null
+                }
+              ],
+              "group": 0
+            },
+            {
+              "cells": [
+                {
+                  "t": "쓰기",
+                  "tone": null
+                },
+                {
+                  "t": "일부 변경",
+                  "tone": null
+                },
+                {
+                  "m": "?",
+                  "t": "중복 방지 키",
+                  "tone": null
+                }
+              ],
+              "group": 1
+            },
+            {
+              "cells": [
+                {
+                  "t": "재시도",
+                  "tone": null
+                },
+                {
+                  "t": "변경",
+                  "tone": null
+                },
+                {
+                  "m": "!",
+                  "t": "상한 적용",
+                  "tone": null
+                }
+              ],
+              "group": 2
+            }
+          ],
+          "state_cols": [
+            false,
+            false,
+            false
+          ],
+          "title": null
+        },
+        {
+          "id": "b10",
+          "kind": "todo",
+          "ln": [
+            65,
+            68
+          ],
+          "open": 2,
+          "rows": [
+            {
+              "due": {
+                "t": "12/12"
+              },
+              "owner": null,
+              "what": {
+                "t": "중복 방지 키 검증"
+              }
+            },
+            {
+              "due": null,
+              "owner": {
+                "t": "플랫폼팀"
+              },
+              "what": {
+                "t": "재시도 비율 관찰"
+              }
+            }
+          ],
+          "title": null
+        }
+      ],
+      "id": "s5",
+      "level": 2,
+      "title": {
+        "t": "검증 범위는 조회까지만 확인됐다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b11",
+          "kind": "prose",
+          "ln": [
+            71,
+            71
+          ],
+          "marks": [],
+          "md": "- 가상의 ADE 골든 테스트용 보고서. 실제 관측 자료가 아니다.",
+          "sub": "list",
+          "title": null
+        }
+      ],
+      "id": "s6",
+      "level": 3,
+      "title": {
+        "t": "출처"
+      }
+    }
+  ],
+  "version": 1,
+  "warnings": [
+    {
+      "code": "ko-punct",
+      "ln": 4,
+      "msg": "punctuation \"·\" in report text"
+    },
+    {
+      "code": "many-marks",
+      "ln": 26,
+      "msg": "::trace has 3 anomaly marks (over 2)"
+    },
+    {
+      "code": "figure-fallback",
+      "ln": 36,
+      "msg": "pelers not found"
+    }
+  ]
+}

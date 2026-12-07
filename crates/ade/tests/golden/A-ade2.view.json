@@ -1,0 +1,639 @@
+{
+  "author": {
+    "address": null,
+    "app": null,
+    "created_ms": null,
+    "cwd": "/fixture",
+    "machine": null,
+    "model": "qa",
+    "name": null
+  },
+  "feedback": [],
+  "head": {
+    "ask": {
+      "t": "복합 인덱스 담당자와 작업 시간대 정하기 · 결정 2개"
+    },
+    "gaps": [
+      {
+        "t": "14:19에 배포를 의심하고도 롤백을 원인 확정 뒤로 미룬 판단을 회고가 다루지 않았다"
+      },
+      {
+        "t": "실패한 결제의 재시도나 고객 안내 여부가 기록에 없다"
+      },
+      {
+        "t": "수정안의 예상 p95가 측정에서 나온 값인지 회고 메모에 없다"
+      }
+    ],
+    "risk": {
+      "t": "원인 판단은 DBA의 느린 쿼리 로그 관찰과 롤백 뒤 회복에 기댄다. 쿼리 플랜은 기록에 없다"
+    },
+    "status": "partial",
+    "status_label": "진행 중",
+    "title": {
+      "t": "주문 조회 필터 하나가 DB를 포화시켜 결제를 47분 막았다"
+    },
+    "verdict": {
+      "t": "v2.41.0의 status IN 조회가 인덱스를 못 타 orders를 풀스캔했다. 롤백으로 복구됐지만, 근본 수정인 복합 인덱스는 담당자와 일정이 없다."
+    }
+  },
+  "history": [],
+  "id": "A-ade2",
+  "overview": {
+    "sections": [
+      {
+        "folded": [],
+        "lead": null,
+        "rank": 1,
+        "section": "s1",
+        "show": [
+          {
+            "as": "full",
+            "block": "b1"
+          }
+        ]
+      },
+      {
+        "folded": [
+          "6행 접힘"
+        ],
+        "lead": null,
+        "rank": 2,
+        "section": "s2",
+        "show": [
+          {
+            "as": "bad",
+            "block": "b2"
+          }
+        ]
+      },
+      {
+        "folded": [
+          "다른 안 2개 접힘"
+        ],
+        "lead": null,
+        "rank": 3,
+        "section": "s3",
+        "show": [
+          {
+            "as": "pick",
+            "block": "b3"
+          }
+        ]
+      },
+      {
+        "folded": [
+          "4건 · 담당·기한 미정 3 · 접힘"
+        ],
+        "lead": null,
+        "rank": 4,
+        "section": "s4",
+        "show": []
+      }
+    ],
+    "todo": null
+  },
+  "pins": [],
+  "published_ms": 1796712345000,
+  "schema": 1,
+  "sections": [
+    {
+      "blocks": [
+        {
+          "axis": [
+            "평소",
+            "사고 중",
+            "롤백 뒤"
+          ],
+          "id": "b1",
+          "kind": "stats",
+          "ln": [
+            12,
+            17
+          ],
+          "rows": [
+            {
+              "bars": [
+                0.14516129032258063,
+                1.0,
+                0.15725806451612903
+              ],
+              "label": {
+                "t": "결제 API p95"
+              },
+              "note": null,
+              "series": [
+                {
+                  "v": "180ms"
+                },
+                {
+                  "v": "1,240ms"
+                },
+                {
+                  "m": "+",
+                  "v": "195ms"
+                }
+              ]
+            },
+            {
+              "bars": [
+                0.04166666666666667,
+                1.0,
+                0.0625
+              ],
+              "label": {
+                "t": "오류율"
+              },
+              "note": null,
+              "series": [
+                {
+                  "v": "0.2%"
+                },
+                {
+                  "v": "4.8%"
+                },
+                {
+                  "m": "+",
+                  "v": "0.3%"
+                }
+              ]
+            },
+            {
+              "bars": [
+                0.3804347826086957,
+                1.0
+              ],
+              "label": {
+                "t": "DB CPU"
+              },
+              "note": null,
+              "series": [
+                {
+                  "v": "35%"
+                },
+                {
+                  "m": "!",
+                  "v": "92%"
+                }
+              ]
+            },
+            {
+              "bars": null,
+              "label": {
+                "t": "결제 실패"
+              },
+              "note": {
+                "t": "시도 18,400건 중"
+              },
+              "series": [
+                {
+                  "m": "!",
+                  "v": "883건"
+                }
+              ]
+            }
+          ],
+          "title": null
+        }
+      ],
+      "id": "s1",
+      "level": 2,
+      "title": {
+        "t": "지연과 오류율은 롤백 직후 평소 수준으로 돌아왔다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b2",
+          "kind": "trace",
+          "ln": [
+            20,
+            33
+          ],
+          "path": {
+            "edges": [
+              [
+                0,
+                1,
+                false
+              ],
+              [
+                1,
+                2,
+                false
+              ],
+              [
+                2,
+                3,
+                false
+              ],
+              [
+                3,
+                4,
+                false
+              ],
+              [
+                3,
+                5,
+                true
+              ]
+            ],
+            "nodes": [
+              {
+                "bad": false,
+                "muted": false,
+                "name": "client",
+                "times": []
+              },
+              {
+                "bad": false,
+                "muted": false,
+                "name": "api gateway",
+                "times": []
+              },
+              {
+                "bad": false,
+                "muted": false,
+                "name": "payment svc",
+                "times": [
+                  [
+                    "14:18",
+                    false
+                  ],
+                  [
+                    "14:57",
+                    false
+                  ]
+                ]
+              },
+              {
+                "bad": false,
+                "muted": false,
+                "name": "order svc",
+                "times": [
+                  [
+                    "14:10",
+                    false
+                  ],
+                  [
+                    "14:31",
+                    false
+                  ]
+                ]
+              },
+              {
+                "bad": true,
+                "muted": false,
+                "name": "postgres",
+                "times": [
+                  [
+                    "14:41",
+                    true
+                  ]
+                ]
+              },
+              {
+                "bad": false,
+                "muted": true,
+                "name": "redis",
+                "times": []
+              }
+            ]
+          },
+          "phases": [
+            {
+              "dur": "8분",
+              "from": "14:10",
+              "longest": false,
+              "name": "모름",
+              "rows": [
+                0,
+                1
+              ],
+              "share": 0.1702127659574468,
+              "to": "14:18"
+            },
+            {
+              "dur": "23분",
+              "from": "14:18",
+              "longest": true,
+              "name": "원인 추적",
+              "rows": [
+                1,
+                4
+              ],
+              "share": 0.4893617021276595,
+              "to": "14:41"
+            },
+            {
+              "dur": "11분",
+              "from": "14:41",
+              "longest": false,
+              "name": "결정",
+              "rows": [
+                4,
+                5
+              ],
+              "share": 0.23404255319148937,
+              "to": "14:52"
+            },
+            {
+              "dur": "5분",
+              "from": "14:52",
+              "longest": false,
+              "name": "롤백",
+              "rows": [
+                5,
+                7
+              ],
+              "share": 0.10638297872340426,
+              "to": "14:57"
+            }
+          ],
+          "rows": [
+            {
+              "bad": false,
+              "datum": null,
+              "node": 3,
+              "text": {
+                "md": true,
+                "t": "v2.41.0 배포: 주문 조회에 `status IN` 조건 추가"
+              },
+              "time": "14:10"
+            },
+            {
+              "bad": false,
+              "datum": null,
+              "node": 2,
+              "text": {
+                "t": "P1 경보. 결제 로그에는 timeout만 보임"
+              },
+              "time": "14:18"
+            },
+            {
+              "bad": false,
+              "datum": null,
+              "node": null,
+              "text": {
+                "t": "jiwoo가 \"방금 배포 때문인가\" 하고 의심"
+              },
+              "time": "14:19"
+            },
+            {
+              "bad": false,
+              "datum": {
+                "t": "풀 50/50"
+              },
+              "node": 3,
+              "text": {
+                "t": "결제의 동기 호출이 3초 타임아웃, 커넥션 풀이 다 참"
+              },
+              "time": "14:31"
+            },
+            {
+              "bad": true,
+              "datum": {
+                "t": "4,200만 행"
+              },
+              "node": 4,
+              "text": {
+                "t": "인덱스가 (user_id, created_at)뿐이라 orders 풀스캔"
+              },
+              "time": "14:41"
+            },
+            {
+              "bad": false,
+              "datum": null,
+              "node": null,
+              "text": {
+                "t": "롤백 시작"
+              },
+              "time": "14:52"
+            },
+            {
+              "bad": false,
+              "datum": null,
+              "node": 2,
+              "text": {
+                "t": "롤백 완료, 지연 회복"
+              },
+              "time": "14:57"
+            }
+          ],
+          "title": null,
+          "total": "47분"
+        }
+      ],
+      "id": "s2",
+      "level": 2,
+      "title": {
+        "t": "경보는 결제에서 울렸지만 병목은 orders 풀스캔이었다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "cols": [
+            {
+              "decision": false,
+              "head": {
+                "t": "소요"
+              },
+              "num": true
+            },
+            {
+              "decision": false,
+              "head": {
+                "t": "예상 p95"
+              },
+              "num": true
+            },
+            {
+              "decision": false,
+              "head": {
+                "t": "대가"
+              },
+              "num": false
+            },
+            {
+              "decision": true,
+              "head": {
+                "t": "결정"
+              },
+              "num": false
+            }
+          ],
+          "corner": {
+            "t": "방법"
+          },
+          "id": "b3",
+          "kind": "compare",
+          "ln": [
+            36,
+            42
+          ],
+          "rows": [
+            {
+              "cells": [
+                {
+                  "bar": 0.07142857142857142,
+                  "t": "하루"
+                },
+                {
+                  "bar": 0.8095238095238096,
+                  "t": "170ms"
+                },
+                {
+                  "t": "만드는 동안 쓰기 약 10분 지연"
+                },
+                {
+                  "chip": "now",
+                  "t": "바로"
+                }
+              ],
+              "name": {
+                "t": "복합 인덱스 (user_id, status, created_at)"
+              },
+              "pick": true
+            },
+            {
+              "cells": [
+                {
+                  "bar": 0.03571428571428571,
+                  "t": "반나절"
+                },
+                {
+                  "bar": 1.0,
+                  "t": "210ms"
+                },
+                {
+                  "t": "응답 3배, 메모리 증가"
+                },
+                {
+                  "chip": "no",
+                  "t": "안 함",
+                  "tag": "추정"
+                }
+              ],
+              "name": {
+                "t": "앱에서 status 거르기"
+              },
+              "pick": false
+            },
+            {
+              "cells": [
+                {
+                  "bar": 1.0,
+                  "t": "2주"
+                },
+                {
+                  "bar": 0.7142857142857143,
+                  "t": "150ms"
+                },
+                {
+                  "t": "복제 지연으로 방금 만든 주문이 안 보일 수 있음"
+                },
+                {
+                  "chip": "later",
+                  "t": "다음 분기"
+                }
+              ],
+              "name": {
+                "t": "읽기 복제본으로 조회 분리"
+              },
+              "pick": false
+            }
+          ],
+          "title": null
+        }
+      ],
+      "id": "s3",
+      "level": 2,
+      "title": {
+        "t": "인덱스는 바로, 읽기 복제본은 다음 분기에 하기로 했다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b4",
+          "kind": "todo",
+          "ln": [
+            45,
+            50
+          ],
+          "open": 3,
+          "rows": [
+            {
+              "due": null,
+              "owner": null,
+              "what": {
+                "t": "복합 인덱스 만들기"
+              }
+            },
+            {
+              "due": {
+                "t": "12/15"
+              },
+              "owner": {
+                "t": "플랫폼팀"
+              },
+              "what": {
+                "t": "CI에 쿼리 플랜 회귀 검사 넣기"
+              }
+            },
+            {
+              "due": null,
+              "owner": null,
+              "what": {
+                "t": "p95 경보를 800ms에서 400ms로 낮추기"
+              }
+            },
+            {
+              "due": null,
+              "owner": null,
+              "what": {
+                "t": "커넥션 풀 고갈 경보 만들기"
+              }
+            }
+          ],
+          "title": null
+        }
+      ],
+      "id": "s4",
+      "level": 2,
+      "title": {
+        "t": "남은 일 중 담당과 기한이 있는 것은 CI 검사뿐이다"
+      }
+    },
+    {
+      "blocks": [
+        {
+          "id": "b5",
+          "kind": "prose",
+          "ln": [
+            53,
+            56
+          ],
+          "marks": [],
+          "md": "- #incident-1128 채널 14:18–15:10 (경보, 당직·DBA 관찰, 실패 정산)\n- 대시보드 메모 (p95 전·중·후, 사고 시간 14:10–14:57)\n- 아키텍처 위키 (호출 경로, redis 미사용)\n- 회고 미팅 메모 11/29 (수정안 세 가지, 재발 방지)",
+          "sub": "list",
+          "title": null
+        }
+      ],
+      "id": "s5",
+      "level": 3,
+      "title": {
+        "t": "출처"
+      }
+    }
+  ],
+  "version": 1,
+  "warnings": [
+    {
+      "code": "ko-punct",
+      "ln": 4,
+      "msg": "punctuation \"·\" in report text"
+    }
+  ]
+}

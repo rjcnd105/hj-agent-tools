@@ -15,7 +15,6 @@ export const HARNESS_META = {
 export function normalizeHarness(name) {
   const base = String(name ?? "").trim().split(/[\\/]/).pop().toLowerCase();
   if (!base) return "";
-  if (base === "pi-bolt" || base === "pi") return "pi";
   if (base === "antigravity" || base === "agy") return "agy";
   return base;
 }
@@ -73,7 +72,68 @@ export function extractCommandIdentity(argv) {
       if (!effort) effort = m[1].toLowerCase();
     }
   }
+  // Pi selects the same model for `--provider p --model m` and `--model p/m`; identify both as `p/m`.
+  if (harness === "pi" && provider && model && !model.startsWith(`${provider}/`)) model = `${provider}/${model}`;
   return { harness, rawExecutable, provider, model, effort, hasReadOnlyFlag };
+}
+
+/**
+ * Catalog entries (shaped like `_routes.json` `models`) for the models each harness's own settings name.
+ * Pi: `enabledModels`, its Ctrl+P scope. Claude Code: full `claude-*` IDs in `model`, `fallbackModel`,
+ * `modelSettings`, and `*MODEL` env vars; aliases such as `opus` are skipped because only Claude Code resolves them.
+ */
+export function syncedModelsFrom({ pi = null, claude = null } = {}) {
+  const out = {};
+  for (const raw of Array.isArray(pi?.enabledModels) ? pi.enabledModels : []) {
+    const ref = String(raw ?? "").trim().replace(/:(?:off|minimal|low|medium|high|xhigh|max)$/i, "");
+    const slash = ref.indexOf("/");
+    if (slash <= 0 || slash === ref.length - 1 || /[*?]/.test(ref)) continue;
+    out[ref] = { harness: "pi", command: ["pi", "--provider", ref.slice(0, slash), "--model", ref.slice(slash + 1)], effortFlag: "--thinking" };
+  }
+  const env = claude?.env && typeof claude.env === "object" ? claude.env : {};
+  const claudeIds = [
+    claude?.model,
+    ...[claude?.fallbackModel].flat(),
+    ...Object.keys(claude?.modelSettings && typeof claude.modelSettings === "object" ? claude.modelSettings : {}),
+    ...Object.entries(env).filter(([name]) => /MODEL$/.test(name)).map(([, value]) => value),
+  ];
+  for (const raw of claudeIds) {
+    const id = String(raw ?? "").trim().replace(/\[[^\]]*\]$/, "");
+    if (!/^claude-[a-z0-9][a-z0-9.-]*$/i.test(id) || Object.hasOwn(out, id)) continue;
+    out[id] = { harness: "claude", command: ["claude", "--model", id], effortFlag: "--effort", ...(/haiku/i.test(id) ? { efforts: ["low", "medium", "high"] } : {}) };
+  }
+  return out;
+}
+
+/** Model catalog input for a route document: synced harness models, overridden by declared `_routes.json` `models`. */
+export function catalogModelsOf(doc) {
+  return { ...(doc?.syncedModels ?? {}), ...(doc?.models ?? {}) };
+}
+
+/**
+ * A Pi argv that names a bare model (`--model gpt-6.2-sol`) and no `--provider` follows Pi's scope: it gets the
+ * provider of the first synced Pi model with that name. An argv with `--provider` or `--model p/m` is left pinned.
+ */
+export function bindPiProvider(argv, syncedModels) {
+  if (!Array.isArray(argv) || normalizeHarness(argv[0]) !== "pi") return argv;
+  if (argv.some(arg => arg === "--provider" || String(arg).startsWith("--provider="))) return argv;
+  const at = argv.findIndex(arg => arg === "--model" || arg === "-m" || String(arg).startsWith("--model="));
+  if (at < 0) return argv;
+  const value = String(argv[at]).startsWith("--model=") ? String(argv[at]).slice("--model=".length) : String(argv[at + 1] ?? "");
+  const name = value.replace(/:(?:off|minimal|low|medium|high|xhigh|max)$/i, "");
+  if (!name || name.includes("/")) return argv;
+  const match = Object.entries(syncedModels ?? {}).find(([id, def]) => def?.harness === "pi" && id.endsWith(`/${name}`));
+  return match ? [argv[0], "--provider", match[0].slice(0, -name.length - 1), ...argv.slice(1)] : argv;
+}
+
+/** Route table with every Pi route and fallback command bound by `bindPiProvider`. */
+export function bindPiRoutes(routes, syncedModels) {
+  const bind = argv => bindPiProvider(argv, syncedModels);
+  return Object.fromEntries(Object.entries(routes ?? {}).map(([name, spec]) => [name, {
+    ...spec,
+    command: bind(spec?.command),
+    ...(Array.isArray(spec?.fallbacks) ? { fallbacks: spec.fallbacks.map(fb => (fb?.command ? { ...fb, command: bind(fb.command) } : fb)) } : {}),
+  }]));
 }
 
 export function isReportRole(role) {
@@ -131,7 +191,9 @@ export function buildModelCatalog(routes = {}, declaredModels = {}, extraCommand
   for (const [rawId, raw] of Object.entries(declaredModels ?? {})) {
     if (!raw || typeof raw !== "object" || !Array.isArray(raw.command) || !raw.command.length) continue;
     const harness = normalizeHarness(raw.harness || raw.command[0]);
-    const id = rawId.includes(":") ? rawId.slice(rawId.indexOf(":") + 1) : rawId;
+    const declaredId = rawId.includes(":") ? rawId.slice(rawId.indexOf(":") + 1) : rawId;
+    // Key a Pi entry by the provider-qualified model its command selects, so a declared entry replaces the synced one.
+    const id = (harness === "pi" && extractCommandIdentity(raw.command).model) || declaredId;
     const key = modelKeyOf(harness, id);
     if (!key) continue;
     const roArgs = Array.isArray(raw.readOnlyArgs) ? [...raw.readOnlyArgs] : defaultReadOnlyArgs(harness);
@@ -180,7 +242,10 @@ export function findCatalogEntries(catalog, modelRef, harnessHint = null) {
     const keyed = modelKeyOf(harnessHint, ref);
     if (Object.hasOwn(catalog, keyed)) return [catalog[keyed]];
   }
-  return Object.values(catalog).filter(def => def.id === ref);
+  const defs = Object.values(catalog);
+  const exact = defs.filter(def => def.id === ref);
+  // A bare Pi model name (`gpt-6.2-sol`) names that model on every provider, in catalog order.
+  return exact.length ? exact : defs.filter(def => def.id.endsWith(`/${ref}`));
 }
 
 export function clampEffort(effort, allowedEfforts) {
@@ -231,14 +296,14 @@ export function buildCommandFromModel(modelDef, { effort = null, enforceReadOnly
 export function isCandidateAllowed(harness, modelId, { allowHarnesses = null, allowModels = null, excludeHarnesses = null, excludeModels = null } = {}) {
   const h = normalizeHarness(harness);
   if (!h) return false;
-  const key = modelId ? modelKeyOf(h, modelId) : "";
+  // A pool entry may name a provider-qualified Pi model (`pi:openai/gpt-6.2-sol`) or the bare model on any provider.
+  const bare = modelId && modelId.includes("/") ? modelId.slice(modelId.indexOf("/") + 1) : null;
+  const names = set => Boolean(modelId) && (set.has(modelKeyOf(h, modelId)) || set.has(modelId)
+    || (bare !== null && (set.has(modelKeyOf(h, bare)) || set.has(bare))));
   if (excludeHarnesses?.size && excludeHarnesses.has(h)) return false;
-  if (excludeModels?.size && modelId && (excludeModels.has(key) || excludeModels.has(modelId))) return false;
+  if (excludeModels?.size && names(excludeModels)) return false;
   if (allowHarnesses?.size && !allowHarnesses.has(h)) return false;
-  if (allowModels?.size) {
-    if (!modelId) return false;
-    if (!allowModels.has(key) && !allowModels.has(modelId)) return false;
-  }
+  if (allowModels?.size && !names(allowModels)) return false;
   return true;
 }
 
@@ -362,7 +427,7 @@ export function resolveRoleModel(role, {
 
 export function buildLaunchModalCatalog({ routesDoc = null, preset = null } = {}) {
   const extraCommands = (preset?.roles ?? []).map(r => r?.command).filter(c => Array.isArray(c) && c.length);
-  const catalog = buildModelCatalog(routesDoc?.routes ?? {}, routesDoc?.models ?? {}, extraCommands);
+  const catalog = buildModelCatalog(bindPiRoutes(routesDoc?.routes, routesDoc?.syncedModels), catalogModelsOf(routesDoc), extraCommands);
   const byHarness = new Map();
   for (const def of Object.values(catalog)) {
     if (!def.harness) continue;
@@ -397,8 +462,8 @@ export function previewLaunchModels({ roles = [], allRoles = null, routesDoc = n
     const result = !isRestricted
       ? { command: role.command, replaced: false, from: extractCommandIdentity(role.command), to: extractCommandIdentity(role.command), reason: null, note: null, ...(role.routeError ? { error: role.routeError } : {}) }
       : resolveRoleModel(role, {
-        routes: routesDoc?.routes ?? {},
-        models: routesDoc?.models ?? {},
+        routes: bindPiRoutes(routesDoc?.routes, routesDoc?.syncedModels),
+        models: catalogModelsOf(routesDoc),
         extraCommands,
         allowHarnesses: effectiveHarnesses.length ? effectiveHarnesses : ["__none__"],
         allowModels: effectiveModels.length ? effectiveModels : ["__none__"],

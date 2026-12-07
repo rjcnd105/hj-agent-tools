@@ -222,9 +222,9 @@ describe("azure", () => {
 	});
 
 	test("definition selects the model and an optional locale", () => {
-		const enhancedMode = { enabled: true, model: "MAI-Transcribe-2", modelOptions: { transcribeStyle: "clean" } };
-		expect(JSON.parse(azureDefinition("MAI-Transcribe-2", "ko", "clean", []))).toEqual({ locales: ["ko"], enhancedMode });
-		expect(JSON.parse(azureDefinition("MAI-Transcribe-2", undefined, "clean", ["용어"]))).toEqual({ enhancedMode, phraseList: { phrases: ["용어"] } });
+		const enhancedMode = { enabled: true, model: "MAI-Transcribe-2.5", modelOptions: { transcribeStyle: "clean" } };
+		expect(JSON.parse(azureDefinition("MAI-Transcribe-2.5", "ko", "clean", []))).toEqual({ locales: ["ko"], enhancedMode });
+		expect(JSON.parse(azureDefinition("MAI-Transcribe-2.5", undefined, "clean", ["용어"]))).toEqual({ enhancedMode, phraseList: { phrases: ["용어"] } });
 	});
 
 	test("reads the first channel and treats silence as empty", () => {

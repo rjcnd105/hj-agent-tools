@@ -1,10 +1,11 @@
-import { type App, type Editor, MarkdownView, Notice, Platform, type TFile } from "obsidian";
+import { type App, type Editor, type EditorPosition, MarkdownView, Notice, Platform, type TFile } from "obsidian";
 import { maiAudio, transcribeAzure } from "./azure";
-import { expandContext } from "./context";
+import { expandContext, expandLinkedContext } from "./context";
 import type VoiceContextPlugin from "./main";
 import {
 	FAILED_RE,
 	type Insertion,
+	type Range,
 	applyInsertions,
 	blockIdAt,
 	dateFromSessionId,
@@ -17,6 +18,7 @@ import {
 	findLine,
 	findPending,
 	findSection,
+	findSelectionAnchor,
 	formatDateTime,
 	formatTime,
 	importHeading,
@@ -24,11 +26,13 @@ import {
 	padIndex,
 	parseContextEntries,
 	parseInsertions,
+	pendingInsertionLine,
 	pendingMarker,
 	removeSegmentLines,
 	renderBlock,
 	renderCallout,
 	renderContextEntry,
+	selectionReplaceProblem,
 	sessionId,
 	stripMarkers,
 	transcriptFromNote,
@@ -55,9 +59,34 @@ import {
 	sessionAudio,
 	sessionIdOf,
 } from "./session";
+import type { VoiceContextSettings } from "./settings";
+import { buildInstructions, resolveTemplate, type SummaryTemplate } from "./templates";
 import { ScreenWakeLock } from "./wakelock";
 
-export type Status = "idle" | "recording" | "paused" | "processing";
+export type Status = "idle" | "starting" | "recording" | "paused" | "processing";
+
+export interface SelectionCapture {
+	view: MarkdownView;
+	file: TFile;
+	from: EditorPosition;
+	to: EditorPosition;
+	text: string;
+	bytes: number;
+	replaceProblem: ReturnType<typeof selectionReplaceProblem>;
+}
+
+export interface SelectionOptions {
+	template: SummaryTemplate;
+	output: VoiceContextSettings["selectionOutput"];
+	expandLinks: boolean;
+	request: string;
+}
+
+interface PendingInsertion {
+	from: number;
+	before: string;
+	after: string;
+}
 
 export interface Run {
 	session: TFile;
@@ -95,22 +124,12 @@ const PROMPT_TAIL_CHARS = 600;
 const MIME_BY_EXT: Record<string, string> = { webm: "audio/webm", m4a: "audio/mp4", mp3: "audio/mpeg", wav: "audio/wav" };
 /** Upload limits of the transcription APIs, in MB. Azure's is the lower of its two documented values. */
 const MAX_UPLOAD_MB = { openai: 25, azure: 250 };
-const LARGE_NOTE_BYTES = 100 * 1024;
+export const LARGE_NOTE_BYTES = 100 * 1024;
+const SELECTION_BUSY = "녹음이나 정리가 끝난 뒤에 실행하세요.";
+const SELECTION_CHANGED = "선택 영역이 바뀌었습니다. 다시 선택하세요.";
 
-const FORMAT_RULES = `정리 마크다운 규칙:
-- #, ##, ### 제목은 쓰지 말고, 필요하면 #### 소제목과 목록을 씁니다.
-- 전체를 코드 블록으로 감싸지 않습니다.
-- 참고 자료의 노트를 언급할 때는 [[노트 이름]] 링크를 그대로 씁니다.
-- <context>는 받아쓴 글을 이해하기 위한 참고 자료이며 요약 대상이 아닙니다. 받아쓴 글에 나오지 않은 내용을 핵심 내용, 결정 사항, 할 일에 넣지 않습니다. 단, 사용자가 메모로 남긴 정리 지시는 따릅니다.
-- 받아쓴 글의 고유명사나 용어가 잘못 들린 것으로 보이면 <context>의 표기로 바로잡습니다.`;
-
-const CREATE_RULES = "응답으로 정리 본문 마크다운만 출력합니다.";
-
-const UPDATE_RULES = `이번에는 이어 녹음한 내용을 기존 정리에 반영합니다.
-- <current_summary>의 각 줄 앞에는 "번호| "가 붙어 있습니다. 사용자가 직접 고친 줄일 수 있으니 기존 줄은 고치거나 지우지 말고 새 줄을 삽입만 합니다.
-- <new_transcript>에서 나온 내용 중 기존 정리에 없는 것만 가장 알맞은 줄 뒤에 넣습니다. 하위 항목이면 들여쓰기를 맞춥니다.
-- 새 내용이 기존 줄과 충돌하면 그 줄 바로 뒤에 "→ 갱신: …" 줄을 넣습니다. 기존 줄이 목록 항목이면 그 하위 항목("  - → 갱신: …")으로 넣습니다.
-- 응답으로 JSON 하나만 출력합니다: {"insertions":[{"after_line":<기존 줄 번호, 맨 앞은 0>,"text":"<삽입할 마크다운, 줄 번호 없이>"}]}
+// This is the update wire format, not part of a template. The parser and e2e stub both depend on the key.
+const INSERTION_RESPONSE_FORMAT = `- 응답으로 JSON 하나만 출력합니다: {"insertions":[{"after_line":<기존 줄 번호, 맨 앞은 0>,"text":"<삽입할 마크다운, 줄 번호 없이>"}]}
 - 넣을 내용이 없으면 {"insertions":[]}를 출력합니다.`;
 
 const PRESET_RULES = `음성 인식 모델의 키워드 힌트(phraseList) 프리셋을 관리합니다. 힌트는 어려운 고유명사, 약어, 전문 용어를 오디오에서 더 잘 알아듣게 하지만 강제 출력은 아닙니다.
@@ -129,6 +148,21 @@ const unfence = (s: string) => s.trim().replace(/^```(?:markdown|md)?\n([\s\S]*?
 
 /** Reading view keeps a hidden editor that is never saved, so only source mode can take edits. */
 const liveEditor = (view: MarkdownView | null) => (view?.getMode() === "source" ? view.editor : null);
+
+function erasePending(text: string, marker: Range, padding: PendingInsertion): string {
+	const from = text.slice(0, marker.from).endsWith(padding.before) ? marker.from - padding.before.length : marker.from;
+	const to = text.startsWith(padding.after, marker.to) ? marker.to + padding.after.length : marker.to;
+	// Typing on the blank line after the marker can consume the original line break.
+	// Never join two surviving lines while removing the marker and its padding.
+	const separator = from > 0 && to < text.length && text[from - 1] !== "\n" && text[to] !== "\n" ? "\n" : "";
+	return text.slice(0, from) + separator + text.slice(to);
+}
+
+function insertMarkdown(before: string, markdown: string, after = ""): string {
+	const lead = !before || before.endsWith("\n\n") ? "" : before.endsWith("\n") ? "\n" : "\n\n";
+	const tail = !after || after.startsWith("\n") ? (after.startsWith("\n\n") ? "" : "\n") : "\n\n";
+	return before + lead + markdown + tail + after;
+}
 
 function report(message: string, e: unknown, suffix = "", timeout?: number) {
 	console.error("[voice-context]", message, e);
@@ -220,21 +254,26 @@ export class RecordingController {
 			new Notice("Voice Context 세션 노트가 아닙니다.");
 			return;
 		}
+		// Claim the controller before requesting permission or writing the session.
+		const signal = this.abort.signal;
+		this.setStatus("starting", "녹음 준비 중…");
 		let stream: MediaStream;
 		try {
 			stream = await openMicrophone();
 		} catch (e) {
-			report("마이크를 열 수 없습니다", e);
+			this.setStatus("idle");
+			if (!signal.aborted) report("마이크를 열 수 없습니다", e);
 			return;
 		}
 
-		const view = this.workingView();
-		const note = view?.file ?? null;
-		const editor = liveEditor(view);
-		const selection = editor?.somethingSelected() ? stripMarkers(editor.getSelection()) : "";
-		const now = new Date();
-		const id = existingId ?? sessionId(now);
 		try {
+			signal.throwIfAborted();
+			const view = this.workingView();
+			const note = view?.file ?? null;
+			const editor = liveEditor(view);
+			const selection = editor?.somethingSelected() ? stripMarkers(editor.getSelection()) : "";
+			const now = new Date();
+			const id = existingId ?? sessionId(now);
 			let session = continueFrom ?? null;
 			let target: TFile | null = null;
 			let previousTranscript = "";
@@ -254,6 +293,7 @@ export class RecordingController {
 			}
 			const heading = `### ${formatDateTime(now)}${continueFrom ? " · 이어 녹음" : ""}`;
 			await appendSection(this.app, session, SECTION.transcript, heading);
+			signal.throwIfAborted();
 
 			const recorder = new SegmentRecorder(
 				stream,
@@ -295,7 +335,7 @@ export class RecordingController {
 			for (const track of stream.getTracks()) track.stop();
 			this.run = null;
 			this.setStatus("idle");
-			report("녹음을 시작할 수 없습니다", e);
+			if (!(e instanceof Cancelled)) report("녹음을 시작할 수 없습니다", e);
 		}
 	}
 
@@ -399,6 +439,144 @@ export class RecordingController {
 		void this.addContext(`선택 영역${source}`, editor.getSelection());
 	}
 
+	selectionProblem(view: MarkdownView | null): string | null {
+		if (this.status !== "idle") return SELECTION_BUSY;
+		const editor = liveEditor(view);
+		const file = view?.file;
+		if (!editor || !file || file.extension !== "md") return "편집 보기에서 정리할 내용을 선택하세요.";
+		if (sessionIdOf(this.app, file) !== null) return "세션 노트 안에서는 선택 영역 정리를 쓸 수 없습니다. 세션 전체는 '정리 다시 쓰기'를 쓰세요.";
+		if (editor.listSelections().length !== 1) return "여러 군데를 선택했습니다. 한 영역만 선택하세요.";
+		return stripMarkers(editor.getSelection()) ? null : "노트에서 정리할 내용을 먼저 선택하세요.";
+	}
+
+	captureSelection(view: MarkdownView | null): SelectionCapture | null {
+		const problem = this.selectionProblem(view) ?? this.plugin.summaryProblem();
+		if (problem) {
+			new Notice(problem);
+			return null;
+		}
+		const editor = view!.editor;
+		const from = editor.getCursor("from");
+		const to = editor.getCursor("to");
+		const text = editor.getSelection();
+		const range = { from: editor.posToOffset(from), to: editor.posToOffset(to) };
+		return {
+			view: view!, file: view!.file!, from, to, text,
+			bytes: new TextEncoder().encode(text).byteLength,
+			replaceProblem: selectionReplaceProblem(editor.getValue(), range),
+		};
+	}
+
+	async summarizeSelection(capture: SelectionCapture, options: SelectionOptions, remember = false) {
+		const { view, file, from, to, text } = capture;
+		if (this.status !== "idle") return void new Notice(SELECTION_BUSY);
+		const editor = liveEditor(view);
+		if (!editor || view.file !== file || editor.getRange(from, to) !== text) return void new Notice(SELECTION_CHANGED);
+		const authProblem = this.plugin.summaryProblem();
+		if (authProblem) return void new Notice(authProblem);
+		const original = editor.getValue();
+		const selected = { from: editor.posToOffset(from), to: editor.posToOffset(to) };
+		const replaceBlocked = capture.replaceProblem ?? selectionReplaceProblem(original, selected);
+		const replace = options.output === "replace" && !replaceBlocked;
+		const fallbackNotice = replaceBlocked === "frontmatter" ? "속성이 포함되어 있어 아래에 넣었습니다." : "녹음 정리 블록이 포함되어 있어 아래에 넣었습니다.";
+		const idBase = `sel-${sessionId(new Date())}`;
+		let id = idBase;
+		for (let n = 2; findPending(original, id); n++) id = `${idBase}-${n}`;
+		const signal = this.abort.signal;
+		const exists = () => this.app.vault.getAbstractFileByPath(file.path) === file;
+		const missingFile = () => new Notice(`'${file.basename}'가 삭제되어 정리를 넣지 못했습니다.`, 10_000);
+		if (!exists()) return void missingFile();
+		this.setStatus("processing", "선택 영역 정리 중…");
+		let padding: PendingInsertion | null = null;
+		let progress: Notice | undefined;
+		try {
+			padding = await this.insertPending(view, id, capture);
+			if (!padding) throw new Error(SELECTION_CHANGED);
+			const insertion = padding;
+			const marked = editor.getValue();
+			const prefix = original.slice(selected.from - from.ch, selected.from);
+			const suffix = marked.slice(selected.to, insertion.from);
+			const adjacent = /^[^\n]*\n*$/.test(suffix);
+			const doc = view.containerEl.ownerDocument;
+			const message = doc.createDocumentFragment();
+			message.append(`선택 영역 정리 중… (${options.template.name}) `);
+			const cancel = message.createEl("button", { text: "취소" });
+			cancel.addEventListener("click", (event) => {
+				event.stopPropagation();
+				this.cancel();
+			});
+			progress = new Notice(message, 0);
+
+			if (remember) {
+				Object.assign(this.settings, {
+					selectionTemplate: options.template.id,
+					selectionOutput: replaceBlocked ? "below" : options.output,
+					selectionExpandLinks: options.expandLinks,
+				});
+				await cancellable(this.plugin.saveSettings(), signal);
+				this.plugin.settingTab.update();
+			}
+			const selection = stripMarkers(text);
+			let context = "";
+			if (options.expandLinks) {
+				this.setStage("참고 자료 읽는 중…");
+				context = await cancellable(expandLinkedContext(this.app, selection, file.path, this.settings), signal);
+			}
+			const rules = buildInstructions({ template: options.template, source: "selection", mode: "create" });
+			const input = joinTags(tag("selection", selection), tag("context", context), tag("request", options.request));
+			this.setStage("선택 영역 정리 중…");
+			const markdown = stripMarkers(unfence(await this.llm(rules, input, false)));
+			signal.throwIfAborted();
+			if (!exists()) return void missingFile();
+			if (!markdown) return void new Notice("정리 결과가 비어 있습니다. 노트는 그대로입니다.");
+
+			let done = options.output === "replace" && replaceBlocked ? `정리를 선택 영역 아래에 넣었습니다. ${fallbackNotice}` : "정리를 선택 영역 아래에 넣었습니다.";
+			await editNote(this.app, file, (latest) => {
+				const marker = findPending(latest, id);
+				if (!marker) {
+					done = `넣을 자리를 찾지 못해 '${file.basename}' 끝에 넣었습니다.`;
+					return insertMarkdown(latest, markdown);
+				}
+				if (replace) {
+					const anchor = findSelectionAnchor(latest, marker.from, text);
+					if (anchor && latest.slice(anchor.to, marker.from) === suffix && latest.slice(Math.max(0, anchor.from - prefix.length), anchor.from) === prefix) {
+						const original = erasePending(latest, marker, insertion);
+						const end = anchor.from + text.length;
+						if (original.slice(anchor.from, end) === text && !selectionReplaceProblem(original, { from: anchor.from, to: end })) {
+							const before = original.slice(0, anchor.from);
+							const after = original.slice(end);
+							const lead = before && !before.endsWith("\n") ? "\n\n" : "";
+							const tail = (after && !after.startsWith("\n")) || text.endsWith("\n") ? (text.endsWith("\n") ? "\n" : "\n\n") : "";
+							done = "선택 영역을 정리로 바꿨습니다. 되돌리려면 실행 취소(Mod+Z)를 누르세요.";
+							return before + lead + markdown + tail + after;
+						}
+					}
+					done = adjacent ? "선택 영역이 바뀌어 바꾸지 않고 아래에 넣었습니다." : "선택 영역이 포함된 블록을 유지하고 아래에 넣었습니다.";
+				}
+				return insertMarkdown(latest.slice(0, marker.from), markdown, latest.slice(marker.to));
+			});
+			padding = null;
+			new Notice(done);
+		} catch (e) {
+			if (!exists()) missingFile();
+			else if (e instanceof Cancelled) new Notice("취소했습니다. 노트는 그대로입니다.");
+			else report("선택 영역 정리 실패", e, "", 10_000);
+		} finally {
+			try {
+				const insertion = padding;
+				if (insertion && exists()) await editNote(this.app, file, (latest) => {
+					const marker = findPending(latest, id);
+					return marker ? erasePending(latest, marker, insertion) : latest;
+				});
+			} catch (e) {
+				if (exists()) report("임시 마커 제거 실패", e);
+			} finally {
+				progress?.hide();
+				this.setStatus("idle");
+			}
+		}
+	}
+
 	/** Overwrites the whole summary block from the full transcript (asks first if one exists). */
 	async rewrite(session: TFile) {
 		const id = sessionIdOf(this.app, session);
@@ -410,9 +588,11 @@ export class RecordingController {
 			const transcript = transcriptOf(text);
 			if (!transcript) return void new Notice("세션에 받아쓴 내용이 없습니다.");
 			const found = await this.locate(session, id, this.workingView()?.file ?? null);
-			if (found?.kind === "block" && !(await confirmModal(this.app, "기존 정리를 새로 씁니다. 직접 고친 내용도 바뀝니다. 계속할까요?", "다시 쓰기"))) return;
-			if (await this.writeBlock(session, id, found, transcript, await this.context(session, text), durationMinutes(text))) {
-				new Notice("정리를 다시 썼습니다.");
+			const template = resolveTemplate(this.settings, "recording");
+			const message = `기존 정리를 '${template.name}' 템플릿으로 새로 씁니다. 직접 고친 내용도 바뀝니다. 계속할까요?`;
+			if (found?.kind === "block" && !(await confirmModal(this.app, message, "다시 쓰기"))) return;
+			if (await this.writeBlock(session, id, found, transcript, await this.context(session, text), durationMinutes(text), template)) {
+				new Notice(`정리를 다시 썼습니다. (${template.name})`);
 			}
 		} catch (e) {
 			if (e instanceof Cancelled) new Notice("취소했습니다. 기존 정리는 그대로입니다.");
@@ -577,8 +757,10 @@ export class RecordingController {
 				new Notice(`정리를 '${note.basename}'에 넣었습니다.`);
 			} else {
 				this.setStage("정리 중…");
-				const written = await this.writeBlock(session, id, { file: note, kind: "pending" }, transcript, await this.context(session, text), durationMinutes(text));
-				if (written) new Notice(`정리를 '${note.basename}'에 넣었습니다.`);
+				const context = await this.context(session, text);
+				const template = resolveTemplate(this.settings, "recording");
+				const written = await this.writeBlock(session, id, { file: note, kind: "pending" }, transcript, context, durationMinutes(text), template);
+				if (written) new Notice(`정리를 '${written.basename}'에 넣었습니다. (${template.name})`);
 			}
 		} catch (e) {
 			if (marked) await this.removePending({ target: note, id });
@@ -685,21 +867,23 @@ export class RecordingController {
 		} while (queue !== run.queue);
 	}
 
-	private async insertPending(view: MarkdownView, id: string) {
+	private async insertPending(view: MarkdownView, id: string, capture?: Pick<SelectionCapture, "from" | "to">): Promise<PendingInsertion | null> {
 		const editor = liveEditor(view);
 		if (!editor) {
-			await editNote(this.app, view.file!, (t) => `${t.trimEnd()}\n\n${pendingMarker(id)}\n`);
-			return;
+			if (!capture) await editNote(this.app, view.file!, (t) => `${t.trimEnd()}\n\n${pendingMarker(id)}\n`);
+			return null;
 		}
-		const from = editor.getCursor("from");
-		const to = editor.getCursor("to");
-		let line = to.line;
-		// A drag selection that ends at column 0 really ends on the previous line.
-		if (editor.somethingSelected() && to.ch === 0 && to.line > from.line) line--;
-		const current = editor.getLine(line);
-		const next = line + 1 < editor.lineCount() ? editor.getLine(line + 1) : null;
+		const from = capture?.from ?? editor.getCursor("from");
+		const to = capture?.to ?? editor.getCursor("to");
+		const lines = editor.getValue().split("\n");
+		const line = pendingInsertionLine(lines, from.line, to.line, to.ch);
+		const before = lines[line].trim() ? "\n\n" : "\n";
+		const after = lines[line + 1]?.trim() ? "\n" : "";
+		const pos = { line, ch: lines[line].length };
+		const offset = editor.posToOffset(pos);
 		// Inserting after the selection end leaves the selection itself untouched.
-		editor.replaceRange(`${current.trim() ? "\n\n" : "\n"}${pendingMarker(id)}${next?.trim() ? "\n" : ""}`, { line, ch: current.length });
+		editor.replaceRange(`${before}${pendingMarker(id)}${after}`, pos);
+		return { from: offset + before.length, before, after };
 	}
 
 	private async processSegment(run: Run, segment: Segment) {
@@ -776,10 +960,11 @@ export class RecordingController {
 		const context = await this.context(run.session, text);
 		const minutes = durationMinutes(text);
 		const found = await this.locate(run.session, run.id, run.target);
-		if (run.isContinue && found?.kind === "block") await this.updateBlock(run, found.file, context, minutes);
+		const template = resolveTemplate(this.settings, "recording");
+		if (run.isContinue && found?.kind === "block") await this.updateBlock(run, found.file, context, minutes, template);
 		else {
-			const file = await this.writeBlock(run.session, run.id, found, transcriptOf(text), context, minutes);
-			if (file) new Notice(`정리를 '${file.basename}'에 넣었습니다.`);
+			const file = await this.writeBlock(run.session, run.id, found, transcriptOf(text), context, minutes, template);
+			if (file) new Notice(`정리를 '${file.basename}'에 넣었습니다. (${template.name})`);
 		}
 	}
 
@@ -789,12 +974,11 @@ export class RecordingController {
 		return cancellable(expandContext(this.app, entries, session.path, this.settings), this.abort.signal);
 	}
 
-	/** `summarizing` false sends only `rules`, for a judgment that writes no summary. */
+	/** The caller supplies all instructions; judgments keep their own stage label. */
 	private async llm(rules: string, input: string, summarizing = true): Promise<string> {
 		if (summarizing) this.setStage("정리 중…");
-		const instructions = summarizing ? `${this.settings.summaryPrompt.trim()}\n\n${FORMAT_RULES}\n\n${rules}` : rules;
 		const token = await cancellable(this.plugin.summaryToken(), this.abort.signal);
-		return withRetry(() => generate(token, this.settings.summaryModel, instructions, input), this.abort.signal);
+		return withRetry(() => generate(token, this.settings.summaryModel, rules, input), this.abort.signal);
 	}
 
 	/** Block first, then a pending marker: the working note, the notes in `notes`, the session itself. */
@@ -812,12 +996,13 @@ export class RecordingController {
 	}
 
 	/** Returns the file that received the summary, or null when summarizing failed, even if a warning block was written. */
-	private async writeBlock(session: TFile, id: string, found: Location | null, transcript: string, context: string, minutes: number): Promise<TFile | null> {
+	private async writeBlock(session: TFile, id: string, found: Location | null, transcript: string, context: string, minutes: number, template: SummaryTemplate): Promise<TFile | null> {
 		const heading = `### 정리 · ${formatDateTime(dateFromSessionId(id) ?? new Date())}`;
 		let body: string;
 		let summarized = true;
 		try {
-			body = `${heading}\n${unfence(await this.llm(CREATE_RULES, joinTags(tag("transcript", transcript), tag("context", context))))}`;
+			const rules = buildInstructions({ template, source: "recording", mode: "create" });
+			body = `${heading}\n${unfence(await this.llm(rules, joinTags(tag("transcript", transcript), tag("context", context))))}`;
 		} catch (e) {
 			if (e instanceof Cancelled) throw e;
 			report("정리 실패", e, "받아쓴 글은 세션 노트에 보존되었습니다.", 10_000);
@@ -853,15 +1038,16 @@ export class RecordingController {
 	}
 
 	/** Continue mode: insert new lines into the existing summary and never rewrite the user's lines. */
-	private async updateBlock(run: Outcome, file: TFile, context: string, minutes: number) {
+	private async updateBlock(run: Outcome, file: TFile, context: string, minutes: number, template: SummaryTemplate) {
 		const current = await readNote(this.app, file);
 		const block = findBlock(current, run.id)!;
 		const body = current.slice(block.bodyFrom, block.bodyTo).trimEnd();
 		let insertions: Insertion[] = [];
 		let failed = false;
 		try {
+			const rules = `${buildInstructions({ template, source: "recording", mode: "update" })}\n${INSERTION_RESPONSE_FORMAT}`;
 			const output = await this.llm(
-				UPDATE_RULES,
+				rules,
 				joinTags(
 					tag("current_summary", numberLines(body)),
 					tag("previous_transcript", run.previousTranscript),
@@ -883,7 +1069,7 @@ export class RecordingController {
 			const latest = t.slice(b.bodyFrom, b.bodyTo).trimEnd();
 			return t.slice(0, b.from) + renderBlock(run.id, applyInsertions(latest, insertions), callout) + t.slice(b.to);
 		});
-		if (!failed) new Notice(insertions.length ? `'${file.basename}' 정리에 ${insertions.length}곳을 추가했습니다.` : "정리에 추가할 내용이 없었습니다.");
+		if (!failed) new Notice(insertions.length ? `'${file.basename}' 정리에 ${insertions.length}곳을 추가했습니다. (${template.name})` : "정리에 추가할 내용이 없었습니다.");
 	}
 
 	/** A cancelled job that has a transcript: the session stays and can be summarized later. */

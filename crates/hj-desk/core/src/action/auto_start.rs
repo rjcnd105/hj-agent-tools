@@ -1,5 +1,5 @@
 use super::*;
-use crate::auto_work::{self, ExecutionChoice, WorkMode};
+use crate::auto_work::{self, BranchSummaries, ExecutionChoice, WorkMode};
 use anyhow::Context as _;
 
 pub const MAX_PARALLEL_STARTS: usize = 16;
@@ -20,6 +20,36 @@ pub struct AutoWorkInput {
     pub manual: Option<ExecutionChoice>,
     /// One editable ticket context per launch. Work mode and safety rules are not editable here.
     pub edited_prompts: Vec<Option<String>>,
+    /// Branch mode: the branch to work on.
+    #[serde(default)]
+    pub branch: Option<BranchStart>,
+    /// What the Branch Naming generator wrote; a new branch is named by title without it.
+    #[serde(default)]
+    pub summaries: BranchSummaries,
+}
+
+/// A branch Start with Agent works on, picked in the Graph, Worktrees or Work.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchStart {
+    pub repo: String,
+    /// The local branch the agent works on.
+    pub branch: String,
+    /// The remote branch to create it from when it has no local branch yet.
+    pub from: Option<String>,
+}
+
+impl BranchStart {
+    /// `None` for a detached HEAD or a Target that is not a branch.
+    pub fn of(target: &Target, env: &Env) -> Option<Self> {
+        match target {
+            Target::Branch { repo, name, kind, .. } => {
+                let local = *kind == RefKind::Local || work_item_of(target, env).is_some_and(|item| item.local.is_some());
+                Some(Self { repo: repo.clone(), branch: bare_branch(name, kind).to_owned(), from: (!local).then(|| name.clone()) })
+            }
+            Target::Worktree { repo, tree } => Some(Self { repo: repo.clone(), branch: tree.branch.clone()?, from: None }),
+            _ => None,
+        }
+    }
 }
 
 fn yes() -> bool {
@@ -45,18 +75,16 @@ pub struct AutoWorkLaunch {
     pub(crate) server: Option<Cmd>,
 }
 
+/// Tickets may be empty only for a branch, which `plan_auto_work` checks against the request.
 pub fn auto_work_item(target: &Target) -> Option<MenuItem> {
-    let Target::Tickets { tickets } = target else { return None };
-    if tickets.is_empty() {
-        return None;
-    }
+    let Target::Tickets { .. } = target else { return None };
     let mut menu = Menu::new();
     menu.add(START_AUTO, "Start with Agent");
     menu.items.pop()
 }
 
 pub fn plan_auto_work(env: &Env, tickets: &[Ticket], input: &AutoWorkInput) -> Result<AutoWork> {
-    ensure!(!tickets.is_empty(), "Select at least one ticket");
+    ensure!(!tickets.is_empty() || input.mode == WorkMode::Branch, "Select at least one ticket");
     let desk = env.config.desk(&input.desk).context("Desk is no longer available")?;
     let repo_settings = env.config.repo(&input.repo).filter(|repo| repo.in_desk(desk)).context("Repository is no longer on this Desk")?;
     let repo = env.repo(&input.repo)?;
@@ -80,7 +108,7 @@ pub fn plan_auto_work(env: &Env, tickets: &[Ticket], input: &AutoWorkInput) -> R
         .context("Configure an Agent before starting work")?;
     let repo_count = start_repos(env, tickets).len().max(1);
     let groups: Vec<&[Ticket]> = match input.mode {
-        WorkMode::Combined | WorkMode::CurrentBranch => vec![tickets],
+        WorkMode::Combined | WorkMode::CurrentBranch | WorkMode::Branch => vec![tickets],
         WorkMode::Parallel => {
             ensure!(input.create_worktree, "Parallel branches require separate worktrees");
             ensure!((2..=MAX_PARALLEL_STARTS).contains(&tickets.len()), "Select 2–{MAX_PARALLEL_STARTS} tickets for parallel branches");
@@ -89,11 +117,20 @@ pub fn plan_auto_work(env: &Env, tickets: &[Ticket], input: &AutoWorkInput) -> R
             tickets.iter().map(std::slice::from_ref).collect()
         }
     };
-    if input.mode != WorkMode::CurrentBranch {
+    if matches!(input.mode, WorkMode::Combined | WorkMode::Parallel) {
         ensure!(!input.base.trim().is_empty(), "Choose a base branch");
         ensure!(!input.base.starts_with('-'), "The base branch must not start with '-'");
     }
     let create_worktree = input.mode.creates_worktree(input.create_worktree);
+    let picked = match input.mode {
+        WorkMode::Branch => {
+            let start = input.branch.as_ref().filter(|start| start.repo == input.repo).context("Choose a branch in this Repository")?;
+            ensure!(!start.branch.is_empty() && !start.branch.starts_with('-'), "The branch name must not start with '-'");
+            ensure!(!start.from.as_deref().is_some_and(|from| from.starts_with('-')), "The remote branch must not start with '-'");
+            Some(start)
+        }
+        _ => None,
+    };
     let occupied: Vec<_> = if input.start_server { env.terminals.iter().flat_map(Terminal::urls).collect() } else { vec![] };
     let mut reserved_ports = HashSet::new();
     let launches = groups
@@ -106,8 +143,11 @@ pub fn plan_auto_work(env: &Env, tickets: &[Ticket], input: &AutoWorkInput) -> R
                 let current = tree.branch.as_deref().context("Current branch is unavailable on a detached HEAD")?;
                 ensure!(Some(current) == input.head.as_deref(), "The current branch changed; reopen Start with Agent");
                 (current.to_owned(), Some(tree.clone()))
+            } else if let Some(start) = &picked {
+                (start.branch.clone(), repo.worktrees.iter().find(|tree| tree.branch.as_deref() == Some(start.branch.as_str())).cloned())
             } else {
-                let branch = env.config.branch.name(&keys, &group[0].title);
+                let summary = input.summaries.for_group(input.mode, group);
+                let branch = env.config.branch.name(&keys, summary.unwrap_or(&group[0].title));
                 if let Some(problem) = branch_name_problem(&branch) {
                     bail!(problem);
                 }
@@ -139,7 +179,15 @@ pub fn plan_auto_work(env: &Env, tickets: &[Ticket], input: &AutoWorkInput) -> R
                 let cmd = git(&repo.path);
                 // Read-only Desks must not hand local checkout over to configured hooks.
                 let cmd = if read_only { cmd.args(["-c", "core.hooksPath=/dev/null"]) } else { cmd };
-                if create_worktree {
+                if let Some(start) = &picked {
+                    // The branch exists; give it a worktree, tracking its remote branch when it has no local one.
+                    let dir = worktree_dir(repo, &branch);
+                    let cmd = match &start.from {
+                        Some(from) => cmd.args(["worktree", "add", "--track", "-b", &branch, "--"]).arg(dir.to_string_lossy()).arg(from),
+                        None => cmd.args(["worktree", "add", "--"]).arg(dir.to_string_lossy()).arg(&branch),
+                    };
+                    (Some(cmd), dir)
+                } else if create_worktree {
                     let dir = worktree_dir(repo, &branch);
                     let cmd = cmd.args(["worktree", "add", "--no-track", "--no-guess-remote", "-b", &branch, "--"]).arg(dir.to_string_lossy()).arg(&input.base);
                     (Some(cmd), dir)
@@ -391,6 +439,70 @@ mod tests {
                 assert!(report.warnings[0].contains("port already in use"));
             }
         }
+    }
+
+    #[test]
+    fn branch_mode_works_on_the_picked_branch_in_its_own_worktree() {
+        let (config, mut repo) = repository(true);
+        repo.worktrees.push(Worktree { path: "/fixture/shop-docs".into(), branch: Some("docs".into()), ..repo.worktrees[0].clone() });
+        let env = env(&config, &repo, &[]);
+        let start = |branch: &str, from: Option<&str>| {
+            let mut input = request(WorkMode::Branch, None, None);
+            input.base.clear();
+            input.branch = Some(BranchStart { repo: "shop".into(), branch: branch.into(), from: from.map(Into::into) });
+            input
+        };
+        let hooks = ["git", "-C", CHECKOUT, "-c", "core.hooksPath=/dev/null", "worktree", "add"];
+        for (branch, from, tail) in [("fix", None, vec!["--"]), ("fix", Some("origin/fix"), vec!["--track", "-b", "fix", "--"])] {
+            let launch = plan_auto_work(&env, &[], &start(branch, from)).unwrap().launches.remove(0);
+            let dir = worktree_dir(&repo, "fix");
+            let mut expected = [&hooks[..], &tail].concat();
+            expected.extend([dir.to_str().unwrap(), from.unwrap_or("fix")]);
+            assert_eq!(launch.create.unwrap().argv(), expected);
+            assert_eq!((launch.item.branch.as_str(), launch.item.tickets.len()), ("fix", 0));
+            assert!(launch.prompt.contains("Work on the existing branch `fix` in its own worktree. Do not create or switch branches."), "{}", launch.prompt);
+            assert!(!launch.prompt.contains("commit"), "no Ticket, so no commit-key rule:\n{}", launch.prompt);
+        }
+
+        let launch = plan_auto_work(&env, &tickets()[..1], &start("docs", None)).unwrap().launches.remove(0);
+        assert!(launch.create.is_none(), "a branch with a worktree is used as it is");
+        assert_eq!(launch.item.worktree_path().unwrap(), Path::new("/fixture/shop-docs"));
+        assert!(launch.prompt.contains("ABC-17"));
+
+        for (input, error) in [
+            (request(WorkMode::Branch, None, None), "Choose a branch in this Repository"),
+            (
+                AutoWorkInput { branch: Some(BranchStart { repo: "other".into(), branch: "fix".into(), from: None }), ..start("fix", None) },
+                "Choose a branch in this Repository",
+            ),
+            (start("-x", None), "The branch name must not start with '-'"),
+            (start("fix", Some("--upload-pack=x")), "The remote branch must not start with '-'"),
+        ] {
+            assert_eq!(plan_auto_work(&env, &[], &input).unwrap_err().to_string(), error);
+        }
+        let error = plan_auto_work(&env, &[], &request(WorkMode::Combined, None, None)).unwrap_err();
+        assert_eq!(error.to_string(), "Select at least one ticket", "only a branch start may go without Tickets");
+    }
+
+    #[test]
+    fn new_branches_take_the_generated_summary_and_fall_back_to_the_title() {
+        let (config, repo) = repository(false);
+        let env = env(&config, &repo, &[]);
+        let tickets = tickets();
+        let branches = |mode, summaries: &BranchSummaries| {
+            let mut input = request(mode, Some(true), None);
+            input.summaries = summaries.clone();
+            plan_auto_work(&env, &tickets, &input).unwrap().launches.into_iter().map(|launch| launch.item.branch).collect::<Vec<_>>()
+        };
+        let none = BranchSummaries::default();
+        assert_eq!(branches(WorkMode::Combined, &none), ["feature/ABC-17,ABC-22-feature"]);
+        assert_eq!(branches(WorkMode::Parallel, &none), ["feature/ABC-17-feature", "feature/ABC-22-report"]);
+
+        // A serialized request is untrusted: the summary is slugged again before it names a ref.
+        let mut written = BranchSummaries { all: Some("Coupon filter ../x ~1".into()), ..BranchSummaries::default() };
+        written.each.insert(tickets[1].key.clone(), "weekly-sales-export".into());
+        assert_eq!(branches(WorkMode::Combined, &written), ["feature/ABC-17,ABC-22-coupon-filter-x-1"]);
+        assert_eq!(branches(WorkMode::Parallel, &written), ["feature/ABC-17-feature", "feature/ABC-22-weekly-sales-export"]);
     }
 
     #[test]

@@ -3,8 +3,8 @@
 //! recorded instead.
 
 use hj_desk_core::action::{
-    Answers, AutoWorkInput, BranchScope, CommentHerdrDestination, Env, FieldKind, RefTarget, RepoEnv, StartAgent, Step, SuccessClass, Target, Tracking,
-    dispatch_comment_herdr, menu, plan, plan_auto_work, success_class,
+    Answers, AutoWorkInput, BranchScope, CommentHerdrDestination, Env, FieldKind, GIT_AGENT, MenuItem, RefTarget, RepoEnv, START_WITH_AGENT, StartAgent, Step,
+    SuccessClass, Target, Tracking, ViewOp, dispatch_comment_herdr, menu, plan, plan_auto_work, success_class,
 };
 use hj_desk_core::auto_work::{ExecutionChoice, WorkMode};
 use hj_desk_core::config::{Config, Desk, Project, Repo, ServerSpec};
@@ -351,10 +351,26 @@ fn assert_reuses_sibling_space(desk: &TestDesk, cwd: &Path) {
 }
 
 #[test]
-fn start_in_herdr_accepts_live_cwd_in_a_sibling_worktree_of_the_repository() {
+fn git_agent_reuses_the_repository_space_and_packs_the_live_graph() {
     let (desk, _) = herdr_sibling_worktrees(1);
-    desk.ok(&desk.branch("main"), "herdr.start:claude", &[]);
-    assert_reuses_sibling_space(&desk, &desk.repo);
+    desk.git("git -C ../side commit -q --allow-empty -m 'Side work' && echo m > m.txt");
+    desk.ok(&desk.branch("side"), "git.agent:claude", &[("request", "Rebase side onto main")]);
+    let side = desk.root.join("side");
+    assert_reuses_sibling_space(&desk, &side);
+    let seen = desk.runner.seen.lock().unwrap();
+    let tab = seen.iter().find(|cmd| cmd.argv().starts_with(&["herdr-app", "do", "tab.new"])).unwrap();
+    let task = serde_json::from_str::<serde_json::Value>(&tab.args[2]).unwrap()["task"].as_str().unwrap().to_owned();
+    for text in [
+        format!("Run git in {}.", side.display()),
+        "Target: side (local branch)".into(),
+        "Checkout: side is checked out here".into(),
+        "(side) Side work".into(),
+        "## side".into(),
+        "## Task\nRebase side onto main\n".into(),
+    ] {
+        assert!(task.contains(&text), "missing {text:?}:\n{task}");
+    }
+    assert!(!task.contains("m.txt"), "the main checkout's changes are not the side worktree's:\n{task}");
 }
 
 #[test]
@@ -426,6 +442,8 @@ fn parallel_start_in_herdr_probes_each_existing_pane_once_per_batch() {
             available_presets: vec![],
             manual: Some(ExecutionChoice::SingleAgent("claude".into())),
             edited_prompts: vec![],
+            branch: None,
+            summaries: Default::default(),
         },
     )
     .unwrap();
@@ -905,6 +923,54 @@ fn dragging_a_branch_onto_another_starts_a_pull_request() {
 }
 
 #[test]
+fn dragging_a_branch_onto_another_can_start_a_pull_request_with_agent() {
+    let mut desk = TestDesk::new();
+    desk.git("git checkout -q -b feature/ABC-134-login dev && echo x > x.txt && git add . && git commit -qm 'ABC-134 login' && git checkout -q main");
+
+    let target = desk.drop_on(local("feature/ABC-134-login"), remote("origin/dev"));
+    let report = desk.ok(&target, "drop.pr-agent:claude", &[("draft", "true"), ("request", "Summarize in Korean")]);
+    assert!(report.created.is_empty(), "the agent opens the PR instead of the direct Forge API");
+    let seen = desk.runner.seen.lock().unwrap();
+    let launch = seen.iter().find(|cmd| cmd.argv().starts_with(&["hc", "run"]) || cmd.argv().starts_with(&["herdr-app", "do", "tab.new"])).unwrap();
+    let prompt = launch.args.last().unwrap();
+    for expected in [
+        "# Git with Agent",
+        "Target: feature/ABC-134-login (local branch)",
+        "Base: origin/dev (target is 1 ahead, 0 behind)",
+        "Tools: tracker — none configured; forge — simple-pr (Bitbucket)",
+        "Push `feature/ABC-134-login` to `origin` if needed, then use simple-pr (Bitbucket) to check for an existing PR and open a draft pull request from `feature/ABC-134-login` into `dev`",
+        "Summarize in Korean",
+    ] {
+        assert!(prompt.contains(expected), "missing {expected:?} in:\n{prompt}");
+    }
+    drop(seen);
+
+    // Multiple agents turn the drop item into a submenu; missing forge disables it cleanly.
+    desk.config.agents.push(hj_desk_core::herdr::AgentSpec { name: "pi".into(), argv: vec!["pi".into()], oneshot: vec![], view_limit: Default::default() });
+    let repos = desk.repos();
+    let env = Env { config: &desk.config, repos: &repos, terminals: &[], herdr_spaces: &[], items: &[], statuses: &desk.statuses, use_wt: false };
+    let pr_agents: Vec<_> = menu(&target, &env).into_iter().filter(|item| item.id.starts_with("drop.pr-agent:")).collect();
+    assert_eq!(pr_agents.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["drop.pr-agent:claude", "drop.pr-agent:pi"]);
+    assert!(pr_agents.iter().all(|i| i.submenu == Some("Start pull request with Agent")));
+
+    let mut no_forge_repos = desk.repos();
+    no_forge_repos[0].forge = None;
+    let no_forge_env = Env { repos: &no_forge_repos, ..env };
+    let disabled = menu(&target, &no_forge_env).into_iter().find(|item| item.id == "drop.pr-agent").unwrap();
+    assert_eq!(disabled.disabled.as_deref(), Some("no Bitbucket or GitHub remote"));
+    assert!(plan("drop.pr-agent:claude", &target, &Answers::from([("target".into(), "dev".into())]), &no_forge_env).is_err());
+
+    // Remote source on GitHub skips the push instruction and names gh.
+    let mut gh_repos = desk.repos();
+    gh_repos[0].forge = Some(ForgeRef::Github { owner: "acme".into(), repo: "app".into() });
+    let gh_env = Env { repos: &gh_repos, ..env };
+    let remote_target = desk.drop_on(remote("origin/dev"), local("main"));
+    let steps = plan("drop.pr-agent:pi", &remote_target, &Answers::from([("target".into(), "main".into())]), &gh_env).unwrap();
+    assert_eq!(success_class("drop.pr-agent:pi", &steps), Some(SuccessClass::SmallLocalStep));
+    assert!(matches!(steps.as_slice(), [Step::GitAgent(_)]));
+}
+
+#[test]
 fn branch_menu_covers_the_everyday_git_moves() {
     let desk = TestDesk::new();
     desk.git("git checkout -q -b work && echo w > w.txt && git add . && git commit -qm work && git checkout -q main");
@@ -1258,8 +1324,20 @@ fn drop_menu_starts_with_compare_and_keeps_every_old_item() {
     let env = Env { config: &desk.config, repos: &repos, terminals: &[], herdr_spaces: &[], items: &[], statuses: &desk.statuses, use_wt: false };
     let commit = || RefTarget::Commit { sha: "abc1234".into() };
     for (dragged, onto, from, to, old_items) in [
-        (local("dev"), local("main"), "dev", "main", &["drop.merge", "drop.ff", "drop.rebase", "drop.rebase-interactive", "drop.pr"][..]),
-        (local("dev"), remote("origin/main"), "dev", "origin/main", &["drop.rebase", "drop.rebase-interactive", "drop.pr", "drop.push"][..]),
+        (
+            local("dev"),
+            local("main"),
+            "dev",
+            "main",
+            &["drop.merge", "drop.ff", "drop.rebase", "drop.rebase-interactive", "drop.pr", "drop.pr-agent:claude"][..],
+        ),
+        (
+            local("dev"),
+            remote("origin/main"),
+            "dev",
+            "origin/main",
+            &["drop.rebase", "drop.rebase-interactive", "drop.pr", "drop.pr-agent:claude", "drop.push"][..],
+        ),
         (commit(), local("main"), "abc1234", "main", &["drop.cherry-pick", "drop.reset"][..]),
         (local("dev"), commit(), "dev", "abc1234", &["drop.rebase", "drop.reset"][..]),
     ] {
@@ -1348,6 +1426,7 @@ fn pr_ticket_navigation_uses_work_item_source_and_title_in_order() {
 fn every_offered_item_has_a_plan() {
     let mut desk = TestDesk::new();
     desk.add_start_repo();
+    desk.config.editors = ["Zed", "Cursor"].map(|name| hj_desk_core::config::Editor { name: name.into(), app: name.into() }).to_vec();
     desk.git("git checkout -q -b feature/ABC-1-a && git checkout -q main && git worktree add -q -b feature/ABC-2-b ../wt-b dev && git tag v1 && echo w > a.txt && git stash push -q");
     let repos = desk.repos();
     let tree = repos[0].worktrees.iter().find(|t| !t.is_main).unwrap().clone();
@@ -1398,9 +1477,18 @@ fn every_offered_item_has_a_plan() {
         desk.drop_on(local("feature/ABC-1-a"), RefTarget::Commit { sha: "abc1234".into() }),
     ];
     let mut count = 0;
+    let mut open_with = 0;
     for target in &targets {
         let items = menu(target, &env);
         assert!(!items.is_empty(), "{target:?} has no menu");
+        // Every menu that opens a folder or file offers it the same way: editors and apps in one Open with submenu.
+        let opens: Vec<_> =
+            items.iter().filter(|item| ["open.editor", "open.default", "open.finder", "open.herdr"].contains(&item.id.split(':').next().unwrap())).collect();
+        assert!(opens.iter().all(|item| item.submenu == Some("Open with")), "{target:?} opens outside Open with: {opens:?}");
+        if !opens.is_empty() {
+            assert_eq!(opens.iter().filter(|item| item.id.starts_with("open.editor:")).count(), 2, "{target:?} lacks an editor");
+            open_with += 1;
+        }
         for item in items {
             assert!(success_class(&item.id, &[]).is_some(), "{} on {target:?} has no notification class", item.id);
             if item.disabled.is_some() {
@@ -1415,6 +1503,7 @@ fn every_offered_item_has_a_plan() {
         }
     }
     assert!(count > 180, "only {count} items");
+    assert!(open_with >= 7, "only {open_with} menus open a folder or file");
 }
 
 #[test]
@@ -1604,6 +1693,33 @@ fn ticket_menu_parent_hides_workers_and_keeps_branch_and_worktree_menus() {
 }
 
 #[test]
+fn ticket_menu_leaves_team_members_to_the_agent_that_leads_them_and_never_repeats_an_item() {
+    let member = |address: &str, role: &str| {
+        let mut agent = menu_agent(address, None);
+        agent["labels"] = serde_json::json!({"hc.team.run": "r1", "hc.team.role": role});
+        agent
+    };
+    let team = || vec![member("investigator", "investigator"), member("fixer", "fixer"), member("verifier", "verifier")];
+    let mut fixture = WorkspaceMenu::new();
+    let mut terminals = team();
+    terminals.push(menu_agent("lead", None));
+    let items = ticket_menu_with_agents(&mut fixture, terminals);
+    assert_eq!(agent_menu_targets(&items), (vec!["lead"], vec!["lead"]), "members started without a parent link still work for the lead");
+
+    // With no agent outside the team, the members are the ones at work; each is named once, inside one submenu per action.
+    let items = ticket_menu_with_agents(&mut fixture, team());
+    assert_eq!(agent_menu_targets(&items), (vec!["investigator", "fixer", "verifier"], vec!["investigator", "fixer", "verifier"]));
+    for prefix in ["agent.focus:", "agent.ask:"] {
+        let group: Vec<_> = items.iter().filter(|item| item.id.starts_with(prefix)).collect();
+        assert!(group.windows(2).all(|pair| pair[0].submenu == pair[1].submenu && pair[0].submenu.is_some()), "{group:?}");
+        let mut labels: Vec<_> = group.iter().map(|item| item.label.as_str()).collect();
+        labels.dedup();
+        assert_eq!(labels.len(), 3, "{labels:?}");
+    }
+    assert_eq!(items.iter().find(|item| item.id == "agent.ask:fixer").unwrap().label, "pi (fixer)…");
+}
+
+#[test]
 fn ticket_menu_parent_deduplicates_in_first_seen_order() {
     let mut fixture = WorkspaceMenu::new();
     let items = ticket_menu_with_agents(
@@ -1729,12 +1845,13 @@ fn a_branch_menu_opens_with_agent_and_workspace() {
         [
             "agent.focus",
             "agent.ask",
-            "open.editor",
-            "open.editor",
+            "work.start-agent",
+            "git.agent",
             "server.start",
             "pr.start",
-            "herdr.start",
             "herdr.open",
+            "open.editor",
+            "open.editor",
             "open.herdr",
             "open.finder",
             "copy.name"
@@ -1742,8 +1859,17 @@ fn a_branch_menu_opens_with_agent_and_workspace() {
     );
     assert_eq!(workspace[0].label, "Go to agent (pi, blocked)");
     assert_eq!(workspace[1].disabled.as_deref(), Some("blocked: reply in Herdr"));
-    assert_eq!((&workspace[2].label[..], workspace[2].submenu), ("Open in Zed", None));
-    assert_eq!((&workspace[3].label[..], workspace[3].submenu), ("Open in Cursor", None));
+    assert_eq!((&workspace[2].label[..], workspace[3].label.as_str()), ("Start with Agent…", "Git with Agent…"));
+    let open_with: Vec<_> = workspace[7..11].iter().map(|item| (item.label.as_str(), item.submenu)).collect();
+    assert_eq!(
+        open_with,
+        [
+            ("Open in Zed", Some("Open with")),
+            ("Open in Cursor", Some("Open with")),
+            ("Open terminal in Herdr", Some("Open with")),
+            ("Reveal in Finder", Some("Open with"))
+        ]
+    );
     let mut titles: Vec<_> = items.iter().filter_map(|item| item.title).collect();
     titles.dedup();
     assert_eq!(titles, ["Agent & Workspace", "Links", "Git", "View and copy", "Destructive"]);
@@ -1785,40 +1911,42 @@ fn a_ticket_menu_opens_with_agent_and_workspace() {
 }
 
 #[test]
-fn start_in_herdr_is_available_on_branches_and_worktrees_but_not_tickets() {
+fn branches_and_worktrees_share_the_agent_launch_group_and_tickets_do_not_offer_it() {
     let fixture = WorkspaceMenu::new();
     let env = fixture.env();
     let tree = fixture.repos[0].worktrees.iter().find(|tree| !tree.is_main).unwrap().clone();
-    for target in [fixture.desk.branch(WORKSPACE_BRANCH), Target::Worktree { repo: "app".into(), tree }] {
-        let start = menu(&target, &env).into_iter().find(|item| item.id == "herdr.start:claude").expect("Start in Herdr");
-        assert_eq!(start.label, "Start in Herdr");
-        assert!(start.disabled.is_none());
-        assert!(matches!(plan(&start.id, &target, &Answers::new(), &env).unwrap().as_slice(), [Step::StartInHerdr(_)]));
+    let launch = |items: &[MenuItem]| {
+        items.iter().filter(|item| [START_WITH_AGENT, GIT_AGENT].contains(&item.id.split(':').next().unwrap())).cloned().collect::<Vec<_>>()
+    };
+    let branch = fixture.desk.branch(WORKSPACE_BRANCH);
+    let worktree = Target::Worktree { repo: "app".into(), tree };
+    let groups = [&branch, &worktree].map(|target| launch(&menu(target, &env)));
+    assert_eq!(groups[0], groups[1], "one group, offered the same way on both");
+    assert_eq!(
+        groups[0].iter().map(|item| (item.id.as_str(), item.label.as_str())).collect::<Vec<_>>(),
+        [(START_WITH_AGENT, "Start with Agent…"), ("git.agent:claude", "Git with Agent…")]
+    );
+    for target in [&branch, &worktree] {
+        let items = menu(target, &env);
+        assert!(!items.iter().any(|item| item.id.starts_with("herdr.start") || item.label == "Start in Herdr"), "{target:?} still offers Start in Herdr");
+        let start = plan(START_WITH_AGENT, target, &Answers::new(), &env).unwrap();
+        let [Step::View(ViewOp::StartWithAgent(start))] = start.as_slice() else { panic!("{start:?}") };
+        assert_eq!((start.repo.as_str(), start.branch.as_str(), start.from.as_deref()), ("app", WORKSPACE_BRANCH, None));
+        let git = plan("git.agent:claude", target, &Answers::from([("request".into(), "Squash the fixups".into())]), &env).unwrap();
+        assert!(matches!(git.as_slice(), [Step::GitAgent(agent)] if agent.item.branch == WORKSPACE_BRANCH && agent.agent.name == "claude"));
     }
+
+    let remote = fixture.desk.branch("origin/dev");
+    let start = plan(START_WITH_AGENT, &remote, &Answers::new(), &env).unwrap();
+    let [Step::View(ViewOp::StartWithAgent(start))] = start.as_slice() else { panic!("{start:?}") };
+    assert_eq!((start.branch.as_str(), start.from.as_deref()), ("dev", None), "a remote branch with a local twin starts on the local one");
 
     let ticket = fixture.ticket();
     let unlinked = Env { items: &[], ..fixture.env() };
-    let linked_items = menu(&ticket, &env);
-    let unlinked_items = menu(&ticket, &unlinked);
-    assert!(linked_items.iter().any(|item| item.id == "agent.focus:t42"));
-    assert!(linked_items.iter().any(|item| item.id.starts_with("herdr.open:")));
-    let ticket_menus = [("linked", &linked_items), ("unlinked", &unlinked_items)];
-    for (state, items) in ticket_menus {
+    for (state, env) in [("linked", &env), ("unlinked", &unlinked)] {
+        let items = menu(&ticket, env);
         assert!(items.iter().any(|item| item.id == "work.start:app"), "{state} Ticket retains Start work");
-    }
-    let unexpected: Vec<_> = ticket_menus
-        .into_iter()
-        .filter(|(_, items)| {
-            items
-                .iter()
-                .any(|item| item.id.split(':').next() == Some("herdr.start") || item.label == "Start in Herdr" || item.submenu == Some("Start in Herdr"))
-        })
-        .map(|(state, _)| state)
-        .collect();
-    assert!(unexpected.is_empty(), "Start in Herdr was offered for {unexpected:?} Tickets");
-    for (branch, env) in [(WORKSPACE_BRANCH, &env), ("", &unlinked)] {
-        let old_action = format!("herdr.start:claude:{}", serde_json::json!(["app", branch]));
-        assert!(plan(&old_action, &ticket, &Answers::new(), env).is_err(), "obsolete Ticket action {old_action}");
+        assert!(launch(&items).is_empty(), "{state} Ticket offers the branch agent group");
     }
 }
 
@@ -1887,7 +2015,7 @@ fn the_new_order_keeps_every_item() {
     let tree = fixture.repos[0].worktrees.iter().find(|tree| !tree.is_main).unwrap().clone();
     let terminal = desk.terminals[0].clone();
     // Baseline action names, collected before the menu reorder, for every affected target shape.
-    let branch = "branch.apply-patch branch.checkout branch.create-here branch.diff-wip branch.open-forge copy.link copy.name copy.sha herdr.start pr.start tag.create-here view.hide view.solo";
+    let branch = "branch.apply-patch branch.checkout branch.create-here branch.diff-wip branch.open-forge copy.link copy.name copy.sha git.agent pr.start tag.create-here view.hide view.solo work.start-agent";
     let local = "branch.delete branch.delete-force branch.pull branch.push branch.push-force branch.rename branch.set-upstream";
     let against_head = "branch.ff-head branch.merge-into-head branch.rebase-head-interactive branch.rebase-head-onto";
     let folder = "copy.path herdr.open open.editor open.finder open.herdr server.start";
@@ -1903,7 +2031,7 @@ fn the_new_order_keeps_every_item() {
         (
             Target::Worktree { repo: "app".into(), tree },
             format!(
-                "{folder} copy.name herdr.start agent.focus worktree.lock worktree.prune worktree.remove worktree.remove-branch worktree.remove-branch-remote"
+                "{folder} copy.name git.agent work.start-agent agent.focus worktree.lock worktree.prune worktree.remove worktree.remove-branch worktree.remove-branch-remote"
             ),
         ),
         (Target::Agent { terminal }, "agent.focus agent.interrupt agent.kill agent.send copy.address herdr.open agent.reply".into()),

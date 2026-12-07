@@ -11,20 +11,40 @@ const FETCH_TIMEOUT_MS = 15_000;
 const MAX_HTML_CHARS = 2_000_000;
 const NOISE = "script,style,noscript,template,nav,header,footer,aside,form,iframe,svg,canvas";
 
-const cap = (text: string, max: number) => (text.length > max ? `${text.slice(0, max)}\n…(이하 생략)` : text);
+const cap = (text: string, max: number) => {
+	const suffix = "\n…(이하 생략)";
+	if (text.length <= max) return text;
+	return max > suffix.length ? `${text.slice(0, max - suffix.length)}${suffix}` : text.slice(0, Math.max(0, max));
+};
 
 /**
  * Turns the session's Context entries into prompt text, expanding the links inside each
  * entry one level deep: internal notes (with heading/block subpaths) and external pages.
  */
 export async function expandContext(app: App, entries: ContextEntry[], sessionPath: string, opts: ContextOptions): Promise<string> {
+	const sources = entries.map(({ title, body }) => {
+		// Links in the entry body resolve relative to the note the selection came from.
+		const sourceLink = /\[\[([^\]|]+)/.exec(title)?.[1];
+		const path = (sourceLink && app.metadataCache.getFirstLinkpathDest(sourceLink, sessionPath)?.path) || sessionPath;
+		return { body, path };
+	});
+	const linked = await readLinkedContext(app, sources, opts);
+	return renderContext([
+		...(entries.length ? ["## 사용자가 제공한 맥락", ...entries.map((e) => `### ${e.title}\n${cap(e.body, opts.maxCharsPerSource)}`)] : []),
+		...linked,
+	], opts.maxContextChars);
+}
+
+/** Expands the links only. The selection itself is sent separately. */
+export async function expandLinkedContext(app: App, body: string, sourcePath: string, opts: ContextOptions): Promise<string> {
+	return renderContext(await readLinkedContext(app, [{ body, path: sourcePath }], opts), opts.maxContextChars);
+}
+
+async function readLinkedContext(app: App, sources: { body: string; path: string }[], opts: ContextOptions): Promise<string[]> {
 	const seen = new Set<string>();
 	const jobs: Promise<string | null>[] = [];
-	for (const entry of entries) {
-		// Links in the entry body resolve relative to the note the selection came from.
-		const sourceLink = /\[\[([^\]|]+)/.exec(entry.title)?.[1];
-		const source = (sourceLink && app.metadataCache.getFirstLinkpathDest(sourceLink, sessionPath)?.path) || sessionPath;
-		const { internal, urls } = extractLinks(entry.body);
+	for (const { body, path: source } of sources) {
+		const { internal, urls } = extractLinks(body);
 		for (const link of internal) {
 			const { path, subpath } = parseLinktext(link);
 			const file = app.metadataCache.getFirstLinkpathDest(path, source);
@@ -40,20 +60,19 @@ export async function expandContext(app: App, entries: ContextEntry[], sessionPa
 		}
 	}
 	const linked = (await Promise.all(jobs)).filter((s): s is string => !!s);
+	return linked.length ? ["## 링크된 자료", ...linked] : [];
+}
 
-	let budget = opts.maxContextChars;
-	const parts: string[] = [];
-	const push = (s: string) => {
-		if (budget <= 0) return;
-		const piece = cap(s, budget);
-		parts.push(piece);
-		budget -= piece.length;
-	};
-	if (entries.length) push("## 사용자가 제공한 맥락");
-	for (const e of entries) push(`### ${e.title}\n${cap(e.body, opts.maxCharsPerSource)}`);
-	if (linked.length) push("## 링크된 자료");
-	linked.forEach(push);
-	return parts.join("\n\n");
+function renderContext(parts: string[], max: number): string {
+	let remaining = max;
+	const output: string[] = [];
+	for (const part of parts) {
+		if (remaining <= 0) break;
+		const piece = cap(part, remaining);
+		output.push(piece);
+		remaining -= piece.length + 2; // Include the separator in the budget.
+	}
+	return output.join("\n\n");
 }
 
 async function readLinkedNote(app: App, file: TFile, subpath: string, max: number): Promise<string | null> {

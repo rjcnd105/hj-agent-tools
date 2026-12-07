@@ -157,15 +157,15 @@ impl TicketProvider for Linear {
             .collect())
     }
 
-    fn recent_summary_tickets(&self, rules: &SummaryRules, assigned_projects: &[String], since: i64) -> Result<Vec<Ticket>> {
-        let assigned = || {
-            let mut filter = json!({"assignee":{"isMe":{"eq":true}}});
-            if !assigned_projects.is_empty() {
-                filter["team"] = json!({"key":{"in":assigned_projects}});
+    fn recent_summary_tickets(&self, rules: &SummaryRules, projects: &[String], since: i64) -> Result<Vec<Ticket>> {
+        let scoped = |mut filter: Value| {
+            if !projects.is_empty() {
+                filter["team"] = json!({"key":{"in":projects}});
             }
             filter
         };
-        let subscribed = || json!({"subscribers":{"some":{"isMe":{"eq":true}}}});
+        let assigned = || scoped(json!({"assignee":{"isMe":{"eq":true}}}));
+        let subscribed = || scoped(json!({"subscribers":{"some":{"isMe":{"eq":true}}}}));
         let mut filter = match (rules.include_assigned_tickets, rules.include_watched_tickets) {
             (true, true) => json!({"or":[assigned(), subscribed()]}),
             (true, false) => assigned(),
@@ -439,10 +439,12 @@ mod tests {
         let assigned = json!({"assignee":{"isMe":{"eq":true}}});
         let scoped = json!({"assignee":{"isMe":{"eq":true}}, "team":{"key":{"in":["SYN", "ZED"]}}});
         let subscribed = json!({"subscribers":{"some":{"isMe":{"eq":true}}}});
+        let scoped_subscribed = json!({"subscribers":{"some":{"isMe":{"eq":true}}}, "team":{"key":{"in":["SYN", "ZED"]}}});
         for (include_watched_tickets, projects, mut expected) in [
-            (false, Vec::new(), assigned),
+            (false, Vec::new(), assigned.clone()),
             (false, vec!["SYN".into(), "ZED".into()], scoped.clone()),
-            (true, vec!["SYN".into(), "ZED".into()], json!({"or":[scoped, subscribed]})),
+            (true, Vec::new(), json!({"or":[assigned, subscribed]})),
+            (true, vec!["SYN".into(), "ZED".into()], json!({"or":[scoped, scoped_subscribed]})),
         ] {
             let row = issue("SYN-1", "Open", "unstarted", Value::Null);
             let fake = Arc::new(Fake::new([json!({"data":{"issues":page(json!([row]), Some("do-not-follow"))}})]));
@@ -495,7 +497,10 @@ mod tests {
         assert_eq!(calls.len(), 3);
         let body = calls[0].2.as_ref().unwrap();
         assert_eq!(body["variables"]["first"], RECENT_TICKET_LIMIT);
-        assert_eq!(body["variables"]["filter"], json!({"updatedAt":{"gte":iso_utc(0)},"subscribers":{"some":{"isMe":{"eq":true}}}}));
+        assert_eq!(
+            body["variables"]["filter"],
+            json!({"updatedAt":{"gte":iso_utc(0)},"subscribers":{"some":{"isMe":{"eq":true}}},"team":{"key":{"in":["SYN"]}}})
+        );
         assert!(body["query"].as_str().unwrap().starts_with("query SummaryIssues"));
         assert_eq!(
             calls[1].2.as_ref().unwrap()["variables"]["filter"]["issue"],

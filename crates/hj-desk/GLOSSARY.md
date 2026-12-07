@@ -56,6 +56,10 @@ _Avoid_: Task, job, workstream, branch (when the whole is meant)
 A branch whose name carries more than one **Ticket** key, so that one **Work Item** serves all of those **Tickets**.
 _Avoid_: Combined branch, batch branch, epic branch
 
+**Branch Summary**:
+The English words after the **Ticket** keys in a branch that Start Work creates. An **Agent**'s one-shot form writes them from the **Tickets**' titles and descriptions; without its answer, the first **Ticket**'s title stands in.
+_Avoid_: Branch title, branch description
+
 **Worktree**:
 A folder that holds one checkout of a **Repository**. A **Work Item** has at most one.
 _Avoid_: Checkout, working copy, clone, workspace
@@ -65,7 +69,7 @@ A **Worktree**'s uncommitted state, including untracked files, seen as one commi
 _Avoid_: WIP, working copy, stash, staged changes
 
 **Start Work**:
-The one step that turns chosen **Tickets** into **Work Items**: in each chosen **Repository** a branch, and by choice a **Worktree**, a **Server** and an **Agent**.
+The one step that turns chosen **Tickets** into **Work Items**: in each chosen **Repository** a branch, and by choice a **Worktree**, a **Server** and an **Agent**. Started from a branch in the Graph, Worktrees or Work, it keeps that branch, gives it a **Worktree** if it has none, and takes its **Tickets** from the branch name.
 _Avoid_: Create branch, kick off, begin, check out
 
 **Filter**:
@@ -79,7 +83,7 @@ One program that Herdr runs and reports on. It is an **Agent** when it reports a
 _Avoid_: Pane, process, session, shell
 
 **Agent**:
-A coding agent at work in a **Worktree**. Herdr runs it and shows it; hj-desk asks for it and follows its status.
+A coding agent at work in a **Worktree**. Herdr runs it and shows it; hj-desk asks for it and follows its status. A member of an hc-team run works for the **Agent** that leads it, so a **Ticket** offers only the leading **Agent**.
 _Avoid_: Bot, assistant, worker, session
 
 **Server**:
@@ -97,6 +101,10 @@ _Avoid_: Space, pane, Work Item
 **Context Packet**:
 The short text an **Agent** receives when work starts: the **Tickets**, the branch, the **Worktree**, the pull request and the tools it may use.
 _Avoid_: Prompt, briefing, task, instructions
+
+**Git with Agent**:
+An **Agent** started on one branch for one git task, such as a rebase or a cleanup. Its **Context Packet** is the Graph around the branch, its base and upstream, and the **Worktree** status, read just before the start, so the **Agent** does not survey the **Repository** again.
+_Avoid_: Start in Herdr, git assistant, git packet
 
 ### Keeping it true
 

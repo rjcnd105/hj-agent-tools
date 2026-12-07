@@ -1,7 +1,11 @@
 use super::*;
 use crate::demo::{DemoRunner, SHOP};
 use gpui_kit::{AnyWindowHandle, TestAppContext, test::TestWindowExt as _};
-use hj_desk_core::{fixture::ticket, git, run::Runner};
+use hj_desk_core::{
+    fixture::{demo_keys, ticket},
+    git,
+    run::Runner,
+};
 
 fn frame(cx: &mut TestAppContext, handle: AnyWindowHandle, f: impl FnOnce(&mut Window, &mut App)) {
     cx.update_window(handle, |_, window, cx| {
@@ -203,6 +207,71 @@ fn auto_start_combined_creates_one_multi_ticket_branch_and_starts_a_team(cx: &mu
     assert_eq!(jobs[0].args[1], "jira-ticket-delivery");
     assert!(jobs[0].args.last().unwrap().contains("shared branch `feature/ABC-241,ABC-448-tweak-copy`"));
     assert_ne!(jobs[0].cwd.as_ref(), Some(&repo.path));
+}
+
+fn open_named(cx: &mut TestAppContext, summary: &str) -> (AnyWindowHandle, Arc<DemoRunner>, RepoEnv) {
+    let (mut config, backend) = crate::demo::build().unwrap();
+    config.branch.generator = vec![crate::demo::BRANCH_NAMER.into()];
+    let runner = backend.demo_runner.as_ref().unwrap().clone();
+    runner.set_branch_summary(summary);
+    let (handle, desk) = super::super::cache_tests::open_with(cx, config, backend, Duration::ZERO);
+    crate::tests::wait_for_first_snapshot(cx, &desk);
+    let repo = cx.read(|cx| desk.read(cx).snapshot.repo_env("shop").unwrap().clone());
+    // A Jira search leaves the description out; Start reads it from the Tracker.
+    let tickets =
+        vec![ticket(demo_keys::RESET_MAIL, "Password reset mail links to staging", "진행 중", None), ticket("ABC-448", "Fix startup crash", "Open", None)];
+    frame(cx, handle, |window, cx| desk.update(cx, |desk, cx| desk.open_auto_start_work(tickets, window, cx)));
+    (handle, runner, repo)
+}
+
+#[gpui_kit::test]
+fn auto_start_names_new_branches_from_the_ticket_descriptions(cx: &mut TestAppContext) {
+    let reset = demo_keys::RESET_MAIL;
+    let (handle, runner, repo) = open_named(cx, &format!("ALL: Mail link host per environment\n{reset}: reset mail link host\nABC-448: startup crash fix\n"));
+    let namer = runner.commands().into_iter().filter(|cmd| cmd.program == crate::demo::BRANCH_NAMER).collect::<Vec<_>>();
+    assert_eq!(namer.len(), 1, "one generator call names every mode");
+    let stdin = namer[0].stdin.as_deref().unwrap();
+    for text in
+        [format!("## {reset}\nTitle: Password reset mail links to staging"), "takes its link host from the staging settings".into(), "## ABC-448".into()]
+    {
+        assert!(stdin.contains(&text), "missing {text}: {stdin}");
+    }
+    assert_eq!(namer[0].cwd.as_ref(), Some(&repo.path));
+    let combined = format!("feature/{reset},ABC-448-mail-link-host-per-environment");
+    frame(cx, handle, |window, cx| {
+        assert!(window.try_find("start-auto-naming").is_none());
+        assert!(window.try_find("start-auto-naming-note").is_none());
+        assert_ne!(window.find("start-auto-submit").disabled(), Some(true));
+        window.click("start-auto-submit", cx);
+    });
+    assert_eq!(new_branches(&runner, &repo), [combined.as_str()]);
+    assert!(launches(&runner)[0].args.last().unwrap().contains(&format!("shared branch `{combined}`")));
+}
+
+#[gpui_kit::test]
+fn auto_start_parallel_names_each_branch_from_its_own_ticket(cx: &mut TestAppContext) {
+    let reset = demo_keys::RESET_MAIL;
+    let (handle, runner, repo) = open_named(cx, &format!("ALL: mail link host\n{reset}: reset mail link host\nABC-448: startup crash fix\n"));
+    frame(cx, handle, |window, cx| window.click("start-auto-mode-parallel", cx));
+    frame(cx, handle, |window, cx| window.click("start-auto-submit", cx));
+    let trees = git::worktrees(runner.as_ref(), &repo.path).unwrap();
+    let mut branches =
+        trees.into_iter().filter_map(|tree| tree.branch).filter(|branch| branch.contains("ABC-448") || branch.contains("link-host")).collect::<Vec<_>>();
+    branches.sort();
+    assert_eq!(branches, [format!("feature/{reset}-reset-mail-link-host"), "feature/ABC-448-startup-crash-fix".to_owned()]);
+}
+
+#[gpui_kit::test]
+fn auto_start_names_by_title_when_the_generator_gives_no_summary(cx: &mut TestAppContext) {
+    let (handle, runner, repo) = open_named(cx, "쿠폰 필터\n");
+    let reset = demo_keys::RESET_MAIL;
+    frame(cx, handle, |window, cx| {
+        let note = window.find("start-auto-naming-note").label().unwrap().to_owned();
+        assert_eq!(note, format!("{} gave no branch summary · Named by title", crate::demo::BRANCH_NAMER));
+        assert_ne!(window.find("start-auto-submit").disabled(), Some(true));
+        window.click("start-auto-submit", cx);
+    });
+    assert_eq!(new_branches(&runner, &repo), [format!("feature/{reset},ABC-448-password-reset-mail-links-to-staging")]);
 }
 
 #[gpui_kit::test]

@@ -1,0 +1,63 @@
+{
+  "as": "pick",
+  "ask": "갤러리에서 사례 A·B·D 좌우 비교를 보고 방향 확정 · 5분",
+  "block": {
+    "cols": [
+      {
+        "decision": false,
+        "head": {
+          "t": "원본 (사례 D)"
+        },
+        "num": false
+      },
+      {
+        "decision": false,
+        "head": {
+          "t": "전체 높이 (사례 D)"
+        },
+        "num": false
+      },
+      {
+        "decision": false,
+        "head": {
+          "t": "첫 화면 답 (사례 D, 6문항)"
+        },
+        "num": false
+      }
+    ],
+    "corner": {
+      "t": "방식"
+    },
+    "id": "b2",
+    "kind": "compare",
+    "ln": [
+      14,
+      20
+    ],
+    "rows": [
+      {
+        "cells": [
+          {
+            "t": "6.3KB"
+          },
+          {
+            "t": "2,186px"
+          },
+          {
+            "t": "온전 4, 일부 2"
+          }
+        ],
+        "name": {
+          "t": "시안 v2"
+        },
+        "pick": true
+      }
+    ],
+    "title": null
+  },
+  "face": 2,
+  "lead": null,
+  "status_label": "결정 필요",
+  "title": "의도만 적는 작은 원본과 한 화면 지도가 자유 HTML만큼 읽히고, 훨씬 작고 깨지지 않는다",
+  "verdict": "7블록 문법과 한 화면 지도는 자유 HTML과 첫 화면 이해가 비슷하거나 낫고 원본은 3~5배 작다. 구현 전에 Herdr 입력 3가지만 직접 확인하면 된다."
+}

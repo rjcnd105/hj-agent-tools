@@ -1,0 +1,33 @@
+{
+  "as": "band",
+  "ask": null,
+  "block": {
+    "band": {
+      "groups": [
+        {
+          "count": 2,
+          "items": [],
+          "label": "일부 미확인",
+          "tone": "wn",
+          "unknown": 2
+        }
+      ],
+      "note": "결과는 2개 모두 됨"
+    },
+    "head": [],
+    "id": "b1",
+    "kind": "states",
+    "ln": [
+      9,
+      14
+    ],
+    "rows": [],
+    "state_cols": [],
+    "title": null
+  },
+  "face": 2,
+  "lead": null,
+  "status_label": "진행 중",
+  "title": "미확인 항목 집계",
+  "verdict": "남은 확인 2개다."
+}

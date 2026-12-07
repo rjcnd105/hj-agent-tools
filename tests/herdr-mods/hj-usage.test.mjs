@@ -244,14 +244,15 @@ async function viewHarness({ providers = [openrouter], storage = new Map(), read
     localStorage: { getItem: (key) => storage.get(key), setItem: (key, value) => storage.set(key, value) },
     nextCommand: () => new Promise(() => {}), home: () => "/test", notify: () => {}, exec, readTextFile, fetch,
   });
-  return { view: new Usage(), cx, jobs, timers, clicks, urls, storage, labels,
+  const view = new Usage();
+  view.init(null, cx);
+  return { view, cx, jobs, timers, clicks, urls, storage, labels,
     advance: (ms) => { nowMs += ms; }, setVisible(value) { visible = value; } };
 }
 
 test("the Herdr view is dormant until opened and stops its tick when closed", async () => {
   const { view, cx, jobs, timers, clicks, urls, storage, advance } = await viewHarness();
   const stats = () => ({ ...view.stats });
-  view.init();
   assert.equal(jobs.length, 0);
   view.render(cx);
   assert.equal(jobs.length, 1, "the render only opens an event inbox");
@@ -295,7 +296,6 @@ test("OpenCode Go retains cached limits on failure but clears them when no longe
     const storage = new Map([[key, cache]]);
     let result = { code: 1, stdout: "" };
     const { view, cx, jobs, advance } = await viewHarness({ providers: [opencode], storage, exec: async () => result });
-    view.init();
     view.setOpen(true, cx);
     await jobs[0];
     assert.equal(view.states.opencode.error, "failed");
@@ -328,7 +328,6 @@ test("60-second watchdog retries only a stuck provider and ignores its late gene
       return openrouterFixture(url);
     },
   });
-  view.init();
   view.setOpen(true, cx);
   await hostTurn();
   assert.equal(blocked.length, 2);
@@ -368,7 +367,6 @@ test("close then immediate reopen recovers both providers without rereading sett
     fetch: async (url) => url.includes("chatgpt.com")
       ? response({ rate_limit: { primary_window: { used_percent: 10 } } }) : openrouterFixture(url),
   });
-  view.init();
   view.setOpen(true, cx);
   await hostTurn();
   view.setOpen(false, cx);
@@ -393,7 +391,6 @@ test("remembers the working CLI route and does not reread broken config on manua
       return { code: 0, stdout: "Gemini Models\tFive Hour Limit Remaining\t79%" };
     },
   });
-  view.init();
   view.setOpen(true, cx);
   await jobs[0];
   assert.equal(view.states.antigravity.phase, "ready");
@@ -419,7 +416,6 @@ test("a CLI timeout does not trigger a second launch through mise", async () => 
   const { view, cx, jobs } = await viewHarness({ providers: [provider("antigravity")],
     exec: async () => { throw new Error("Failed to start: execution timed out"); },
   });
-  view.init();
   view.setOpen(true, cx);
   await jobs[0];
   assert.equal(view.stats.exec, 1);
@@ -431,7 +427,6 @@ test("auth failure without a cache still shows a fixed sign-in hint without back
     exec: async () => ({ code: 0, stdout: '{"claudeAiOauth":{"accessToken":"stub"}}' }),
     fetch: async () => ({ ok: false, status: 401, json: () => assert.fail("error body must not be read") }),
   });
-  view.init();
   view.setOpen(true, cx);
   await jobs[0];
   view.render(cx);
@@ -443,7 +438,6 @@ test("auth failure without a cache still shows a fixed sign-in hint without back
 
 test("hidden windows stop the tick and resume only while the panel stays open", async () => {
   const { view, cx, jobs, timers, advance, setVisible } = await viewHarness();
-  view.init();
   setVisible(false);
   view.setOpen(true, cx);
   assert.equal(view.stats.cacheReads, 0);
@@ -486,7 +480,6 @@ test("Codex reset row and title open the same usage page; each refresh makes one
     },
   });
   const getUsage = ["GET", "https://chatgpt.com/backend-api/wham/usage"];
-  view.init();
   view.render(cx);
   assert.deepEqual(calls, []);
   view.setOpen(true, cx);
@@ -522,7 +515,6 @@ test("Claude checks its app only on click and uses the web URL when the app is m
       },
       fetch: async () => response({ five_hour: { utilization: 12 } }),
     });
-    view.init();
     view.render(cx);
     assert.equal(view.stats.exec, 0);
     view.setOpen(true, cx);
@@ -613,7 +605,6 @@ test("Microsoft AI uses az CLI when the default credentials file is absent and f
       });
     },
   });
-  view.init();
   view.setOpen(true, cx);
   await jobs[0];
   view.render(cx);
@@ -658,7 +649,6 @@ test("Microsoft AI supports Service Principal dotenv credentials and custom scop
       });
     },
   });
-  view.init();
   view.setOpen(true, cx);
   await jobs[0];
   view.render(cx);
@@ -688,7 +678,6 @@ test("Microsoft AI uses the default dotenv with SP keys but does not fall back i
         return response({ properties: { columns: [{ name: "PreTaxCost" }, { name: "UsageDate" }], rows: [] } });
       },
     });
-    view.init();
     view.setOpen(true, cx);
     await jobs[0];
     assert.equal(reads.at(-1), override ? "/test/missing.env" : defaultPath);
@@ -708,7 +697,6 @@ test("Microsoft AI shows Sign in with Azure when unauthenticated and fails witho
     readTextFile: async () => null,
     exec: async () => { throw new Error("No such file or directory (os error 2)"); },
   });
-  missing.view.init();
   missing.view.setOpen(true, missing.cx);
   await missing.jobs[0];
   missing.view.render(missing.cx);
@@ -720,7 +708,6 @@ test("Microsoft AI shows Sign in with Azure when unauthenticated and fails witho
     readTextFile: async () => null,
     exec: async () => { throw new Error("Failed to start: execution timed out"); },
   });
-  timedOut.view.init();
   timedOut.view.setOpen(true, timedOut.cx);
   await timedOut.jobs[0];
   assert.equal(timedOut.view.stats.exec, 1);
@@ -732,7 +719,6 @@ test("Microsoft AI shows Sign in with Azure when unauthenticated and fails witho
       : null,
     exec: async () => ({ code: 0, stdout: JSON.stringify({ accessToken: "tok", subscription: "sub-1" }) }),
   });
-  badScope.view.init();
   badScope.view.setOpen(true, badScope.cx);
   await badScope.jobs[0];
   assert.equal(badScope.view.states.azure.error, "auth");

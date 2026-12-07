@@ -16,7 +16,7 @@ async function panel(mod, { settings = { enabled: false }, rawSettings = JSON.st
   const { default: declaration } = await import(new URL("settings.js", base));
   const source = await readFile(new URL("main.js", base), "utf8");
   const className = source.match(/export default class (\w+)/)[1];
-  const visibleText = [], watches = [], timers = [], commands = [], projectExecs = [], reads = [], writes = [], errors = [];
+  const visibleText = [], visibleIds = new Set(), watches = [], timers = [], commands = [], projectExecs = [], reads = [], writes = [], errors = [];
   const configDir = `/home/test/.herdr/${declaration.mod}`;
   const configPath = `${configDir}/${declaration.file}`;
   let raw = rawSettings, rev = 0, focus = null, machine = null, notifications = 0;
@@ -34,6 +34,7 @@ async function panel(mod, { settings = { enabled: false }, rawSettings = JSON.st
   function element() {
     const el = new Proxy({}, { get(_target, key) {
       if (key === "when") return (condition, fn) => condition ? fn(el) : el;
+      if (key === "id") return (id) => { visibleIds.add(id); return el; };
       if (key === "child") return (child) => { if (typeof child === "string") visibleText.push(child); return el; };
       return () => el;
     } });
@@ -122,10 +123,13 @@ async function panel(mod, { settings = { enabled: false }, rawSettings = JSON.st
     notifications: () => notifications,
     move(cwd, { space = "s", pane = "p1", on = null } = {}) { focus = { space, pane, cwd }; machine = on; },
     bump() { rev++; },
+    hasElement: (id) => visibleIds.has(id),
     async render() {
       visibleText.length = 0;
+      visibleIds.clear();
       const before = [commands.length, projectExecs.length, reads.length];
-      view.render(cx);
+      // Herdr supplies a call-scoped Context to render, not the AsyncContext from init/spawn.
+      view.render({ ...cx, notify: () => assert.fail("cannot notify through a render Context") });
       assert.deepEqual([commands.length, projectExecs.length, reads.length], before, "render itself performs no native IO");
       await flush();
       return [...visibleText];
@@ -237,8 +241,16 @@ for (const [mod, props, disabledText, defaultDelay] of [
     m.move("/other", { on: "remote" });
     await m.tick(running, { queued: true }); // can fire before the first render of the new focus
     assert.deepEqual([m.commands.length, m.reads.length], beforeMove, "the queued tick cannot work under the previous Project");
-    assert.deepEqual(await m.render(), [], "the new Project has no confirmed config while its read is blocked");
-    assert.deepEqual(await m.render(), []);
+    for (let frame = 0; frame < 2; frame++) {
+      const text = await m.render();
+      if (mod === "team") {
+        assert.deepEqual(text, []);
+      } else {
+        assert.ok(text.includes("Loading settings…"));
+        assert.ok(m.hasElement(mod === "usage" ? "usage-gauge" : mod), "the control or panel stays visible");
+        assert.ok(!text.includes(disabledText), "the new Project has no confirmed config while its read is blocked");
+      }
+    }
     assert.deepEqual(m.projectExecs.slice(1), [{ cwd: "/other", on: "remote" }]);
     assert.equal(m.commands.length, beforeMove[0], "no panel commands during the Project read");
     assert.deepEqual(m.reads.slice(beforeMove[1]), [m.configPath, projectPath("/other")], "only settings are read");
@@ -276,11 +288,33 @@ test("Files wakes for a new Project even when its settings bytes match the previ
   await m.render();
   const before = m.notifications();
   m.move("/other");
-  assert.deepEqual(await m.render(), []);
+  assert.ok((await m.render()).includes("Loading settings…"));
   assert.equal(m.notifications(), before + 1, "equal settings still schedule one redraw after the switch");
   assert.ok((await m.render()).includes("Files"));
   assert.ok(m.activeTimers().some(timer => timer.delay === 10_000));
   await m.view.close();
+});
+
+test("Usage keeps its gauge and accepts an open request before Project settings are ready", async () => {
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const m = await panel("usage", {
+    props: { part: "status" }, settings: {}, projects: new Map([["/repo", {}]]),
+    onProjectRead: () => pending,
+  });
+  m.view.init(null, m.cx);
+  await m.render();
+  assert.ok(m.hasElement("usage-gauge"));
+  m.view.setOpen(true, m.cx);
+  assert.ok((await m.render()).includes("Loading settings…"));
+  assert.equal(m.commands.length, 0);
+  assert.equal(m.activeTimers().length, 0);
+  release();
+  await m.flush();
+  assert.ok((await m.render()).includes("Usage limits"));
+  assert.ok(m.commands.some(([command]) => command === "opencode"));
+  assert.equal(m.activeTimers().length, 1);
+  m.view.close();
 });
 
 test("Team ignores legacy Project and Global executable paths and timeouts", async () => {

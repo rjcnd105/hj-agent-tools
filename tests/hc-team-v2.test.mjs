@@ -75,6 +75,8 @@ function sandbox(t) {
     HERDR_MOD_HJ_TEAM_DIR: '',
     HC_TEAM_PRESETS_DIR: '',
     HC_TEAM_MACHINE_CONFIG: '',
+    PI_CODING_AGENT_DIR: '',
+    CLAUDE_CONFIG_DIR: '',
     HC_TEAM_NO_LOGIN_SHELL: '1',
     HC_TERMINAL_ID: '',
     HC_FAKE_CONFIG: config,
@@ -362,7 +364,7 @@ test('sparse verifyWhen routing, vendor diff exclusion, Stage-0 Write-Set & read
   assert.equal(waiversAfter.count, 0, 'waiver owned by S1 auto-cleared when S1 passed');
 });
 
-test('status detects low-turn pi-bolt context >= 65% (turn=0 bugfix), Hindsight isolation, prefix-cache brief, and MCP server', async t => {
+test('status detects low-turn pi context >= 65% (turn=0 bugfix), Hindsight isolation, prefix-cache brief, and MCP server', async t => {
   const box = sandbox(t);
   mockHc(box, {
     terminals: [{ address: 'tpo', name: 'po', state: 'live', status: 'idle', turn: 1 }],
@@ -400,7 +402,7 @@ test('status detects low-turn pi-bolt context >= 65% (turn=0 bugfix), Hindsight 
   const devBrief = readFileSync(launched.roles.find(r => r.id === 'dev').briefPath, 'utf8');
   assert.ok(devBrief.indexOf('## Role instructions') < devBrief.indexOf('## Task'));
 
-  // Regression test for pi-bolt turn=0 high context% bug!
+  // Regression test for pi turn=0 high context% bug!
   mockHc(box, {
     terminals: [
       { address: 'tpo', name: 'po', state: 'live', status: 'idle', turn: 1 },

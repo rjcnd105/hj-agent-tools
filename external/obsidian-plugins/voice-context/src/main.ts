@@ -1,23 +1,26 @@
-import { Notice, Platform, Plugin, type TFile } from "obsidian";
+import { MarkdownView, Notice, Platform, Plugin, type TFile, getIconIds } from "obsidian";
 import { ChatGPTAuth } from "./chatgpt";
-import { RecordingController } from "./controller";
+import { LARGE_NOTE_BYTES, RecordingController } from "./controller";
 import { formatClock } from "./markdown";
-import { FilePicker } from "./modals";
+import { FilePicker, confirmModal, summarizeSelectionModal } from "./modals";
 import { listModels } from "./openai";
 import { registerSegmentActions } from "./segment-actions";
 import { listImportable, listSessions } from "./session";
-import { DEFAULT_AZURE_SECRET_ID, DEFAULT_SECRET_ID, DEFAULT_SETTINGS, type VoiceContextSettings, VoiceContextSettingTab } from "./settings";
+import { DEFAULT_AZURE_SECRET_ID, DEFAULT_SECRET_ID, type VoiceContextSettings, VoiceContextSettingTab } from "./settings";
+import { migrateSettings, resolveTemplate } from "./templates";
 import { RecorderView, VIEW_TYPE } from "./view";
 
 type ModelKind = "summary" | "transcription";
 
 const NOT_CHAT_MODEL = /audio|tts|realtime|image|embedding|search|moderation|transcribe|live/;
+const SUMMARY_AUTH_REQUIRED = "정리에 쓸 인증이 없습니다. 설정에서 ChatGPT로 로그인하거나 OpenAI API 키를 지정하세요.";
 
 export default class VoiceContextPlugin extends Plugin {
 	declare settings: VoiceContextSettings;
 	chatgpt!: ChatGPTAuth;
 	controller!: RecordingController;
 	settingTab!: VoiceContextSettingTab;
+	readonly selectionIcon = getIconIds().includes("lucide-list-collapse") ? "list-collapse" : "list";
 	private statusEl!: HTMLElement;
 	private timer = 0;
 	private readonly modelCache = new Map<ModelKind, Promise<string[]>>();
@@ -29,8 +32,9 @@ export default class VoiceContextPlugin extends Plugin {
 
 		this.registerView(VIEW_TYPE, (leaf) => new RecorderView(leaf, this));
 		this.addRibbonIcon("mic", "Voice Context: 녹음 시작/정지", () => {
-			if (this.controller.status === "idle") void this.startRecording();
-			else if (this.controller.status !== "processing") void this.controller.stop();
+			const { status } = this.controller;
+			if (status === "idle") void this.startRecording();
+			else if (status === "recording" || status === "paused") void this.controller.stop();
 			else void this.revealView();
 		});
 		this.statusEl = this.addStatusBarItem();
@@ -83,6 +87,22 @@ export default class VoiceContextPlugin extends Plugin {
 				return true;
 			},
 		});
+		for (const immediate of [false, true]) {
+			this.addCommand({
+				id: immediate ? "summarize-selection-now" : "summarize-selection",
+				name: immediate ? "선택 영역 바로 정리" : "선택 영역 정리…",
+				icon: this.selectionIcon,
+				editorCheckCallback: (checking, editor, ctx) => {
+					if (!(ctx instanceof MarkdownView) || ctx.editor !== editor || this.controller.selectionProblem(ctx)) return false;
+					if (!checking) void this.summarizeSelection(ctx, immediate);
+					return true;
+				},
+			});
+		}
+		this.registerEvent(this.app.workspace.on("editor-menu", (menu, editor, ctx) => {
+			if (!(ctx instanceof MarkdownView) || ctx.editor !== editor || this.controller.selectionProblem(ctx)) return;
+			menu.addItem((item) => item.setTitle("Voice Context: 선택 영역 정리…").setIcon(this.selectionIcon).onClick(() => void this.summarizeSelection(ctx)));
+		}));
 		this.addCommand({
 			id: "rewrite-summary",
 			name: "정리 다시 쓰기",
@@ -124,7 +144,12 @@ export default class VoiceContextPlugin extends Plugin {
 	}
 
 	async loadSettings() {
-		this.settings = { ...DEFAULT_SETTINGS, ...((await this.loadData()) as Partial<VoiceContextSettings> | null) };
+		const { settings, changed, migratedLegacy } = migrateSettings(await this.loadData());
+		this.settings = settings;
+		if (changed) await this.saveData(settings);
+		if (migratedLegacy) {
+			new Notice("정리 프롬프트를 템플릿 '내 정리 프롬프트'로 옮겼습니다. 더 짧은 정리는 설정에서 '회의 정리'를 고르세요.", 10_000);
+		}
 	}
 
 	async saveSettings() {
@@ -132,10 +157,11 @@ export default class VoiceContextPlugin extends Plugin {
 		this.refreshPanels();
 	}
 
-	/** The panel mirrors settings that the settings tab, the agent, and the panel all change: the preset choice and the recordings folder. */
+	/** The panel mirrors choices and the recordings folder saved from any entry point. */
 	refreshPanels() {
 		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) {
 			if (leaf.view instanceof RecorderView) {
+				leaf.view.renderTemplates();
 				leaf.view.renderPresets();
 				leaf.view.renderSessions();
 			}
@@ -176,12 +202,21 @@ export default class VoiceContextPlugin extends Plugin {
 		return this.azureKey() ? null : "설정에서 Azure 키를 지정하세요. 받아쓰기에 필요합니다.";
 	}
 
+	private get useChatGPT(): boolean {
+		return Platform.isDesktopApp && this.chatgpt.signedIn;
+	}
+
+	/** Why summarizing cannot start, or null when credentials are configured. */
+	summaryProblem(): string | null {
+		return this.useChatGPT || this.apiKey() ? null : SUMMARY_AUTH_REQUIRED;
+	}
+
 	/** ChatGPT subscription on desktop when signed in, otherwise the API key. No silent fallback between them. */
 	async summaryToken(): Promise<string> {
-		if (Platform.isDesktopApp && this.chatgpt.signedIn) return this.chatgpt.accessToken();
+		if (this.useChatGPT) return this.chatgpt.accessToken();
 		const key = this.apiKey();
 		if (key) return key;
-		throw new Error("정리에 쓸 인증이 없습니다. 설정에서 ChatGPT로 로그인하거나 OpenAI API 키를 지정하세요.");
+		throw new Error(SUMMARY_AUTH_REQUIRED);
 	}
 
 	modelOptions(kind: ModelKind): Promise<string[]> {
@@ -201,6 +236,28 @@ export default class VoiceContextPlugin extends Plugin {
 		this.modelCache.clear();
 	}
 
+	async summarizeSelection(view = this.controller.workingView(), immediate = false) {
+		const capture = this.controller.captureSelection(view);
+		if (!capture) return;
+		const large = capture.bytes > LARGE_NOTE_BYTES;
+		const { settings } = this;
+		if (!immediate) {
+			const options = await summarizeSelectionModal(this.app, capture, settings, large);
+			if (options) await this.controller.summarizeSelection(capture, options, true);
+			return;
+		}
+		if (large) {
+			const message = `선택 영역이 큽니다(약 ${Math.round(capture.bytes / 1024)}KB). 전체를 정리 모델로 보냅니다. 계속할까요?`;
+			if (!(await confirmModal(this.app, message, "계속"))) return;
+		}
+		await this.controller.summarizeSelection(capture, {
+			template: resolveTemplate(settings, "selection"),
+			output: settings.selectionOutput,
+			expandLinks: settings.selectionExpandLinks,
+			request: "",
+		});
+	}
+
 	async startRecording(session?: TFile) {
 		await this.controller.start(session);
 		if (this.controller.status !== "idle") void this.revealView();
@@ -216,7 +273,7 @@ export default class VoiceContextPlugin extends Plugin {
 	}
 
 	private async fetchModels(kind: ModelKind): Promise<string[]> {
-		if (kind === "summary" && Platform.isDesktopApp && this.chatgpt.signedIn) return listModels(await this.chatgpt.accessToken());
+		if (kind === "summary" && this.useChatGPT) return listModels(await this.chatgpt.accessToken());
 		const key = this.apiKey();
 		if (!key) return [];
 		const ids = await listModels(key);
@@ -270,8 +327,8 @@ export default class VoiceContextPlugin extends Plugin {
 	}
 
 	private tick() {
-		const { status } = this.controller;
-		this.statusEl.setText(status === "processing" ? this.controller.stage : `${status === "paused" ? "⏸" : "●"} ${formatClock(this.controller.elapsedMs)}`);
+		const { status, stage } = this.controller;
+		this.statusEl.setText(status === "starting" || status === "processing" ? stage : `${status === "paused" ? "⏸" : "●"} ${formatClock(this.controller.elapsedMs)}`);
 		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) {
 			if (leaf.view instanceof RecorderView) leaf.view.tick();
 		}

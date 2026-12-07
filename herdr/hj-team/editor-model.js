@@ -316,7 +316,7 @@ export function buildModelSyncPrompt({ request, modelsPath, routesPath }) {
     `- 수집된 모델 프로파일: ${modelsPath || "~/.herdr/hj-team/_models.md"}`,
     `- 공통 역할 모델 라우팅: ${routesPath || "~/.herdr/hj-team/_routes.json"}`,
     `절차:`,
-    `1. 로컬 CLI(pi --list-models, agy models, claude/codex --help 등)로 실제 사용 가능한 모델과 플래그를 확인한다.`,
+    `1. 로컬 CLI(pi --list-models, agy models, claude/codex --help 등)로 실제 사용 가능한 모델과 플래그를 확인한다. Pi enabledModels와 Claude Code settings.json의 모델은 카탈로그에 자동으로 들어오므로(hc-team routes --json의 syncedModels), _routes.json models에는 덮어쓸 항목이나 어느 하네스 설정에도 없는 모델만 적는다.`,
     `2. 웹 검색으로 최신 커뮤니티 평가·강점·약점을 날짜와 함께 조사해 _models.md에 추가 또는 갱신한다.`,
     `3. 공통 역할 라우팅(_routes.json) 변경이 필요하면 models 카탈로그와 route별 command·fallbacks의 이전->이후 변경안 및 영향 역할(hc-team routes)을 제안하고, 승인 후 hc-team routes save로 저장한다.`,
   ].join("\n");
