@@ -2,7 +2,7 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes, randomInt } from 'node:crypto';
 import { accessSync, constants, createReadStream, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { appendFile, cp, link, lstat, mkdir, open, readFile, readdir, readlink, realpath, rename, rm, rmdir, stat, statfs, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, copyFile, cp, link, lstat, mkdir, open, readFile, readdir, readlink, realpath, rename, rm, rmdir, stat, statfs, unlink, utimes, writeFile } from 'node:fs/promises';
 import { createConnection, createServer as createNetServer } from 'node:net';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -103,6 +103,9 @@ export function getMachineConfigPath() {
   return resolve(configured ? expandHome(configured) : join(homedir(), '.config', 'hc-team', 'machine.json'));
 }
 const runsDir = join(homedir(), '.local/state/hc-team/runs');
+// Materialized into a NEW run's meta.json by launch(). Runs created earlier (no key in meta.json)
+// keep the read-side fallbacks 'all' / 'direct' / inherit, so their behaviour never changes.
+export const NEW_RUN_DEFAULTS = Object.freeze({ poNotify: 'digest', peerDelivery: 'mailbox', hindsightWorkers: 'off' });
 const builtinsDir = fileURLToPath(new URL('../../../presets/', import.meta.url));
 const qaSkills = new Set(['ego-browser', 'ego-recorder', 'input-replay']);
 const kinds = new Set(['handoff', 'result', 'review', 'blocked', 'ask', 'ready']);
@@ -1243,6 +1246,12 @@ function brokerRpcEnvelope(op, params = {}, timeoutMs = 250) {
 async function brokerRpcFast(op, params = {}, timeoutMs = 250) {
   const env = await brokerRpcEnvelope(op, params, timeoutMs);
   return env?.ok ? env.data : null;
+}
+
+// Capability probe: only the Rust hc-teamd implements the idle-boundary flush ops (the Node broker rejects them).
+async function hasQueueFlusher() {
+  const env = await brokerRpcEnvelope('po.schedule_flush', { runId: '' }, 250);
+  return env?.ok === true;
 }
 
 async function brokerRpcOrThrow(op, params = {}, timeoutMs = 1500) {
@@ -3077,11 +3086,39 @@ async function isGitCheckout(cwd) {
   }
 }
 
+// Seed the throwaway index from the checkout's real one. With its stat cache `git add -A` re-hashes only
+// changed files (an empty index re-reads and re-filters every tracked file) and keeps tracked-but-ignored
+// files in the tree, matching `git status`. The real index is only read.
+async function seedSnapshotIndex(cwd, tmpIndex) {
+  try {
+    const { stdout } = await exec('git', ['rev-parse', '--path-format=absolute', '--git-path', 'index'], { cwd, timeout: 5000 });
+    const realIndex = stdout.trim();
+    const st = await stat(realIndex);
+    await copyFile(realIndex, tmpIndex);
+    // Keep the source mtime: git's racy-clean check compares each cached entry against the index file's mtime.
+    await utimes(tmpIndex, st.atime, st.mtime);
+  } catch {
+    await unlink(tmpIndex).catch(() => {}); // no index yet or unreadable: start empty, as before
+  }
+}
+
+// Handoff baselines are best-effort (the diff falls back to HEAD), but the fallback must be visible.
+async function captureBaseTreeOrWarn(cwd) {
+  const startedAt = Date.now();
+  try {
+    return await captureTreeSnapshot(cwd);
+  } catch (error) {
+    process.stderr.write(`Warning: tree snapshot failed in ${cwd} after ${Date.now() - startedAt}ms (${oneLine(messageOf(error)).slice(0, 160)}); the round-1 diff falls back to HEAD\n`);
+    return null;
+  }
+}
+
 async function captureTreeSnapshot(cwd) {
   if (await isGitCheckout(cwd)) {
     const tmpIndex = join(tmpdir(), `hc-team-idx-${process.pid}-${randomBytes(6).toString('hex')}`);
     const env = { ...process.env, GIT_INDEX_FILE: tmpIndex };
     try {
+      await seedSnapshotIndex(cwd, tmpIndex);
       await exec('git', ['add', '-A'], { cwd, env, timeout: 15000, maxBuffer: 8 * 1024 * 1024 });
       const { stdout } = await exec('git', ['write-tree'], { cwd, env, timeout: 10000 });
       const tree = stdout.trim();
@@ -3108,6 +3145,12 @@ async function computeTreeDiff(cwd, baseTree, headTree, pathspecs = [], { includ
   if (headTree?.startsWith('git:')) {
     const headRef = headTree.slice(4);
     let baseRef = baseTree?.startsWith('git:') ? baseTree.slice(4) : null;
+    if (!baseRef && baseTree?.startsWith('jj:')) {
+      // Colocated jj+git: a jj commit id is also a git commit, so an older `jj:` baseline stays usable.
+      baseRef = await exec('git', ['rev-parse', '--verify', '--quiet', `${baseTree.slice(3)}^{tree}`], { cwd, timeout: 5000 })
+        .then(r => r.stdout.trim() || null)
+        .catch(() => null);
+    }
     if (!baseRef) {
       baseRef = await exec('git', ['rev-parse', '--verify', 'HEAD'], { cwd, timeout: 5000 })
         .then(r => r.stdout.trim())
@@ -3729,9 +3772,15 @@ async function launch(id, options) {
     }
     const { preset: authored } = await getPreset(id, projectRoot);
     preset = resolveRoutes(authored, routes);
-    const effPoNotify = poNotifyOpt ?? preset.poNotify ?? undefined;
-    const effPeerDelivery = peerDeliveryOpt ?? preset.peerDelivery ?? undefined;
-    const effHindsightWorkers = hindsightWorkersOpt ?? preset.hindsightWorkers ?? undefined;
+    // Deferred queues (PO digest, peer mailbox) are drained only by hc-teamd's idle-boundary flush,
+    // so default to them only when that flusher answers; an explicit option or preset value always wins.
+    const queueFlusher = await hasQueueFlusher();
+    const effPoNotify = poNotifyOpt ?? preset.poNotify ?? (queueFlusher && parent ? NEW_RUN_DEFAULTS.poNotify : 'all');
+    const effPeerDelivery = peerDeliveryOpt ?? preset.peerDelivery ?? (queueFlusher ? NEW_RUN_DEFAULTS.peerDelivery : 'direct');
+    const effHindsightWorkers = hindsightWorkersOpt ?? preset.hindsightWorkers ?? NEW_RUN_DEFAULTS.hindsightWorkers;
+    if (!queueFlusher && (effPoNotify !== 'all' || effPeerDelivery === 'mailbox')) {
+      process.stderr.write('Warning: no hc-teamd queue flusher is reachable; digest/mailbox queues drain only on `hc-team flush-po`, `flush-inbox` or `inbox --pop`\n');
+    }
     meta = {
       runId, presetId: id, projectRoot, parent,
       ...(dynamicModelsOpt ? { dynamicModels: true } : {}),
@@ -4699,7 +4748,7 @@ async function planDownstreamSlices({ preset, upstreamSlice, liveTakers, slices,
     const childId = nextSliceId(slices);
     const activeForTaker = slices.find(s => s.owner === takerId && s.state === 'active');
     const takerCwd = takerTerm?.cwd || projectRoot;
-    const baseTree = activeForTaker || spec.readOnly ? null : await captureTreeSnapshot(takerCwd).catch(() => null);
+    const baseTree = activeForTaker || spec.readOnly ? null : await captureBaseTreeOrWarn(takerCwd);
     const event = {
       ts: new Date().toISOString(),
       from: 'parent',
@@ -4790,7 +4839,7 @@ async function planUnblockedDepSlices({ slices, preset, inRun, runId, runDir, pr
     const ownerActive = slices.find(x => x.owner === s.owner && x.state === 'active' && x.id !== s.id);
     const queued = Boolean(ownerActive);
     const ownerCwd = ownerTerm?.cwd || projectRoot;
-    const tree = !queued && ownerRole && !ownerRole.readOnly ? await captureTreeSnapshot(ownerCwd).catch(() => null) : null;
+    const tree = !queued && ownerRole && !ownerRole.readOnly ? await captureBaseTreeOrWarn(ownerCwd) : null;
     const ev = {
       ts: new Date().toISOString(),
       from: 'parent',
@@ -4993,7 +5042,7 @@ async function send(to, summaryArg, options) {
       const activeForTarget = slices.find(s => s.owner === to && s.state === 'active');
       const targetCwd = targetTerminal?.cwd || projectRoot;
       const deferLaunch = unmetDeps.length > 0 || Boolean(activeForTarget);
-      const baseTree = deferLaunch || targetRole.readOnly ? null : await captureTreeSnapshot(targetCwd).catch(() => null);
+      const baseTree = deferLaunch || targetRole.readOnly ? null : await captureBaseTreeOrWarn(targetCwd);
       event = {
         ts: new Date().toISOString(), from, to, kind, summary,
         slice: sliceId, accept,
@@ -5461,6 +5510,13 @@ async function ready(sliceId, summaryArg, pathspecs, options) {
   let suppressParentReadyWake = false;
   const parentIsAgent = Boolean(runParent && isAgent(terminals.find(t => t.address === runParent)));
   const safeFromLock = from.replace(/[^a-zA-Z0-9._-]/g, '_');
+  // Snapshot before taking the run locks: it can take seconds on a large checkout, and every other
+  // send/ready waits at most 5s for events.lock.
+  if (!roleSpec.readOnly) {
+    headTree = await captureTreeSnapshot(ownerCwd).catch(error => {
+      throw new CliError(`Tree snapshot failed in ${ownerCwd}: ${oneLine(messageOf(error)).slice(0, 200)}. Nothing was recorded; retry \`hc-team ready ${sliceId}\`.`);
+    });
+  }
   await withFileLock(join(locksDir, `flush-inbox-${safeFromLock}.lock`), async () => {
   await withFileLock(eventsLock, async () => {
     const { state: bb } = await readRunBlackboard(runId, { hasParent: runParent !== null });
@@ -5496,7 +5552,6 @@ async function ready(sliceId, summaryArg, pathspecs, options) {
 
     if (!roleSpec.readOnly) {
       const baseTree = round === 1 ? (sliceObj?.baseTree ?? null) : (sliceObj?.headTree ?? sliceObj?.baseTree ?? null);
-      headTree = await captureTreeSnapshot(ownerCwd);
       const computed = await computeTreeDiff(ownerCwd, baseTree, headTree, pathspecs, {
         includeVendor: Boolean(options['include-vendor']),
         extraExcludes: preset.diffExcludes ?? [],
@@ -5940,7 +5995,7 @@ async function closeSlice(sliceId, reason, options) {
         const ownerTerm = inRun.find(t => t.labels?.[roleLabel] === slice.owner);
         const ownerCwd = ownerTerm?.cwd || meta?.projectRoot || process.cwd();
         const ownerRole = preset ? findRoleSpec(preset, slice.owner) : null;
-        const tree = ownerRole && !ownerRole.readOnly ? await captureTreeSnapshot(ownerCwd).catch(() => null) : null;
+        const tree = ownerRole && !ownerRole.readOnly ? await captureBaseTreeOrWarn(ownerCwd) : null;
         dequeuedSlice = {
           slice: nextQueued.id,
           owner: slice.owner,

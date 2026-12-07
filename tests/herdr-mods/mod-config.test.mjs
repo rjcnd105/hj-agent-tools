@@ -377,3 +377,29 @@ test("a first broken settings file publishes defaults once, then notifies again 
     cfg.unmount(view);
   }
 });
+
+test("sync recovers when a prior requested load never completed (prevents permanent blank isCurrent() === false)", async () => {
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  let rev = 0, reads = 0, ready = 0;
+  const cfg = createModConfig({
+    mod: "example",
+    home: () => "/home/agent",
+    revision: () => rev,
+    readTextFile: async () => { reads++; return "{}"; },
+  });
+  // First spawn drops its callback (simulating a closed/recreated GPUI view whose spawn never runs).
+  const droppedCx = { spawn() {} };
+  const liveCx = { spawn(fn) { void fn(liveCx); } };
+  const view = {};
+  cfg.mount(view, droppedCx, { shown: () => false, onReady: () => ready++ });
+  await flush();
+  assert.equal(cfg.isCurrent(), false);
+  assert.equal(reads, 0);
+
+  // Subsequent wake/sync on the same context must not get stuck because requested already matches contextNow().
+  cfg.wake(view, liveCx);
+  await flush();
+  assert.equal(cfg.isCurrent(), true);
+  assert.equal(reads, 1);
+  cfg.unmount(view);
+});

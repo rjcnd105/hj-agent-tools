@@ -1,7 +1,7 @@
 // Meta-Cognitive Self-Audit & Retrospective Engine for hc-team (`meta-audit` / `meta-retro`).
 // Continuously evaluates live/completed runs AND Hindsight memory telemetry with ZERO LLM tokens,
 // produces a 0..100 Meta-Health score, surfaces actionable `[Meta-Health Alert]` prescriptions
-// into `po-brief` / `board`, and generates clean durable retrospective documents for Hindsight ingestion.
+// into `po-brief` / `board`, and renders a local retrospective (lessons reach Hindsight through the PO session retain).
 
 import { existsSync } from 'node:fs';
 import { readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
@@ -9,7 +9,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { FYI_ONLY_KINDS, blackboardViews, isExcludedDiffPath, loadBlackboard } from './blackboard.mjs';
 
-const AUDIT_SCHEMA_VERSION = 2;
+const AUDIT_SCHEMA_VERSION = 3;
 
 const COLLISION_RE = /(shared|lock|compile break|blocked by|other slice|external failure|waiver|golden|rustfmt|hunk|not touching|my .* scope|overlap|collision|pre-existing|owned by)/i;
 const ACK_RE = /\b(acknowledged|ack\b|thanks|thank you|confirmed|got it|will do|understood|noted|standing by)\b/i;
@@ -85,7 +85,7 @@ export async function auditHindsightHealth({
       id: 'hindsight-filepath-recall',
       severity: 'high',
       metric: `${filepathRecallQueries}/${totalRecallLines} recent recall queries targeted brief filepaths ("Read /Users/.../briefs/...")`,
-      fix: 'Launch with `--hindsight-workers off` (coding/verify workers) or `read` (semantic-first kickoff `Task: <task> — Read <brief>`)',
+      fix: 'Keep workers on `--hindsight-workers off` (default for new runs; live run: `hc-team tune <runId> --hindsight-workers off`, applied on the next refresh/spawn) or `read` with a semantic-first kickoff (`Task: <task> — Read <brief>`)',
     });
   }
   if (retainRows.length >= 60) {
@@ -94,7 +94,7 @@ export async function auditHindsightHealth({
       id: 'hindsight-worker-retain-spam',
       severity: 'high',
       metric: `${retainRows.length}/${diagRows.length} recent diag ops are retain_ok (median ${median(retainRows.map(r => r.ms).filter(Number.isFinite))}ms) — sub-workers pollute long-term repo bank with slice chatter`,
-      fix: 'Use `--hindsight-workers off|read` (`HINDSIGHT_RETAIN_SESSIONS=0`) and export durable decisions once via `hc-team decision export` / `hc-team meta-retro`',
+      fix: 'Keep workers on `--hindsight-workers off|read` (`HINDSIGHT_RETAIN_SESSIONS=0`; default for new runs, `hc-team tune <runId> --hindsight-workers off` + refresh for a live one); durable lessons reach Hindsight through the PO session retain',
     });
   }
   if (recallFail.length >= 2) {
@@ -103,7 +103,7 @@ export async function auditHindsightHealth({
       id: 'hindsight-recall-timeouts',
       severity: 'medium',
       metric: `${recallFail.length}/${recallOk.length + recallFail.length} autoInject recalls hit timeout (median success ${median(recallOk.map(r => r.ms).filter(Number.isFinite))}ms)`,
-      fix: 'Set `HINDSIGHT_DISABLED=1` on ephemeral workers and consider `injectTimeoutMs: 4000` + `recallOptions.max_tokens: 1200` in hindsight.nix',
+      fix: 'Several workers recalling one bank at launch is the usual cause: keep workers on `--hindsight-workers off` (`HINDSIGHT_DISABLED=1`); raise `injectTimeoutMs` in hindsight.nix only if a lone session still times out',
     });
   }
   if (toolsContradictsNoPages) {
@@ -112,16 +112,17 @@ export async function auditHindsightHealth({
       id: 'hindsight-tools-contradiction',
       severity: 'medium',
       metric: '_tools.md instructs agents to call hindsight_list_pages/hindsight_search_pages, but coding-agent.json runs no-pages mode (pagesCount=0)',
-      fix: 'Update _tools.md section 4 to point run-local queries to `hc-team board` and durable memory to `hindsight_reflect` / `hindsight_ingest_document`',
+      fix: 'Update _tools.md to point run-local queries to `hc-team board` and past failures/decisions to one focused `hindsight_reflect(query)`',
     });
   }
-  if (usageRows.length >= 100 && (credited / usageRows.length) < 0.01 && ingestCalls === 0) {
-    penalty += 10;
+  // Informational only: with recall-only injection a low credit rate is the expected steady state, and the
+  // old remedy (manual document ingestion) is no longer allowed, so this carries no penalty.
+  if (usageRows.length >= 100 && (credited / usageRows.length) < 0.01) {
     findings.push({
       id: 'hindsight-low-roi',
-      severity: 'medium',
-      metric: `Low memory ROI: ${credited}/${usageRows.length} credited (${((credited * 100) / usageRows.length).toFixed(2)}%), ${mcpCalled} MCP turns, 0 deliberate hindsight_ingest_document calls`,
-      fix: 'Run `hc-team meta-retro <runId>` at milestone close and ingest curated decisions/root-causes via `hindsight_ingest_document`',
+      severity: 'low',
+      metric: `Low memory ROI: ${credited}/${usageRows.length} credited (${((credited * 100) / usageRows.length).toFixed(2)}%), ${mcpCalled} MCP turns`,
+      fix: 'Nothing to do per run beyond `--hindsight-workers off` on workers; whether recall injection stays on is a hindsight.nix `autoInject` decision',
     });
   }
   if (projectRoot && cfg && !mappedBank && cfg.autoSeed === false) {
@@ -129,7 +130,7 @@ export async function auditHindsightHealth({
       id: 'hindsight-unmapped-unseeded-bank',
       severity: 'low',
       metric: `Project ${projectRoot} has no mapPathToBank entry and autoSeed=false (dynamic bank relies solely on uncurated chat retains, 0 gitlog/pages)`,
-      fix: 'Add explicit `mapPathToBank` entry in hindsight.nix or seed durable architecture/ADR doc via `hindsight_ingest_document`',
+      fix: 'Add an explicit `mapPathToBank` entry for this project in hindsight.nix so clones and subdirectories share one bank',
     });
   }
 
@@ -301,7 +302,12 @@ export async function auditRunMeta(runDir, {
   }).sort((a, b) => a.catchRatePct - b.catchRatePct);
 
   // 4. Diff hygiene & baseTree missing rate
-  const nonQueuedNewHandoffs = events.filter(e => e.kind === 'handoff' && e.from === 'parent' && e.slice && !e.queued && !e.dequeued);
+  // Only dispatches that take a baseline: a NEW slice (`accept`) launched now on a writable role.
+  // Follow-ups (`--slice`), read-only roles and dependency-waiting slices never carry a tree by design.
+  const readOnlyRoleIds = new Set((preset?.roles ?? []).filter(r => r.readOnly).map(r => r.id));
+  const isReadOnlyTarget = id => readOnlyRoleIds.has(id) || readOnlyRoleIds.has(String(id ?? '').replace(/-\d+$/, ''));
+  const nonQueuedNewHandoffs = events.filter(e => e.kind === 'handoff' && e.from === 'parent' && e.slice && e.accept
+    && !e.queued && !e.dequeued && !e.waitingDeps && !isReadOnlyTarget(e.to));
   const missingBaseTree = nonQueuedNewHandoffs.filter(e => !e.tree).length;
   let totalDiffFiles = 0, totalDiffBytes = 0, vendorDiffBytes = 0, maxDiffBytes = 0, maxDiffName = null;
   const slicesDir = join(runDir, 'slices');
@@ -351,7 +357,7 @@ export async function auditRunMeta(runDir, {
       id: 'po-queue-saturation',
       severity: 'critical',
       metric: `PO median arrival gap ${poMedianGapSec}s (${poBurst30Pct}% <=30s, ${toParent.length} total PO msgs) — queue saturated (ρ > 1)`,
-      fix: 'Launch/configure with `--po-notify exceptions` (or `digest`) + broker idle-boundary auto-flush; use `hc-team report` for silent progress',
+      fix: 'Set `--po-notify digest` or `exceptions` (live run: `hc-team tune <runId> --po-notify digest`; needs hc-teamd for the idle-boundary flush) and use `hc-team report` for silent progress',
     });
   }
   if (collisionPct >= 15 || peerChatPct >= 15) {
@@ -388,8 +394,8 @@ export async function auditRunMeta(runDir, {
     findings.push({
       id: 'missing-basetree',
       severity: 'medium',
-      metric: `${missingBaseTree}/${nonQueuedNewHandoffs.length} non-queued handoffs lacked baseTree snapshot (fell back to git HEAD diff)`,
-      fix: 'Use isolated worktrees (`worktree: true`) so clean tree snapshots never contend with concurrent writers',
+      metric: `${missingBaseTree}/${nonQueuedNewHandoffs.length} new writable slices were dispatched without a baseTree snapshot (round-1 diff fell back to git HEAD)`,
+      fix: 'The snapshot failed at dispatch: read the `Warning: tree snapshot failed` line that `hc-team send` printed (typically `git add -A` exceeding 15s on a very large or mostly-unhashed checkout); run `git status` once in that checkout to refresh its stat cache',
     });
   }
   if (workerDefaultHandoffToPo >= 10) {

@@ -1465,3 +1465,154 @@ test('RSI Iteration 2 regressions: poInboxNeedsWakeup invariants, mergePresetOve
   const s1After = p1Board.slices.find(s => s.id === 'S1');
   assert.ok(s1After && !s1After.closed, 'slice must NOT close as passed when exited verifier recorded FAIL');
 });
+
+// ---- Root-cause regression tests (append to tests/hc-team-v2.test.mjs) ----
+const HS_OFF_ENV = ['HINDSIGHT_DISABLE_HOOKS=1', 'HINDSIGHT_DISABLED=1', 'HINDSIGHT_RETAIN_SESSIONS=0'];
+const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+const runMeta = (box, runId) => JSON.parse(readFileSync(join(box.home, '.local/state/hc-team/runs', runId, 'meta.json'), 'utf8'));
+const runEvents = (box, runId) => readLog(join(box.home, '.local/state/hc-team/runs', runId, 'events.jsonl'));
+
+// Minimal stand-in for hc-teamd: answers the flush ops, rejects everything else (like the Node broker does for flush ops).
+function fakeFlusher(sockPath) {
+  const server = createServer(sock => {
+    let buf = Buffer.alloc(0);
+    sock.on('data', chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 4 && buf.length >= 4 + buf.readUInt32BE(0)) {
+        const len = buf.readUInt32BE(0);
+        const req = JSON.parse(buf.subarray(4, 4 + len).toString('utf8'));
+        buf = buf.subarray(4 + len);
+        const ok = req.op === 'po.schedule_flush' || req.op === 'mailbox.schedule_flush';
+        const body = Buffer.from(JSON.stringify(ok ? { id: req.id, ok: true, data: { scheduled: false } } : { id: req.id, ok: false, error: 'unknown op' }));
+        const head = Buffer.allocUnsafe(4);
+        head.writeUInt32BE(body.length, 0);
+        sock.write(Buffer.concat([head, body]));
+      }
+    });
+    sock.on('error', () => {});
+  });
+  return new Promise(resolve => server.listen(sockPath, () => resolve(server)));
+}
+
+test('new-run defaults: digest/mailbox only with a live queue flusher, Hindsight off always, old runs untouched', async t => {
+  const box = sandbox(t);
+  mockHc(box, { terminals: [{ address: 'tpo', name: 'po', state: 'live', status: 'idle', turn: 1 }], trackRuns: true, cwd: box.repo });
+  box.save(preset({ roles: [role('dev'), role('advisor', { readOnly: true }), role('extra', { default: false })] }));
+
+  // No flusher reachable: deferred queues would never drain, so delivery stays direct.
+  const plain = box.json(['launch', 'v2-squad', '--cwd', box.repo, '--parent', 'tpo']);
+  const plainMeta = runMeta(box, plain.runId);
+  assert.deepEqual([plainMeta.poNotify, plainMeta.peerDelivery, plainMeta.hindsightWorkers], ['all', 'direct', 'off']);
+  const runs = readLog(box.log).filter(x => x.args[0] === 'run');
+  const devArgs = runs.find(x => x.args.includes('hc.team.role=dev')).args;
+  const advArgs = runs.find(x => x.args.includes('hc.team.role=advisor')).args;
+  for (const kv of HS_OFF_ENV) assert.ok(devArgs.includes(kv), `dev must get ${kv}`);
+  assert.ok(!advArgs.includes('HINDSIGHT_DISABLED=1') && advArgs.includes('HINDSIGHT_RETAIN_SESSIONS=0'));
+
+  // An explicit digest/mailbox request is honoured without a flusher, but the stall risk is stated.
+  const explicit = box.run(['launch', 'v2-squad', '--cwd', box.repo, '--parent', 'tpo', '--po-notify', 'digest', '--json']);
+  assert.match(explicit.stderr, /no hc-teamd queue flusher is reachable/);
+  assert.equal(runMeta(box, JSON.parse(explicit.stdout).runId).poNotify, 'digest');
+  assert.doesNotMatch(box.run(['launch', 'v2-squad', '--cwd', box.repo, '--parent', 'tpo', '--json']).stderr, /queue flusher/);
+
+  // A run created before the defaults existed has no keys: adding a role must not write them.
+  const metaPath = join(box.home, '.local/state/hc-team/runs', plain.runId, 'meta.json');
+  const { poNotify, peerDelivery, hindsightWorkers, ...legacy } = plainMeta;
+  writeFileSync(metaPath, JSON.stringify(legacy));
+  box.json(['launch', 'v2-squad', '--run', plain.runId, '--roles', 'extra']);
+  const after = runMeta(box, plain.runId);
+  assert.ok(!('poNotify' in after) && !('peerDelivery' in after) && !('hindsightWorkers' in after));
+  const extraArgs = readLog(box.log).filter(x => x.args[0] === 'run').find(x => x.args.includes('hc.team.role=extra')).args;
+  assert.ok(!extraArgs.some(a => a.startsWith('HINDSIGHT_')), 'legacy run keeps inherit');
+
+  // Flusher answers: queues are safe, so new runs default to digest + mailbox.
+  const sockPath = join(box.cwd, 'flusher.sock');
+  const server = await fakeFlusher(sockPath);
+  t.after(() => server.close());
+  const env = { ...box.env, HC_TEAM_BROKER_SOCKET: sockPath };
+  const launch = async (...extra) => JSON.parse((await execFileAsync(process.execPath, [cli, 'launch', 'v2-squad', '--cwd', box.repo, ...extra, '--json'], { cwd: box.repo, env })).stdout);
+  const metaOf = async (...extra) => { const m = runMeta(box, (await launch(...extra)).runId); return [m.poNotify, m.peerDelivery, m.hindsightWorkers]; };
+  assert.deepEqual(await metaOf('--parent', 'tpo'), ['digest', 'mailbox', 'off']);
+  assert.deepEqual(await metaOf('--no-parent'), ['all', 'mailbox', 'off'], 'no PO to digest for');
+  assert.deepEqual(await metaOf('--parent', 'tpo', '--po-notify', 'all', '--peer-delivery', 'direct', '--hindsight-workers', 'full'), ['all', 'direct', 'full']);
+  box.run(['preset', 'save', '--update', '--json', JSON.stringify(preset({ poNotify: 'exceptions', peerDelivery: 'direct', hindsightWorkers: 'read', roles: [role('dev')] }))]);
+  assert.deepEqual(await metaOf('--parent', 'tpo'), ['exceptions', 'direct', 'read'], 'preset value wins over the default');
+});
+
+test('tree snapshot: a clean checkout snapshots to HEAD^{tree}, the real index is only read, failures are visible', t => {
+  const box = sandbox(t);
+  // Tracked-but-ignored file + CRLF blob under a later `text=auto eol=lf`: an empty-index `git add -A`
+  // drops the first and rewrites the second, so the old snapshot of a clean tree differed from HEAD.
+  writeFileSync(join(box.repo, 'crlf.txt'), 'a\r\nb\r\n');
+  writeFileSync(join(box.repo, 'kept.log'), 'tracked but ignored\n');
+  git(box.repo, 'add', '-f', 'crlf.txt', 'kept.log');
+  git(box.repo, 'commit', '-qm', 'crlf + ignored');
+  writeFileSync(join(box.repo, '.gitignore'), '*.log\n');
+  writeFileSync(join(box.repo, '.gitattributes'), '* text=auto eol=lf\n');
+  git(box.repo, 'add', '.gitignore', '.gitattributes');
+  git(box.repo, 'commit', '-qm', 'attrs');
+  git(box.repo, 'status', '--porcelain'); // refresh the stat cache like any worker session would
+
+  mockHc(box, { terminals: [{ address: 'tpo', name: 'po', state: 'live', status: 'idle', turn: 1 }], trackRuns: true, cwd: box.repo });
+  box.save(preset({ roles: [role('dev')] }));
+  const { runId } = box.json(['launch', 'v2-squad', '--cwd', box.repo, '--parent', 'tpo']);
+  mockHc(box, { terminals: [
+    { address: 'tpo', name: 'po', state: 'live', status: 'idle', turn: 1 },
+    { address: 'tdev', name: `${runId}-dev`, cwd: box.repo, state: 'live', status: 'idle', turn: 0, labels: launchLabels(runId, 'dev', box.repo, 'tpo') },
+  ] });
+  const poEnv = { HC_TERMINAL_ID: 'tpo' };
+  const devEnv = { HC_TERMINAL_ID: 'tdev' };
+  const indexPath = join(box.repo, '.git/index');
+  const indexBefore = [readFileSync(indexPath).toString('base64'), statSync(indexPath).mtimeMs];
+
+  const s1 = box.json(['send', 'dev', 'Add app', '--accept', 'ok', '--run', runId], { env: poEnv });
+  assert.equal(s1.tree, `git:${git(box.repo, 'rev-parse', 'HEAD^{tree}')}`, 'clean checkout must snapshot to HEAD tree');
+
+  writeFileSync(join(box.repo, 'app.js'), 'export const ok = true;\n');
+  const r1 = box.json(['ready', 'S1', 'done', '--no-preview', '--run', runId], { env: devEnv });
+  assert.deepEqual(r1.changedFiles, ['app.js']);
+  assert.deepEqual([readFileSync(indexPath).toString('base64'), statSync(indexPath).mtimeMs], indexBefore, 'real index is never written');
+
+  // Snapshot failure: handoff stays best-effort but says so; ready fails closed with a short reason and records nothing.
+  writeFileSync(join(box.repo, 'locked.bin'), 'x');
+  chmodSync(join(box.repo, 'locked.bin'), 0o000);
+  box.command(['close', 'S1', 'done', '--run', runId], { env: poEnv }); // make sure S2 launches instead of queueing
+  const s2 = box.command(['send', 'dev', 'Next', '--accept', 'ok', '--run', runId, '--json'], { env: poEnv });
+  assert.equal(s2.status, 0);
+  assert.match(s2.stderr, /Warning: tree snapshot failed in .* the round-1 diff falls back to HEAD/);
+  assert.equal(JSON.parse(s2.stdout).tree, undefined);
+  const readyCount = runEvents(box, runId).filter(e => e.kind === 'ready').length;
+  const r2 = box.command(['ready', JSON.parse(s2.stdout).slice, 'done', '--no-preview', '--run', runId, '--json'], { env: devEnv });
+  assert.notEqual(r2.status, 0);
+  const r2Error = JSON.parse(r2.stdout).error.message;
+  assert.match(r2Error, /^Tree snapshot failed in /);
+  assert.ok(r2Error.length < 400, 'error must stay short');
+  chmodSync(join(box.repo, 'locked.bin'), 0o600);
+  assert.equal(runEvents(box, runId).filter(e => e.kind === 'ready').length, readyCount, 'failed ready records nothing');
+});
+
+test('meta-audit: prescriptions follow the current Hindsight policy and missing-basetree counts only slices that take a baseline', async t => {
+  const fixLines = readFileSync(fileURLToPath(new URL('../skills/hc-team/scripts/meta-audit.mjs', import.meta.url)), 'utf8')
+    .split('\n').filter(line => /^\s*fix: /.test(line));
+  assert.ok(fixLines.length >= 12);
+  for (const line of fixLines) {
+    assert.doesNotMatch(line, /hindsight_ingest_document|meta-retro|injectTimeoutMs: \d|max_tokens: \d/, `stale prescription: ${line.trim()}`);
+  }
+
+  const box = sandbox(t);
+  const runDir = join(box.home, '.local/state/hc-team/runs/aud001');
+  mkdirSync(runDir, { recursive: true });
+  const ts = i => new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString();
+  const events = [];
+  // 12 new writable slices with a baseline, then by-design tree-less traffic that must not count as missing.
+  for (let i = 1; i <= 12; i++) events.push({ ts: ts(i), from: 'parent', to: 'dev', kind: 'handoff', slice: `S${i}`, accept: 'ok', summary: 'go', tree: 'git:abc' });
+  for (let i = 1; i <= 12; i++) events.push({ ts: ts(20 + i), from: 'parent', to: 'dev', kind: 'handoff', slice: `S${i}`, summary: 'follow-up guidance' });
+  for (let i = 13; i <= 18; i++) events.push({ ts: ts(40 + i), from: 'parent', to: 'analyst', kind: 'handoff', slice: `S${i}`, accept: 'ok', summary: 'read-only artifact slice' });
+  events.push({ ts: ts(70), from: 'parent', to: 'dev-2', kind: 'handoff', slice: 'S19', accept: 'ok', summary: 'waits', waitingDeps: true });
+  writeFileSync(join(runDir, 'events.jsonl'), events.map(e => `${JSON.stringify(e)}\n`).join(''));
+  const auditPreset = preset({ roles: [role('dev', { scalable: true }), role('analyst', { readOnly: true })] });
+  const audit = await auditRunMeta(runDir, { runId: 'aud001', meta: { runId: 'aud001', presetId: 'v2-squad', parent: 'tpo' }, preset: auditPreset, includeHindsight: false, useCache: false });
+  assert.equal(audit.metrics.nonQueuedNewHandoffs, 12);
+  assert.equal(audit.metrics.missingBaseTree, 0);
+  assert.ok(!audit.findings.some(f => f.id === 'missing-basetree'));
+});

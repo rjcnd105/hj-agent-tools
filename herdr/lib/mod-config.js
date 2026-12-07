@@ -303,7 +303,8 @@ export function createModConfig({
 
   function request(force) {
     const next = contextNow();
-    if (!force && sameContext(requested, next)) return false;
+    const needsLoad = !reloading && !scheduled && !sameContext(completed, next);
+    if (!force && !needsLoad && sameContext(requested, next)) return false;
     requested = next;
     return true;
   }
@@ -353,6 +354,7 @@ export function createModConfig({
   function wake(view, cx) {
     const state = watcher, mounted = views.get(view);
     if (!mounted) return;
+    mounted.cx = cx;
     if (!state?.parked || (state.failed && Date.now() - state.parked < (mounted.options.retryMs ?? 30000))) {
       sync(cx);
       return;

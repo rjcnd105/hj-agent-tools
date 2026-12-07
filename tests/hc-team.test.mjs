@@ -20,6 +20,8 @@ const routeTable = (routes = { implement: { command: ['node'] } }) => ({ schemaV
 const readLog = path => readFileSync(path, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
 const role = (id, more = {}) => ({ id, title: id, ...('route' in more ? {} : { command: ['node'] }), instructions: `Implement ${id}.`, ...more });
 const preset = (more = {}) => ({ schemaVersion: 1, id: 'example', name: 'Example', roles: [role('dev')], ...more });
+// launch() materializes Hindsight 'off' for every new run, so coding roles start behind this env prefix.
+const HS_OFF_ENV = ['HINDSIGHT_DISABLE_HOOKS=1', 'HINDSIGHT_DISABLED=1', 'HINDSIGHT_RETAIN_SESSIONS=0'];
 const launchLabels = (runId, id, cwd, parent) => ({
   'hc.team.run': runId, 'hc.team.preset': 'example', 'hc.team.role': id, 'hc.team.cwd': cwd,
   ...(parent ? { 'hc.team.parent': parent } : {}),
@@ -1306,6 +1308,7 @@ test('launch freezes routed commands and the original parent and cwd even after 
   assert.deepEqual(initial.roles.map(r => [r.sent, r.reason]), [[true, null], [false, 'unknown route: obsolete']]);
   assert.deepEqual(readJson(join(initial.runDir, 'meta.json')), {
     runId: initial.runId, presetId: 'example', projectRoot: box.cwd, parent: 'tparent',
+    poNotify: 'all', peerDelivery: 'direct', hindsightWorkers: 'off',
   });
   const snapshot = readJson(join(initial.runDir, 'preset.json'));
   assert.equal(snapshot.roles[0].route, 'implement');
@@ -1375,12 +1378,12 @@ test('launch treats --help as task text, protects single executable argv and sep
   assert.equal(result.servers[0].name, `${result.runId}--web`);
   assert.match(result.servers[0].reason, /spawn_failed/);
   const run = readLog(box.log).find(row => row.args.includes('hc.team.role=web')).args;
-  assert.deepEqual(run.slice(run.indexOf('--') + 1), ['/usr/bin/env', executable]);
+  assert.deepEqual(run.slice(run.indexOf('--') + 1), ['/usr/bin/env', ...HS_OFF_ENV, executable]);
   assert.match(readFileSync(result.roles[0].briefPath, 'utf8'), /## Task\n--help\n/);
   const other = box.json(['launch', 'example', '--roles', 'meta', '--task', '--help']);
   assert.match(readFileSync(other.roles[0].briefPath, 'utf8'), /## Task\n--help\n/);
   const meta = readLog(box.log).find(row => row.args.includes('hc.team.role=meta')).args;
-  assert.deepEqual(meta.slice(meta.indexOf('--') + 1), ['/usr/bin/env', shellSyntax]);
+  assert.deepEqual(meta.slice(meta.indexOf('--') + 1), ['/usr/bin/env', ...HS_OFF_ENV, shellSyntax]);
   assert.match(box.run(['launch', '--help']).stdout, /^Usage:/);
   mockHc(box, { failSpawn: 'web' });
   const failed = box.command(['launch', 'example', '--with-servers', '--json']);
@@ -1422,7 +1425,7 @@ test('machine config resolves per-machine executables and injects env; launch --
   const log = readLog(box.log);
   const runArgs = log.find(row => row.args[0] === 'run').args;
   assert.ok(runArgs.includes('--parent') && runArgs.includes('tparent') && !runArgs.includes('--outlive-parent'));
-  assert.deepEqual(runArgs.slice(runArgs.indexOf('--') + 1), ['/usr/bin/env', 'USER_HOST=lab-box', join(customDir, 'alt-agent'), '--fast']);
+  assert.deepEqual(runArgs.slice(runArgs.indexOf('--') + 1), ['/usr/bin/env', 'USER_HOST=lab-box', ...HS_OFF_ENV, join(customDir, 'alt-agent'), '--fast']);
   const parentSend = log.find(row => row.args[0] === 'send' && row.args.at(-2) === 'tparent');
   assert.ok(parentSend);
   assert.match(parentSend.args.at(-1), /Active resident roles:\n- dev \(tdev\)/);
@@ -1452,7 +1455,7 @@ if (script.includes('__HC_TEAM_PATH__')) {
   const launched = box.json(['launch', 'example'], { env });
   assert.equal(launched.roles[0].sent, true);
   const runArgs = readLog(box.log).find(row => row.args[0] === 'run').args;
-  assert.deepEqual(runArgs.slice(runArgs.indexOf('--') + 1), [join(shellDir, 'zsh'), '-ilc', 'exec "$@"', 'hc-team', join(agentDir, 'shell-agent'), '--ok']);
+  assert.deepEqual(runArgs.slice(runArgs.indexOf('--') + 1), [join(shellDir, 'zsh'), '-ilc', 'exec "$@"', 'hc-team', '/usr/bin/env', ...HS_OFF_ENV, join(agentDir, 'shell-agent'), '--ok']);
 });
 
 test('brief injects role tools, resolved SKILL.md paths, global _tools.md, and overlay helper scripts', t => {
