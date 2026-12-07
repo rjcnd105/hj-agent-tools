@@ -9,9 +9,7 @@ import { SETTINGS_REV } from "../../herdr/lib/mod-config.js";
 import { projectLocation } from "../../herdr/lib/mod-project.js";
 import { defaultsOf } from "../../herdr/lib/mod-settings.js";
 
-// Load the mod's ESM as-is on Node 20, without a package.json in the mod folder.
-const source = await readFile(new URL("../../herdr/hj-team/model.js", import.meta.url));
-const teamModel = await import(`data:text/javascript;base64,${source.toString("base64")}`);
+import * as teamModel from "../../herdr/hj-team/model.js";
 const modelPool = await import("../../skills/hc-team/scripts/model-pool.mjs");
 const { buildLaunchModalCatalog, previewLaunchModels } = modelPool;
 const {

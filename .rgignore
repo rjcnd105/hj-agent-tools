@@ -1,0 +1,9 @@
+# Exclude vendored dependencies, generated bundles, and lockfiles from default agent search.
+# Pass `--no-ignore` to ripgrep when intentionally inspecting vendored code.
+crates/hj-desk/vendor/
+crates/hj-desk/e2e/.e2e/
+herdr/hj-review/lezer/
+herdr/hj-icons/icons/
+**/Cargo.lock
+**/package-lock.json
+**/bun.lock

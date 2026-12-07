@@ -3892,3 +3892,187 @@ test('decision importance routing (with/without advisor) and auditable >=3 decis
   assert.match(poBriefText, /Decisions \(imp 0–3 PO · 4–8 `advisor` · 9–10 user\)/);
   assert.match(poBriefText, /Decisions logged: 5 \(.*decisions\.md\)/);
 });
+
+test('universal parallel workflow applies across all presets without per-preset po and adapts to worktree, read-only, mixed runs, and CLI guards', t => {
+  const box = sandbox(t);
+  const repo = join(box.cwd, 'parallel-proto');
+  mkdirSync(repo, { recursive: true });
+  execFileSync('git', ['init', '-q', repo]);
+  writeFileSync(join(repo, 'app.js'), 'export const v = 1;\n');
+  writeFileSync(join(repo, 'other.js'), 'export const o = 1;\n');
+  execFileSync('git', ['-C', repo, 'add', '.']);
+  execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init']);
+  const poEnv = { HC_TERMINAL_ID: 'tpo' };
+  const lastParentNotice = () => readLog(box.log).findLast(x => x.args[0] === 'send' && x.args.at(-2) === 'tpo')?.args.at(-1) ?? '';
+
+  // 1. Standard shared-checkout preset (no preset.po) -> PO.md, launch notice, worker brief, po-brief, and CLI guards.
+  box.save(preset({
+    id: 'shared-squad',
+    name: 'Shared Squad',
+    roles: [
+      role('dev', { title: 'Developer', scalable: true }),
+      role('reviewer', { title: 'Reviewer', readOnly: true, verify: true }),
+    ],
+  }));
+  mockHc(box, { terminals: [{ address: 'tpo', name: 'po', state: 'live', status: 'idle', program: { agent: true } }] });
+  const shared = box.json(['launch', 'shared-squad', '--cwd', repo, '--parent', 'tpo', '--notify-parent']);
+  const sharedPoMd = readFileSync(shared.poGuide, 'utf8');
+  assert.match(sharedPoMd, /Fan out concurrently \(shared: `--owns <globs> --strict-owns`, split wiring, isolated build dirs\)\./);
+  const sharedNotice = lastParentNotice();
+  assert.match(sharedNotice, /on concurrent shared-checkout sends pass `--owns <globs> --strict-owns` and isolate per-worker build dirs/);
+  const sharedDevBrief = readFileSync(shared.roles.find(r => r.id === 'dev').briefPath, 'utf8');
+  assert.match(sharedDevBrief, /Verify \(concurrent shared: isolate build dir\), then run `hc-team ready S<n> "<route & how to verify>" --run [a-z0-9]+ \[-- <pathspec>\.\.\.\]`/);
+  const sharedRevBrief = readFileSync(shared.roles.find(r => r.id === 'reviewer').briefPath, 'utf8');
+  assert.doesNotMatch(sharedRevBrief, /concurrent shared:/);
+
+  const sharedDevAddr = shared.roles.find(r => r.id === 'dev').address;
+  const sharedRevAddr = shared.roles.find(r => r.id === 'reviewer').address;
+  const sharedTerms = [
+    { address: 'tpo', name: 'po', state: 'live', status: 'idle', program: { agent: true } },
+    { address: sharedDevAddr, name: `${shared.runId}-dev`, cwd: repo, state: 'live', status: 'idle', labels: launchLabels(shared.runId, 'dev', repo, 'tpo') },
+    { address: sharedRevAddr, name: `${shared.runId}-reviewer`, cwd: repo, state: 'live', status: 'idle', labels: launchLabels(shared.runId, 'reviewer', repo, 'tpo') },
+  ];
+  mockHc(box, { terminals: sharedTerms });
+  const sharedBrief = box.run(['po-brief', '--run', shared.runId], { env: poEnv }).stdout;
+  assert.match(sharedBrief, /parallel; concurrent shared: `--owns <globs> --strict-owns`, `ready --run <id> -- <paths>`, split wiring, isolated build dirs/);
+
+  // Defensive CLI guard: omitting <globs> in `--owns --strict-owns` fails fast instead of swallowing `--strict-owns`.
+  const badOwns = box.command(['send', 'dev', 'Task', '--accept', 'ok', '--owns', '--strict-owns', '--run', shared.runId, '--json'], { env: poEnv });
+  assert.equal(badOwns.status, 1);
+  assert.match(JSON.parse(badOwns.stdout).error.message, /Invalid --owns glob "--strict-owns"/);
+
+  // Real `--owns <globs> --strict-owns` + `ready S1 ... --run <id> -- <pathspec>` execution succeeds and scopes diff.
+  const sent = box.json(['send', 'dev', 'Update app', '--accept', 'app ok', '--owns', 'app.js', '--strict-owns', '--run', shared.runId], { env: poEnv });
+  writeFileSync(join(repo, 'app.js'), 'export const v = 2;\n');
+  writeFileSync(join(repo, 'other.js'), 'export const o = 2;\n');
+  const readyOut = box.run(['ready', sent.slice, 'updated app', '--no-preview', '--run', shared.runId, '--json', '--', 'app.js'], { env: { HC_TERMINAL_ID: sharedDevAddr } });
+  const readyRes = JSON.parse(readyOut.stdout);
+  assert.deepEqual(readyRes.changedFiles, ['app.js']);
+  writeFileSync(join(repo, 'app.js'), 'export const v = 1;\n');
+  writeFileSync(join(repo, 'other.js'), 'export const o = 1;\n');
+
+  // 2. Analysis-head (`startRule`) preset launch notice includes parallel rule & valid `--owns <globs> --strict-owns`.
+  box.save(preset({
+    id: 'intake-squad',
+    name: 'Intake Squad',
+    roles: [
+      role('triage', { title: 'Triage', readOnly: true }),
+      role('advisor', { title: 'Advisor', readOnly: true }),
+      role('dev', { title: 'Developer' }),
+    ],
+  }));
+  mockHc(box, { terminals: [{ address: 'tpo', name: 'po', state: 'live', status: 'idle', program: { agent: true } }] });
+  box.json(['launch', 'intake-squad', '--cwd', repo, '--parent', 'tpo', '--notify-parent']);
+  assert.match(lastParentNotice(), /Queue back-to-back as needed; fan out independent work concurrently \(on concurrent shared-checkout sends pass `--owns <globs> --strict-owns`/);
+
+  // 3. Worktree-isolated preset omits shared-checkout flags and tags worktree roles in PO.md & po-brief.
+  box.save(preset({
+    id: 'wt-squad',
+    name: 'Worktree Squad',
+    roles: [role('dev', { title: 'Developer', worktree: true })],
+  }));
+  mockHc(box, { terminals: [{ address: 'tpo', name: 'po', state: 'live', status: 'idle', program: { agent: true } }] });
+  const wt = box.json(['launch', 'wt-squad', '--cwd', repo, '--parent', 'tpo', '--notify-parent'], { env: { HC_TEAM_SKIP_DISK_CHECK: '1' } });
+  const wtPoMd = readFileSync(wt.poGuide, 'utf8');
+  assert.match(wtPoMd, /Fan out independent work concurrently\./);
+  assert.match(wtPoMd, /- `dev` \([^)]+\): Developer · worktree/);
+  assert.doesNotMatch(wtPoMd, /--owns <globs> --strict-owns/);
+  assert.match(lastParentNotice(), /fan out independent work concurrently\./);
+  assert.doesNotMatch(lastParentNotice(), /--owns/);
+  const wtDevBrief = readFileSync(wt.roles.find(r => r.id === 'dev').briefPath, 'utf8');
+  assert.doesNotMatch(wtDevBrief, /concurrent shared:/);
+  assert.doesNotMatch(wtDevBrief, /\[-- <pathspec>\.\.\.\]/);
+  const wtDevAddr = wt.roles.find(r => r.id === 'dev').address;
+  const wtPath = wt.roles.find(r => r.id === 'dev').worktree;
+  const wtIsolatedTerm = { address: wtDevAddr, name: `${wt.runId}-dev`, cwd: wtPath, state: 'live', status: 'idle', labels: launchLabels(wt.runId, 'dev', repo, 'tpo') };
+  mockHc(box, { terminals: [{ address: 'tpo', name: 'po', state: 'live', status: 'idle', program: { agent: true } }, wtIsolatedTerm] });
+  const wtBrief = box.run(['po-brief', '--run', wt.runId], { env: poEnv }).stdout;
+  assert.match(wtBrief, new RegExp(`dev\\(${wtDevAddr}, idle, wt\\)`));
+  assert.match(wtBrief, /\(parallel fan-out; auto-routes/);
+  assert.doesNotMatch(wtBrief, /concurrent shared:/);
+
+  // Runtime cwd drift guard: if spec.worktree=true but live terminal still runs in projectRoot, treat as shared checkout across po-brief, tune --refresh-po-guide, refresh, and send --strict-owns.
+  const wtDriftedTerm = { ...wtIsolatedTerm, cwd: repo };
+  mockHc(box, { terminals: [{ address: 'tpo', name: 'po', state: 'live', status: 'idle', program: { agent: true } }, wtDriftedTerm] });
+  const driftedBrief = box.run(['po-brief', '--run', wt.runId], { env: poEnv }).stdout;
+  assert.doesNotMatch(driftedBrief, new RegExp(`dev\\(${wtDevAddr}, idle, wt\\)`));
+  assert.match(driftedBrief, /concurrent shared: `--owns <globs> --strict-owns`/);
+
+  // Tune worktree=true on shared-squad while dev & dev-2 still run in projectRoot: PO.md, refresh, and send --strict-owns must preserve shared-checkout guard.
+  mockHc(box, { terminals: sharedTerms });
+  const sharedDev2 = box.json(['launch', 'shared-squad', '--cwd', repo, '--run', shared.runId, '--roles', 'dev'], { env: poEnv });
+  const sharedDev2Addr = sharedDev2.roles.find(r => r.id === 'dev-2').address;
+  const twoSharedTerms = [
+    ...sharedTerms,
+    { address: sharedDev2Addr, name: `${shared.runId}-dev-2`, cwd: repo, state: 'live', status: 'idle', labels: launchLabels(shared.runId, 'dev-2', repo, 'tpo') },
+  ];
+  mockHc(box, { terminals: twoSharedTerms });
+  box.json(['tune', shared.runId, '--worktree', 'dev:true', '--refresh-po-guide'], { env: poEnv });
+  const tunedPoMd = readFileSync(shared.poGuide, 'utf8');
+  assert.match(tunedPoMd, /Fan out concurrently \(shared: `--owns <globs> --strict-owns`/);
+  assert.doesNotMatch(tunedPoMd, /- `dev` \([^)]+\): Developer · worktree/);
+  const refreshedDev = box.json(['refresh', 'dev', '--run', shared.runId, '--context', 'Continue shared checkout work'], { env: poEnv });
+  assert.match(readFileSync(refreshedDev.briefPath, 'utf8'), /Verify \(concurrent shared: isolate build dir\)/);
+  assert.match(readFileSync(shared.poGuide, 'utf8'), /Fan out concurrently \(shared: `--owns <globs> --strict-owns`/);
+  const twoSharedAfterRefresh = [
+    ...twoSharedTerms.filter(x => x.address !== sharedDevAddr),
+    { address: refreshedDev.address, name: `${shared.runId}-dev`, cwd: repo, state: 'live', status: 'idle', labels: launchLabels(shared.runId, 'dev', repo, 'tpo') },
+  ];
+  mockHc(box, { terminals: twoSharedAfterRefresh });
+  box.json(['send', 'dev', 'Touch app', '--accept', 'ok', '--owns', 'app.js', '--strict-owns', '--run', shared.runId], { env: poEnv });
+  const conflict = box.command(['send', 'dev-2', 'Also touch app', '--accept', 'ok', '--owns', 'app.js', '--strict-owns', '--run', shared.runId, '--json'], { env: poEnv });
+  assert.equal(conflict.status, 1);
+  assert.match(JSON.parse(conflict.stdout).error.message, /Write-Set conflict on non-worktree role dev-2/);
+
+  // Shared subdirectory (repo/src) and missing cwd must still be treated as shared (fail closed), never isolated worktrees.
+  const srcSubdir = join(repo, 'src');
+  mkdirSync(srcSubdir, { recursive: true });
+  mockHc(box, {
+    terminals: twoSharedAfterRefresh.map(t => (t.address === 'tpo' ? t : { ...t, cwd: srcSubdir })),
+  });
+  const subConflict = box.command(['send', 'dev-2', 'Overlap from repo/src', '--accept', 'ok', '--owns', 'app.js', '--strict-owns', '--run', shared.runId, '--json'], { env: poEnv });
+  assert.equal(subConflict.status, 1);
+  assert.match(JSON.parse(subConflict.stdout).error.message, /Write-Set conflict on non-worktree role dev-2/);
+
+  mockHc(box, {
+    terminals: twoSharedAfterRefresh.map(t => {
+      if (t.address === 'tpo') return t;
+      const { cwd: _drop, ...noCwd } = t;
+      return noCwd;
+    }),
+  });
+  const missingCwdConflict = box.command(['send', 'dev-2', 'Overlap without cwd', '--accept', 'ok', '--owns', 'app.js', '--strict-owns', '--run', shared.runId, '--json'], { env: poEnv });
+  assert.equal(missingCwdConflict.status, 1);
+  assert.match(JSON.parse(missingCwdConflict.stdout).error.message, /Write-Set conflict on non-worktree role dev-2/);
+
+  // Mixed liveRuns (worktree run + shared run) in formatPoBrief marks `wt` on worktree role and retains shared-checkout rule.
+  mockHc(box, { terminals: [...sharedTerms, wtIsolatedTerm] });
+  const mixedBrief = box.run(['po-brief'], { env: poEnv }).stdout;
+  assert.match(mixedBrief, new RegExp(`dev\\(${wtDevAddr}, idle, wt\\)`));
+  assert.match(mixedBrief, new RegExp(`dev\\(${sharedDevAddr}, idle\\)`));
+  assert.match(mixedBrief, /concurrent shared: `--owns <globs> --strict-owns`/);
+
+  // 4. Read-only-only preset uses question wording in PO.md, launch notice, and po-brief.
+  box.save(preset({
+    id: 'research-only',
+    name: 'Research Only',
+    roles: [role('scout', { title: 'Scout', readOnly: true })],
+  }));
+  mockHc(box, { terminals: [{ address: 'tpo', name: 'po', state: 'live', status: 'idle', program: { agent: true } }] });
+  const ro = box.json(['launch', 'research-only', '--cwd', repo, '--parent', 'tpo', '--notify-parent']);
+  const roPoMd = readFileSync(ro.poGuide, 'utf8');
+  assert.match(roPoMd, /Fan out independent questions concurrently\./);
+  assert.doesNotMatch(roPoMd, /--owns <globs> --strict-owns/);
+  assert.match(lastParentNotice(), /fan out independent questions concurrently\./);
+  assert.doesNotMatch(lastParentNotice(), /--owns/);
+  const roScoutAddr = ro.roles.find(r => r.id === 'scout').address;
+  mockHc(box, {
+    terminals: [
+      { address: 'tpo', name: 'po', state: 'live', status: 'idle', program: { agent: true } },
+      { address: roScoutAddr, name: `${ro.runId}-scout`, cwd: repo, state: 'live', status: 'idle', labels: launchLabels(ro.runId, 'scout', repo, 'tpo') },
+    ],
+  });
+  const roBrief = box.run(['po-brief', '--run', ro.runId], { env: poEnv }).stdout;
+  assert.match(roBrief, /\(parallel questions; auto-routes/);
+  assert.doesNotMatch(roBrief, /concurrent shared:/);
+});

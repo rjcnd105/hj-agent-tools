@@ -1,0 +1,264 @@
+import { execFile } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { link, lstat, mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+import { promisify } from 'node:util';
+
+export const exec = promisify(execFile);
+
+export const presetId = '^[a-z0-9][a-z0-9-]{0,31}$';
+
+export const roleId = '^(?!parent$)[a-z0-9][a-z0-9_-]{0,23}$';
+
+export const serverId = '^[a-z0-9][a-z0-9_-]{0,15}$';
+
+export const runIdPattern = /^[a-z0-9]{6}$/;
+
+export const string = { type: 'string', minLength: 1 };
+
+export const strings = { type: 'array', items: string, default: [] };
+
+export const command = { type: 'array', items: string, minItems: 1 };
+
+export const expandHome = value => (value === '~' ? homedir() : value.startsWith('~/') ? join(homedir(), value.slice(2)) : value);
+
+export function getPresetsDir() {
+  const configured = [process.env.HERDR_MOD_HJ_TEAM_DIR, process.env.HC_TEAM_PRESETS_DIR]
+    .map(value => (typeof value === 'string' ? value.trim() : ''))
+    .find(Boolean);
+  return resolve(configured ? expandHome(configured) : join(homedir(), '.herdr', 'hj-team'));
+}
+
+export function getMachineConfigPath() {
+  const configured = typeof process.env.HC_TEAM_MACHINE_CONFIG === 'string' ? process.env.HC_TEAM_MACHINE_CONFIG.trim() : '';
+  return resolve(configured ? expandHome(configured) : join(homedir(), '.config', 'hc-team', 'machine.json'));
+}
+
+export const runsDir = join(homedir(), '.local/state/hc-team/runs');
+
+// Materialized into a NEW run's meta.json by launch(). Runs created earlier (no key in meta.json)
+// keep the read-side fallbacks 'all' / 'direct' / inherit, so their behaviour never changes.
+export const NEW_RUN_DEFAULTS = Object.freeze({ poNotify: 'digest', peerDelivery: 'mailbox', hindsightWorkers: 'off' });
+
+const qaSkills = new Set(['ego-browser', 'ego-recorder', 'input-replay']);
+
+export const kinds = new Set(['handoff', 'result', 'review', 'blocked', 'ask', 'ready']);
+
+export const sliceIdPattern = /^S[1-9]\d*$/;
+
+export const humanIdPattern = /^H[1-9]\d*$/;
+
+export const decisionIdPattern = /^D[1-9]\d*$/;
+
+export const DECISION_LOG_MIN_IMPORTANCE = 3;
+
+export const humanCategories = new Set(['auth', 'secret', 'permission', 'decision', 'verify', 'other']);
+
+export const verdictValues = new Set(['pass', 'fail']);
+
+export const EMPTY_GIT_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+
+export const runLabel = 'hc.team.run';
+
+export const roleLabel = 'hc.team.role';
+
+export const serverLabel = 'hc.team.server';
+
+export const presetLabel = 'hc.team.preset';
+
+export const parentLabel = 'hc.team.parent';
+
+export const cwdLabel = 'hc.team.cwd';
+
+export const lastLabel = 'hc.team.last';
+
+export const taskLabel = 'hc.team.task';
+
+export const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+export const isId = (value, pattern) => typeof value === 'string' && new RegExp(pattern).test(value);
+
+export const pointer = (path, key) => `${path}/${String(key).replaceAll('~', '~0').replaceAll('/', '~1')}`;
+
+export class CliError extends Error {
+  constructor(message, issues = []) {
+    super(message);
+    this.issues = issues;
+  }
+}
+
+export const pretty = value => `${JSON.stringify(value, null, 2)}\n`;
+
+export const oneLine = value => String(value).replace(/[\r\n\u2028\u2029]+/g, ' ');
+
+export const messageOf = error => error instanceof Error ? error.message : String(error);
+
+export function parseJson(text, source) {
+  try { return JSON.parse(text); } catch { throw new CliError(`Invalid JSON in ${source}`); }
+}
+
+export async function readBytes(path, optional = false) {
+  try { return await readFile(path); } catch (error) {
+    if (optional && error.code === 'ENOENT' && !await statFile(path)) return undefined;
+    if (error.code === 'ENOENT') throw new CliError(`File not found: ${path}`);
+    throw error;
+  }
+}
+
+export async function readJson(path, optional = false) {
+  const bytes = await readBytes(path, optional);
+  return bytes === undefined ? undefined : parseJson(bytes, path);
+}
+
+export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+
+export async function atomicWrite(path, data, { replace = false, expectedSha, mode = 0o600 } = {}) {
+  const dir = dirname(path);
+  await mkdir(dir, { recursive: true });
+  const temp = join(dir, `.tmp-${process.pid}-${randomBytes(6).toString('hex')}`);
+  const file = await open(temp, 'wx', mode);
+  try {
+    try { await file.writeFile(data); } finally { await file.close(); }
+    if (expectedSha !== undefined) {
+      const current = await readFile(path).catch(error => { if (error.code !== 'ENOENT') throw error; });
+      if (current === undefined || sha256(current) !== expectedSha) {
+        throw new CliError(`Conflict: ${basename(path)} changed or no longer exists; reload before saving`);
+      }
+    }
+    if (replace) await rename(temp, path);
+    else await link(temp, path);
+    return true;
+  } catch (error) {
+    if (!replace && error.code === 'EEXIST') return false;
+    throw error;
+  } finally {
+    await unlink(temp).catch(() => {});
+  }
+}
+
+export async function statFile(path) {
+  return lstat(path).catch(error => {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  });
+}
+
+export function assertPresetId(id) {
+  if (!isId(id, presetId)) throw new CliError(`Invalid preset ID: ${id}`);
+}
+
+export function assertRunId(id) {
+  if (!runIdPattern.test(id)) throw new CliError(`Invalid run ID: ${id}`);
+}
+
+export async function getRoot(cwd = process.cwd()) {
+  const path = resolve(cwd);
+  try {
+    return (await exec('git', ['rev-parse', '--show-toplevel'], { cwd: path })).stdout.replace(/\r?\n$/, '');
+  } catch {
+    if (!(await stat(path).catch(error => { if (error.code !== 'ENOENT') throw error; }))?.isDirectory()) {
+      throw new CliError(`Not a directory: ${path}`);
+    }
+    return path;
+  }
+}
+
+export const overlayPath = (root, id) => join(root, 'docs/agent-presets', id);
+
+export const presetPath = id => join(getPresetsDir(), `${id}.json`);
+
+export const runPath = id => join(runsDir, id);
+
+export const worktreePath = (runId, instanceId) => join(runPath(runId), 'worktrees', instanceId);
+
+export const routesPath = () => join(getPresetsDir(), '_routes.json');
+
+export const modelsPath = () => join(getPresetsDir(), '_models.md');
+
+export const toolsPath = () => join(getPresetsDir(), '_tools.md');
+
+export const QUOTA_LIMIT_RE = /you(?:'ve| have) hit your (?:\d+[-\s]?hour|daily|weekly|usage|session) limit|\b(?:5-hour|weekly) limit\b|out of usage credits|credit balance is too low|insufficient_quota|quota[ _-]exceeded|rate_limit_error|usage[ _-]limit[ _-](?:reached|exceeded)|too many requests.*(?:try again|later)|limit reached.*resets \d/i;
+
+export const MAX_ROLE_INSTANCES = 8;
+
+export const MAX_TOTAL_ROLES = 12;
+
+export const ROUND_CAP = 3;
+
+export const MAX_ARTIFACT_BYTES = 5 * 1024 * 1024;
+
+export function findAfterCycle(roles = []) {
+  const nonVerify = new Map();
+  for (const role of roles) {
+    if (!role || typeof role.id !== 'string' || role.verify) continue;
+    nonVerify.set(role.id, Array.isArray(role.after) ? role.after : []);
+  }
+  const state = new Map(); // 0=unvisited, 1=visiting, 2=done
+  const stack = [];
+  function dfs(id) {
+    state.set(id, 1);
+    stack.push(id);
+    for (const dep of nonVerify.get(id) ?? []) {
+      if (!nonVerify.has(dep)) continue;
+      if (state.get(dep) === 1) {
+        const start = stack.indexOf(dep);
+        return [...stack.slice(start), dep];
+      }
+      if (!state.get(dep)) {
+        const hit = dfs(dep);
+        if (hit) return hit;
+      }
+    }
+    stack.pop();
+    state.set(id, 2);
+    return null;
+  }
+  for (const id of nonVerify.keys()) {
+    if (!state.get(id)) {
+      const hit = dfs(id);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+export function effAfter(role, presetIds) {
+  return (role?.after ?? []).filter(id => presetIds.has(id));
+}
+
+// A report role is the run's sink: once a slice leaves the pipeline it gets a report slice, so it
+// never takes over, reviews, or appears as a slice target for the PO's own work.
+export function isReportRole(spec) {
+  return Boolean(spec) && !spec.verify && (spec.route === 'report' || spec.id === 'reporter');
+}
+
+export function isQaRole(role) {
+  return Boolean(role && (role.id.includes('qa') || (role.skills ?? []).some(skill => qaSkills.has(skill))));
+}
+
+export function effectivePoNotify(meta, preset) {
+  return meta?.poNotify ?? preset?.poNotify ?? 'all';
+}
+
+export function effectivePeerDelivery(meta, preset) {
+  return meta?.peerDelivery ?? preset?.peerDelivery ?? 'direct';
+}
+
+export async function resolveTextInput(positionalText, options, label = 'Summary') {
+  const fromFile = options.file !== undefined ? await readFile(resolve(options.file), 'utf8') : null;
+  const fromStdin = options.stdin ? await readOptionalStdinText() : null;
+  const sources = [positionalText !== undefined, fromFile !== null, Boolean(options.stdin)].filter(Boolean).length;
+  if (sources > 1) throw new CliError(`Provide only one of positional ${label}, --file, or --stdin`);
+  const raw = fromFile ?? fromStdin ?? positionalText ?? '';
+  if (!String(raw).trim()) throw new CliError(`${label} must not be empty`);
+  return String(raw).trim();
+}
+
+export async function readOptionalStdinText() {
+  if (process.stdin.isTTY) return '';
+  let text = '';
+  process.stdin.setEncoding('utf8');
+  for await (const chunk of process.stdin) text += chunk;
+  return text;
+}

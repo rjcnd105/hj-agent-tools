@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -34,6 +34,7 @@ import {
   readSimLedger,
   resolveSimLedgerEntry,
   worktreeCargoEnv,
+  projectHasCargo,
 } from '../skills/hc-team/scripts/hc-team.mjs';
 import { handleJsonRpcMessage } from '../skills/hc-team/scripts/hc-team-mcp.mjs';
 import { BrokerStore, TeamBrokerServer, TeamBrokerClient, createFrameDecoder } from '../skills/hc-team/scripts/broker.mjs';
@@ -1615,4 +1616,29 @@ test('meta-audit: prescriptions follow the current Hindsight policy and missing-
   assert.equal(audit.metrics.nonQueuedNewHandoffs, 12);
   assert.equal(audit.metrics.missingBaseTree, 0);
   assert.ok(!audit.findings.some(f => f.id === 'missing-basetree'));
+});
+
+test('projectHasCargo skips plain files and dangling symlinks, and detects symlinked crates under crates/', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'hc-team-cargo-')));
+  const externalCrate = realpathSync(mkdtempSync(join(tmpdir(), 'hc-team-ext-crate-')));
+  try {
+    mkdirSync(join(root, 'crates'));
+    writeFileSync(join(root, 'crates', '.DS_Store'), '');
+    symlinkSync(join(root, 'does-not-exist'), join(root, 'crates', 'broken'));
+    assert.equal(await projectHasCargo(root), false);
+
+    writeFileSync(join(externalCrate, 'Cargo.toml'), '[package]\nname = "linked"\n');
+    symlinkSync(externalCrate, join(root, 'crates', 'linked'));
+    assert.equal(await projectHasCargo(root), true);
+
+    rmSync(join(root, 'crates', 'linked'));
+    assert.equal(await projectHasCargo(root), false);
+
+    mkdirSync(join(root, 'crates', 'a'));
+    writeFileSync(join(root, 'crates', 'a', 'Cargo.toml'), '');
+    assert.equal(await projectHasCargo(root), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(externalCrate, { recursive: true, force: true });
+  }
 });
