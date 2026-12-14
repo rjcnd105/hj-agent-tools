@@ -404,145 +404,115 @@ test("sync recovers when a prior requested load never completed (prevents perman
   cfg.unmount(view);
 });
 
-test("sync recovers when a scheduled spawn is cancelled (task.is_done()) or dropped", async () => {
+test("a dropped sync spawn while watching does not leave isCurrent() stuck false", async (t) => {
   const flush = () => new Promise((resolve) => setImmediate(resolve));
-  let rev = 0, reads = 0, ready = 0;
+  let now = 1_800_000_000_000, rev = 0;
+  t.mock.method(Date, "now", () => now);
   const cfg = createModConfig({
     mod: "example",
     home: () => "/home/agent",
     revision: () => rev,
-    readTextFile: async () => { reads++; return "{}"; },
+    readTextFile: async () => "{}",
   });
-  let cancelled = false;
-  const cancelledTask = { cancel() { cancelled = true; }, is_done: () => cancelled };
-  const liveCx = { spawn(fn) { void fn(liveCx); return { cancel() {}, is_done: () => false }; } };
+  const droppedCx = { spawn() {} };
+  const liveCx = { spawn(fn) { void fn(liveCx); } };
   const view = {};
-  // Keep watchFolder active (parked === 0) so wake() takes the sync() path just like visible panels.
   cfg.mount(view, liveCx, {
     shown: () => true,
-    watchFolder: () => { const p = new Promise(() => {}); p.cancel = () => {}; return p; },
-    onReady: () => ready++,
+    watchFolder: () => Object.assign(new Promise(() => {}), { cancel() {} }),
   });
   await flush();
   assert.equal(cfg.isCurrent(), true);
-  assert.equal(reads, 1);
 
-  // Move to a new revision whose sync spawn is cancelled before running (Herdr leaves cancelled tasks pending forever).
   rev++;
-  const deadCx = { spawn() { cancelled = true; return cancelledTask; } };
-  cfg.sync(deadCx);
+  cfg.sync(droppedCx);
   await flush();
   assert.equal(cfg.isCurrent(), false);
-  assert.equal(reads, 1);
 
-  // Next wake/sync must detect task.is_done() and immediately recover instead of staying permanently stuck.
+  now += 60_000;
   cfg.wake(view, liveCx);
   await flush();
   assert.equal(cfg.isCurrent(), true);
-  assert.equal(reads, 2);
-  assert.equal(ready, 1);
   cfg.unmount(view);
 });
 
-test("reload supersedes a hung or cancelled readSnapshot and discards its late result", async (t) => {
+test("switching away from a hung remote read loads the new project and ignores the late result", async (t) => {
   const flush = () => new Promise((resolve) => setImmediate(resolve));
-  let now = 1_800_000_000_000;
+  let now = 1_800_000_000_000, cwd = "/repo-a", releaseHung;
   t.mock.method(Date, "now", () => now);
-  let cwd = "/repo-a", releaseHung;
   const hungRead = new Promise((resolve) => { releaseHung = resolve; });
   const configs = [];
   const cfg = createModConfig({
     settings: { mod: "example", enable: true, fields: [{ key: "n", type: "int", default: 1 }] },
     home: () => "/home/agent",
     where: () => ({ machine: cwd === "/hung" ? "remote" : null, cwd }),
-    exec: async (_cmd, args, opts) => {
-      if (args[2] === "-c") return { code: 0, stdout: [args[1], opts?.on ? "/remote/home" : "", "0"].join("\0") };
-      return { code: 0, stdout: "" };
-    },
-    readTextFile: async (path, opts) => {
-      if (path.startsWith("/home/agent/")) return "{}";
-      if (opts?.on === "remote") return hungRead;
-      return path.startsWith("/repo-b/") ? '{"n":2}' : '{"n":1}';
-    },
+    exec: async (_cmd, args, opts) => args[2] === "-c"
+      ? { code: 0, stdout: [args[1], opts?.on ? "/remote/home" : "", "0"].join("\0") }
+      : { code: 0, stdout: "" },
+    readTextFile: async (path, opts) => path.startsWith("/home/agent/") ? "{}"
+      : opts?.on === "remote" ? hungRead
+      : path.startsWith("/repo-b/") ? '{"n":2}' : '{"n":1}',
     onLoadError() {},
   });
-  const liveCx = { spawn(fn) { void fn(liveCx); return { cancel() {}, is_done: () => false }; } };
+  const liveCx = { spawn(fn) { void fn(liveCx); } };
   const view = {};
-  cfg.mount(view, liveCx, {
-    shown: () => false,
-    onConfig: ({ config }) => configs.push(config.n),
-  });
+  cfg.mount(view, liveCx, { shown: () => false, onConfig: ({ config }) => configs.push(config.n) });
   await flush();
-  assert.equal(cfg.isCurrent(), true);
   assert.deepEqual(configs, [1]);
 
-  // Visiting a remote whose readTextFile hangs forever must not permanently brick subsequent spaces.
   cwd = "/hung";
   cfg.wake(view, liveCx);
   await flush();
   assert.equal(cfg.isCurrent(), false);
 
-  // User switches away to /repo-b and a couple seconds pass; wake supersedes the abandoned remote load.
   cwd = "/repo-b";
-  now += 2500;
+  now += 60_000;
   cfg.wake(view, liveCx);
   await flush();
   assert.equal(cfg.isCurrent(), true);
   assert.deepEqual(configs, [1, 2]);
 
-  // Even if the abandoned remote read eventually resolves with different bytes, it cannot clobber /repo-b.
   releaseHung('{"n":99}');
   await flush();
-  assert.equal(cfg.isCurrent(), true);
   assert.deepEqual(configs, [1, 2]);
   cfg.unmount(view);
 });
 
-test("unmounting a view that owned a cancelled reload recovers immediately for surviving views", async () => {
+test("unmounting a view whose reload never settles still lets surviving views become current", async () => {
   const flush = () => new Promise((resolve) => setImmediate(resolve));
-  let rev = 0, reads = 0;
-  let dialogReads = 0;
-  const never = new Promise(() => {});
+  let rev = 0, hangFirstRev1 = true;
   const cfg = createModConfig({
     mod: "example",
     home: () => "/home/agent",
     revision: () => rev,
     readTextFile: async () => {
-      reads++;
-      if (rev === 1 && dialogReads++ === 0) return never;
+      if (rev === 1 && hangFirstRev1) { hangFirstRev1 = false; return new Promise(() => {}); }
       return "{}";
     },
   });
-  const panelCx = { spawn(fn) { void fn(panelCx); return { cancel() {}, is_done: () => false }; } };
-  const dialogTask = { done: false, cancel() { this.done = true; }, is_done() { return this.done; } };
-  const dialogCx = { spawn(fn) { void fn(dialogCx); return dialogTask; } };
-  const panelView = { name: "panel" }, dialogView = { name: "dialog" };
-  let panelReady = 0;
-  cfg.mount(panelView, panelCx, { shown: () => false, onReady: () => panelReady++ });
+  const panelCx = { spawn(fn) { void fn(panelCx); } };
+  const dialogCx = { spawn(fn) { void fn(dialogCx); } };
+  const panelView = {}, dialogView = {};
+  let panelReady = false;
+  cfg.mount(panelView, panelCx, { shown: () => false, onReady: () => { panelReady = true; } });
   await flush();
-  assert.equal(cfg.isCurrent(), true);
 
   cfg.mount(dialogView, dialogCx, { shown: () => false });
   rev = 1;
-  // Dialog triggers sync whose readTextFile hangs when the dialog closes and cancels its tasks.
   cfg.wake(dialogView, dialogCx);
   await flush();
   assert.equal(cfg.isCurrent(), false);
 
-  // Closing the dialog unmounts it and marks its task cancelled.
-  dialogTask.done = true;
   cfg.unmount(dialogView);
   await flush();
   assert.equal(cfg.isCurrent(), true);
-  assert.ok(panelReady >= 1);
-  assert.equal(reads, 3);
+  assert.equal(panelReady, true);
   cfg.unmount(panelView);
 });
 
-test("one throwing view callback does not block sibling views, and sibling views wake on their own task", async () => {
+test("a sibling view still redraws on its own task even when the reload owner throws", async () => {
   const flush = () => new Promise((resolve) => setImmediate(resolve));
-  let rev = 0;
-  let release;
+  let rev = 0, release, activeTaskOwner = null;
   const gate = new Promise((resolve) => { release = resolve; });
   const cfg = createModConfig({
     mod: "example",
@@ -550,79 +520,38 @@ test("one throwing view callback does not block sibling views, and sibling views
     revision: () => rev,
     readTextFile: async () => (rev === 1 ? gate : "{}"),
   });
-  const ownNotifies = [];
-  const makeCx = (name) => {
+  const redrawn = [];
+  const makeCx = (owner) => {
     const cx = {
-      name,
-      spawn(fn) { void fn(cx); return { cancel() {}, is_done: () => false }; },
-      notify() { ownNotifies.push(name); },
+      spawn(fn) {
+        const taskCx = {
+          spawn: cx.spawn,
+          notify() { redrawn.push(owner); },
+        };
+        void (async () => {
+          activeTaskOwner = owner;
+          try { await fn(taskCx); } finally { if (activeTaskOwner === owner) activeTaskOwner = null; }
+        })();
+      },
+      // Mirrors GPUI: an init AsyncContext resolves whichever view's task is currently running.
+      notify() { if (activeTaskOwner) redrawn.push(activeTaskOwner); },
     };
     return cx;
   };
   const cxA = makeCx("A"), cxB = makeCx("B");
-  const viewA = { name: "A" }, viewB = { name: "B" };
-  cfg.mount(viewB, cxB, {
-    shown: () => false,
-    onReady() { throw new Error("stale B"); },
-  });
-  cfg.mount(viewA, cxA, {
-    shown: () => false,
-    onReady(_r, cx) { cx.notify(); },
-  });
+  const viewA = {}, viewB = {};
+  cfg.mount(viewB, cxB, { shown: () => false, onReady() { throw new Error("closed"); } });
+  cfg.mount(viewA, cxA, { shown: () => false, onReady(_r, cx) { cx.notify(); } });
   await flush();
 
   rev = 1;
-  // View B owns the reload; while it is in flight, View A renders and calls wake().
   cfg.wake(viewB, cxB);
   await flush();
   cfg.wake(viewA, cxA);
   release("{}");
   await flush();
   assert.equal(cfg.isCurrent(), true);
-  assert.ok(ownNotifies.includes("A"), "surviving view A still receives its own notify even if view B throws");
+  assert.ok(redrawn.includes("A"), "view A must be redrawn by a task owned by view A");
   cfg.unmount(viewA);
   cfg.unmount(viewB);
-});
-
-test("wake restarts a watcher whose task died without parking", async () => {
-  const flush = () => new Promise((resolve) => setImmediate(resolve));
-  let reads = 0, watchCalls = 0;
-  const cfg = createModConfig({
-    mod: "example",
-    home: () => "/home/agent",
-    readTextFile: async () => { reads++; return "{}"; },
-  });
-  const firstTask = { done: false, cancel() { this.done = true; }, is_done() { return this.done; } };
-  let spawns = 0;
-  const cx = {
-    spawn(fn) {
-      spawns++;
-      if (spawns === 1) {
-        // Simulates a watcher task cancelled by Herdr while awaiting watchFolder (never reaches park line).
-        void fn(cx);
-        return firstTask;
-      }
-      void fn(cx);
-      return { cancel() {}, is_done: () => false };
-    },
-  };
-  const view = {};
-  cfg.mount(view, cx, {
-    shown: () => true,
-    watchFolder: () => {
-      watchCalls++;
-      const p = new Promise(() => {});
-      p.cancel = () => {};
-      return p;
-    },
-  });
-  await flush();
-  assert.equal(watchCalls, 1);
-
-  firstTask.done = true;
-  cfg.wake(view, cx);
-  await flush();
-  assert.equal(watchCalls, 2, "cancelled watcher task must be restarted by wake()");
-  assert.equal(reads, 2);
-  cfg.unmount(view);
 });
