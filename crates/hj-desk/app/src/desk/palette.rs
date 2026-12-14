@@ -225,7 +225,10 @@ impl HjDesk {
                 }
                 let key = (item.id == "copy.name").then(|| copy.clone()).flatten();
                 let run = item.disabled.is_none().then(|| Run::Registry { target: target.clone(), id: item.id.clone() });
-                let text = item.submenu.map_or_else(|| item.label.clone(), |title| format!("{title} › {}", item.label));
+                let text = match item.submenu {
+                    Some(title) if !item.label.starts_with(title) => format!("{title} › {}", item.label),
+                    _ => item.label,
+                };
                 let haystack = format!("{heading} {text} {}", item.id).to_lowercase();
                 groups.last_mut().unwrap().rows.push(Row {
                     text: text.into(),
@@ -590,8 +593,8 @@ mod tests {
             let palette = view(&desk, cx);
             let groups = palette.read(cx).groups.clone();
             let titles: Vec<_> = groups.iter().map(|group| group.title.as_ref()).collect();
-            assert_eq!(titles[5..], ["Changes", "Desk", "Repository shop", "Desk tab", "Settings", "Ticket view", "Group tickets by"]);
-            let selected: Vec<_> = groups[..5]
+            assert_eq!(titles[3..], ["Changes", "Desk", "Repository shop", "Desk tab", "Settings", "Ticket view", "Group tickets by"]);
+            let selected: Vec<_> = groups[..3]
                 .iter()
                 .enumerate()
                 .flat_map(|(section, group)| group.rows.iter().enumerate().map(move |(row, entry)| (IndexPath::new(row).section(section), entry)))
@@ -608,7 +611,10 @@ mod tests {
             for _ in 0..=registry.len().div_ceil(5) {
                 for (ix, ((path, _), item)) in selected.iter().zip(&registry).enumerate() {
                     if let Some(row) = window.within("desk-palette").try_find(*path) {
-                        let mut label = item.submenu.map_or_else(|| item.label.clone(), |prefix| format!("{prefix} › {}", item.label));
+                        let mut label = match item.submenu {
+                            Some("Copy") | None => item.label.clone(),
+                            Some(prefix) => format!("{prefix} › {}", item.label),
+                        };
                         if let Some(reason) = &item.disabled {
                             label = format!("{label} ({reason})");
                         }
@@ -777,7 +783,7 @@ mod tests {
         let (handle, desk) = demo(cx);
         open_on_branch(cx, handle);
         query(cx, handle, "rename");
-        choose(cx, handle, "Rename…");
+        choose(cx, handle, "Branch settings › Rename…");
         frame(cx, handle, |window, cx| {
             assert!(window.try_find("desk-palette").is_none());
             assert_eq!(window.find("menu-field-name").value(), Some(MAIL));

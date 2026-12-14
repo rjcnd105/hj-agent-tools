@@ -1145,7 +1145,7 @@ fn invoke(cx: &mut TestAppContext, handle: AnyWindowHandle, desk: &Entity<HjDesk
 
 #[gpui_kit::test]
 fn a_work_item_right_click_opens_with_agent_and_workspace(cx: &mut TestAppContext) {
-    let (handle, desk) = crate::tests::open_demo(cx);
+    let (handle, desk) = crate::tests::open_demo_at_height(cx, 640.);
     crate::tests::wait_for_first_snapshot(cx, &desk);
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -1165,7 +1165,18 @@ fn a_work_item_right_click_opens_with_agent_and_workspace(cx: &mut TestAppContex
         let labels: Vec<_> = popup.elements().iter().filter_map(|row| row.label().map(str::to_owned)).collect();
         let first = labels.iter().position(|label| label == "Agent & Workspace").unwrap();
         assert_eq!(labels[first + 1], "Go to agent (pi, blocked)");
-        assert!(labels.last().unwrap().starts_with("Delete"), "{labels:?}");
+        assert_eq!(labels.last().unwrap(), "Delete branch");
+        for label in ["Copy branch name", "Compare with current branch", "Compare with working directory", "Pull (fast-forward only)", "Push"] {
+            assert!(popup.find_by_label(label).visible(), "{label}");
+        }
+        for label in ["Copy", "Create here", "Branch settings", "Merge & rebase", "Links", "Graph", "Dev server"] {
+            popup.find_by_label(label);
+        }
+        for label in ["Copy path", "Create tag here…", "Rename…", "Hide in graph", "Stop dev server"] {
+            assert!(popup.try_find_by_label(label).is_none(), "{label} appears twice");
+        }
+        let bottom = popup.find_by_label("Delete branch").bounds().bottom();
+        assert!(bottom <= window.bounds().size.height - px(8.), "the last row should fit without scrolling: {bottom:?}");
     })
     .unwrap();
 }
@@ -1215,19 +1226,50 @@ fn work_context_menu_keeps_full_accessible_names_for_long_refs(cx: &mut TestAppC
         let bounds = window.find("popup-menu").bounds();
         assert!((px(180.)..=px(320.)).contains(&bounds.size.width));
         let mut menu = window.within("popup-menu");
-        let merge = menu.find_by_label(&format!("Merge {MAIL} into main"));
         let checkout = menu
             .elements()
             .into_iter()
             .find(|row| row.label().is_some_and(|label| label.starts_with(&format!("Checkout {MAIL}: "))))
             .expect("checkout keeps its full name and disabled reason");
         assert_eq!(checkout.disabled(), Some(true));
+        let text = menu.within(checkout.path().last().unwrap().clone()).find("registry-action-label").bounds();
+        assert!(text.right() <= bounds.right());
+        let mut submenu = crate::tests::open_submenu(window, "Merge & rebase", cx);
+        let merge = submenu.find_by_label(&format!("Merge {MAIL} into main"));
         assert_eq!(checkout.bounds().size.height, merge.bounds().size.height);
-        for action in [checkout, merge] {
-            let action_id = action.path().last().unwrap().clone();
-            let text = menu.within(action_id).find("registry-action-label").bounds();
-            assert!(text.right() <= bounds.right(), "{} overflows the menu", action.label().unwrap());
-        }
+        let text = submenu.within(merge.path().last().unwrap().clone()).find("registry-action-label").bounds();
+        assert!(text.right() <= submenu.find("popup-menu").bounds().right());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn branch_delete_submenu_keeps_disabled_reasons_and_requires_confirmation(cx: &mut TestAppContext) {
+    let (handle, desk) = crate::tests::open_demo(cx);
+    crate::tests::wait_for_first_snapshot(cx, &desk);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.right_click(format!("work-item-shop-{MAIL}"), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let mut submenu = crate::tests::open_submenu(window, "Delete branch", cx);
+        let local = submenu.find_by_label(&format!("Delete {MAIL}: checked out; remove its worktree or switch away first"));
+        assert_eq!(local.disabled(), Some(true));
+        let remote = submenu.find_by_label(&format!("Delete origin/{MAIL}"));
+        submenu.click(remote.path().last().unwrap().clone(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("popup-menu").is_none());
+        let request = desk.read(cx).menus.last_request.as_ref().unwrap();
+        assert_eq!(request.id, "branch.delete-remote");
+        assert!(matches!(&request.target, Target::Branch { repo, name, .. } if repo == "shop" && name == MAIL));
+        window.click("cancel", cx);
     })
     .unwrap();
 }

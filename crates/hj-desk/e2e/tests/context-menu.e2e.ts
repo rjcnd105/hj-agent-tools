@@ -19,7 +19,7 @@ test('the selected ticket\'s actions are its right-click menu', async ({ screen 
   await expect(palette.getByText('Copy key', { exact: true })).toBeVisible();
 });
 
-test('the Work row menu leads with its agent, keeps editors under Open with and ends with delete', async ({ screen, desktop }) => {
+test('the Work row menu keeps everyday commands direct and groups alternatives', async ({ screen, desktop }) => {
   const work = screen.getByRole('list', 'Work items and refs');
   const row = work.getByRole('group', /^feature\/[^,]+-password-reset-mail, blocked agent(?:,|$)/);
   await expect(row).toBeVisible();
@@ -28,12 +28,18 @@ test('the Work row menu leads with its agent, keeps editors under Open with and 
 
   const menu = screen.getByRole('menu');
   await expect(menu.getByText('Agent & Workspace', { exact: true })).toBeVisible();
-  const actions = menu.getByRole('menuitem', /^(?!Agent & Workspace$|Links$|Git$|View and copy$|Destructive$).+/);
+  const actions = menu.getByRole('menuitem', /^(?!Agent & Workspace$|Git$|Destructive$).+/);
   await expect(actions.first()).toHaveAccessibleName('Go to agent (pi, blocked)');
-  await expect(menu.getByRole('menuitem', 'Start with Agent…')).toBeVisible();
-  await expect(menu.getByRole('menuitem', 'Open with')).toBeVisible();
-  await expect(menu.getByRole('menuitem', 'Open in Zed')).toHaveCount(0);
-  await expect(actions.last()).toHaveAccessibleName(/^Delete/);
+  for (const label of ['Start with Agent…', 'Copy branch name', 'Compare with current branch', 'Pull (fast-forward only)', 'Push']) {
+    await expect(menu.getByRole('menuitem', label, { exact: true })).toBeVisible();
+  }
+  for (const label of ['Open with', 'Copy', 'Branch settings', 'Merge & rebase', 'Create here', 'Graph']) {
+    await expect(menu.getByRole('menuitem', label, { exact: true })).toBeVisible();
+  }
+  for (const label of ['Open in Zed', 'Copy path', 'Rename…', 'Create tag here…', 'Hide in graph']) {
+    await expect(menu.getByRole('menuitem', label, { exact: true })).toHaveCount(0);
+  }
+  await expect(actions.last()).toHaveAccessibleName('Delete branch');
 });
 
 test('a Work branch compares both directions without a checkout', async ({ screen, desktop }) => {
@@ -42,6 +48,7 @@ test('a Work branch compares both directions without a checkout', async ({ scree
   await desktop.keyboard.press('Enter');
 
   const menu = screen.getByRole('menu');
+  await expect(menu.getByRole('menuitem', 'Checkout dev', { exact: true })).toBeVisible();
   await expect(menu.getByRole('menuitem', 'Compare with working directory')).toBeVisible();
   await menu.getByRole('menuitem', 'Compare with current branch').tap();
 

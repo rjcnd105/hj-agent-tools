@@ -1954,7 +1954,8 @@ fn a_branch_menu_opens_with_agent_and_workspace() {
             "open.editor",
             "open.herdr",
             "open.finder",
-            "copy.name"
+            "copy.name",
+            "review.start"
         ]
     );
     assert_eq!(workspace[0].label, "Go to agent (pi, blocked)");
@@ -1972,7 +1973,66 @@ fn a_branch_menu_opens_with_agent_and_workspace() {
     );
     let mut titles: Vec<_> = items.iter().filter_map(|item| item.title).collect();
     titles.dedup();
-    assert_eq!(titles, ["Agent & Workspace", "Links", "Git", "View and copy", "Destructive"]);
+    assert_eq!(titles, ["Agent & Workspace", "Git", "Destructive"]);
+}
+
+#[test]
+fn ref_menus_group_variants_but_leave_frequent_and_single_actions_direct() {
+    let fixture = WorkspaceMenu::new();
+    let env = fixture.env();
+    let desk = &fixture.desk;
+    let tree = fixture.repos[0].worktrees.iter().find(|tree| !tree.is_main).unwrap().clone();
+    let cases = [
+        (desk.branch(WORKSPACE_BRANCH), "branch.diff-head branch.diff-wip branch.checkout branch.pull branch.push copy.name server.start"),
+        (desk.branch("origin/dev"), "branch.diff-head branch.diff-wip branch.checkout copy.name branch.delete-remote branch.open-forge"),
+        (desk.commit("dev"), "diff.open commit.diff-wip commit.checkout commit.cherry-pick copy.sha commit.open-forge"),
+        (Target::Tag { repo: "app".into(), name: "v1".into() }, "tag.checkout tag.push copy.name"),
+        (Target::Worktree { repo: "app".into(), tree }, "copy.name copy.path worktree.lock"),
+    ];
+    for (target, direct) in cases {
+        let items = menu(&target, &env);
+        let mut ids = std::collections::HashSet::new();
+        let mut groups = BTreeMap::new();
+        for (pos, item) in items.iter().enumerate() {
+            assert!(ids.insert(&item.id), "duplicate action {}", item.id);
+            if let Some(title) = item.submenu {
+                let (section, next, count) = groups.entry(title).or_insert((item.section, pos, 0));
+                assert_eq!((*section, *next), (item.section, pos), "{title} must form a single contiguous submenu");
+                *next += 1;
+                *count += 1;
+            }
+        }
+        for id in direct.split_whitespace() {
+            assert!(items.iter().any(|item| item.id == id && item.submenu.is_none()), "{id} should be direct on {target:?}");
+        }
+        assert!(groups.values().all(|(_, _, count)| *count > 1), "{groups:?}");
+        let group = |title| items.iter().filter(|item| item.submenu == Some(title)).map(|item| item.id.as_str()).collect::<Vec<_>>();
+        match target {
+            Target::Branch { kind, .. } => {
+                assert_eq!(group("Create here"), ["branch.create-here", "tag.create-here"]);
+                assert_eq!(group("Merge & rebase"), ["branch.merge-into-head", "branch.rebase-head-onto", "branch.rebase-head-interactive", "branch.ff-head"]);
+                assert_eq!(group("Graph"), ["view.hide", "view.solo"]);
+                if kind == RefKind::Local {
+                    assert_eq!(group("Copy"), ["copy.sha", "copy.link", "copy.path"]);
+                    assert_eq!(group("Links"), ["branch.open-forge", "ticket.unavailable:ABC-1"]);
+                    assert_eq!(group("Branch settings"), ["branch.set-upstream", "branch.rename"]);
+                    assert_eq!(group("Delete branch"), ["branch.delete", "branch.delete-force"]);
+                }
+            }
+            Target::Commit { .. } => {
+                assert_eq!(group("Create here"), ["branch.create-here", "tag.create-here", "commit.worktree"]);
+                assert_eq!(group("Copy"), ["copy.subject", "copy.link"]);
+            }
+            Target::Tag { .. } => {
+                assert_eq!(group("Create here"), ["branch.create-here", "commit.worktree"]);
+                assert_eq!(group("Merge & rebase"), ["branch.merge-into-head", "branch.rebase-head-onto", "branch.ff-head"]);
+                assert_eq!(group("Graph"), ["view.hide", "view.solo"]);
+                assert_eq!(group("Delete tag"), ["tag.delete", "tag.delete-remote"]);
+            }
+            Target::Worktree { .. } => assert_eq!(group("Remove worktree"), ["worktree.remove", "worktree.remove-branch", "worktree.remove-branch-remote"]),
+            _ => unreachable!(),
+        }
+    }
 }
 
 #[test]
@@ -2115,7 +2175,7 @@ fn the_new_order_keeps_every_item() {
     let tree = fixture.repos[0].worktrees.iter().find(|tree| !tree.is_main).unwrap().clone();
     let terminal = desk.terminals[0].clone();
     // Baseline action names, collected before the menu reorder, for every affected target shape.
-    let branch = "branch.apply-patch branch.checkout branch.create-here branch.diff-wip branch.open-forge copy.link copy.name copy.sha git.agent pr.start tag.create-here view.hide view.solo work.start-agent";
+    let branch = "branch.apply-patch branch.checkout branch.create-here branch.diff-head branch.diff-wip branch.open-forge copy.link copy.name copy.sha git.agent pr.start tag.create-here view.hide view.solo work.start-agent";
     let local = "branch.delete branch.delete-force branch.pull branch.push branch.push-force branch.rename branch.set-upstream";
     let against_head = "branch.ff-head branch.merge-into-head branch.rebase-head-interactive branch.rebase-head-onto";
     let folder = "copy.path herdr.open open.editor open.finder open.herdr server.start";

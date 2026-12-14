@@ -783,12 +783,7 @@ fn right_click_dispatches_worktree_and_server_actions_for_the_clicked_branch(cx:
         cx.run_until_parked();
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            if id == "worktree.remove" {
-                // The destructive section is below the first viewport in this menu.
-                window.scroll("popup-menu", gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-900.))), cx);
-                window.render_frame(cx);
-            }
-            let mut menu = window.within("popup-menu");
+            let mut menu = if id == "server.stop-here" { crate::tests::open_submenu(window, "Dev server", cx) } else { window.within("popup-menu") };
             if id == "worktree.create" {
                 let start = menu.find_by_label("Start dev server: create a worktree first");
                 assert_eq!(start.disabled(), Some(true));
@@ -857,7 +852,7 @@ fn right_click_dispatches_for_the_ref_and_the_hidden_chip_can_reveal_it(cx: &mut
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        let mut popup = window.within("popup-menu");
+        let mut popup = crate::tests::open_submenu(window, "Graph", cx);
         let item = popup.find_by_label("Hide in graph");
         popup.click(item.path().last().unwrap().clone(), cx);
     })

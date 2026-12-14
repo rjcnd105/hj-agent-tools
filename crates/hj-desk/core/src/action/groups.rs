@@ -18,6 +18,57 @@ const GIT_WITH_AGENT: &str = "Git with Agent";
 const START_PR_WITH_AGENT: &str = "Start pull request with Agent";
 const NO_AGENT: &str = "no agent command in settings";
 
+pub(super) const COPY: &str = "Copy";
+
+/// A branch can use its existing "Create worktree" action; a tag cannot create another tag here.
+pub(super) fn create_here_items(menu: &mut Menu, target: &Target) {
+    menu.group("Create here", |m| {
+        m.add("branch.create-here", "Create branch here…").ask(vec![text("name", "Branch name", ""), check("checkout", "Check it out", true)]);
+        if !matches!(target, Target::Tag { .. }) {
+            m.add("tag.create-here", "Create tag here…").ask(vec![text("name", "Tag name", ""), text("message", "Message (annotated when filled)", "")]);
+        }
+        let source = match target {
+            Target::Commit { .. } => "commit",
+            Target::Tag { .. } => "tag",
+            _ => return,
+        };
+        m.add("commit.worktree", format!("Create worktree from this {source}…")).ask(vec![text("name", "Branch name", "")]);
+    });
+}
+
+pub(super) fn merge_items(menu: &mut Menu, name: &str, head: &str, interactive: bool) {
+    menu.group("Merge & rebase", |m| {
+        m.add("branch.merge-into-head", format!("Merge {name} into {head}"));
+        m.add("branch.rebase-head-onto", format!("Rebase {head} onto {name}"));
+        if interactive {
+            m.add("branch.rebase-head-interactive", format!("Interactive rebase {head} onto {name} (in Herdr)"));
+        }
+        m.add("branch.ff-head", format!("Fast-forward {head} to {name}"));
+    });
+}
+
+pub(super) fn graph_items(menu: &mut Menu) {
+    menu.group("Graph", |m| {
+        m.add("view.hide", "Hide in graph");
+        m.add("view.solo", "Solo in graph");
+    });
+}
+
+/// A ref with no Ticket links keeps "Open on the host" on the first level.
+pub(super) fn link_items(menu: &mut Menu, env: &Env, repo: &RepoEnv, forge_action: &str, text: &str) {
+    menu.group("Links", |menu| {
+        menu.add(forge_action, "Open on the host").disabled_if(repo.forge.is_none().then_some("no Bitbucket or GitHub remote"));
+        for key in TicketKey::find_all(text) {
+            if let Some(url) = env.config.ticket_url(&key) {
+                menu.add(format!("open.url:{url}"), format!("Open {} in Jira", key.as_str()));
+            } else {
+                menu.add(format!("ticket.unavailable:{key}"), format!("Open {key}"))
+                    .disabled_if(Some("Configure this ticket’s project and tracker in Settings"));
+            }
+        }
+    });
+}
+
 /// What an "Open with" submenu opens.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Opened {

@@ -784,6 +784,12 @@ Actions, Filter and Refresh are always in the row.
   untitled sections still use separators.
 - Work Items, branches and Tickets start with Agent & Workspace. For branches
   and Worktrees, actions with confirmations are grouped last under Destructive.
+- Keep the first level stable: the Git section starts with the two comparisons,
+  checkout and (for local branches) pull and push. Keep the branch or tag name,
+  commit SHA and Worktree path directly copyable on their respective targets.
+- Fold related variants (creation, merge/rebase, links, graph visibility,
+  secondary copies, deletion) one level deep. A lone choice stays direct.
+  The Actions palette searches the individual commands without opening a submenu.
 
 ## Tooltips
 

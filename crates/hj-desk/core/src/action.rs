@@ -374,6 +374,19 @@ impl Menu {
         self.title = Some(title);
     }
 
+    /// Keep related choices contiguous for the popup, but never hide a single action behind a flyout.
+    fn group(&mut self, title: &'static str, add: impl FnOnce(&mut Self)) {
+        let start = self.items.len();
+        add(self);
+        let choices = &mut self.items[start..];
+        if choices.len() > 1 {
+            for item in choices {
+                debug_assert!(item.section == self.section && item.submenu.is_none());
+                item.under(title);
+            }
+        }
+    }
+
     fn add(&mut self, id: impl Into<String>, label: impl Into<String>) -> &mut MenuItem {
         self.items.push(MenuItem {
             id: id.into(),
@@ -636,17 +649,6 @@ fn required<'a>(answers: &'a Answers, key: &str, what: &str) -> Result<&'a str> 
     }
 }
 
-/// One tracker link per ticket key in `text`; a bare key can be ambiguous.
-fn ticket_links(menu: &mut Menu, env: &Env, text: &str) {
-    for key in TicketKey::find_all(text) {
-        if let Some(url) = env.config.ticket_url(&key) {
-            menu.add(format!("open.url:{url}"), format!("Open {} in Jira", key.as_str()));
-        } else {
-            menu.add(format!("ticket.unavailable:{key}"), format!("Open {key}")).disabled_if(Some("Configure this ticket’s project and tracker in Settings"));
-        }
-    }
-}
-
 /// Untitled folder actions for targets that still use the old menu layout.
 fn folder_items(menu: &mut Menu, env: &Env, dir: &Path) {
     for terminal in env.terminals.iter().filter(|t| t.is_agent() && t.is_in(dir)) {
@@ -715,17 +717,20 @@ fn root_agents<'a>(agents: impl Iterator<Item = &'a Terminal> + Clone, all_termi
 }
 
 fn server_items(menu: &mut Menu, item: Option<&WorkItem>, binding: Option<&str>, can_start: bool) {
-    let mut servers = item.into_iter().flat_map(|item| &item.servers);
-    if let Some(url) = servers.clone().find_map(|t| t.urls().into_iter().next()) {
-        menu.add(format!("open.url:{url}"), "Open dev server");
-    }
-    if servers.any(|t| t.labels.contains_key("hj-desk.server")) {
-        if binding.is_none() {
-            menu.add("server.stop-here", "Stop dev server");
+    menu.group("Dev server", |menu| {
+        let mut servers = item.into_iter().flat_map(|item| &item.servers);
+        if let Some(url) = servers.clone().find_map(|t| t.urls().into_iter().next()) {
+            menu.add(format!("open.url:{url}"), "Open dev server");
         }
-    } else {
-        menu.add(format!("server.start{}", binding.unwrap_or("")), "Start dev server").disabled_if((!can_start).then_some("no dev server command configured"));
-    }
+        if servers.any(|t| t.labels.contains_key("hj-desk.server")) {
+            if binding.is_none() {
+                menu.add("server.stop-here", "Stop dev server");
+            }
+        } else {
+            menu.add(format!("server.start{}", binding.unwrap_or("")), "Start dev server")
+                .disabled_if((!can_start).then_some("no dev server command configured"));
+        }
+    });
 }
 
 fn view_pr_item(menu: &mut Menu, pr: &PullRequest) {
@@ -1018,9 +1023,7 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
                 m.add("worktree.create", "Create worktree");
             }
             m.add("copy.name", "Copy branch name");
-            m.section("Links");
-            m.add("branch.open-forge", "Open on the host").disabled_if(repo_env.forge.is_none().then_some("no Bitbucket or GitHub remote"));
-            ticket_links(&mut m, env, name);
+            review_scope_items(&mut m, target, env);
             m.section("Git");
             m.add(DIFF_HEAD, repo_env.compare_head_label()).disabled_if(repo_env.comparison_head(name, kind).err());
             m.add("branch.diff-wip", "Compare with working directory");
@@ -1028,55 +1031,52 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
                 m.add("branch.checkout", format!("Checkout {name}")).disabled_if(dir.map(|dir| local_checkout_blocker(repo_env.checkout_path(), dir)));
                 m.add("branch.pull", "Pull (fast-forward only)").disabled_if(upstream.is_none().then_some("no upstream"));
                 m.add("branch.push", if upstream.is_some() { "Push".to_owned() } else { "Push and set upstream".to_owned() });
-                m.add("branch.set-upstream", "Set upstream…").ask(vec![branch_field(
-                    "upstream",
-                    "Upstream",
-                    repo,
-                    BranchScope::Remote,
-                    upstream.clone().unwrap_or_else(|| format!("origin/{name}")),
-                )]);
+                m.group("Branch settings", |m| {
+                    m.add("branch.set-upstream", "Set upstream…").ask(vec![branch_field(
+                        "upstream",
+                        "Upstream",
+                        repo,
+                        BranchScope::Remote,
+                        upstream.clone().unwrap_or_else(|| format!("origin/{name}")),
+                    )]);
+                    m.add("branch.rename", "Rename…").ask(vec![text("name", "New name", name.clone())]);
+                });
             } else {
                 m.add("branch.checkout", format!("Checkout {name} as a local branch"));
             }
             if let Some(head) = head.filter(|head| *head != name) {
-                m.add("branch.merge-into-head", format!("Merge {name} into {head}"));
-                m.add("branch.rebase-head-onto", format!("Rebase {head} onto {name}"));
-                m.add("branch.rebase-head-interactive", format!("Interactive rebase {head} onto {name} (in Herdr)"));
-                m.add("branch.ff-head", format!("Fast-forward {head} to {name}"));
+                groups::merge_items(&mut m, name, head, true);
             }
-            m.add("branch.create-here", "Create branch here…").ask(vec![text("name", "Branch name", ""), check("checkout", "Check it out", true)]);
-            m.add("tag.create-here", "Create tag here…").ask(vec![text("name", "Tag name", ""), text("message", "Message (annotated when filled)", "")]);
-            if is_local {
-                m.add("branch.rename", "Rename…").ask(vec![text("name", "New name", name.clone())]);
-            }
+            groups::create_here_items(&mut m, target);
             m.add("branch.apply-patch", "Apply patch…").ask(vec![text("path", "Patch file", "")]);
-            m.section("View and copy");
-            m.add("view.hide", "Hide in graph");
-            m.add("view.solo", "Solo in graph");
-            m.add("copy.sha", "Copy commit sha");
-            m.add("copy.link", "Copy link to branch").disabled_if(repo_env.forge.is_none().then_some("no Bitbucket or GitHub remote"));
-            if folder.is_some() {
-                m.add("copy.path", "Copy path");
-            }
-            review_scope_items(&mut m, target, env);
+            m.group(groups::COPY, |m| {
+                m.add("copy.sha", "Copy commit sha");
+                m.add("copy.link", "Copy link to branch").disabled_if(repo_env.forge.is_none().then_some("no Bitbucket or GitHub remote"));
+                if folder.is_some() {
+                    m.add("copy.path", "Copy path");
+                }
+            });
+            groups::link_items(&mut m, env, repo_env, "branch.open-forge", name);
+            groups::graph_items(&mut m);
             m.section("Destructive");
             if is_local {
                 m.add("branch.push-force", "Force push (with lease)").confirm(format!("Overwrite {name} on the remote with your local branch?"));
                 if let Some(d) = dir.filter(|d| !repo_env.protects_checkout(d)) {
                     m.add("worktree.remove", "Remove worktree").confirm(format!("Remove the worktree at {}? The branch stays.", d.display()));
                 }
-                m.add("branch.delete", format!("Delete {name}"))
-                    .confirm(format!("Delete the local branch {name}?"))
-                    .disabled_if(dir.is_some().then_some("checked out; remove its worktree or switch away first"));
-                m.add("branch.delete-force", format!("Delete {name} even if unmerged"))
-                    .confirm(format!("Delete {name} and lose any commits that are only on it?"))
-                    .disabled_if(dir.is_some().then_some("checked out; remove its worktree or switch away first"));
-                if let Some(upstream) = upstream {
-                    m.add("branch.delete-remote", format!("Delete {upstream}")).confirm(format!("Delete {upstream} on the remote?"));
-                    m.add("branch.delete-both", format!("Delete {name} and {upstream}"))
-                        .confirm(format!("Delete {name} here and {upstream} on the remote?"))
-                        .disabled_if(dir.is_some().then_some("checked out; remove its worktree or switch away first"));
-                }
+                m.group("Delete branch", |m| {
+                    let checked_out = dir.is_some().then_some("checked out; remove its worktree or switch away first");
+                    m.add("branch.delete", format!("Delete {name}")).confirm(format!("Delete the local branch {name}?")).disabled_if(checked_out);
+                    m.add("branch.delete-force", format!("Delete {name} even if unmerged"))
+                        .confirm(format!("Delete {name} and lose any commits that are only on it?"))
+                        .disabled_if(checked_out);
+                    if let Some(upstream) = upstream {
+                        m.add("branch.delete-remote", format!("Delete {upstream}")).confirm(format!("Delete {upstream} on the remote?"));
+                        m.add("branch.delete-both", format!("Delete {name} and {upstream}"))
+                            .confirm(format!("Delete {name} here and {upstream} on the remote?"))
+                            .disabled_if(checked_out);
+                    }
+                });
             } else {
                 m.add("branch.delete-remote", format!("Delete {name}")).confirm(format!("Delete {name} on the remote?"));
             }
@@ -1087,9 +1087,7 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
             };
             let head = repo_env.head().unwrap_or("HEAD");
             m.add("commit.checkout", "Checkout this commit (detached)");
-            m.add("branch.create-here", "Create branch here…").ask(vec![text("name", "Branch name", ""), check("checkout", "Check it out", true)]);
-            m.add("tag.create-here", "Create tag here…").ask(vec![text("name", "Tag name", ""), text("message", "Message (annotated when filled)", "")]);
-            m.add("commit.worktree", "Create worktree from this commit…").ask(vec![text("name", "Branch name", "")]);
+            groups::create_here_items(&mut m, target);
             m.sep();
             if *is_head {
                 m.add("commit.reword", "Edit commit message…").ask(vec![Field {
@@ -1113,11 +1111,12 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
             m.add("diff.open", "Show changes");
             m.add("commit.diff-wip", "Compare with working directory");
             m.add("commit.patch", "Create patch from commit");
-            m.add("commit.open-forge", "Open on the host").disabled_if(repo_env.forge.is_none().then_some("no Bitbucket or GitHub remote"));
-            ticket_links(&mut m, env, subject);
+            groups::link_items(&mut m, env, repo_env, "commit.open-forge", subject);
             m.add("copy.sha", "Copy commit sha");
-            m.add("copy.subject", "Copy commit message");
-            m.add("copy.link", "Copy link to this commit").disabled_if(repo_env.forge.is_none().then_some("no Bitbucket or GitHub remote"));
+            m.group(groups::COPY, |m| {
+                m.add("copy.subject", "Copy commit message");
+                m.add("copy.link", "Copy link to this commit").disabled_if(repo_env.forge.is_none().then_some("no Bitbucket or GitHub remote"));
+            });
         }
         Target::Commits { repo, shas } => {
             if let Ok(repo) = env.repo(repo)
@@ -1136,12 +1135,9 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
         Target::Tag { repo, name } => {
             let head = env.repo(repo).ok().and_then(RepoEnv::head).unwrap_or("HEAD");
             m.add("tag.checkout", format!("Checkout {name} (detached)"));
-            m.add("branch.create-here", "Create branch here…").ask(vec![text("name", "Branch name", ""), check("checkout", "Check it out", true)]);
-            m.add("commit.worktree", "Create worktree from this tag…").ask(vec![text("name", "Branch name", "")]);
+            groups::create_here_items(&mut m, target);
             m.sep();
-            m.add("branch.merge-into-head", format!("Merge {name} into {head}"));
-            m.add("branch.rebase-head-onto", format!("Rebase {head} onto {name}"));
-            m.add("branch.ff-head", format!("Fast-forward {head} to {name}"));
+            groups::merge_items(&mut m, name, head, false);
             m.add("commit.reset:soft", "Soft: keep all changes staged").under("Reset to this tag");
             m.add("commit.reset:mixed", "Mixed: keep changes unstaged").under("Reset to this tag");
             m.add("commit.reset:hard", "Hard: discard all changes")
@@ -1151,11 +1147,12 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
             m.add("tag.push", "Push tag");
             m.add("tag.annotate", format!("Annotate {name}…")).ask(vec![text("message", "Message", "")]);
             m.sep();
-            m.add("tag.delete", format!("Delete {name} locally")).confirm(format!("Delete the tag {name}?"));
-            m.add("tag.delete-remote", format!("Delete {name} on the remote")).confirm(format!("Delete the tag {name} on the remote?"));
+            m.group("Delete tag", |m| {
+                m.add("tag.delete", format!("Delete {name} locally")).confirm(format!("Delete the tag {name}?"));
+                m.add("tag.delete-remote", format!("Delete {name} on the remote")).confirm(format!("Delete the tag {name} on the remote?"));
+            });
             m.sep();
-            m.add("view.hide", "Hide in graph");
-            m.add("view.solo", "Solo in graph");
+            groups::graph_items(&mut m);
             m.add("copy.name", "Copy tag name");
         }
         Target::Stash { name, .. } => {
@@ -1182,6 +1179,7 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
             if tree.branch.is_some() {
                 m.add("copy.name", "Copy branch name");
             }
+            review_scope_items(&mut m, target, env);
             m.sep();
             if tree.locked {
                 m.add("worktree.unlock", "Unlock worktree");
@@ -1190,18 +1188,21 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
             }
             m.add("worktree.prune", "Prune stale worktree records");
             m.add("copy.path", "Copy path");
-            review_scope_items(&mut m, target, env);
             m.section("Destructive");
             let why = (tree.is_main || env.repo(repo).is_ok_and(|repo| repo.protects_checkout(&tree.path))).then_some("the repository's own checkout");
-            m.add("worktree.remove", "Remove worktree").confirm(format!("Remove the worktree at {}? The branch stays.", tree.path.display())).disabled_if(why);
-            if let Some(branch) = &tree.branch {
-                m.add("worktree.remove-branch", "Remove worktree and delete branch")
-                    .confirm(format!("Remove the worktree and delete {branch}?"))
+            m.group("Remove worktree", |m| {
+                m.add("worktree.remove", "Remove worktree")
+                    .confirm(format!("Remove the worktree at {}? The branch stays.", tree.path.display()))
                     .disabled_if(why);
-                m.add("worktree.remove-branch-remote", "Remove worktree and delete branch (local and remote)")
-                    .confirm(format!("Remove the worktree, delete {branch} here and delete it on the remote?"))
-                    .disabled_if(why);
-            }
+                if let Some(branch) = &tree.branch {
+                    m.add("worktree.remove-branch", "Remove worktree and delete branch")
+                        .confirm(format!("Remove the worktree and delete {branch}?"))
+                        .disabled_if(why);
+                    m.add("worktree.remove-branch-remote", "Remove worktree and delete branch (local and remote)")
+                        .confirm(format!("Remove the worktree, delete {branch} here and delete it on the remote?"))
+                        .disabled_if(why);
+                }
+            });
         }
         Target::File { path, staged, unstaged, .. } => {
             let conflicted = *unstaged == Some(Change::Conflicted);

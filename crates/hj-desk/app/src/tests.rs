@@ -1,5 +1,5 @@
 use crate::desk::{self, HjDesk};
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{ScopedWindow, TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds, point, px, size};
 
 pub(crate) fn find_desk_tab(tabs: &gpui_kit::test::ScopedWindow<'_>, name: &str) -> gpui_kit::test::ElementSnapshot {
@@ -8,6 +8,12 @@ pub(crate) fn find_desk_tab(tabs: &gpui_kit::test::ScopedWindow<'_>, name: &str)
         .into_iter()
         .find(|tab| tab.label().is_some_and(|label| label == name || label.starts_with(&prefix)))
         .unwrap_or_else(|| panic!("no Desk tab named {name}"))
+}
+
+pub(crate) fn open_submenu<'a>(window: &'a mut gpui_kit::Window, label: &str, cx: &mut gpui_kit::App) -> ScopedWindow<'a> {
+    let trigger = window.within("popup-menu").find_by_label(label);
+    window.pointer_move(trigger.bounds().center(), None, cx);
+    window.within("submenu")
 }
 
 pub(crate) fn open_demo(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<HjDesk>) {
@@ -19,7 +25,7 @@ pub(crate) fn open_demo_with_refs_visible(cx: &mut TestAppContext) -> (AnyWindow
     open_demo_at_height(cx, 2600.)
 }
 
-fn open_demo_at_height(cx: &mut TestAppContext, height: f32) -> (AnyWindowHandle, Entity<HjDesk>) {
+pub(crate) fn open_demo_at_height(cx: &mut TestAppContext, height: f32) -> (AnyWindowHandle, Entity<HjDesk>) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         desk::init(cx);
@@ -64,7 +70,7 @@ fn every_ui_answer_in_the_parity_map_is_in_the_window(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        let mut popup = window.within("popup-menu");
+        let mut popup = open_submenu(window, "Graph", cx);
         let hide = popup.find_by_label("Hide in graph");
         popup.click(hide.path().last().unwrap().clone(), cx);
     })
