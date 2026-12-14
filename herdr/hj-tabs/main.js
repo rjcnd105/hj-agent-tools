@@ -307,6 +307,7 @@ export default class Tabs extends View {
     const panel = find(root, "panel"), body = find(root, "panel-body");
     const enabled = shared("workspace.panels") ?? ["files", "changes"];
     const hasTeams = Boolean(find(root, "teams"));
+    const hasTrailingBar = Boolean(find(root, "artifacts-entry") || find(root, "skillshare-toggle"));
     const panelIds = hasTeams && !enabled.includes("teams") ? [...enabled, "teams"] : enabled;
     this.syncPanel(space, panel, body, panelIds);
     const panelButton = (id, label, icon) => {
@@ -319,7 +320,7 @@ export default class Tabs extends View {
           else { run("layout.select", { stack: "panel-body", child: id }); run("layout.show", { id: "panel" }); }
         }).child(svg(icon).size(14)).child(label);
     };
-    return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
+    return h_flex().size_full().min_w(0).pl(lightsPadding).pr(hasTrailingBar ? 3 : 10).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
       .on_mouse_up("left", () => { this.pressed = null; })
       .on_scroll_wheel(e => this.wheel(e))
       .child(h_flex().id("tab-scroll").flex_1().min_w(0).h_full().items_center().gap(3).overflow_x_scrollbar().track_scroll(this.scroll)
