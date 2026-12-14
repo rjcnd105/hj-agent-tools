@@ -3230,7 +3230,7 @@ fn lane_canvas(
         |_, _, _| (),
         move |bounds, _, window, cx| {
             let target = highlighted(cx);
-            let radius = (if (head || merge) && !target { 4. } else { 3. }) * scale;
+            let radius = (if head && !merge && !target { 4. } else { 3. }) * scale;
             let x = |lane| bounds.left() + lane_offset_scaled(lane, scale);
             let mid = bounds.center().y;
             let color = |lane: usize| if lanes.overflow && lane == capacity - 1 { muted } else { colors[lane % colors.len()] };

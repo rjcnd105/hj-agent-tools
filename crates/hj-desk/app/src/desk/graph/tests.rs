@@ -612,6 +612,12 @@ fn graph_marks_ordered_merge_parents_and_direct_children(cx: &mut TestAppContext
     });
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
+        let band = window.within(merge.clone()).find("graph-lane-band").bounds();
+        let scale = window.scale_factor();
+        let center = point(band.left(), band.center().y).scale(scale);
+        let marker = window.painted_quads().into_iter().find(|quad| quad.bounds.center() == center).expect("merge marker");
+        assert_eq!(marker.bounds.size, gpui_kit::size(px(6.), px(6.)).scale(scale));
+        assert_eq!(marker.corner_radii.top_left, px(1.).scale(scale));
         window.within(merge.clone()).click("graph-subject", cx);
         assert!(window.find(merge.clone()).label().unwrap().contains("Merge · 3 parents"));
         assert_eq!(window.within(first).find("graph-relationship").label(), Some("Parent 1"));
