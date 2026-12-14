@@ -84,7 +84,7 @@ use tickets::TicketsPane;
 use work::WorkPane;
 use worktrees::WorktreesPane;
 
-gpui_kit::assets::icon_assets!(ToolbarIcons, [Archive, ArchiveRestore, ArrowDownToLine, Blend, GitBranch, GitBranchPlus, Redo2, Undo2]);
+gpui_kit::assets::icon_assets!(ToolbarIcons, [Archive, ArchiveRestore, ArrowDownToLine, GitBranch, GitBranchPlus, Redo2, Undo2]);
 
 const FILTER_PLACEHOLDER: &str = "Filter Desk";
 const FILTER_LABEL: &str = "Filter Tickets, Work, Worktrees and Pull requests";
@@ -2561,7 +2561,7 @@ impl HjDesk {
         let current = toolbar_glyph(
             Button::new("toolbar-current").accessibility_id("toolbar-current").ghost().small(),
             "toolbar-current",
-            toolbar_icon(AssetIcon::Blend),
+            Icon::default().data(include_bytes!("../../assets/current.svg")),
             24.,
             cx,
         )
