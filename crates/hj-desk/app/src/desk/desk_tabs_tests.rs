@@ -160,6 +160,44 @@ fn titlebar_bell_keeps_last_known_attention_while_herdr_is_unreachable(cx: &mut 
 }
 
 #[gpui_kit::test]
+fn toolbar_previews_commit_recovery_and_the_toast_redoes_that_change(cx: &mut TestAppContext) {
+    let (handle, desk) = open_demo(cx);
+    wait_for_first_snapshot(cx, &desk);
+    let (runner, repo) = cx.read(|cx| {
+        let desk = desk.read(cx);
+        (desk.session.as_ref().unwrap().backend.runner.clone(), desk.snapshot.repo_env("shop").unwrap().path.clone())
+    });
+    let git = |args: &[&str]| runner.run(&hj_desk_core::git::git(&repo).args(args.iter().copied())).unwrap().ok().unwrap();
+    let parent = git(&["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("recovery.txt"), "commit me\n").unwrap();
+    git(&["add", "recovery.txt"]);
+    git(&["commit", "-qm", "Recover this", "--", "recovery.txt"]);
+    let expected = git(&["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("recovery.txt"), "keep this edit\n").unwrap();
+    frame(cx, handle, |window, cx| {
+        cx.set_reduce_motion(true);
+        desk.update(cx, |desk, cx| desk.refresh(RefreshKind::Keep, window, cx));
+    });
+    cx.run_until_parked();
+    frame(cx, handle, |window, cx| {
+        let undo = window.find("toolbar-undo");
+        let tip = undo.description().unwrap();
+        assert!(tip.contains(&parent[..8]) && tip.contains("index and files unchanged"), "{tip}");
+        window.click("toolbar-undo", cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(git(&["rev-parse", "HEAD"]), parent);
+    assert_eq!(git(&["show", ":recovery.txt"]), "commit me\n");
+    frame(cx, handle, |window, cx| {
+        assert!(window.find("action-toast-message").label().unwrap().contains("Recover this"));
+        window.click("history-toast-redo", cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(git(&["rev-parse", "HEAD"]), expected);
+    assert_eq!(std::fs::read_to_string(repo.join("recovery.txt")).unwrap(), "keep this edit\n");
+}
+
+#[gpui_kit::test]
 fn repository_toolbar_undo_and_redo_follow_the_real_checkout(cx: &mut TestAppContext) {
     use hj_desk_core::git::git;
 
@@ -192,7 +230,7 @@ fn repository_toolbar_undo_and_redo_follow_the_real_checkout(cx: &mut TestAppCon
         let undo = window.find("toolbar-undo");
         assert_ne!(undo.disabled(), Some(true));
         assert_eq!(undo.label(), Some("Undo checkout toolbar-demo"));
-        assert_eq!(undo.description(), Some("Undo checkout toolbar-demo"));
+        assert_eq!(undo.description(), Some(format!("Undo checkout toolbar-demo · Switch to {original}").as_str()));
         window.press("cmd-f", cx);
         window.input("temporary filter", cx);
         window.press("cmd-z", cx);

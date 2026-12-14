@@ -2501,6 +2501,13 @@ impl HjDesk {
                 let item = lookup(command.action);
                 let label = command.label(item);
                 let help = match command.action {
+                    "repo.undo" | "repo.redo" if let Some(env) = repo.and_then(|id| self.snapshot.repo_env(id)) => {
+                        let offer = if command.action == "repo.undo" { &env.undo.undo } else { &env.undo.redo };
+                        match offer {
+                            hj_desk_core::undo::Offer::Ready { plan, .. } => format!("{label} · {}", plan.effect()),
+                            _ => label.to_string(),
+                        }
+                    }
                     "repo.fetch" => "Fetch (⌥-click: Fetch all repositories)".to_owned(),
                     "repo.pull:ff" if item.is_some_and(|item| item.disabled.is_none()) => "Pull · fast-forward".into(),
                     _ => label.to_string(),

@@ -84,18 +84,20 @@ fn unmerged(runner: &dyn Runner, dir: &Path, path: Option<&str>) -> Result<Vec<S
     Ok(files)
 }
 
+impl Kind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Merge { .. } => "merge",
+            Self::Rebase { .. } => "rebase",
+        }
+    }
+}
+
 impl Operation {
     pub fn read(runner: &dyn Runner, dir: &Path) -> Result<Option<Self>> {
         let Some(kind) = in_progress(dir)? else { return Ok(None) };
         let head = runner.run(&read(dir).args(["rev-parse", "--verify", "HEAD"]))?.ok()?.trim_end().to_owned();
         Ok(Some(Self { kind, head, conflicts: unmerged(runner, dir, None)? }))
-    }
-
-    pub fn name(&self) -> &'static str {
-        match self.kind {
-            Kind::Merge { .. } => "merge",
-            Kind::Rebase { .. } => "rebase",
-        }
     }
 
     pub fn title(&self) -> String {
@@ -116,7 +118,7 @@ impl Operation {
     }
 
     pub(crate) fn finish(&self, runner: &dyn Runner, dir: &Path, how: Finish) -> Result<()> {
-        ensure!(Self::read(runner, dir)?.as_ref() == Some(self), "The {} changed. Check its current progress first.", self.name());
+        ensure!(Self::read(runner, dir)?.as_ref() == Some(self), "The {} changed. Check its current progress first.", self.kind.name());
         let flag = match how {
             Finish::Abort => "--abort",
             Finish::Continue => {
@@ -124,7 +126,7 @@ impl Operation {
                 "--continue"
             }
         };
-        runner.run_action(&git(dir).args([self.name(), flag]))?.ok()?;
+        runner.run_action(&git(dir).args([self.kind.name(), flag]))?.ok()?;
         Ok(())
     }
 }

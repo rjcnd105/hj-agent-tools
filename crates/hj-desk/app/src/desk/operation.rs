@@ -47,8 +47,11 @@ impl HjDesk {
         let review = if remaining == 0 { "Review staged" } else { "Resolve" };
         let (review_dir, repo, first) = (dir.clone(), repo.to_owned(), op.conflicts.first().cloned());
         let review_tip = dir.display().to_string();
-        let context =
-            if op.name() == "rebase" { "Current = rebased base · Incoming = commit being replayed" } else { "Current = checked out · Incoming = merging in" };
+        let context = if op.kind.name() == "rebase" {
+            "Current = rebased base · Incoming = commit being replayed"
+        } else {
+            "Current = checked out · Incoming = merging in"
+        };
         let command = |key: &'static str, id: &'static str, label: &'static str| {
             let target = target.clone();
             let resume = id == "changes.continue";

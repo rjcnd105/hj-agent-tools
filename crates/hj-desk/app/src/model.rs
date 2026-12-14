@@ -823,6 +823,7 @@ pub fn lane(target: &Target, steps: &[Step], snapshot: &Snapshot) -> Lane {
         Step::View(_) | Step::Ticket { .. } | Step::Forge { .. } => true,
         Step::Run(cmd) => matches!(cmd.program.as_str(), "open" | "pbcopy" | "hc" | "herdr-app"),
         Step::Index { .. }
+        | Step::History(_)
         | Step::FinishOperation { .. }
         | Step::ApplyHunk(_)
         | Step::GenerateMessage { .. }

@@ -33,9 +33,8 @@ impl Repo {
     /// Presses a button: the tooltip it showed, after running its command.
     fn press(&self, which: fn(&hj_desk_core::undo::Offers) -> &Offer) -> String {
         let offers = offers(&System, self.path()).unwrap();
-        let Offer::Ready { label, cmd } = which(&offers) else { panic!("the button is off: {:?}", which(&offers)) };
-        let out = System.run(cmd).unwrap();
-        assert_eq!(out.code, 0, "{}", out.stderr);
+        let Offer::Ready { label, plan } = which(&offers) else { panic!("the button is off: {:?}", which(&offers)) };
+        plan.apply(&System).unwrap();
         label.clone()
     }
 
@@ -93,6 +92,16 @@ fn a_checkout_goes_back_to_the_branch_it_left() {
 }
 
 #[test]
+fn moving_the_destination_branch_invalidates_checkout_undo() {
+    let repo = Repo::new();
+    repo.sh("git checkout -qb original && git commit -q --allow-empty -m two && git checkout -qb feature");
+    let Offer::Ready { plan, .. } = offers(&System, repo.path()).unwrap().undo else { panic!() };
+    repo.sh("git branch -f original main");
+    assert!(plan.apply(&System).is_err());
+    assert_eq!(repo.sh("git branch --show-current"), "feature");
+}
+
+#[test]
 fn a_reset_and_an_amend_can_be_undone() {
     let repo = Repo::new();
     repo.sh("git commit -q --allow-empty -m two && git reset -q --soft HEAD~1");
@@ -112,13 +121,46 @@ fn what_git_cannot_reverse_safely_is_not_offered() {
 }
 
 #[test]
+fn undo_checkout_cannot_restore_a_file_named_like_a_deleted_branch() {
+    let repo = Repo::new();
+    repo.sh("echo original >main && git add main && git commit -qm tracked && git checkout -qb topic");
+    let offered = offers(&System, repo.path()).unwrap();
+    repo.sh("git branch -D main && echo manual >main");
+    let Offer::Ready { plan, .. } = offered.undo else { panic!() };
+    let result = plan.apply(&System);
+    assert_eq!(std::fs::read_to_string(repo.path().join("main")).unwrap(), "manual\n");
+    assert!(result.is_err());
+    assert_eq!(repo.sh("git branch --show-current"), "topic");
+}
+
+#[test]
+fn undo_checkout_rejects_a_new_reflog_even_if_the_commit_matches() {
+    let repo = Repo::new();
+    repo.sh("git checkout -qb topic");
+    let offered = offers(&System, repo.path()).unwrap();
+    repo.sh("git checkout -qb other");
+    let Offer::Ready { plan, .. } = offered.undo else { panic!() };
+    assert!(plan.apply(&System).is_err());
+    assert_eq!(repo.sh("git branch --show-current"), "other");
+}
+
+#[test]
+fn undo_is_unavailable_even_for_a_clean_paused_merge() {
+    let repo = Repo::new();
+    repo.sh("git checkout -qb side && git commit -q --allow-empty -m side && git checkout -q main && git merge --no-ff --no-commit side");
+    for action in [undo, redo] {
+        assert!(repo.off(action).contains("merge"));
+    }
+}
+
+#[test]
 fn a_stale_undo_fails_instead_of_dropping_a_newer_commit() {
     let repo = Repo::new();
     repo.sh("git commit -q --allow-empty -m two");
     let offers = offers(&System, repo.path()).unwrap();
     // An agent commits after the toolbar read its offer.
     repo.sh("git commit -q --allow-empty -m three");
-    let Offer::Ready { cmd, .. } = offers.undo else { panic!() };
-    assert_ne!(System.run(&cmd).unwrap().code, 0);
+    let Offer::Ready { plan, .. } = offers.undo else { panic!() };
+    assert!(plan.apply(&System).is_err());
     assert_eq!(repo.sh("git log -1 --format=%s"), "three");
 }

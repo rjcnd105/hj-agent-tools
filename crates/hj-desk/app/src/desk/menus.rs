@@ -43,6 +43,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod history;
 mod sync;
 
 pub(super) type OnDone = Box<dyn FnOnce(&mut HjDesk, &Report, &mut Window, &mut Context<HjDesk>)>;
@@ -1098,7 +1099,9 @@ impl HjDesk {
             }
             Status::Note(message)
         } else {
-            let message: SharedString = if let Some(message) = running.push_message {
+            let message: SharedString = if let (Some(plan), Target::Repo { repo }) = (&report.history, &running.target) {
+                format!("{} · {repo} · {}", running.label, plan.effect()).into()
+            } else if let Some(message) = running.push_message {
                 message
             } else if running.action == "tickets.status" {
                 format!("{} — {} tickets moved", running.label, report.done.len()).into()
@@ -1106,7 +1109,12 @@ impl HjDesk {
                 format!("{} — done", running.label).into()
             };
             if success_toast {
-                window.push_notification(action_toast(NotificationType::Success, message.clone()), cx);
+                let toast = if let (Some(plan), Target::Repo { repo }) = (&report.history, &running.target) {
+                    history::toast(message.clone(), repo.clone(), &running.action, plan, cx.weak_entity())
+                } else {
+                    action_toast(NotificationType::Success, message.clone())
+                };
+                window.push_notification(toast, cx);
             }
             Status::Note(message)
         };

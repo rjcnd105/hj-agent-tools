@@ -44,7 +44,7 @@ pub struct RepoEnv {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical_path: Option<PathBuf>,
     pub server: Option<ServerSpec>,
-    /// Undo/Redo hold executable commands built from the current reflog; never cache them.
+    /// Undo/Redo depend on this checkout’s live reflog; never cache them.
     #[serde(skip)]
     pub undo: undo::Offers,
     #[serde(skip)]
@@ -464,6 +464,7 @@ pub enum ForgeOp {
 pub enum Step {
     Run(Cmd),
     ApplyHunk(Hunk),
+    History(Box<undo::Plan>),
     Index {
         dir: PathBuf,
         edit: IndexEdit,
@@ -2108,7 +2109,7 @@ pub fn plan(id: &str, target: &Target, answers: &Answers, env: &Env) -> Result<V
             let run = |args: &[&str]| Step::Run(git(&repo_env.path).args(args.iter().copied()));
             match name {
                 "repo.undo" | "repo.redo" => match if name == "repo.undo" { &repo_env.undo.undo } else { &repo_env.undo.redo } {
-                    undo::Offer::Ready { cmd, .. } => Ok(vec![Step::Run(cmd.clone())]),
+                    undo::Offer::Ready { plan, .. } => Ok(vec![Step::History(plan.clone())]),
                     undo::Offer::Not(why) => bail!("{why}"),
                 },
                 "repo.fetch" => Ok(vec![run(&["fetch", "--all", "--prune"])]),

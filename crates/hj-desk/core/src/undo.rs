@@ -10,14 +10,14 @@
 //! went stale (someone committed since) fails instead of dropping that commit.
 
 use crate::git::git;
-use crate::run::{Cmd, Runner};
-use anyhow::Result;
-use std::path::Path;
+use crate::run::Runner;
+use anyhow::{Result, bail, ensure};
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Offer {
     /// `label` is what the button's tooltip says, such as `Undo commit "Fix login"`.
-    Ready { label: String, cmd: Cmd },
+    Ready { label: String, plan: Box<Plan> },
     /// Why the button is off.
     Not(String),
 }
@@ -68,22 +68,69 @@ fn describe(message: &str) -> String {
     }
 }
 
-/// The command that reverses `message`, which moved HEAD from `before` to
-/// `after`, and marks the entry it writes with `mark` (`undo` or `redo`).
-fn reverse(worktree: &Path, message: &str, before: &str, after: &str, mark: &str) -> Option<Cmd> {
-    let note = format!("{mark}: {message}");
-    match change(message) {
-        // git names the entry after GIT_REFLOG_ACTION when it is set.
-        Change::Checkout { from, to } => {
-            let back_to = if mark == "undo" { from } else { to };
-            Some(git(worktree).env("GIT_REFLOG_ACTION", note).args(["checkout", back_to]))
+/// The exact reflog change shown to the user, not a request to reverse
+/// whichever entry happens to be newest when the queue reaches this job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    worktree: PathBuf,
+    original: String,
+    from: String,
+    to: String,
+    redo: bool,
+}
+
+impl Plan {
+    fn checkout(&self) -> Option<&str> {
+        match change(&self.original) {
+            Change::Checkout { from, to } => Some(if self.redo { to } else { from }),
+            _ => None,
         }
-        Change::Moved => Some(git(worktree).args(["update-ref", "-m", &note, "HEAD", before, after])),
-        Change::Other => None,
+    }
+
+    pub fn effect(&self) -> String {
+        match self.checkout() {
+            Some(name) => format!("Switch to {name}"),
+            None => format!("Local HEAD → {} · index and files unchanged", self.to.get(..8).unwrap_or(&self.to)),
+        }
+    }
+
+    pub fn inverse_matches(&self, offer: &Offer) -> bool {
+        let Offer::Ready { plan, .. } = offer else { return false };
+        self.worktree == plan.worktree && self.redo != plan.redo && self.original == plan.original && self.from == plan.to && self.to == plan.from
+    }
+
+    pub fn apply(&self, runner: &dyn Runner) -> Result<()> {
+        let live = offers(runner, &self.worktree)?;
+        let active = if self.redo { live.redo } else { live.undo };
+        ensure!(matches!(active, Offer::Ready { plan, .. } if *plan == *self), "Git history changed. Review the latest Undo or Redo first.");
+        let note = format!("{}: {}", if self.redo { "redo" } else { "undo" }, self.original);
+        let git = || git(&self.worktree);
+        let cmd = if let Some(name) = self.checkout() {
+            // checkout <name> can overwrite a file if the branch disappeared.
+            let branch = format!("refs/heads/{name}");
+            let tip = runner.run(&git().args(["rev-parse", "--verify", "--quiet", "--end-of-options", &branch]))?;
+            let switch = git().env("GIT_REFLOG_ACTION", &note).args(["switch", "--no-guess"]);
+            if tip.code == 0 {
+                ensure!(tip.stdout.trim_end() == self.to, "{name} moved. Check its latest commit before switching.");
+                switch.args(["--", name])
+            } else if name == self.to {
+                switch.args(["--detach", "--", &self.to])
+            } else {
+                bail!("Branch {name} is no longer available. Your checkout was not changed.");
+            }
+        } else {
+            git().args(["update-ref", "-m", &note, "HEAD", &self.to, &self.from])
+        };
+        runner.run_action(&cmd)?.ok()?;
+        Ok(())
     }
 }
 
 pub fn offers(runner: &dyn Runner, worktree: &Path) -> Result<Offers> {
+    if let Some(operation) = crate::git::operation::in_progress(worktree)? {
+        let off = Offer::Not(format!("Finish or abort the {} first", operation.name()));
+        return Ok(Offers { undo: off.clone(), redo: off });
+    }
     let out = runner.run(&git(worktree).args(["--no-optional-locks", "log", "-g", "-n2", "--format=%H%x1f%gs", "HEAD"]))?.ok()?;
     let entries: Vec<(&str, &str)> = out.lines().filter_map(|line| line.split_once('\x1f')).collect();
     let (after, newest, before) = match entries[..] {
@@ -92,17 +139,22 @@ pub fn offers(runner: &dyn Runner, worktree: &Path) -> Result<Offers> {
         [(_, newest)] => return Ok(Offers { undo: Offer::Not(format!("Cannot undo {}", describe(newest))), ..Offers::default() }),
         [] => return Ok(Offers::default()),
     };
+    let plan = |original: &str, redo| {
+        Box::new(Plan { worktree: worktree.to_owned(), original: original.to_owned(), from: after.to_owned(), to: before.to_owned(), redo })
+    };
     if let Some(undone) = newest.strip_prefix("undo: ") {
-        let redo = match reverse(worktree, undone, before, after, "redo") {
-            Some(cmd) => Offer::Ready { label: format!("Redo {}", describe(undone)), cmd },
-            None => Offer::Not("No recent undo to redo".into()),
+        let redo = if matches!(change(undone), Change::Other) {
+            Offer::Not("No recent undo to redo".into())
+        } else {
+            Offer::Ready { label: format!("Redo {}", describe(undone)), plan: plan(undone, true) }
         };
         return Ok(Offers { undo: Offer::Not(format!("The last change undid {}. Redo puts it back.", describe(undone))), redo });
     }
     let original = newest.strip_prefix("redo: ").unwrap_or(newest);
-    let undo = match reverse(worktree, original, before, after, "undo") {
-        Some(cmd) => Offer::Ready { label: format!("Undo {}", describe(original)), cmd },
-        None => Offer::Not(format!("Cannot undo {}. Only a checkout, a commit with a parent and a reset can be undone.", describe(original))),
+    let undo = match change(original) {
+        Change::Moved if before == after => Offer::Not("HEAD did not move. Reflog cannot restore unstaged edits.".into()),
+        Change::Other => Offer::Not(format!("Cannot undo {}. Only a checkout, a commit with a parent and a reset can be undone.", describe(original))),
+        _ => Offer::Ready { label: format!("Undo {}", describe(original)), plan: plan(original, false) },
     };
     Ok(Offers { undo, redo: Offer::Not("No recent undo to redo".into()) })
 }

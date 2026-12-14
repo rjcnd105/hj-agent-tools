@@ -6,17 +6,17 @@ pub(super) fn operation<'a>(env: &'a Env, dir: &Path) -> Option<&'a Operation> {
 }
 
 pub(super) fn menu(m: &mut Menu, dir: &Path, env: &Env) {
-    let branch = env.repos.iter().flat_map(|r| &r.worktrees).find(|t| &t.path == dir).and_then(|t| t.branch.clone()).unwrap_or_default();
+    let branch = env.repos.iter().flat_map(|r| &r.worktrees).find(|t| t.path == dir).and_then(|t| t.branch.clone()).unwrap_or_default();
     m.add("diff.open", "Open Draft in Changes");
     let op = operation(env, dir);
     let unresolved = op.filter(|op| !op.conflicts.is_empty()).map(|_| "Resolve conflicted files individually first");
     if let Some(op) = op {
-        m.add("changes.continue", format!("Continue {}", op.name())).disabled_if(unresolved);
-        m.add("changes.abort", format!("Abort {}…", op.name())).confirm(format!(
+        m.add("changes.continue", format!("Continue {}", op.kind.name())).disabled_if(unresolved);
+        m.add("changes.abort", format!("Abort {}…", op.kind.name())).confirm(format!(
             "Abort {} in {}? Git will try to restore the pre-{} checkout. Edits made during conflict resolution may be lost.",
-            op.name(),
+            op.kind.name(),
             dir.display(),
-            op.name()
+            op.kind.name()
         ));
         m.sep();
     }
