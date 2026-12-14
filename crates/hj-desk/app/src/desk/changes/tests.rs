@@ -497,6 +497,7 @@ fn resolve_preview_undo_and_continue_in_a_linked_checkout(cx: &mut TestAppContex
 #[gpui_kit::test]
 fn stage_and_unstage_a_hunk_without_leaving_the_diff(cx: &mut TestAppContext) {
     let (handle, _, runner, dir) = demo(cx);
+    cx.simulate_window_resize(handle, size(px(1590.), px(880.)));
     let path = dir.join("README.md");
     let git = |args: &[&str]| runner.run(&git::git(&dir).args(args.iter().copied())).unwrap().ok().unwrap();
     let base = (0..36).map(|i| format!("row {i}\n")).collect::<String>();
@@ -504,7 +505,7 @@ fn stage_and_unstage_a_hunk_without_leaving_the_diff(cx: &mut TestAppContext) {
     let both = first.replace("row 30\n", "leave\n");
     std::fs::write(&path, &base).unwrap();
     git(&["add", "README.md"]);
-    git(&["commit", "-qm", "base for partial commit", "--", "README.md"]);
+    git(&["commit", "-qm", "base for partial commit"]);
     std::fs::write(&path, &both).unwrap();
 
     frame(cx, handle, |window, cx| window.click(format!("work-item-shop-{MAIL}"), cx));
@@ -513,13 +514,19 @@ fn stage_and_unstage_a_hunk_without_leaving_the_diff(cx: &mut TestAppContext) {
     settle(cx, handle);
     frame(cx, handle, |window, cx| {
         assert_source(window, "ship");
+        assert_eq!(window.find("detail-Staged").label(), Some("Staged (0)"));
+        assert_eq!(window.find("detail-files").bounds().size.height, px(72.));
         window.click("diff-file.stage-hunk-README.md-2", cx);
     });
     settle(cx, handle);
     assert_eq!(git(&["show", ":README.md"]), first);
     frame(cx, handle, |window, cx| {
-        window.find("detail-staged-README.md");
-        window.find("detail-unstaged-README.md");
+        let list = window.find("detail-files").bounds();
+        assert_eq!(list.size.height, px(96.), "staging a hunk adds a visible row");
+        for name in ["detail-unstaged-README.md", "detail-staged-README.md"] {
+            let row = window.find(name).bounds();
+            assert!(row.top() >= list.top() && row.bottom() <= list.bottom(), "{name} should fit after staging: {row:?} vs {list:?}");
+        }
         assert_source(window, "leave");
         assert!(source(window, "ship").is_none(), "the staged hunk must leave Unstaged immediately");
         window.click("diff-staged", cx);
@@ -528,6 +535,7 @@ fn stage_and_unstage_a_hunk_without_leaving_the_diff(cx: &mut TestAppContext) {
     frame(cx, handle, |window, cx| {
         assert_source(window, "ship");
         assert!(source(window, "leave").is_none());
+        assert_eq!(window.find("detail-files").bounds().size.height, px(96.), "the staged row stays visible when reviewing its hunk");
         window.click("diff-file.unstage-hunk-README.md-2", cx);
     });
     settle(cx, handle);
@@ -847,6 +855,31 @@ fn a_file_far_below_the_viewport_is_not_read(cx: &mut TestAppContext) {
         }
     }
     assert!(read("lazy-39.txt"));
+}
+
+#[gpui_kit::test]
+fn new_files_are_visible_until_the_user_resizes_the_file_list(cx: &mut TestAppContext) {
+    let (handle, desk, _, dir) = demo(cx);
+    show_mail(cx, handle);
+    let change_dir = |cx: &mut TestAppContext, path: &str| {
+        std::fs::write(dir.join(path), "new file\n").unwrap();
+        frame(cx, handle, |window, cx| desk.update(cx, |desk, cx| desk.refresh_activated_detail(window, cx)));
+        settle(cx, handle);
+    };
+    let height = |cx: &mut TestAppContext| frame(cx, handle, |window, _| window.find("detail-files").bounds().size.height);
+    assert_eq!(height(cx), px(96.));
+    change_dir(cx, "visible.txt");
+    assert_eq!(height(cx), px(120.), "the staged file must not scroll away when an unstaged file appears");
+    frame(cx, handle, |window, cx| {
+        let list = window.find("detail-files").bounds();
+        let seam = point(list.center().x, window.find("Commits").bounds().top() - px(4.));
+        window.drag(seam, point(seam.x, seam.y - px(30.)), cx);
+    });
+    settle(cx, handle);
+    let resized = height(cx);
+    assert!(resized < px(120.));
+    change_dir(cx, "also-new.txt");
+    assert_eq!(height(cx), resized, "preserve the user's split");
 }
 
 #[gpui_kit::test]

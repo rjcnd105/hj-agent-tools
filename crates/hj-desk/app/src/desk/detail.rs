@@ -16,7 +16,7 @@ use gpui_kit::component::{
     input::{InlineToken, Input, InputEvent, InputState, Textarea, TextareaState},
     list::ListItem,
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
-    resizable::{resizable_panel, v_resizable},
+    resizable::{ResizableState, resizable_panel, v_resizable},
     scroll::Scrollbar,
     spinner::Spinner,
     tag::Tag,
@@ -793,6 +793,7 @@ struct CommitBox {
     no_verify: bool,
     push: bool,
     generate_problem: Option<String>,
+    manual_split: Option<Entity<ResizableState>>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -817,6 +818,7 @@ impl CommitBox {
             no_verify: initial("no_verify") == "true",
             push: initial("push") == "true",
             generate_problem: choices.iter().find(|item| item.id == GENERATE).and_then(|item| item.disabled.clone()),
+            manual_split: None,
             _subscriptions: [summary_subscription, body_subscription],
         }
     }
@@ -3065,9 +3067,17 @@ impl HjDesk {
         let heading = self.render_git_metadata(detail, cx);
         let body = if let Some((dir, form)) = detail.dir.as_ref().zip(self.detail.commit_box.as_ref()) {
             div()
+                .id(("detail-git-layout", self.detail.revision))
                 .size_full()
                 .child(
-                    v_resizable(("detail-git-layout", self.detail.revision))
+                    // Re-measure after a row appears or disappears, unless the user dragged the divider.
+                    v_resizable(("detail-file-rows", self.detail.files.len()))
+                        .when_some(form.manual_split.as_ref(), |split, state| split.with_state(state))
+                        .on_resize(cx.listener(|desk, state: &Entity<ResizableState>, _, _| {
+                            if let Some(form) = &mut desk.detail.commit_box {
+                                form.manual_split = Some(state.clone());
+                            }
+                        }))
                         .child(resizable_panel().h_auto().flex_grow_0().size_range(px(160.)..px(512.)).child(GitChanges {
                             files: self.render_files(&detail.repo, dir, cx),
                             form: self.render_commit_box(form, &detail.work.files, cx),
