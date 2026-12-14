@@ -1,6 +1,9 @@
 //! Repository history in the center pane. `ui.selected` owns selection; the
 //! graph only remembers what it has loaded and which tip still needs scrolling.
 
+mod relationships;
+use relationships::{install_commit_refs, tracking_badge};
+
 use super::{
     CHIP_H, DeskButtonLabel, HEADER_CONTROL_H, HjDesk, PANE_HEADER_H, ROW_FONT, ROW_META_FONT, UI_FONT, dropdown_trigger, repo_mark, repo_mark_color_at,
     repo_mark_dot, tabular_numbers,
@@ -378,6 +381,7 @@ struct History {
     more: bool,
     error: Option<String>,
     tip: Option<String>,
+    tip_row: Option<usize>,
     reveal_from: Option<usize>,
 }
 
@@ -494,6 +498,7 @@ impl DraftRows {
 struct Entry {
     commit: Commit,
     lanes: Arc<Lanes>,
+    parent_order: Option<HashMap<String, usize>>,
     refs: CommitRefs,
 }
 
@@ -544,7 +549,8 @@ impl CommitRefs {
             let StackRef(_, name, icon, head, _) = chip.stack_row();
             let icons = usize::from(icon.is_some()) + usize::from(icon.is_some() && head);
             let fixed = 2. * (REF_STACK_BORDER + REF_STACK_PAD) + (REF_STACK_ICON + REF_STACK_GAP) * icons as f32;
-            cached.widest = cached.widest.max(measure(name) + fixed);
+            let badge = chip.badge().map_or(px(0.), |badge| measure(badge.clone()) + REF_STACK_GAP);
+            cached.widest = cached.widest.max(measure(name) + fixed + badge);
             cached.next += 1;
             #[cfg(test)]
             {
@@ -557,7 +563,7 @@ impl CommitRefs {
 
 enum CommitChip {
     DetachedHead,
-    Ref { id: SharedString, label: SharedString, visible: SharedString, icon: IconName, head: bool, tracking: bool, target: Arc<Target> },
+    Ref { id: SharedString, label: SharedString, visible: SharedString, icon: IconName, head: bool, status: Option<SharedString>, target: Arc<Target> },
 }
 
 const REF_STACK_ROW: Pixels = px(24.);
@@ -805,6 +811,7 @@ impl GraphPane {
                 more: true,
                 error: None,
                 tip: None,
+                tip_row: None,
                 reveal_from: None,
             };
             (history, UniformListScrollHandle::new())
@@ -847,7 +854,7 @@ impl GraphPane {
                     || old.tags != new.tags
             });
             if let Some((old, new)) = old.zip(new)
-                && old.branches.iter().map(|b| &b.upstream).ne(new.branches.iter().map(|b| &b.upstream))
+                && old.branches.iter().map(relationships::tracking_key).ne(new.branches.iter().map(relationships::tracking_key))
             {
                 // Update the still-visible page while a new walk is pending.
                 let refs = install_commit_refs(&mut history.rows, &new.branches, id);
@@ -1094,6 +1101,7 @@ impl HjDesk {
             let tip = tip.map(str::to_owned);
             let history = self.graph.history.as_mut().unwrap();
             history.reveal_from = tip.as_ref().map(|_| 0);
+            history.tip_row = None;
             history.tip = tip;
         }
         let history = self.graph.history.as_mut().unwrap();
@@ -1113,6 +1121,7 @@ impl HjDesk {
                         self.graph.scroll.scroll_to_item(prior, ScrollStrategy::Nearest);
                     }
                 }
+                history.tip_row = Some(ix);
                 history.reveal_from = None;
             } else {
                 // Repaints don't re-scan commits that preceded the next page.
@@ -1166,7 +1175,7 @@ impl HjDesk {
                                 let author = known.entry(email).or_insert_with(|| Author { name: commit.author.clone(), count: 0, lane: lanes.lane });
                                 author.count += 1;
                             }
-                            Entry { commit, lanes, refs: CommitRefs::default() }
+                            Entry::new(commit, lanes)
                         })
                         .collect();
                     let me = if first_page && authors.is_empty() { git::user_email(&*runner, &path).unwrap_or_default() } else { None };
@@ -1217,6 +1226,7 @@ impl HjDesk {
                         }
                         if first_page {
                             history.rows = page.rows;
+                            history.tip_row = history.tip.as_ref().and_then(|tip| history.rows.iter().position(|row| row.commit.sha == *tip));
                             history.drafts = DraftRows::default();
                             history.selection = None;
                             if history.reveal_from.is_some() {
@@ -2892,10 +2902,18 @@ fn commit_row(
     let colors = lane_colors(cx);
     let color = colors[entry.lanes.lane % colors.len()];
     let hint = entry.lanes.branch.as_ref().filter(|_| first.is_none());
-    let label = match hint {
+    let mut label = match hint {
         Some(branch) => format!("{} · {} · {age} · {hash} · on {branch}", commit.subject, commit.author),
         None => format!("{} · {} · {age} · {hash}", commit.subject, commit.author),
     };
+    let relation = if multi.is_none() { history.relationship(entry) } else { None };
+    let inline_badge = entry.refs.inline_badge(refs_width, scale);
+    if commit.parents.len() > 1 {
+        label.push_str(&format!(" · Merge · {} parents", commit.parents.len()));
+    }
+    if let Some(relation) = &relation {
+        label.push_str(&format!(" · {relation}"));
+    }
     let capacity = visible_lanes_scaled(lane_width, scale);
     let node_x = lane_offset_scaled(entry.lanes.lane.min(capacity - 1), scale);
     let date = commit.authored_at;
@@ -3054,7 +3072,14 @@ fn commit_row(
                             )
                         })
                         .when_some(first, |cell, chip| {
-                            let chip = commit_chip(chip, owner, (color, refs_width, scale), (entry.refs.stack().is_some(), ref_open), cx);
+                            let chip = commit_chip(
+                                chip,
+                                owner,
+                                (color, refs_width, scale),
+                                (entry.refs.stack().is_some(), ref_open),
+                                chip.badge().filter(|_| inline_badge),
+                                cx,
+                            );
                             let Some(items) = entry.refs.stack() else { return cell.child(chip) };
                             let focus_key = SharedString::from(format!("graph-ref-stack-focus-{}-{}", history.repo, commit.sha));
                             let trigger = window.use_keyed_state(focus_key, cx, |_, cx| cx.focus_handle()).read(cx).clone();
@@ -3091,9 +3116,32 @@ fn commit_row(
                         .flex_1()
                         .min_w(px(columns.description_min))
                         .truncate()
-                        .when(head, |el| el.font_medium())
-                        .when(commit.parents.len() > 1, |el| el.text_color(cx.theme().muted_foreground))
-                        .child(commit.subject.clone()),
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .when_some(first.and_then(CommitChip::badge).filter(|_| !inline_badge), |el, badge| el.child(tracking_badge(badge)))
+                        .when_some(relation, |el, text| {
+                            el.child(
+                                div()
+                                    .id("graph-relationship")
+                                    .test_support()
+                                    .role(Role::Label)
+                                    .aria_label(text.clone())
+                                    .flex_none()
+                                    .text_size(ROW_META_FONT)
+                                    .font_medium()
+                                    .text_color(cx.theme().primary)
+                                    .child(text),
+                            )
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .when(head, |el| el.font_medium())
+                                .when(commit.parents.len() > 1, |el| el.text_color(cx.theme().muted_foreground))
+                                .child(commit.subject.clone()),
+                        ),
                 )
                 .child(
                     div()
@@ -3169,6 +3217,7 @@ fn lane_canvas(
     muted: Hsla,
     highlighted: impl Fn(&App) -> bool + 'static,
 ) -> impl IntoElement {
+    let merge = entry.commit.parents.len() > 1;
     let node_color = colors[entry.lanes.lane % colors.len()];
     let lanes = if entry.lanes.width() <= capacity {
         entry.lanes.clone()
@@ -3181,7 +3230,7 @@ fn lane_canvas(
         |_, _, _| (),
         move |bounds, _, window, cx| {
             let target = highlighted(cx);
-            let radius = (if head && !target { 4. } else { 3. }) * scale;
+            let radius = (if (head || merge) && !target { 4. } else { 3. }) * scale;
             let x = |lane| bounds.left() + lane_offset_scaled(lane, scale);
             let mid = bounds.center().y;
             let color = |lane: usize| if lanes.overflow && lane == capacity - 1 { muted } else { colors[lane % colors.len()] };
@@ -3220,7 +3269,7 @@ fn lane_canvas(
             } else {
                 gpui_kit::fill(dot, node_color)
             };
-            window.paint_quad(node.corner_radii(px(radius)));
+            window.paint_quad(node.corner_radii(px(if merge && !target { scale } else { radius })));
         },
     )
     .absolute()
@@ -3240,110 +3289,11 @@ fn branch_selection(repo: &str, name: &str, kind: &RefKind, has_work_item: impl 
     in_repo(repo, kind, name)
 }
 
-fn graph_ref_name(raw: &str) -> Option<&str> {
-    if raw == "HEAD" {
-        return Some(raw);
-    }
-    raw.strip_prefix("refs/heads/")
-        .or_else(|| raw.strip_prefix("tag: refs/tags/"))
-        .or_else(|| raw.strip_prefix("refs/remotes/").filter(|name| name.split_once('/').is_some_and(|(_, branch)| branch != "HEAD")))
-}
-
-fn install_commit_refs(rows: &mut [Entry], branches: &[git::Branch], repo: &str) -> BTreeSet<String> {
-    let mut branch_refs = BTreeSet::new();
-    let by_name: HashMap<_, _> = branches.iter().map(|b| ((b.name.as_str(), b.kind == RefKind::Local), b)).collect();
-    // Git's %(HEAD) branch marker describes the same checkout as the graph
-    // walk. The parsed log has already lost the distinction between “->” and “,”.
-    let attached =
-        branches.iter().find(|branch| branch.kind == RefKind::Local && branch.is_head).map(|branch| (&branch.sha, format!("refs/heads/{}", branch.name)));
-    for row in rows {
-        let commit = &row.commit;
-        let head = commit.refs.iter().any(|r| r == "HEAD");
-        let head_branch = attached.as_ref().filter(|(sha, name)| head && *sha == &commit.sha && commit.refs.contains(name)).map(|(_, name)| name.as_str());
-        let mut seen = HashSet::new();
-        let mut has_remotes = false;
-        let mut visible = commit
-            .refs
-            .iter()
-            .filter_map(|raw| {
-                let name = graph_ref_name(raw)?;
-                has_remotes |= raw.starts_with("refs/remotes/");
-                (seen.insert(raw.as_str()) && !(raw == "HEAD" && head_branch.is_some())).then_some((raw.as_str(), name))
-            })
-            .collect::<Vec<_>>();
-        let order = |raw: &str| match raw {
-            "HEAD" => 0,
-            _ if head_branch == Some(raw) => 0,
-            _ if raw.starts_with("refs/heads/") => 1,
-            _ if raw.starts_with("refs/remotes/") => 2,
-            _ => 3,
-        };
-        // Keep the previously preferred first ref; sort only its siblings.
-        if let Some((first, _)) = visible.iter().enumerate().min_by_key(|(_, (raw, _))| order(raw)) {
-            visible[..=first].rotate_right(1);
-            visible[1..].sort_unstable_by(|a, b| order(a.0).cmp(&order(b.0)).then_with(|| a.1.cmp(b.1)));
-        }
-
-        let items = (!visible.is_empty()).then(|| {
-            // Locals sort before remotes. Keep every raw branch in the lane
-            // index even when a preceding local has absorbed its remote row.
-            let mut collapsed = HashSet::new();
-            visible
-                .into_iter()
-                .filter_map(|(raw, name)| {
-                    if raw == "HEAD" {
-                        return Some(CommitChip::DetachedHead);
-                    }
-                    let (icon, visible, target, tracking) = if raw.starts_with("tag: ") {
-                        (IconName::Tag, name, Target::Tag { repo: repo.to_owned(), name: name.to_owned() }, None)
-                    } else {
-                        branch_refs.insert(raw.to_owned());
-                        if collapsed.contains(raw) {
-                            return None;
-                        }
-                        let (icon, visible, kind) = if raw.starts_with("refs/heads/") {
-                            (IconName::Laptop, name, RefKind::Local)
-                        } else {
-                            let (remote, bare) = name.split_once('/').expect("graph_ref_name validated the remote name");
-                            (REMOTE_ICON, bare, RefKind::Remote { remote: remote.to_owned() })
-                        };
-                        let upstream = by_name.get(&(name, kind == RefKind::Local)).and_then(|branch| branch.upstream.clone());
-                        let tracking = if kind == RefKind::Local && has_remotes {
-                            upstream
-                                .as_ref()
-                                .and_then(|upstream| seen.get(format!("refs/remotes/{upstream}").as_str()).copied())
-                                .or_else(|| seen.get(format!("refs/remotes/origin/{name}").as_str()).copied())
-                                .map(|matched| {
-                                    collapsed.insert(matched);
-                                    matched.strip_prefix("refs/remotes/").expect("matched a remote ref")
-                                })
-                        } else {
-                            None
-                        };
-                        (icon, visible, Target::Branch { repo: repo.to_owned(), name: name.to_owned(), kind, upstream, sha: commit.sha.clone() }, tracking)
-                    };
-                    Some(CommitChip::Ref {
-                        id: format!("graph-ref-{name}").into(),
-                        label: tracking.map_or_else(|| SharedString::from(name), |remote| format!("{name} · {remote}").into()),
-                        visible: visible.into(),
-                        icon: if tracking.is_some() { IconName::CloudCheck } else { icon },
-                        head: head_branch == Some(raw),
-                        tracking: tracking.is_some(),
-                        target: Arc::new(target),
-                    })
-                })
-                .collect::<Arc<[_]>>()
-        });
-        row.refs = CommitRefs { head, items, ..CommitRefs::default() };
-    }
-    branch_refs
-}
-
 struct StackRef<'a>(&'static str, SharedString, Option<IconName>, bool, Option<&'a Arc<Target>>);
 
 impl CommitChip {
     fn stack_row(&self) -> StackRef<'_> {
-        let Self::Ref { label, visible, tracking, icon, head, target, .. } = self else {
+        let Self::Ref { label, visible, icon, head, target, .. } = self else {
             return StackRef("", "HEAD".into(), None, true, None);
         };
         let prefix = match target.as_ref() {
@@ -3352,9 +3302,7 @@ impl CommitChip {
             Target::Tag { .. } => "refs/tags/",
             _ => unreachable!("only real refs have a Graph chip"),
         };
-        // Only a synced local chip has a compound label. Its visible
-        // name is the full local ref; other refs have the full name in label.
-        let name = if *tracking { visible } else { label };
+        let name = if prefix == "refs/heads/" { visible } else { label };
         StackRef(prefix, name.clone(), Some(*icon), *head, Some(target))
     }
 }
@@ -3429,13 +3377,13 @@ fn render_stack_ref(anchor: &RefStackAnchor, index: usize, focus: Option<&FocusH
         "refs/tags/" => "Tag",
         _ => "Detached",
     };
-    let tooltip = name.clone();
     let id = anchor.item_id(prefix, &name);
     let label = match chip {
         CommitChip::Ref { label, .. } => label,
         CommitChip::DetachedHead => &name,
     };
     let head_suffix = if head && target.is_some() { " · HEAD" } else { "" };
+    let tooltip = label.clone();
     let label = format!("{kind}: {label}{head_suffix}");
     let background = cx.theme().list_hover;
     let outline = cx.theme().ring;
@@ -3463,7 +3411,8 @@ fn render_stack_ref(anchor: &RefStackAnchor, index: usize, focus: Option<&FocusH
         .when_some(icon, |row, icon| row.child(ref_icon(icon).with_size(REF_STACK_ICON)))
         .child(
             div().id("graph-ref-stack-name").test_support().min_w_0().truncate().text_overflow(gpui_kit::TextOverflow::TruncateMiddle("…".into())).child(name),
-        );
+        )
+        .when_some(chip.badge(), |row, badge| row.child(tracking_badge(badge)));
     let Some(target) = target else { return row.into_any_element() };
     let clicked = owner.clone();
     let click = target.clone();
@@ -3516,6 +3465,7 @@ fn commit_chip(
     owner: &WeakEntity<HjDesk>,
     (color, refs_width, scale): (Hsla, f32, f32),
     (in_trigger, hidden): (bool, bool),
+    badge: Option<&SharedString>,
     cx: &App,
 ) -> AnyElement {
     let CommitChip::Ref { id, label, visible, icon, head, target, .. } = chip else {
@@ -3570,6 +3520,7 @@ fn commit_chip(
                 .text_overflow(gpui_kit::TextOverflow::TruncateMiddle("…".into()))
                 .child(visible.clone()),
         )
+        .when_some(badge, |chip, text| chip.child(tracking_badge(text)))
         .when(icon != IconName::Tag, |chip| chip.child(ref_icon(icon).with_size(px(10. * scale))))
         .on_click(move |event, window, cx| {
             cx.stop_propagation();
