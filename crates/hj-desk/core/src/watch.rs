@@ -141,15 +141,24 @@ impl GitWatch {
                     if rescan || paths().any(|path| TREES.iter().any(|tree| path == Path::new(tree))) {
                         sync_trees(dir, &mut watcher, &mut trees);
                     }
-                    let mut changed = rescan;
-                    if !rescan && !event.kind.is_access() {
-                        for path in paths().filter(|path| relevant(path)) {
-                            changed |= !path.starts_with("refs") || loose_refs.changed(dir.join(path));
+                    let delay = if rescan {
+                        Some(DEBOUNCE)
+                    } else if event.kind.is_access() {
+                        None
+                    } else {
+                        paths()
+                            .filter(|path| relevant(path))
+                            .filter(|path| !path.starts_with("refs") || loose_refs.changed(dir.join(path)))
+                            .map(quiet_period)
+                            .max()
+                    };
+                    if let Some(delay) = delay {
+                        let deadline = Instant::now() + delay;
+                        for id in ids {
+                            // An index notification must not cut a pending ref or operation burst short.
+                            let at = pending.entry(id.clone()).or_insert(deadline);
+                            *at = (*at).max(deadline);
                         }
-                    }
-                    if changed {
-                        let deadline = Instant::now() + DEBOUNCE;
-                        pending.extend(ids.iter().cloned().map(|id| (id, deadline)));
                     }
                 }
             }
@@ -258,6 +267,15 @@ impl LooseRefs {
             self.seen.insert(path, current);
         }
         true
+    }
+}
+
+fn quiet_period(path: &Path) -> Duration {
+    // The index is replaced atomically. Only that file needs a short wait for sibling events.
+    if path == Path::new("index") || (path.ends_with("index") && path.parent().and_then(Path::parent) == Some(Path::new("worktrees"))) {
+        Duration::from_millis(30)
+    } else {
+        DEBOUNCE
     }
 }
 
@@ -396,6 +414,16 @@ mod tests {
         let watch = GitWatch::start(&System, [("demo".into(), repo.clone())]).unwrap();
         git(&repo.join("linked"), &["-c", "user.name=Watcher", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-m", "second"]);
         assert_eq!(changes(&watch), [RepoChanged("demo".into())]);
+    }
+
+    #[test]
+    fn only_checkout_indexes_use_the_short_quiet_period() {
+        for path in ["index", "worktrees/topic/index"] {
+            assert!(quiet_period(Path::new(path)) < DEBOUNCE);
+        }
+        for path in ["HEAD", "refs/heads/index", "worktrees/index", "worktrees/topic/HEAD", "rebase-merge/next"] {
+            assert_eq!(quiet_period(Path::new(path)), DEBOUNCE);
+        }
     }
 
     #[test]
