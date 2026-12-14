@@ -47,14 +47,15 @@ are shared from `desk.rs`.
 | Row meta, counts, ages, hashes and chips | 10 (`ROW_META_FONT`) / 400 / muted unless state-coloured |
 | Section label (Description, Commits) | 10 / 600 / muted |
 | Field label | 10 / 500 / muted |
-| Overlay text: menu items, palette rows, dialog body, inputs and buttons inside a dialog | 12 / 400 / foreground |
+| Popup and context menu items | 11 / 400 / foreground |
+| Overlay text: palette rows, dialog body, inputs and buttons inside a dialog | 12 / 400 / foreground |
 | Dialog title | 13 / 600 / foreground |
 | Tooltip | 11 / 400; shortcut 10 / muted |
 
-The window has two text sizes, 10 and 11. An overlay is a temporary reading
-surface that the eye lands on from elsewhere, so its text is one step up, at 12,
-and never two. No text in the app is larger than 13. A kit default of 14
-(`text_sm`) or 16 is a defect wherever it shows.
+Popup and context menus use the same 11 px text as the rows they open from.
+The palette and dialogs use 12 px for reading and input. No text in the app
+is larger than 13. A kit default of 14 (`text_sm`) or 16 is a defect wherever
+it shows.
 
 **Kit control text scale.** In `vendor/gpui-component/src/sizing.rs`,
 `input_text_size`, `button_text_size`, and `table_cell_size` default both
@@ -765,19 +766,19 @@ Actions, Filter and Refresh are always in the row.
 
   | Element | Value |
   | --- | --- |
-  | Item row | `min_h 24`, `px_2` (8), no vertical padding beyond centring |
-  | Item label | 12 / 400 (overlay text), foreground; disabled at `muted_foreground` |
+  | Item row | `min_h 22`, `px_2` (8), no vertical padding beyond centring |
+  | Item label | 11 / 400, foreground; disabled at `muted_foreground` |
   | Leading icon or check slot | 14, 6 before the label; every row in a menu that has one keeps the slot |
   | Shortcut | 10 / 400 / muted, right-aligned, at least 16 after the label |
   | Submenu chevron | 12, right-aligned, muted |
-  | Section label | 10 / 600 / muted in a 24 row, `px_2` |
+  | Section label | 10 / 600 / muted in a 22 row, `px_2` |
   | Separator | 1 px `theme.border`, `my_1` (4), full width of the popup padding box |
   | Popup | padding 4 (`p_1`), `theme.radius`, kit overlay shadow |
 
   The kit default is a 26 row with 14 px text. In an 11 px window that is two
   steps up, and a 30-item menu grows taller than the window.
-- One item height for plain and submenu rows. Do not mix `Item` and
-  `ElementItem` rows in one menu unless their heights match.
+- Plain items, submenu triggers and single-line custom items share one height.
+  Two-line Agent items grow to fit their contents, even in a scrollable menu.
 - `max_h = window height - 16`, scrollable. A titled section begins with a
   non-interactive label (10 / 600 / muted) in the kit's standard row geometry;
   untitled sections still use separators.

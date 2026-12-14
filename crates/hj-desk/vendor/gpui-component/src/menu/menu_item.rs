@@ -26,6 +26,9 @@ pub(crate) struct MenuItemElement {
 }
 
 impl MenuItemElement {
+    // hj-desk patch: custom rows can grow taller to fit a second line.
+    pub(super) const ROW_HEIGHT: gpui::Pixels = gpui::px(22.);
+
     /// Create a new MenuItem with the given ID.
     pub(crate) fn new(id: impl Into<ElementId>) -> Self {
         let id: ElementId = id.into();
@@ -148,9 +151,9 @@ impl RenderOnce for MenuItemElement {
             })
             // hj-desk patch: common row geometry, including custom labels.
             .gap_x_1p5()
-            .min_h(gpui::px(24.))
+            .min_h(Self::ROW_HEIGHT)
             .px_2()
-            .text_size(gpui::px(12.))
+            .text_size(gpui::px(11.))
             .font_weight(gpui::FontWeight::NORMAL)
             .text_color(cx.theme().foreground)
             .relative()

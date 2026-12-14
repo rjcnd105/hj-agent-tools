@@ -1392,7 +1392,7 @@ impl PopupMenu {
         const EDGE_PADDING: Pixels = px(4.);
         let is_submenu = matches!(item, PopupMenuItem::Submenu { .. });
         // hj-desk patch: every entry type uses the same row geometry.
-        let item_height = px(24.);
+        let item_height = MenuItemElement::ROW_HEIGHT;
         let radius = if self.size == Size::Small { options.radius.half() } else { options.radius };
 
         let this = MenuItemElement::new(ix)

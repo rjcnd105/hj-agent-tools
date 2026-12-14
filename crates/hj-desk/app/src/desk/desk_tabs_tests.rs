@@ -542,7 +542,7 @@ fn toolbar_folds_the_d7_groups_in_narrow_viewports(cx: &mut TestAppContext) {
                 let pop = menu.find_by_label("Pop stash");
                 assert!(redo.bounds().bottom() < branch.bounds().top());
                 assert!(branch.bounds().top() < stash.bounds().top() && stash.bounds().top() < pop.bounds().top());
-                assert_eq!(pop.bounds().size.height, px(24.));
+                assert_eq!(pop.bounds().size.height, px(22.));
             }
         });
     }
@@ -624,7 +624,9 @@ fn toolbar_kit_menu_and_tooltip_type_matches_the_desk(cx: &mut TestAppContext) {
             let tooltip_probe = tooltip_font.clone();
             let menu = PopupMenu::build(window, cx, |popup, window, cx| {
                 popup
+                    .label("Section")
                     .item(PopupMenuItem::new("Plain row"))
+                    .item(PopupMenuItem::new("Disabled row").disabled(true))
                     .item(PopupMenuItem::element(move |_, _| FontProbe(menu_probe.clone())).accessibility_label("Custom row"))
                     .submenu("Submenu row", window, cx, |popup, _, _| popup.item(PopupMenuItem::new("Nested row")))
             });
@@ -636,10 +638,10 @@ fn toolbar_kit_menu_and_tooltip_type_matches_the_desk(cx: &mut TestAppContext) {
     });
     frame(cx, handle, |window, _| {
         let menu = window.within("popup-menu");
-        for row in ["Plain row", "Custom row", "Submenu row"] {
-            assert_eq!(menu.find_by_label(row).bounds().size.height, px(24.), "{row}");
+        assert_eq!(menu_font.get(), px(11.));
+        for row in ["Section", "Plain row", "Disabled row", "Custom row", "Submenu row"] {
+            assert_eq!(menu.find_by_label(row).bounds().size.height, px(22.), "{row}");
         }
-        assert_eq!(menu_font.get(), px(12.));
         assert_eq!(tooltip_font.get(), px(11.));
     });
 }
