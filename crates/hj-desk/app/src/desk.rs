@@ -88,7 +88,8 @@ gpui_kit::assets::icon_assets!(ToolbarIcons, [Archive, ArchiveRestore, ArrowDown
 
 const FILTER_PLACEHOLDER: &str = "Filter Desk";
 const FILTER_LABEL: &str = "Filter Tickets, Work, Worktrees and Pull requests";
-const PULL_MENU: [&str; 4] = ["repo.fetch", "repo.pull:ff", "repo.pull:ff-only", "repo.pull:rebase"];
+const PRIMARY_PULL: &str = "repo.pull:ff-only";
+const PULL_MENU: [&str; 4] = ["repo.fetch", PRIMARY_PULL, "repo.pull:ff", "repo.pull:rebase"];
 const TOOLBAR_HISTORY: [ToolbarCommand; 2] = [
     ToolbarCommand::new("toolbar-undo", "repo.undo", AssetIcon::Undo2, "Undo", Some("⌘Z")),
     ToolbarCommand::new("toolbar-redo", "repo.redo", AssetIcon::Redo2, "Redo", Some("⇧⌘Z")),
@@ -2509,7 +2510,7 @@ impl HjDesk {
                         }
                     }
                     "repo.fetch" => "Fetch (⌥-click: Fetch all repositories)".to_owned(),
-                    "repo.pull:ff" if item.is_some_and(|item| item.disabled.is_none()) => "Pull · fast-forward".into(),
+                    PRIMARY_PULL if let Some(item) = item => item.label.clone(),
                     _ => label.to_string(),
                 };
                 let button = toolbar_glyph(Button::new(command.trigger).accessibility_id(command.trigger).ghost().small(), command.trigger, icon, 24., cx)
@@ -2645,7 +2646,7 @@ impl HjDesk {
                     .flex_none()
                     .child(
                         command_button(
-                            &ToolbarCommand::new("toolbar-pull", "repo.pull:ff", AssetIcon::ArrowDown, "Pull", None),
+                            &ToolbarCommand::new("toolbar-pull", PRIMARY_PULL, AssetIcon::ArrowDown, "Pull", None),
                             Icon::new(IconName::ArrowDown).size_3p5(),
                             behind,
                             repo_suffix,

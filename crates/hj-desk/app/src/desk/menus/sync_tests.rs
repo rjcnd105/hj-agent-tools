@@ -179,23 +179,26 @@ fn blocked_pull(cx: &mut TestAppContext, stage: bool, expected: &str) {
 fn divergent_pull_reveals_the_branch_without_merging(cx: &mut TestAppContext) {
     let (handle, desk) = crate::tests::open_demo(cx);
     crate::tests::wait_for_first_snapshot(cx, &desk);
-    let head = cx
-        .update_window(handle, |_, window, cx| {
-            cx.set_reduce_motion(true);
-            desk.update(cx, |desk, cx| {
-                let shop = advance_origin(desk);
-                let runner = &desk.session.as_ref().unwrap().backend.runner;
-                runner.run(&git::git(&shop).args(["commit", "--allow-empty", "-m", "local"])).unwrap().ok().unwrap();
-                let head = runner.run(&git::git(&shop).args(["rev-parse", "HEAD"])).unwrap().ok().unwrap();
-                desk.invoke(Target::Repo { repo: "shop".into() }, "repo.pull:ff-only", window, cx);
-                head
-            })
-        })
-        .unwrap();
+    let head = cx.read(|cx| {
+        let desk = desk.read(cx);
+        let shop = advance_origin(desk);
+        let runner = &desk.session.as_ref().unwrap().backend.runner;
+        let git = |args: &[&str]| runner.run(&git::git(&shop).args(args.iter().copied())).unwrap().ok().unwrap();
+        git(&["config", "--local", "pull.ff", "only"]);
+        git(&["commit", "--allow-empty", "-m", "local"]);
+        git(&["rev-parse", "HEAD"])
+    });
+    cx.update_window(handle, |_, window, cx| {
+        cx.set_reduce_motion(true);
+        window.render_frame(cx);
+        window.click("toolbar-pull", cx);
+    })
+    .unwrap();
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.find("action-toast-message").label().unwrap().contains("diverged"));
+        let toast = window.find("action-toast-message");
+        assert!(toast.label().unwrap().contains("diverged"), "{:?}", toast.label());
         window.click("action-toast-branch", cx);
         window.render_frame(cx);
         assert_eq!(window.find("work-item-shop-main").selected(), Some(true));

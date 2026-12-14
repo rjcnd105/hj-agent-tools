@@ -1311,7 +1311,7 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
             let tracking = &repo_env.tracking;
             let pull = tracking.pull_problem();
             m.add("repo.fetch", "Fetch all remotes").disabled_if((*tracking == Tracking::NoRemote).then_some("no remote"));
-            m.add("repo.pull:ff", "Pull (fast-forward if possible)").under("Pull").disabled_if(pull.as_deref());
+            m.add("repo.pull:ff", "Pull (merge if needed)").under("Pull").disabled_if(pull.as_deref());
             m.add("repo.pull:ff-only", "Pull (fast-forward only)").under("Pull").disabled_if(pull.as_deref());
             m.add("repo.pull:rebase", "Pull (rebase)").under("Pull").disabled_if(pull.as_deref());
             let push = if matches!(tracking, Tracking::Untracked(_)) { "Push and set upstream" } else { "Push" };

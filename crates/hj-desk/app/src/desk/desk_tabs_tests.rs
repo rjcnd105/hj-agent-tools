@@ -725,7 +725,7 @@ fn toolbar_hover_tooltip_uses_compact_padding_and_qualifies_multi_repo_actions(c
     };
     let tips = [
         ("toolbar-fetch", "Fetch (⌥-click: Fetch all repositories)"),
-        ("toolbar-pull", "Pull · fast-forward"),
+        ("toolbar-pull", "Pull (fast-forward only)"),
         ("toolbar-push", "Push"),
         ("toolbar-branch-create", "Create branch…"),
         ("toolbar-stash", "Stash changes…"),
@@ -1037,7 +1037,7 @@ fn toolbar_pickers_route_actions_to_the_repo_and_its_head(cx: &mut TestAppContex
         press(window, cx, "toolbar-pull-menu");
         window.render_frame(cx);
         let menu = window.within("popup-menu");
-        for label in ["Fetch all remotes", "Pull (fast-forward if possible)", "Pull (fast-forward only)", "Pull (rebase)"] {
+        for label in ["Fetch all remotes", "Pull (fast-forward only)", "Pull (merge if needed)", "Pull (rebase)"] {
             menu.find_by_label(label);
         }
         assert!(menu.try_find_by_label("Push").is_none());
