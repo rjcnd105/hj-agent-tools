@@ -485,3 +485,124 @@ fn auto_start_small_ticket_allows_a_manual_team_and_keeps_edited_prompt_across_m
     assert!(prompt.contains("current branch `main`") && prompt.contains("[ABC-241]"));
     assert!(!prompt.contains("feature/ABC-241") && !prompt.contains("Work mode: One branch"), "{prompt}");
 }
+
+#[gpui_kit::test]
+fn auto_start_existing_branch_blocks_create_and_switches_to_existing_branch_or_running_agent(cx: &mut TestAppContext) {
+    let (config, backend) = crate::demo::build().unwrap();
+    let runner = backend.demo_runner.as_ref().unwrap().clone();
+    let repo_path = config.repos.iter().find(|repo| repo.id == "shop").unwrap().path.clone();
+    let branch = "feature/ABC-241-tweak-copy";
+    let existing_tree = repo_path.with_file_name("shop-existing-241");
+    runner.run(&git::git(&repo_path).args(["worktree", "add", "-b", branch]).arg(existing_tree.to_string_lossy()).arg("main")).unwrap().ok().unwrap();
+    let existing_tree = existing_tree.canonicalize().unwrap();
+    let (handle, desk) = super::super::cache_tests::open_with(cx, config, backend, Duration::ZERO);
+    crate::tests::wait_for_first_snapshot(cx, &desk);
+    let tickets = vec![ticket("ABC-241", "Tweak copy", "To Do", None)];
+    frame(cx, handle, |window, cx| {
+        desk.update(cx, |desk, cx| {
+            let terminal: herdr::Terminal = serde_json::from_value(serde_json::json!({
+                "address": "demo-existing-241", "agent": "pi", "cwd": existing_tree,
+                "state": "live", "status": "idle", "name": "Existing 241"
+            }))
+            .unwrap();
+            let snapshot = Arc::make_mut(&mut desk.snapshot);
+            snapshot.terminals.push(terminal);
+            hj_desk_core::workitem::link_terminals(&mut snapshot.items, &snapshot.terminals);
+            desk.open_auto_start_work(tickets, window, cx);
+        });
+    });
+
+    frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("start-auto-submit").disabled(), Some(true));
+        assert_eq!(window.find("start-auto-existing-branch-note").label(), Some("Branch already exists · Checked out in worktree · 1 running agent"));
+        assert_eq!(window.find("start-auto-send-existing-branch").label(), Some("Send to Existing 241"));
+        window.click("start-auto-send-existing-branch", cx);
+    });
+    frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("start-auto-submit").label(), Some("Send to Herdr"));
+        assert_ne!(window.find("start-auto-submit").disabled(), Some(true));
+        window.click("start-auto-back-to-new", cx);
+    });
+    frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("start-auto-submit").disabled(), Some(true));
+        window.click("start-auto-use-existing-branch", cx);
+    });
+    frame(cx, handle, |window, cx| {
+        assert!(window.try_find("start-auto-existing-branch").is_none());
+        assert!(window.try_find("start-auto-base").is_none());
+        assert_eq!(window.find("start-auto-mode-existing").label(), Some("Existing branch"));
+        assert_eq!(window.find("start-auto-worktree").checked(), Some(false));
+        assert_eq!(window.find("start-auto-worktree").disabled(), Some(true));
+        assert_ne!(window.find("start-auto-submit").disabled(), Some(true));
+        window.click("start-auto-team", cx);
+    });
+    frame(cx, handle, |window, cx| {
+        let mut menu = window.within("popup-menu");
+        let team = menu.find_by_label("jira-ticket-delivery").path().last().unwrap().clone();
+        menu.click(team, cx);
+    });
+    let offset = runner.commands().len();
+    frame(cx, handle, |window, cx| {
+        let mut prompt = window.within("start-auto-prompt");
+        let input = prompt.find_by_label("Prompt").path().last().unwrap().clone();
+        prompt.click(input, cx);
+        window.press("cmd-down", cx);
+        window.input("Reuse the existing worktree.", cx);
+        window.click("start-auto-submit", cx);
+    });
+
+    let after = &runner.commands()[offset..];
+    assert!(
+        !after.iter().any(|cmd| cmd.program == "git" && cmd.args.iter().any(|arg| arg == "-b")),
+        "must not attempt to create an existing branch: {:?}",
+        after.iter().map(hj_desk_core::run::Cmd::argv).collect::<Vec<_>>()
+    );
+    let jobs = launches(&runner);
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].program, "hc-team");
+    assert_eq!(jobs[0].args[1], "jira-ticket-delivery");
+    assert_eq!(jobs[0].cwd.as_deref(), Some(existing_tree.as_path()));
+    assert!(jobs[0].args.last().unwrap().contains("Reuse the existing worktree."));
+    assert!(
+        after.iter().any(|cmd| {
+            cmd.argv() == ["hc", "label", "--", "demo-team-1-dev", "herdr.space=demo-mail", &format!("hj-desk.branch={branch}"), "hj-desk.tickets=ABC-241"]
+        }),
+        "launched team role must be attached to the repository Herdr space: {:?}",
+        after.iter().map(hj_desk_core::run::Cmd::argv).collect::<Vec<_>>()
+    );
+}
+
+#[gpui_kit::test]
+fn auto_start_existing_local_branch_without_worktree_attaches_worktree_when_reused(cx: &mut TestAppContext) {
+    let (config, backend) = crate::demo::build().unwrap();
+    let runner = backend.demo_runner.as_ref().unwrap().clone();
+    let repo_path = config.repos.iter().find(|repo| repo.id == "shop").unwrap().path.clone();
+    let branch = "feature/ABC-241-tweak-copy";
+    runner.run(&git::git(&repo_path).args(["branch", branch])).unwrap().ok().unwrap();
+    let (handle, desk) = super::super::cache_tests::open_with(cx, config, backend, Duration::ZERO);
+    crate::tests::wait_for_first_snapshot(cx, &desk);
+    let tickets = vec![ticket("ABC-241", "Tweak copy", "To Do", None)];
+    frame(cx, handle, |window, cx| {
+        desk.update(cx, |desk, cx| desk.open_auto_start_work(tickets, window, cx));
+    });
+
+    frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("start-auto-submit").disabled(), Some(true));
+        assert_eq!(window.find("start-auto-existing-branch-note").label(), Some("Branch already exists · Local branch"));
+        assert!(window.try_find("start-auto-send-existing-branch").is_none());
+        window.click("start-auto-use-existing-branch", cx);
+    });
+    frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("start-auto-worktree").checked(), Some(true));
+        assert_eq!(window.find("start-auto-worktree").disabled(), Some(true));
+        assert_ne!(window.find("start-auto-submit").disabled(), Some(true));
+        window.click("start-auto-submit", cx);
+    });
+    let trees = git::worktrees(runner.as_ref(), &repo_path).unwrap();
+    let attached = trees.iter().find(|tree| tree.branch.as_deref() == Some(branch)).expect("existing local branch must receive a worktree");
+    let jobs = launches(&runner);
+    assert_eq!(jobs.len(), 1);
+    let launched = tab(&jobs[0]);
+    assert_eq!(launched["folder"], attached.path.to_str().unwrap());
+    assert!(launched["task"].as_str().unwrap().contains("Work mode: Existing branch"));
+}

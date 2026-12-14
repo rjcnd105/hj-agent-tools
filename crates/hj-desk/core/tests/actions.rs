@@ -3,8 +3,8 @@
 //! recorded instead.
 
 use hj_desk_core::action::{
-    Answers, AutoWorkInput, BranchScope, CommentHerdrDestination, Env, FieldKind, GIT_AGENT, MenuItem, RefTarget, RepoEnv, START_WITH_AGENT, StartAgent, Step,
-    SuccessClass, Target, Tracking, ViewOp, dispatch_comment_herdr, menu, plan, plan_auto_work, success_class,
+    Answers, AutoWorkInput, BranchScope, BranchStart, CommentHerdrDestination, Env, FieldKind, GIT_AGENT, MenuItem, RefTarget, RepoEnv, START_AUTO,
+    START_WITH_AGENT, StartAgent, Step, SuccessClass, Target, Tracking, ViewOp, dispatch_comment_herdr, menu, plan, plan_auto_work, success_class,
 };
 use hj_desk_core::auto_work::{ExecutionChoice, WorkMode};
 use hj_desk_core::config::{Config, Desk, Project, Repo, ServerSpec};
@@ -2123,4 +2123,182 @@ fn undo_and_redo_reverse_the_last_commit_from_the_repository_menu() {
     assert_eq!(label("repo.redo"), "Redo commit \"Fix login\"");
     desk.ok(&repo, "repo.redo", &[]);
     assert_eq!(desk.git("git log -1 --format=%s"), "Fix login");
+}
+
+#[test]
+fn preset_start_attaches_roles_to_the_repository_herdr_space() {
+    let mut desk = TestDesk::new();
+    desk.runner.herdr_window = Some((
+        serde_json::json!({
+            "spaces": [
+                { "id": "other-active", "name": "hj-agent-tools", "folder": "/other/hj-agent-tools", "active": true, "tabs": [{ "id": "tb-other", "terminals": [{ "terminal": "t-other" }] }] },
+                { "id": "repo-space", "name": "app", "folder": "/stale/folder", "active": false, "tabs": [{ "id": "tb-repo", "terminals": [{ "terminal": "t-live" }] }] }
+            ]
+        }),
+        serde_json::json!({
+            "terminals": [
+                { "address": "t-other", "cwd": "/other/hj-agent-tools", "state": "live" },
+                { "address": "t-live", "cwd": desk.repo, "state": "live" }
+            ]
+        }),
+    ));
+    desk.runner.preset_launch = Some(Output {
+        code: 0,
+        stdout: serde_json::json!({
+            "runId": "r-team",
+            "roles": [
+                { "id": "dev", "address": "t10", "sent": true, "started": true },
+                { "id": "reviewer", "address": "t11", "sent": true, "started": true }
+            ]
+        })
+        .to_string(),
+        stderr: String::new(),
+    });
+    let ticket = desk.tickets.ticket(&TicketKey::parse("ABC-134").unwrap()).unwrap();
+    let target = Target::Tickets { tickets: vec![ticket.clone()] };
+    let input = AutoWorkInput {
+        desk: desk.config.desks[0].name.clone(),
+        repo: "app".into(),
+        mode: WorkMode::Combined,
+        create_worktree: true,
+        start_server: false,
+        base: "main".into(),
+        head: Some("main".into()),
+        available_presets: vec!["jira-ticket-delivery".into()],
+        manual: Some(ExecutionChoice::TeamPreset("jira-ticket-delivery".into())),
+        edited_prompts: vec![],
+        branch: None,
+        summaries: Default::default(),
+    };
+    let repos = desk.repos();
+    let env = Env { config: &desk.config, repos: &repos, terminals: &[], herdr_spaces: &[], items: &[], statuses: &desk.statuses, use_wt: false };
+    let answers = Answers::from([("request".into(), serde_json::to_string(&input).unwrap())]);
+    let steps = plan(START_AUTO, &target, &answers, &env).unwrap();
+    let report = exec::run(&steps, &Services { runner: &desk.runner, tickets: &Trackers::default(), forges: &desk.forges });
+    assert!(report.ok(), "{:?}", report.failed);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let seen = desk.runner.seen.lock().unwrap();
+    let expected_branch = desk.config.branch.name(std::slice::from_ref(&ticket.key), &ticket.title);
+    for address in ["t10", "t11"] {
+        assert!(
+            seen.iter().any(|cmd| {
+                cmd.argv() == ["hc", "label", "--", address, "herdr.space=repo-space", &format!("hj-desk.branch={expected_branch}"), "hj-desk.tickets=ABC-134"]
+            }),
+            "missing herdr.space adoption label for {address}: {:?}",
+            seen.iter().map(Cmd::argv).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn focusing_an_unattached_repo_agent_adopts_it_into_the_repository_space_before_focusing() {
+    let mut fixture = WorkspaceMenu::new();
+    let worktree_dir = fixture.repos[0].worktrees.iter().find(|tree| tree.branch.as_deref() == Some(WORKSPACE_BRANCH)).unwrap().path.clone();
+    let spaces = herdr::parse_spaces(
+        &serde_json::json!({
+            "spaces": [
+                { "id": "other-active", "name": "hj-agent-tools", "folder": "/other/hj-agent-tools", "active": true, "tabs": [{ "id": "tb-other", "terminals": [{ "terminal": "t-other" }] }] },
+                { "id": "repo-space", "name": "app", "folder": "/stale/folder", "active": false, "tabs": [{ "id": "tb-repo", "terminals": [{ "terminal": "t-attached" }] }] }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let orphan = Terminal { address: "t-orphan".into(), cwd: Some(worktree_dir.clone()), parent: None, ..fixture.desk.terminals[0].clone() };
+    let attached = Terminal { address: "t-attached".into(), cwd: Some(fixture.desk.repo.clone()), parent: None, ..fixture.desk.terminals[0].clone() };
+    let sub = Terminal { address: "t-sub".into(), cwd: Some(worktree_dir), parent: Some("t-attached".into()), ..fixture.desk.terminals[0].clone() };
+    let outside = Terminal { address: "t-outside".into(), cwd: Some(PathBuf::from("/outside/project")), parent: None, ..fixture.desk.terminals[0].clone() };
+    let other = Terminal { address: "t-other".into(), cwd: Some(PathBuf::from("/other/hj-agent-tools")), parent: None, ..fixture.desk.terminals[0].clone() };
+    fixture.desk.terminals = vec![orphan.clone(), attached.clone(), sub.clone(), outside.clone(), other];
+    let branches = git::branches(&System, &fixture.desk.repo).unwrap();
+    let trees = git::worktrees(&System, &fixture.desk.repo).unwrap();
+    fixture.desk.items = workitem::build("app", &branches, &trees, &[], &fixture.desk.terminals);
+    let env = Env { herdr_spaces: &spaces, ..fixture.env() };
+    let target = fixture.ticket();
+
+    let cmds = |id: &str| {
+        plan(id, &target, &Answers::new(), &env)
+            .unwrap()
+            .into_iter()
+            .map(|step| match step {
+                Step::Run(cmd) => cmd.argv().into_iter().map(str::to_owned).collect::<Vec<_>>(),
+                other => panic!("unexpected step {other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        cmds("agent.focus:t-orphan"),
+        vec![
+            vec!["hc", "label", "--", "t-orphan", "herdr.space=repo-space"],
+            vec!["herdr-app", "do", "space.select", "--id", "repo-space"],
+            vec!["herdr-app", "do", "agent.focus", "--terminal", "t-orphan"],
+            vec!["open", "-b", "dev.herdr.app"],
+        ]
+    );
+    assert_eq!(cmds("agent.focus:t-attached"), vec![vec!["herdr-app", "do", "agent.focus", "--terminal", "t-attached"], vec!["open", "-b", "dev.herdr.app"]]);
+    assert_eq!(cmds("agent.focus:t-sub"), vec![vec!["herdr-app", "do", "agent.focus", "--terminal", "t-sub"], vec!["open", "-b", "dev.herdr.app"]]);
+    assert_eq!(cmds("agent.focus:t-outside"), vec![vec!["herdr-app", "do", "agent.focus", "--terminal", "t-outside"], vec!["open", "-b", "dev.herdr.app"]]);
+}
+
+#[test]
+fn start_auto_blocks_combined_when_branch_exists_and_allows_branch_mode() {
+    let mut desk = TestDesk::new();
+    let ticket = desk.tickets.ticket(&TicketKey::parse("ABC-134").unwrap()).unwrap();
+    let branch = desk.config.branch.name(std::slice::from_ref(&ticket.key), &ticket.title);
+    let tree_dir = desk.root.join("existing-worktree");
+    desk.git(&format!("git worktree add -q -b {branch} {} main", tree_dir.display()));
+    let agent = Terminal {
+        address: "t-existing".into(),
+        parent: None,
+        agent: Some("pi".into()),
+        cwd: Some(tree_dir.clone()),
+        state: "live".into(),
+        status: Some("idle".into()),
+        turn: Some(1),
+        place: None,
+        name: Some("existing-dev".into()),
+        labels: BTreeMap::new(),
+    };
+    desk.terminals.push(agent);
+    let branches = git::branches(&System, &desk.repo).unwrap();
+    let trees = git::worktrees(&System, &desk.repo).unwrap();
+    desk.items = workitem::build("app", &branches, &trees, &[], &desk.terminals);
+    let repos = desk.repos();
+    let env =
+        Env { config: &desk.config, repos: &repos, terminals: &desk.terminals, herdr_spaces: &[], items: &desk.items, statuses: &desk.statuses, use_wt: false };
+
+    let input = AutoWorkInput {
+        desk: desk.config.desks[0].name.clone(),
+        repo: "app".into(),
+        mode: WorkMode::Combined,
+        create_worktree: false,
+        start_server: false,
+        base: "main".into(),
+        head: Some("main".into()),
+        available_presets: vec!["jira-ticket-delivery".into()],
+        manual: Some(ExecutionChoice::TeamPreset("jira-ticket-delivery".into())),
+        edited_prompts: vec![],
+        branch: None,
+        summaries: Default::default(),
+    };
+    let preview = plan_auto_work(&env, std::slice::from_ref(&ticket), &input).unwrap();
+    let conflict = preview.blocking_existing_branch().expect("existing branch detected");
+    assert_eq!(conflict.branch, branch);
+    assert!(conflict.has_worktree);
+    assert_eq!(conflict.running_agents, 1);
+    assert_eq!(conflict.sendable_agent.as_deref(), Some("t-existing"));
+
+    let target = Target::Tickets { tickets: vec![ticket.clone()] };
+    let answers = Answers::from([("request".into(), serde_json::to_string(&input).unwrap())]);
+    let error = plan(START_AUTO, &target, &answers, &env).unwrap_err();
+    assert!(error.to_string().contains("already exists"), "{error}");
+
+    let reuse = AutoWorkInput { mode: WorkMode::Branch, branch: Some(BranchStart { repo: "app".into(), branch: branch.clone(), from: None }), ..input };
+    let reuse_answers = Answers::from([("request".into(), serde_json::to_string(&reuse).unwrap())]);
+    let steps = plan(START_AUTO, &target, &reuse_answers, &env).unwrap();
+    assert_eq!(steps.len(), 1);
+    let Step::StartAuto(work) = &steps[0] else { panic!("expected StartAuto") };
+    assert!(work.blocking_existing_branch().is_none());
+    assert_eq!(work.launches[0].item.worktree_path().map(PathBuf::as_path), Some(tree_dir.as_path()));
 }

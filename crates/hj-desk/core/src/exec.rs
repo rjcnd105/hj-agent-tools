@@ -209,12 +209,11 @@ fn run_one<'step>(step: &'step Step, services: &Services, report: &mut Report, w
                 }
                 start.task.with_context(&tickets, &comments, &item, &start.context, required)
             };
+            let roots = herdr::RepositoryWorktrees { main: &main, trees: worktrees.at(services.runner, &start.repo)? };
+            let mut choice = herdr::SpaceChoice::default();
             report.output = match &start.agent {
-                StartAgent::Single(agent) => {
-                    let roots = herdr::RepositoryWorktrees { main: &main, trees: worktrees.at(services.runner, &start.repo)? };
-                    herdr::start(services.runner, agent, roots, &item, &mut herdr::SpaceChoice::default(), task)?
-                }
-                crate::action::StartAgent::Preset(preset) => start_preset(services.runner, preset, &item, task(), &mut report.warnings)?,
+                StartAgent::Single(agent) => herdr::start(services.runner, agent, roots, &item, &mut choice, task)?,
+                crate::action::StartAgent::Preset(preset) => start_preset(services.runner, preset, roots, &item, &mut choice, task(), &mut report.warnings)?,
             };
         }
         Step::StartAuto(work) => start_auto(services.runner, work, report)?,
@@ -452,18 +451,14 @@ fn start_auto_launch(
         let checkout = item.worktree_path().map_or(work.repo.as_path(), |path| path.as_path());
         let live = runner.run(&git::git(checkout).args(["symbolic-ref", "--quiet", "HEAD"]))?.ok().context("The current branch is no longer available")?;
         ensure!(live.trim().strip_prefix("refs/heads/") == Some(item.branch.as_str()), "The current branch changed; reopen Start with Agent");
-        match &launch.agent {
-            StartAgent::Single(_) => git::worktrees(runner, &work.repo).unwrap_or_default(),
-            StartAgent::Preset(_) => Vec::new(),
-        }
+        git::worktrees(runner, &work.repo).unwrap_or_default()
     };
+    let roots = herdr::RepositoryWorktrees { main: &work.main, trees: &trees };
     let output = match &launch.agent {
-        StartAgent::Single(agent) => {
-            let roots = herdr::RepositoryWorktrees { main: &work.main, trees: &trees };
-            herdr::start(runner, agent, roots, &item, space, || launch.prompt.clone())
-        }
+        StartAgent::Single(agent) => herdr::start(runner, agent, roots, &item, space, || launch.prompt.clone()),
         StartAgent::Preset(preset) => {
-            start_preset_in(runner, preset, item.worktree_path().context("No Worktree for the team")?, Some(&item), &launch.prompt, warnings)
+            let cwd = item.worktree_path().context("No Worktree for the team")?;
+            start_preset_in(runner, preset, roots, &item.repo, cwd, Some(&item), space, &launch.prompt, warnings)
         }
     };
     // A launch may echo its task on failure. Do not copy it into the activity log.
@@ -476,15 +471,27 @@ fn start_auto_launch(
     Ok(output)
 }
 
-fn start_preset(runner: &dyn Runner, preset: &str, item: &WorkItem, task: String, warnings: &mut Vec<String>) -> Result<String> {
-    start_preset_in(runner, preset, item.worktree_path().context("no Worktree for the preset")?, Some(item), &task, warnings)
+fn start_preset(
+    runner: &dyn Runner,
+    preset: &str,
+    repo: herdr::RepositoryWorktrees<'_>,
+    item: &WorkItem,
+    space: &mut herdr::SpaceChoice,
+    task: String,
+    warnings: &mut Vec<String>,
+) -> Result<String> {
+    start_preset_in(runner, preset, repo, &item.repo, item.worktree_path().context("no Worktree for the preset")?, Some(item), space, &task, warnings)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn start_preset_in(
     runner: &dyn Runner,
     preset: &str,
+    repo: herdr::RepositoryWorktrees<'_>,
+    repo_name: &str,
     cwd: &Path,
     item: Option<&WorkItem>,
+    space: &mut herdr::SpaceChoice,
     task: &str,
     warnings: &mut Vec<String>,
 ) -> Result<String> {
@@ -504,10 +511,17 @@ pub(crate) fn start_preset_in(
     };
     let PresetLaunch { run_id, roles } = launch;
     ensure!(!roles.is_empty(), "hc-team run {run_id} returned no roles");
+    let herdr_space = match space.resolve(runner, repo, repo_name, cwd) {
+        Ok(space) => space,
+        Err(error) => {
+            warnings.push(format!("Could not resolve Herdr space for {repo_name}: {error:#}"));
+            None
+        }
+    };
     let mut failures = Vec::new();
     for role in &roles {
-        if let (Some(address), Some(item)) = (role.address(), item)
-            && let Err(error) = herdr::label_work_item_terminal(runner, address, item)
+        if let Some(address) = role.address()
+            && let Err(error) = herdr::label_preset_terminal(runner, address, item, herdr_space)
         {
             warnings.push(format!("Could not label hc-team role {} ({address}): {error:#}", role.id));
         }

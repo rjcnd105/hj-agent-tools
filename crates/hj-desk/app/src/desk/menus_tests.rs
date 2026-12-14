@@ -429,9 +429,9 @@ fn start_form_remembers_the_agent_and_none_disables_task(cx: &mut TestAppContext
     assert_eq!(&teams[1].args[..4], ["launch", "bugfix-triage", "--no-parent", "--json"]);
     assert!(teams[1].args[4].starts_with("--task=Repository: shop\n"));
     let branch = teams[1].args[4].lines().find_map(|line| line.strip_prefix("Branch: ")).unwrap();
-    assert!(
-        commands.iter().any(|cmd| { cmd.argv() == ["hc", "label", "--", "demo-team-1-dev", &format!("hj-desk.branch={branch}"), "hj-desk.tickets=ABC-1"] })
-    );
+    assert!(commands.iter().any(|cmd| {
+        cmd.argv() == ["hc", "label", "--", "demo-team-1-dev", "herdr.space=demo-mail", &format!("hj-desk.branch={branch}"), "hj-desk.tickets=ABC-1"]
+    }));
     for expected in ["ABC-1: Index the audit timeline", "Retain the source timestamp for every row.", "Cover rows imported from an archive."] {
         assert!(teams[1].args[4].contains(expected), "missing {expected}");
     }

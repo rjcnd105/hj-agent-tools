@@ -56,6 +56,16 @@ fn yes() -> bool {
     true
 }
 
+/// A local branch that already exists when Start with Agent would otherwise create it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExistingBranch {
+    pub repo: String,
+    pub branch: String,
+    pub has_worktree: bool,
+    pub running_agents: usize,
+    pub sendable_agent: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutoWork {
     pub repo: PathBuf,
@@ -64,12 +74,20 @@ pub struct AutoWork {
     pub launches: Vec<AutoWorkLaunch>,
 }
 
+impl AutoWork {
+    /// An existing local branch that prevents `One branch` from creating a new branch.
+    pub fn blocking_existing_branch(&self) -> Option<&ExistingBranch> {
+        (self.mode == WorkMode::Combined).then(|| self.launches.first().and_then(|launch| launch.existing.as_ref())).flatten()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutoWorkLaunch {
     pub item: WorkItem,
     pub agent: StartAgent,
     pub rationale: String,
     pub ticket_context: String,
+    pub existing: Option<ExistingBranch>,
     pub(crate) prompt: String,
     pub(crate) create: Option<Cmd>,
     pub(crate) server: Option<Cmd>,
@@ -198,11 +216,44 @@ pub fn plan_auto_work(env: &Env, tickets: &[Ticket], input: &AutoWorkInput) -> R
             };
             let server = if input.start_server { Some(server_command(repo, &dir, &branch, &occupied, &mut reserved_ports)?) } else { None };
             let rationale = if input.manual.is_some() { "Manual override".into() } else { rationale };
-            Ok(AutoWorkLaunch { item: planned_work_item(repo, &branch, keys, current_tree), agent, rationale, ticket_context, prompt, create, server })
+            let existing = matches!(input.mode, WorkMode::Combined | WorkMode::Parallel).then(|| existing_local_branch(env, repo, &branch)).flatten();
+            Ok(AutoWorkLaunch {
+                item: planned_work_item(repo, &branch, keys, current_tree),
+                agent,
+                rationale,
+                ticket_context,
+                existing,
+                prompt,
+                create,
+                server,
+            })
         })
         .collect::<Result<_>>()?;
     let main = repo.worktrees.iter().find(|tree| tree.is_main).map_or_else(|| repo.path.clone(), |tree| tree.path.clone());
     Ok(AutoWork { repo: repo.path.clone(), main, mode: input.mode, launches })
+}
+
+fn existing_local_branch(env: &Env, repo: &RepoEnv, branch: &str) -> Option<ExistingBranch> {
+    if let Some(item) = env.items.iter().find(|item| {
+        item.repo == repo.id
+            && item.branch == branch
+            && (item.local.is_some() || item.worktree.as_ref().is_some_and(|tree| !tree.prunable && tree.branch.as_deref() == Some(branch)))
+    }) {
+        let has_worktree = item.worktree.as_ref().is_some_and(|tree| !tree.prunable)
+            || repo.worktrees.iter().any(|tree| !tree.prunable && tree.branch.as_deref() == Some(branch));
+        let live: Vec<&Terminal> = item.agents.iter().filter(|terminal| terminal.is_handoff_agent()).collect();
+        let leaders = ticket_parent_agents(live.iter().copied(), env.terminals);
+        let sendable_agent =
+            leaders.into_iter().chain(live.iter().copied()).find(|terminal| can_send_to_running_agent(terminal)).map(|terminal| terminal.address.clone());
+        return Some(ExistingBranch { repo: repo.id.clone(), branch: branch.to_owned(), has_worktree, running_agents: live.len(), sendable_agent });
+    }
+    repo.worktrees.iter().any(|tree| !tree.prunable && tree.branch.as_deref() == Some(branch)).then(|| ExistingBranch {
+        repo: repo.id.clone(),
+        branch: branch.to_owned(),
+        has_worktree: true,
+        running_agents: 0,
+        sendable_agent: None,
+    })
 }
 
 fn lockable_ref(branch: &str) -> bool {
@@ -400,9 +451,11 @@ mod tests {
             self.commands.lock().unwrap().push(cmd.clone());
             let (code, stdout, stderr) = match cmd.argv().as_slice() {
                 ["git", "-C", CHECKOUT, "symbolic-ref", "--quiet", "HEAD"] => (0, "refs/heads/main\n", ""),
+                ["git", "-C", CHECKOUT, "--no-optional-locks", "worktree", "list", "--porcelain"] => (0, "", ""),
                 ["git", "-C", CHECKOUT, "worktree", "add", ..] if self.fail_create => (1, "", "branch already exists"),
                 ["hc-team", "launch", ..] if self.fail_agent => (1, "", "team start refused"),
                 ["hc-team", "launch", ..] => (0, r#"{"runId":"fixture","roles":[{"id":"dev","address":"t7","sent":true,"started":true}]}"#, ""),
+                ["herdr-app", "ls"] => (2, "", "herdr-app: no Herdr window (fixture)"),
                 ["hc", "label", ..] => (0, "", ""),
                 ["hc", "run", ..] => (1, "", "port already in use"),
                 _ => panic!("unexpected command: {:?}", cmd.argv()),

@@ -508,20 +508,32 @@ impl Runner for DemoRunner {
         {
             let args = if args.first().is_some_and(|arg| arg == "--") { &args[1..] } else { args };
             let [address, labels @ ..] = args else { bail!("no demo terminal to label") };
-            let spaces = self.spaces.lock().unwrap();
-            let tab = spaces
-                .iter()
-                .find_map(|space| space.tabs.iter().find(|tab| tab.terminals.iter().any(|terminal| terminal.terminal == *address)).map(|tab| (space, tab)));
-            let mut map = if let Some((space, tab)) = tab {
-                BTreeMap::from([("herdr.space", space.id.as_str()), ("herdr.tab", tab.id.as_str())])
-            } else if self.preset_roles.lock().unwrap().contains(address) {
+            let mut spaces = self.spaces.lock().unwrap();
+            let existing_tab = spaces.iter().find_map(|space| {
+                space.tabs.iter().find(|tab| tab.terminals.iter().any(|terminal| terminal.terminal == *address)).map(|tab| (space.id.clone(), tab.id.clone()))
+            });
+            let mut map = if let Some((space, tab)) = &existing_tab {
+                BTreeMap::from([("herdr.space".to_owned(), space.clone()), ("herdr.tab".to_owned(), tab.clone())])
+            } else if self.preset_roles.lock().unwrap().contains(address)
+                || self.terminals.as_array().is_some_and(|list| list.iter().any(|t| t["address"] == *address))
+            {
                 BTreeMap::new()
             } else {
                 bail!("cannot label an unknown demo terminal");
             };
-            map.extend(labels.iter().filter_map(|label| label.split_once('=')).filter(|(_, value)| !value.is_empty()));
-            let review = map.get(herdr::REVIEW_LABEL);
-            if let Some(id) = review {
+            map.extend(
+                labels.iter().filter_map(|label| label.split_once('=')).filter(|(_, value)| !value.is_empty()).map(|(k, v)| (k.to_owned(), v.to_owned())),
+            );
+            if existing_tab.is_none()
+                && let Some(space_id) = map.get("herdr.space")
+                && let Some(space) = spaces.iter_mut().find(|space| space.id == *space_id)
+            {
+                let tab = format!("adopt:tb:{address}");
+                space.tabs.push(herdr::Tab { id: tab.clone(), active: false, terminals: vec![herdr::TabTerminal { terminal: address.clone() }] });
+                map.entry("herdr.tab".to_owned()).or_insert(tab);
+            }
+            let review = map.get(herdr::REVIEW_LABEL).cloned();
+            if let Some(id) = review.as_deref() {
                 self.write_review_fixture(id)?;
             }
             let _ = self.events.0.try_send(json!({"method":"event","params":{"type":"labels","terminal":address,"data":{"labels":map}}}).to_string());

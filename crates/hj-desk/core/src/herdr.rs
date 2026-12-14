@@ -285,6 +285,7 @@ fn foreground_cwd(runner: &dyn Runner, address: &str) -> Option<PathBuf> {
     serde_json::from_str::<Info>(&output).ok()?.foreground?.cwd
 }
 
+pub(crate) const SPACE_LABEL: &str = "herdr.space";
 pub(crate) const BRANCH_LABEL: &str = "hj-desk.branch";
 pub(crate) const TICKETS_LABEL: &str = "hj-desk.tickets";
 pub const REVIEW_LABEL: &str = "hj-desk.review";
@@ -324,13 +325,20 @@ enum LaunchDestination {
 }
 
 impl SpaceChoice {
-    fn resolve(&mut self, runner: &dyn Runner, repo: RepositoryWorktrees<'_>, item: &WorkItem, folder: &Path) -> Result<Option<&str>> {
-        match self.0.get_or_insert_with(|| resolve_space(runner, repo, item, folder)) {
+    pub(crate) fn resolve(&mut self, runner: &dyn Runner, repo: RepositoryWorktrees<'_>, repo_name: &str, folder: &Path) -> Result<Option<&str>> {
+        match self.0.get_or_insert_with(|| resolve_space(runner, repo, repo_name, folder)) {
             Ok(LaunchDestination::Tab(space)) => Ok(Some(space)),
             Ok(LaunchDestination::Background) => Ok(None),
             Err(error) => Err(anyhow::anyhow!("{error:#}")),
         }
     }
+}
+
+/// Match one Repository's Herdr space from the already-loaded Snapshot.
+pub(crate) fn space_for_repository<'a>(spaces: &'a [Space], terminals: &[Terminal], repo: &str, main: &Path, roots: &[&Path]) -> Option<&'a Space> {
+    let cwds =
+        terminals.iter().filter(|terminal| terminal.state == "live").filter_map(|terminal| Some((terminal.address.clone(), terminal.cwd.clone()?))).collect();
+    Space::for_repository(spaces, &cwds, repo, main, roots)
 }
 
 /// The caller holds the repository's action lane while resolving or creating its space.
@@ -351,10 +359,22 @@ pub(crate) fn start(
     }
 }
 
-/// Mark a terminal started by an external launcher as belonging to the Work Item.
-pub(crate) fn label_work_item_terminal(runner: &dyn Runner, address: &str, item: &WorkItem) -> Result<()> {
-    let tickets = item.tickets.iter().map(|key| key.as_str()).collect::<Vec<_>>().join(",");
-    let cmd = Cmd::new("hc").args(["label", "--", address]).args([format!("{BRANCH_LABEL}={}", item.branch), format!("{TICKETS_LABEL}={tickets}")]);
+/// Attach a terminal started by an external launcher to the Repository's Herdr space
+/// and mark it as belonging to the Work Item.
+pub(crate) fn label_preset_terminal(runner: &dyn Runner, address: &str, item: Option<&WorkItem>, space: Option<&str>) -> Result<()> {
+    let mut labels = Vec::new();
+    if let Some(space) = space {
+        labels.push(format!("{SPACE_LABEL}={space}"));
+    }
+    if let Some(item) = item {
+        let tickets = item.tickets.iter().map(|key| key.as_str()).collect::<Vec<_>>().join(",");
+        labels.push(format!("{BRANCH_LABEL}={}", item.branch));
+        labels.push(format!("{TICKETS_LABEL}={tickets}"));
+    }
+    if labels.is_empty() {
+        return Ok(());
+    }
+    let cmd = Cmd::new("hc").args(["label", "--", address]).args(labels);
     runner.run(&cmd)?.ok()?;
     Ok(())
 }
@@ -364,7 +384,7 @@ enum AgentLaunch {
     Tab { output: String, started: StartedReview },
 }
 
-fn resolve_space(runner: &dyn Runner, repo: RepositoryWorktrees<'_>, item: &WorkItem, folder: &Path) -> Result<LaunchDestination> {
+fn resolve_space(runner: &dyn Runner, repo: RepositoryWorktrees<'_>, repo_name: &str, folder: &Path) -> Result<LaunchDestination> {
     #[derive(Deserialize)]
     struct CreatedSpace {
         space: String,
@@ -377,10 +397,10 @@ fn resolve_space(runner: &dyn Runner, repo: RepositoryWorktrees<'_>, item: &Work
     let spaces = parse_spaces(&listing.ok()?)?;
     let cwds = live_space_cwds(runner, &spaces);
     let roots: Vec<_> = [repo.main, folder].into_iter().chain(repo.trees.iter().filter(|tree| !tree.prunable).map(|tree| tree.path.as_path())).collect();
-    let space = match Space::for_repository(&spaces, &cwds, &item.repo, repo.main, &roots) {
+    let space = match Space::for_repository(&spaces, &cwds, repo_name, repo.main, &roots) {
         Some(space) => space.id.clone(),
         None => {
-            let cmd = Cmd::new("herdr-app").args(["do", "space.new"]).arg(json!({ "name": item.repo, "folder": repo.main, "focus": false }).to_string());
+            let cmd = Cmd::new("herdr-app").args(["do", "space.new"]).arg(json!({ "name": repo_name, "folder": repo.main, "focus": false }).to_string());
             let output = runner.run(&cmd)?.ok()?;
             serde_json::from_str::<CreatedSpace>(&output).context("Herdr did not return the new Repository space ID")?.space
         }
@@ -405,13 +425,13 @@ fn start_labelled(
     let keys = item.tickets.iter().map(|key| key.as_str()).collect::<Vec<_>>();
     let ticket_label = keys.join(",");
     let labels: Vec<_> = [(BRANCH_LABEL, item.branch.as_str()), (TICKETS_LABEL, ticket_label.as_str())].into_iter().chain(extra_label).collect();
-    let Some(space) = choice.resolve(runner, repo, item, folder)? else {
+    let Some(space) = choice.resolve(runner, repo, &item.repo, folder)? else {
         return Ok(AgentLaunch::Background(runner.run(&run_agent_cmd(agent, folder, &task(), &labels))?.ok()?));
     };
     let task = task();
     let argv = agent_argv(agent, &task);
     if let Some(shell) = runner.herdr_shell().and_then(|shell| shell_agent_argv(shell, &argv, &task)) {
-        let cmd = hc_run_cmd(folder, true, [("herdr.space", space)].into_iter().chain(labels)).args(shell);
+        let cmd = hc_run_cmd(folder, true, [(SPACE_LABEL, space)].into_iter().chain(labels)).args(shell);
         let output = runner.run(&cmd)?.ok()?;
         let terminal: Background = serde_json::from_str(&output).context("Herdr did not return the terminal address")?;
         return Ok(AgentLaunch::Tab { output, started: StartedReview { address: terminal.address, label_error: None } });
@@ -485,6 +505,14 @@ pub fn raise_cmd() -> Cmd {
 
 pub(crate) fn tab_for_terminal<'a>(spaces: &'a [Space], terminal: &str) -> Option<(&'a Space, &'a Tab)> {
     spaces.iter().find_map(|space| space.tabs.iter().find(|tab| tab.terminals.iter().any(|pane| pane.terminal == terminal)).map(|tab| (space, tab)))
+}
+
+pub(crate) fn select_space_cmd(id: &str) -> Cmd {
+    Cmd::new("herdr-app").args(["do", "space.select", "--id", id])
+}
+
+pub(crate) fn label_space_cmd(address: &str, space: &str) -> Cmd {
+    Cmd::new("hc").args(["label", "--", address, &format!("{SPACE_LABEL}={space}")])
 }
 
 pub(crate) fn select_tab_cmd(id: &str) -> Cmd {

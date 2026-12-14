@@ -95,11 +95,11 @@
       "fallbacks": [
         {
           "model": "pi:google-ai-ultra/gemini-4-hydrogen",
-          "effort": "high"
+          "effort": "xhigh"
         },
         {
           "model": "agy:gemini-4-hydrogen",
-          "effort": "high"
+          "effort": "xhigh"
         },
         {
           "model": "gpt-6.3-astra",
@@ -130,12 +130,12 @@
         "--model",
         "gemini-4-hydrogen",
         "--thinking",
-        "high"
+        "xhigh"
       ],
       "fallbacks": [
         {
           "model": "agy:gemini-4-hydrogen",
-          "effort": "high"
+          "effort": "xhigh"
         },
         {
           "model": "gpt-6.2-sol",
@@ -219,11 +219,11 @@
         },
         {
           "model": "pi:google-ai-ultra/gemini-4-hydrogen",
-          "effort": "high"
+          "effort": "xhigh"
         },
         {
           "model": "agy:gemini-4-hydrogen",
-          "effort": "high"
+          "effort": "xhigh"
         },
         {
           "model": "gpt-6.2-sol",
@@ -301,7 +301,7 @@
         "--model",
         "gemini-4-hydrogen",
         "--thinking",
-        "high",
+        "xhigh",
         "--exclude-tools",
         "edit,write"
       ],
@@ -349,11 +349,11 @@
         },
         {
           "model": "pi:google-ai-ultra/gemini-4-hydrogen",
-          "effort": "high"
+          "effort": "xhigh"
         },
         {
           "model": "agy:gemini-4-hydrogen",
-          "effort": "high"
+          "effort": "xhigh"
         },
         {
           "model": "claude-fable-5-2",
@@ -372,12 +372,12 @@
         "--model",
         "gemini-4-hydrogen",
         "--thinking",
-        "high"
+        "xhigh"
       ],
       "fallbacks": [
         {
           "model": "agy:gemini-4-hydrogen",
-          "effort": "high"
+          "effort": "xhigh"
         },
         {
           "model": "pi:google-ai-ultra/gemini-4-neon",

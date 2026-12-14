@@ -7,7 +7,7 @@ mod auto_start;
 mod git_agent;
 mod groups;
 
-pub use auto_start::{AutoWork, AutoWorkInput, AutoWorkLaunch, BranchStart, MAX_PARALLEL_STARTS, auto_work_item, plan_auto_work};
+pub use auto_start::{AutoWork, AutoWorkInput, AutoWorkLaunch, BranchStart, ExistingBranch, MAX_PARALLEL_STARTS, auto_work_item, plan_auto_work};
 pub use git_agent::GitAgent;
 use groups::{ASK_AGENT_BLOCKED, Opened, agent_launch_items, drop_pr_agent_items, open_with_items, running_agent_items};
 pub use groups::{DROP_PR_AGENT, GIT_AGENT, START_WITH_AGENT};
@@ -1806,6 +1806,53 @@ fn open_in_herdr(target: &Target, env: &Env, param: &str) -> Result<Vec<Step>> {
     Ok(vec![Step::Run(focus), raise_herdr()])
 }
 
+/// Focusing an unattached terminal leaves Herdr on whichever space happens to be active.
+/// When the terminal belongs to a Repository with a Herdr space, adopt it into that space
+/// and switch to it before focusing.
+fn focus_agent_steps(address: &str, env: &Env) -> Vec<Step> {
+    if !env.herdr_spaces.is_empty()
+        && !terminal_or_ancestor_in_herdr(address, env)
+        && let Some(terminal) = env.terminals.iter().find(|terminal| terminal.address == address)
+        && let Some(space) = repository_space_for_terminal(terminal, env)
+    {
+        let mut cmds = Vec::new();
+        if terminal.labels.get(herdr::SPACE_LABEL).map(String::as_str) != Some(space.id.as_str()) {
+            cmds.push(herdr::label_space_cmd(address, &space.id));
+        }
+        cmds.push(herdr::select_space_cmd(&space.id));
+        cmds.extend(herdr::focus_cmds(address));
+        return cmds.into_iter().map(Step::Run).collect();
+    }
+    herdr::focus_cmds(address).into_iter().map(Step::Run).collect()
+}
+
+fn terminal_or_ancestor_in_herdr(address: &str, env: &Env) -> bool {
+    let mut seen = HashSet::new();
+    let mut current = Some(address);
+    while let Some(addr) = current
+        && seen.insert(addr)
+    {
+        if herdr::tab_for_terminal(env.herdr_spaces, addr).is_some() {
+            return true;
+        }
+        current = env.terminals.iter().find(|terminal| terminal.address == addr).and_then(Terminal::parent_address);
+    }
+    false
+}
+
+fn repository_space_for_terminal<'a>(terminal: &Terminal, env: &'a Env) -> Option<&'a herdr::Space> {
+    let repo = terminal_home(env.items, terminal).and_then(|index| env.repo(&env.items[index].repo).ok()).or_else(|| {
+        env.repos.iter().find(|repo| terminal.is_in(&repo.path) || repo.worktrees.iter().any(|tree| !tree.prunable && terminal.is_in(&tree.path)))
+    })?;
+    let main = repo.worktrees.iter().find(|tree| tree.is_main).map_or(repo.path.as_path(), |tree| tree.path.as_path());
+    let mut roots: Vec<&Path> = vec![main, repo.path.as_path()];
+    if let Some(cwd) = terminal.cwd.as_deref() {
+        roots.push(cwd);
+    }
+    roots.extend(repo.worktrees.iter().filter(|tree| !tree.prunable).map(|tree| tree.path.as_path()));
+    herdr::space_for_repository(env.herdr_spaces, env.terminals, &repo.id, main, &roots)
+}
+
 /// The steps that carry out a menu item. `answers` holds the item's form.
 fn agent_send(address: &str, message: &str, force: bool) -> Cmd {
     let cmd = Cmd::new("hc").arg("send");
@@ -1860,7 +1907,21 @@ pub fn dispatch_comment_herdr(
                 }
                 StartAgent::Preset(preset) => {
                     ensure!(valid_team_preset(preset), "Invalid hc-team preset ID");
-                    crate::exec::start_preset_in(runner, preset, cwd, item, &context.packet, &mut warnings)?;
+                    let trees = crate::git::worktrees(runner, repository).unwrap_or_default();
+                    let main = trees.iter().find(|tree| tree.is_main).map_or(repository, |tree| tree.path.as_path());
+                    let roots = herdr::RepositoryWorktrees { main, trees: &trees };
+                    let repo_name = item.map(|item| item.repo.as_str()).or_else(|| main.file_name().and_then(|name| name.to_str())).unwrap_or("repository");
+                    crate::exec::start_preset_in(
+                        runner,
+                        preset,
+                        roots,
+                        repo_name,
+                        cwd,
+                        item,
+                        &mut herdr::SpaceChoice::default(),
+                        &context.packet,
+                        &mut warnings,
+                    )?;
                 }
             }
         }
@@ -1887,7 +1948,11 @@ pub fn plan(id: &str, target: &Target, answers: &Answers, env: &Env) -> Result<V
         && let Target::Tickets { tickets } = target
     {
         let input = serde_json::from_str(required(answers, "request", "Start with Agent settings")?)?;
-        return Ok(vec![Step::StartAuto(Box::new(plan_auto_work(env, tickets, &input)?))]);
+        let work = plan_auto_work(env, tickets, &input)?;
+        if let Some(existing) = work.blocking_existing_branch() {
+            bail!("Branch {} already exists; use the existing branch instead", existing.branch);
+        }
+        return Ok(vec![Step::StartAuto(Box::new(work))]);
     }
 
     if matches!(name, "review.start" | "review.commit") {
@@ -1934,7 +1999,7 @@ pub fn plan(id: &str, target: &Target, answers: &Answers, env: &Env) -> Result<V
         "herdr.open" => return open_in_herdr(target, env, param),
         "open.url" => return Ok(vec![open_url(param)]),
         "agent.focus" => {
-            return Ok(herdr::focus_cmds(param).into_iter().map(Step::Run).collect());
+            return Ok(focus_agent_steps(param, env));
         }
         "agent.ask" => {
             let terminal = env.terminals.iter().find(|t| t.address == param && t.is_agent()).ok_or_else(|| anyhow!("no agent {param:?}"))?;

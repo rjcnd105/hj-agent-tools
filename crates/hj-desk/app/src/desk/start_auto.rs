@@ -11,7 +11,7 @@ use gpui_kit::component::{
     checkbox::Checkbox,
     input::{Textarea, TextareaState},
 };
-use hj_desk_core::action::{AutoWork, AutoWorkInput, AutoWorkLaunch, BranchStart, MAX_PARALLEL_STARTS, StartAgent};
+use hj_desk_core::action::{AutoWork, AutoWorkInput, AutoWorkLaunch, BranchStart, ExistingBranch, MAX_PARALLEL_STARTS, StartAgent};
 use hj_desk_core::auto_work::{self, BranchSummaries, ExecutionChoice, WorkMode};
 use hj_desk_core::herdr::{self, TeamPreset};
 use hj_desk_core::run::{Output, Runner};
@@ -31,6 +31,7 @@ struct StartAutoForm {
     running: Vec<RunningAgent>,
     existing: Option<String>,
     existing_edit: Option<String>,
+    locked_branch: bool,
     input: AutoWorkInput,
     base: BranchPicker,
     prompt: Entity<TextareaState>,
@@ -100,10 +101,11 @@ impl HjDesk {
         let preset_source = repo.map(|repo| (session.backend.runner.clone(), repo.path.clone()));
         let namer = (session.backend.clone(), session.config.branch.clone(), repo.map(|repo| repo.path.clone()));
         let (create_worktree, start_server) = launch_defaults(repo.and_then(|repo| session.config.repo(&repo.id)));
+        let locked_branch = branch.is_some();
         let input = AutoWorkInput {
             desk: desk.name.clone(),
             repo: repo.map(|repo| repo.id.clone()).unwrap_or_default(),
-            mode: if branch.is_some() { WorkMode::Branch } else { WorkMode::Combined },
+            mode: if locked_branch { WorkMode::Branch } else { WorkMode::Combined },
             create_worktree,
             start_server,
             base: repo.map(|repo| repo.base.clone()).unwrap_or_default(),
@@ -131,6 +133,7 @@ impl HjDesk {
             running,
             existing: None,
             existing_edit: None,
+            locked_branch,
             input,
             base,
             prompt,
@@ -320,12 +323,25 @@ impl StartAutoForm {
         self.running.iter().find(|agent| agent.terminal.address == address && agent.can_send())
     }
 
+    fn existing_conflict(&self) -> Option<&ExistingBranch> {
+        (!self.existing_route() && !self.naming_branches()).then(|| self.preview.as_ref().ok().and_then(AutoWork::blocking_existing_branch)).flatten()
+    }
+
+    fn use_existing_branch(&mut self, branch: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.store_edit(cx);
+        self.input.mode = WorkMode::Branch;
+        self.input.branch = Some(BranchStart { repo: self.input.repo.clone(), branch, from: None });
+        self.prompt_index = 0;
+        self.update_preview(window, cx);
+    }
+
     fn can_submit(&self) -> bool {
         !self.submitted
             && if self.existing_route() {
                 self.selected_agent().is_some()
             } else {
                 self.preview.is_ok()
+                    && self.existing_conflict().is_none()
                     && !self.naming_branches()
                     && (self.presets.is_some() || matches!(self.input.manual, Some(ExecutionChoice::SingleAgent(_))))
             }
@@ -399,6 +415,10 @@ impl StartAutoForm {
         self.input.base = base;
         self.input.create_worktree = create_worktree;
         self.input.start_server = start_server;
+        self.input.branch = None;
+        if self.input.mode == WorkMode::Branch {
+            self.input.mode = WorkMode::Combined;
+        }
         self.base = picker;
         self.load_presets(source, window, cx);
         self.update_preview(window, cx);
@@ -456,27 +476,89 @@ impl StartAutoForm {
         };
         let current_problem = self.input.head.is_none().then(|| "Repository has no current branch".to_owned());
         let parallel = if self.tickets.len() > 1 { format!("Parallel · {} branches", self.tickets.len()) } else { "Parallel".to_owned() };
-        group("start-auto-mode", "Work mode").gap_1().children(
-            [
-                (WorkMode::Combined, "start-auto-mode-combined", "One branch".into(), None),
-                (WorkMode::CurrentBranch, "start-auto-mode-current", "Current branch".into(), current_problem),
-                (WorkMode::Parallel, "start-auto-mode-parallel", parallel, parallel_problem),
-            ]
-            .into_iter()
-            .map(|(mode, id, label, reason)| {
-                let selected = self.input.mode == mode;
-                choice_button(id, label, selected).disabled(reason.is_some()).when_some(reason, |button, reason| button.tooltip(reason)).on_click(cx.listener(
-                    move |form, _, window, cx| {
-                        if form.input.mode != mode {
-                            form.store_edit(cx);
-                            form.input.mode = mode;
-                            form.prompt_index = 0;
-                            form.update_preview(window, cx);
-                        }
-                    },
-                ))
-            }),
-        )
+        group("start-auto-mode", "Work mode")
+            .gap_1()
+            .flex_wrap()
+            .children(
+                [
+                    (WorkMode::Combined, "start-auto-mode-combined", "One branch".into(), None),
+                    (WorkMode::CurrentBranch, "start-auto-mode-current", "Current branch".into(), current_problem),
+                    (WorkMode::Parallel, "start-auto-mode-parallel", parallel, parallel_problem),
+                ]
+                .into_iter()
+                .map(|(mode, id, label, reason)| {
+                    let selected = self.input.mode == mode;
+                    choice_button(id, label, selected).disabled(reason.is_some()).when_some(reason, |button, reason| button.tooltip(reason)).on_click(
+                        cx.listener(move |form, _, window, cx| {
+                            if form.input.mode != mode {
+                                form.store_edit(cx);
+                                form.input.mode = mode;
+                                form.input.branch = None;
+                                form.prompt_index = 0;
+                                form.update_preview(window, cx);
+                            }
+                        }),
+                    )
+                }),
+            )
+            .when(self.input.mode == WorkMode::Branch, |row| row.child(choice_button("start-auto-mode-existing", "Existing branch".into(), true)))
+    }
+
+    fn existing_branch_callout(&self, conflict: &ExistingBranch, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let where_note = if conflict.has_worktree { "Checked out in worktree" } else { "Local branch" };
+        let agents_note = match conflict.running_agents {
+            0 => String::new(),
+            1 => " · 1 running agent".into(),
+            n => format!(" · {n} running agents"),
+        };
+        let note = format!("Branch already exists · {where_note}{agents_note}");
+        let branch = conflict.branch.clone();
+        let sendable = conflict
+            .sendable_agent
+            .as_deref()
+            .and_then(|address| self.running.iter().find(|agent| agent.terminal.address == address && agent.can_send()))
+            .map(|agent| (agent.terminal.address.clone(), format!("Send to {}", running_agents::name(&agent.terminal))));
+        v_flex()
+            .id("start-auto-existing-branch")
+            .accessibility_id("start-auto-existing-branch")
+            .test_support()
+            .role(Role::Group)
+            .aria_label(note.clone())
+            .gap_2()
+            .p_2()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.warning)
+            .bg(theme.secondary)
+            .child(label_line("start-auto-existing-branch-note", note).text_color(theme.foreground))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        Button::new("start-auto-use-existing-branch")
+                            .accessibility_id("start-auto-use-existing-branch")
+                            .small()
+                            .primary()
+                            .desk_label("Use existing branch")
+                            .on_click(cx.listener(move |form, _, window, cx| form.use_existing_branch(branch.clone(), window, cx))),
+                    )
+                    .when_some(sendable, |row, (address, label)| {
+                        row.child(
+                            Button::new("start-auto-send-existing-branch")
+                                .accessibility_id("start-auto-send-existing-branch")
+                                .small()
+                                .outline()
+                                .desk_label(label)
+                                .on_click(cx.listener(move |form, _, window, cx| {
+                                    form.store_edit(cx);
+                                    form.existing = Some(address.clone());
+                                    form.update_preview(window, cx);
+                                })),
+                        )
+                    }),
+            )
     }
 
     fn repo_picker(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -642,15 +724,20 @@ impl Render for StartAutoForm {
             .gap_3()
             .text_size(OVERLAY_FONT)
             .child(div().text_color(muted).child(subtitle))
-            .when(!existing && picked.is_none(), |form| form.child(v_flex().gap_1().child(field_label("Work mode", cx)).child(self.modes(cx))))
+            .when(!existing && !self.locked_branch, |form| form.child(v_flex().gap_1().child(field_label("Work mode", cx)).child(self.modes(cx))))
             .when(!existing, |form| {
                 form.child(
                     h_flex()
                         .items_start()
                         .gap_2()
-                        .child(v_flex().flex_1().min_w_0().gap_1().child(field_label("Repository", cx)).map(|column| match picked {
-                            Some(start) => column.child(div().h_6().flex().items_center().child(start.repo.clone())),
-                            None => column.child(self.repo_picker(cx)),
+                        .child(v_flex().flex_1().min_w_0().gap_1().child(field_label("Repository", cx)).map(|column| {
+                            if self.locked_branch
+                                && let Some(start) = picked
+                            {
+                                column.child(div().h_6().flex().items_center().child(start.repo.clone()))
+                            } else {
+                                column.child(self.repo_picker(cx))
+                            }
                         }))
                         .when_some(picked, |row, start| {
                             row.child(
@@ -719,12 +806,16 @@ impl Render for StartAutoForm {
                                 .flex_none()
                                 .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
                                 .child(branch_text(&launch.item.branch, cx).flex_1())
+                                .when(parallel && launch.existing.is_some(), |row| {
+                                    row.child(div().flex_none().text_size(ROW_META_FONT).text_color(theme.warning).child("Already exists"))
+                                })
                                 .when(parallel, |row| {
                                     row.child(div().flex_none().max_w(px(144.)).truncate().text_ellipsis_middle().text_color(muted).child(agent_label(launch)))
                                 })
                         })),
                 )
             })
+            .when_some(self.existing_conflict().cloned(), |form, conflict| form.child(self.existing_branch_callout(&conflict, cx)))
             .when_some(self.naming_note.clone().filter(|_| !existing && !current && picked.is_none()), |form, note| {
                 form.child(label_line("start-auto-naming-note", note).text_color(muted))
             })

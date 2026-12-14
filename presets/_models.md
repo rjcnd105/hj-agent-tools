@@ -28,14 +28,14 @@
 - 약점: Pro/Ultra 구독 쿼터 소모가 빠름, 규칙 기반 단순 실행 워커로 쓰면 과신·날림(shortcuts) 불만 보고 [커뮤니티]
 - 쓰는 route: `creative-dev` (`high`), `ux-ideate` (`high`). Pi(`google-ai-ultra`)와 Antigravity(`agy`)의 할당량이 별개이므로 Pi 소진 시 1순위 fallback으로 `agy:gemini-4-neon`으로 전환
 
-## gemini-4-hydrogen (`pi --model gemini-4-hydrogen --thinking high`, fallback `agy --model gemini-4-hydrogen-high`)  확인: 2026-12-14
+## gemini-4-hydrogen (`pi --model gemini-4-hydrogen --thinking xhigh`, fallback `agy --model gemini-4-hydrogen-xhigh`)  확인: 2026-12-14
 - 강점: Gemini 4 Carbon 파생 일상 코딩·에이전틱 실행 워커/검증기. 외과적 최소 수정(`SWE-sweep` 강점), 병렬 파일 읽기·검색 배칭(2~2.8배 빠름), 1M 컨텍스트 멀티모달 검증(MKA 53.4%), 규칙·포맷 준수 및 3.8 Flash 대비 2.5배 속도 [공식 + 커뮤니티 + 로컬]
 - 약점: 열린 설계·아키텍처(`/plan`) 및 미묘한 원인 불명 버그 추적에는 부적합. `low` thinking으로 낮추면 지능 급락(AA 51 → 27)하므로 `high` 이상 고정 권장 [공식 + 커뮤니티]
-- 쓰는 route: `browser-qa` (`high`), `implement-small` (`high`), `light-review` (`high`, `--exclude-tools edit,write`). Pi와 Antigravity(`agy`) 모델 풀에 모두 등록되어 있으며 Pi 소진 시 `agy:gemini-4-hydrogen`으로 전환(`readOnly` 강제 route 제외)
+- 쓰는 route: `browser-qa` (`xhigh`), `implement-small` (`xhigh`), `light-review` (`xhigh`, `--exclude-tools edit,write`). Pi와 Antigravity(`agy`) 모델 풀에 모두 등록되어 있으며 Pi 소진 시 `agy:gemini-4-hydrogen` (`xhigh`)으로 전환(`readOnly` 강제 route 제외)
 
 ## 관찰 로그
 - 2026-11-21 `plan`: `claude-fable-5-2`가 `hc-team` 설계 검토에서 P0 8건을 사전 차단하고 `_routes.json` 분리안을 제시함.
 - 2026-11-21 `deep-review`: `codex -m gpt-6.2-astra` `xhigh`가 실측 기반 적대적 리뷰에서 P1 11건·P2 24건을 정확히 탐지함.
 - 2026-11-21 `implement`: `pi` `gpt-6.2-sol` 4개 병렬 레인이 계약대로 CLI/Mod/Skill을 빠르게 구현함.
 - 2026-11-23 X·Reddit 재검토: GPT-6.2 Sol/Astra의 의도 파악·창의성 약점과 Astra의 false positive 경향, Gemini 4 Neon의 UX/창의 강점 및 쿼터 특성을 반영해 `creative-dev`·`ux-ideate`(Neon High), `implement-complex`(Astra High), `browser-qa`(Neon Medium)로 역할을 재분리함.
-- 2026-12-14 `gemini-4-hydrogen` (`high`)을 `browser-qa`·`implement-small`·`light-review`에 배정하고 `agy:gemini-4-neon`·`agy:gemini-4-hydrogen`을 등록해 Pi 소진 시 Antigravity(`agy`)로 fallback 연결. `gpt-6.2-astra`를 모두 `gpt-6.3-astra`로 교체하고 `investigate`·`design-review`까지 확장 배정.
+- 2026-12-14 `gemini-4-hydrogen` (`xhigh`)을 `browser-qa`·`implement-small`·`light-review`에 배정하고 `agy:gemini-4-neon`·`agy:gemini-4-hydrogen`을 등록해 Pi 소진 시 Antigravity(`agy`)로 fallback 연결. `gpt-6.2-astra`를 모두 `gpt-6.3-astra`로 교체하고 `investigate`·`design-review`까지 확장 배정.
