@@ -273,7 +273,9 @@ impl HjDesk {
                     }
                     TicketActions::Ready(target) => self.registry_groups(target, None, None),
                 }
-            } else if let Some(target) = self.work.selected_row().and_then(|row| model::target(row, &self.snapshot)) {
+            } else if let Some(target) =
+                self.work.selected_row().and_then(|row| model::target(row, &self.snapshot)).or_else(|| self.ui.selected.as_ref()?.branch_target(&self.snapshot))
+            {
                 if matches!(&target, Target::Repo { repo } if active_repo.as_ref() == Some(repo)) {
                     active_repo = None;
                 }

@@ -194,6 +194,47 @@ fn branch_comparison_from_refs_names_a_remote_even_when_the_tips_match(cx: &mut 
 }
 
 #[gpui_kit::test]
+fn branch_without_a_worktree_offers_a_read_only_comparison_in_detail(cx: &mut TestAppContext) {
+    let (handle, desk, runner, _) = demo(cx);
+    frame(cx, handle, |window, cx| window.click(format!("work-item-shop-{PAGING}"), cx));
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| window.click("detail-compare-branch", cx));
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("diff-scope-label").label(), Some(format!("main → {PAGING}").as_str()));
+        assert_eq!(window.find("diff-stat").label(), Some("2 files +2 −0"));
+        let root = &desk.read(cx).snapshot.repo_env(REPO).unwrap().path;
+        let trees = git::worktrees(runner.as_ref(), root).unwrap();
+        assert!(trees.iter().all(|tree| tree.branch.as_deref() != Some(PAGING)));
+    });
+}
+
+#[gpui_kit::test]
+fn actions_compares_the_remote_selected_in_refs_even_when_it_is_hidden_in_work(cx: &mut TestAppContext) {
+    let (handle, _, _, _) = demo(cx);
+    frame(cx, handle, |window, cx| window.click("graph-show-refs", cx));
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| {
+        let mut refs = window.within("graph-refs-list");
+        let remote = refs.find_by_label("origin/dev").path().last().unwrap().clone();
+        refs.click(remote, cx);
+    });
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| window.click("toolbar-actions", cx));
+    frame(cx, handle, |window, cx| window.input("compare current", cx));
+    frame(cx, handle, |window, cx| {
+        let mut palette = window.within("desk-palette");
+        let item = palette.find_by_label("Compare with current branch");
+        palette.click(item.path().last().unwrap().clone(), cx);
+    });
+    settle(cx, handle);
+    frame(cx, handle, |window, _| {
+        assert_eq!(window.find("diff-scope-label").label(), Some("main → origin/dev"));
+        assert_eq!(window.find("diff-stat").label(), Some("1 file +1 −0"));
+    });
+}
+
+#[gpui_kit::test]
 fn changes_tab_shows_the_draft_of_the_mail_worktree(cx: &mut TestAppContext) {
     let (handle, _, _, _) = demo(cx);
     show_mail(cx, handle);
@@ -439,6 +480,13 @@ fn file_list_hides_under_600_px_and_the_toggle_shows_it(cx: &mut TestAppContext)
         assert_eq!(row.left(), panel.left());
         assert_eq!(row.right(), panel.right() - px(1.), "the floating drawer leaves space for its edge");
     });
+    type_key(cx, handle, "escape");
+    frame(cx, handle, |window, _| {
+        assert!(window.try_find("diff-files").is_none());
+        assert!(window.try_find("changes-pane").is_some(), "Escape should dismiss the drawer first");
+    });
+    type_key(cx, handle, "escape");
+    frame(cx, handle, |window, _| assert!(window.try_find("changes-pane").is_none()));
 }
 
 #[gpui_kit::test]

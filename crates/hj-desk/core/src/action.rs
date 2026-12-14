@@ -119,6 +119,10 @@ impl RepoEnv {
         self.configured_worktree().and_then(|tree| tree.branch.as_deref())
     }
 
+    pub fn compare_head_label(&self) -> &'static str {
+        if self.head().is_some() { "Compare with current branch" } else { "Compare with HEAD" }
+    }
+
     fn comparison_head(&self, name: &str, kind: &RefKind) -> Result<&Worktree, &'static str> {
         let tree = self.configured_worktree().ok_or("No checkout found for this repository")?;
         if tree.sha.bytes().all(|b| b == b'0') {
@@ -1007,8 +1011,7 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
             m.add("branch.open-forge", "Open on the host").disabled_if(repo_env.forge.is_none().then_some("no Bitbucket or GitHub remote"));
             ticket_links(&mut m, env, name);
             m.section("Git");
-            let label = if head.is_some() { "Compare with current branch" } else { "Compare with HEAD" };
-            m.add(DIFF_HEAD, label).disabled_if(repo_env.comparison_head(name, kind).err());
+            m.add(DIFF_HEAD, repo_env.compare_head_label()).disabled_if(repo_env.comparison_head(name, kind).err());
             m.add("branch.diff-wip", "Compare with working directory");
             if is_local {
                 m.add("branch.checkout", format!("Checkout {name}")).disabled_if(dir.map(|dir| local_checkout_blocker(&repo_env.path, dir)));

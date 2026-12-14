@@ -78,7 +78,7 @@ impl ViewScope {
 
     pub(super) fn swap_problem(&self) -> Option<&'static str> {
         match &self.source {
-            Scope::Compare { new: Rev::Worktree(_), .. } => Some("The working directory must stay on the right"),
+            Scope::Compare { new: Rev::Worktree(_), .. } | Scope::Compare { old: Rev::Worktree(_), .. } => Some("The working directory must stay on the right"),
             Scope::Compare { .. } if self.order_ancestors => Some("Waiting for the commit order"),
             _ => None,
         }

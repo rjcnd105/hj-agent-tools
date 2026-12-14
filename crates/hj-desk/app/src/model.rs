@@ -1282,6 +1282,22 @@ pub enum Selection {
 }
 
 impl Selection {
+    pub fn branch_target(&self, snapshot: &Snapshot) -> Option<Target> {
+        let Self::InRepo { repo, kind, name } = self else { return None };
+        let branch = match kind {
+            SelectionKind::Item => {
+                let item = snapshot.item(repo, name)?;
+                item.local.as_ref().or(item.remote.as_ref())?
+            }
+            SelectionKind::Local | SelectionKind::RemoteBranch => {
+                let data = snapshot.repos.iter().find(|data| &data.id == repo)?;
+                data.branches.iter().find(|b| &b.name == name && (b.kind == RefKind::Local) == (*kind == SelectionKind::Local))?
+            }
+            _ => return None,
+        };
+        Some(branch_target(repo, branch))
+    }
+
     pub fn from_ticket(ticket: &Ticket) -> Self {
         match &ticket.source {
             Some(source) => Self::TicketRow { key: ticket.key.clone(), source: source.clone() },

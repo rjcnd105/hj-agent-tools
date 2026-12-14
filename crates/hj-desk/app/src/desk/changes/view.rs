@@ -111,8 +111,12 @@ impl HjDesk {
             .min_w_0()
             .min_h_0()
             .on_action(cx.listener(|desk, _: &Close, window, cx| {
-                desk.close_changes(window, cx);
-                desk.graph.focus.focus(window, cx);
+                if std::mem::take(&mut desk.changes.file_overlay) {
+                    desk.changes.focus.focus(window, cx);
+                    cx.notify();
+                } else {
+                    desk.close_changes(window, cx);
+                }
             }))
             .on_action(cx.listener(|desk, _: &NextFile, window, cx| desk.move_change_file(1, window, cx)))
             .on_action(cx.listener(|desk, _: &PreviousFile, window, cx| desk.move_change_file(-1, window, cx)))
@@ -192,7 +196,8 @@ impl HjDesk {
             .border_color(border)
             .when_some(tips, |bar, (scope, old, new)| {
                 let branch = |name: &str| div().min_w_0().truncate().text_ellipsis_middle().child(name.to_owned());
-                let description = format!("{} · {} ({}) → {} ({}) · Committed changes only", scope.repo, old.name, scope::short(&old.sha), new.name, scope::short(&new.sha));
+                let description =
+                    format!("{} · {} ({}) → {} ({}) · Committed changes only", scope.repo, old.name, scope::short(&old.sha), new.name, scope::short(&new.sha));
                 bar.child(
                     h_flex()
                         .id("diff-scope-label")

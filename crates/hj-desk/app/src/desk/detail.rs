@@ -2138,7 +2138,7 @@ impl HjDesk {
                         repo: repo.clone(),
                         sha: commit.sha.clone(),
                         subject: commit.subject.clone(),
-                        is_head: self.snapshot.repo_env(repo).and_then(|env| env.worktrees.first()).is_some_and(|tree| tree.sha == commit.sha),
+                        is_head: repo_head(&self.snapshot, repo) == Some(&commit.sha),
                     });
                     (short_sha(name).to_owned(), target)
                 }
@@ -3083,13 +3083,29 @@ impl HjDesk {
             v_flex()
                 .size_full()
                 .min_h_0()
-                .when(
-                    matches!(
-                        self.detail.selection,
-                        Some(Selection::InRepo { kind: SelectionKind::Item | SelectionKind::Local | SelectionKind::RemoteBranch, .. })
-                    ),
-                    |pane| pane.child(hint("No worktree. Right-click the branch to create a worktree and see changes.", cx)),
-                )
+                .when_some(detail.branch.as_ref().zip(self.snapshot.repo_env(&detail.repo)), |pane, (branch, repo)| {
+                    if matches!(self.detail.selection, Some(Selection::InRepo { kind: SelectionKind::Worktree, .. })) {
+                        return pane;
+                    }
+                    let head = repo.head().unwrap_or("HEAD");
+                    pane.child(
+                        h_flex().px_3().py_2().gap_2().child(
+                            Button::new("detail-compare-branch")
+                                .accessibility_id("detail-compare-branch")
+                                .small()
+                                .outline()
+                                .desk_label(repo.compare_head_label())
+                                .tooltip(format!("{head} → {branch} · Committed changes only"))
+                                .on_click(cx.listener(|desk, _, window, cx| {
+                                    if let Some(target) = desk.detail.selection.as_ref().and_then(|s| s.branch_target(&desk.snapshot)) {
+                                        desk.invoke(target, action::DIFF_HEAD, window, cx);
+                                    } else {
+                                        desk.action_error("This branch is no longer available", window, cx);
+                                    }
+                                })),
+                        ),
+                    )
+                })
                 .child(div().px_3().py_1().child(section_label(if detail.commit_message.is_some() { "Changed files" } else { "Commits" }, cx)))
                 .child(div().flex_1().min_h_0().child(comments))
                 .into_any_element()
