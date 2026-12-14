@@ -4,6 +4,7 @@ mod scope;
 mod tests;
 mod view;
 
+use self::scope::BranchUpdate;
 pub(super) use self::scope::ViewScope;
 use super::HjDesk;
 use gpui_kit::component::diff::{DiffFile, DiffLinePosition, DiffLineRange, DiffParseOptions, DiffSide, DiffState};
@@ -100,6 +101,7 @@ pub(super) struct ChangesPane {
     file_overlay: bool,
     follow_viewport: bool,
     scope: Option<ViewScope>,
+    branch_update: BranchUpdate,
     pending_path: Option<String>,
     pending_viewer: Option<String>,
     revision: u64,
@@ -127,6 +129,7 @@ impl ChangesPane {
             file_overlay: false,
             follow_viewport: false,
             scope: None,
+            branch_update: BranchUpdate::Current,
             pending_path: None,
             pending_viewer: None,
             revision: 0,
@@ -163,6 +166,7 @@ impl ChangesPane {
     fn clear(&mut self) {
         self.invalidate_reads();
         self.scope = None;
+        self.branch_update = BranchUpdate::Current;
         self.current = None;
         self.diff = None;
         self.problem = None;
@@ -283,6 +287,7 @@ impl HjDesk {
             self.review_panel_scope_changed(subject.as_ref());
             self.changes.clear();
             self.changes.scope = Some(scope);
+            self.changes.sync_branch_tips(&self.snapshot);
             self.load_changes(path, window, cx);
             if let Some(subject) = subject {
                 self.refresh_review_worktrees(window, cx, |candidate, _| candidate == &subject);
@@ -326,10 +331,12 @@ impl HjDesk {
     }
 
     pub(super) fn reload_visible_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.changes.scope.as_ref().is_some_and(|scope| !matches!(scope.source, Scope::Commit { .. })) {
-            let path = self.changes.current.as_ref().and_then(Current::selected_path).map(str::to_owned);
-            self.load_changes(path, window, cx);
+        let Some(scope) = &self.changes.scope else { return };
+        if matches!(scope.source, Scope::Commit { .. }) || (matches!(scope.source, Scope::BranchTips { .. }) && self.changes.problem.is_none()) {
+            return;
         }
+        let path = self.changes.current.as_ref().and_then(Current::selected_path).map(str::to_owned);
+        self.load_changes(path, window, cx);
     }
 
     fn load_changes(&mut self, path: Option<String>, window: &mut Window, cx: &mut Context<Self>) {

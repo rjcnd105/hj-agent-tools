@@ -1,8 +1,8 @@
 use super::super::HjDesk;
-use crate::model::{Selection, SelectionKind};
+use crate::model::{Selection, SelectionKind, Snapshot};
 use hj_desk_core::{
     action::RepoEnv,
-    diff::{Rev, Scope},
+    diff::{BranchTip, Rev, Scope},
     forge::{PrState, PullRequest},
     git::RefKind,
     review::{CompareHead, ScopeKey, Subject},
@@ -29,6 +29,32 @@ pub(in crate::desk) struct Fetch {
     pub remote: String,
     pub source: String,
     pub target: String,
+}
+
+pub(super) enum BranchUpdate {
+    Current,
+    Moved { old: BranchTip, new: BranchTip },
+    Unavailable,
+}
+
+impl super::ChangesPane {
+    pub(in crate::desk) fn sync_branch_tips(&mut self, snapshot: &Snapshot) {
+        self.branch_update = BranchUpdate::Current;
+        let Some(ViewScope { repo, source: Scope::BranchTips { old, new }, .. }) = self.scope.as_ref() else { return };
+        let data = snapshot.repos.iter().find(|data| data.id == *repo);
+        let resolve = |tip: &BranchTip| match &tip.branch {
+            Some((name, kind)) => data?.branches.iter().find(|b| b.name == *name && b.kind == *kind).map(|b| &b.sha),
+            None => snapshot.repo_env(repo)?.configured_worktree().filter(|tree| tree.branch.is_none()).map(|tree| &tree.sha),
+        };
+        self.branch_update = match (resolve(old), resolve(new)) {
+            (Some(a), Some(b)) if a == &old.sha && b == &new.sha => BranchUpdate::Current,
+            (Some(a), Some(b)) => BranchUpdate::Moved {
+                old: BranchTip { branch: old.branch.clone(), sha: a.clone() },
+                new: BranchTip { branch: new.branch.clone(), sha: b.clone() },
+            },
+            _ => BranchUpdate::Unavailable,
+        };
+    }
 }
 
 impl ViewScope {
@@ -89,7 +115,7 @@ impl ViewScope {
             Scope::Draft { .. } => "No uncommitted changes".into(),
             Scope::Commit { .. } => "No file changes in this commit".into(),
             Scope::Compare { old, new } => format!("No changes between {} and {}", describe_rev(old), describe_rev(new)),
-            Scope::BranchTips { old, new } => format!("No file changes between {} and {}", old.name, new.name),
+            Scope::BranchTips { old, new } => format!("No file changes between {} and {}", old.name(), new.name()),
             Scope::Branch { base, .. } => format!("No changes vs {base}"),
             Scope::Pr { target, .. } => format!("No changes vs {target}"),
         }
@@ -115,7 +141,7 @@ impl HjDesk {
             Scope::Draft { dir } => self.changes_draft_scope(repo, &dir),
             Scope::Commit { sha } => self.changes_commit_scope(repo, &sha, None),
             Scope::BranchTips { ref old, ref new } => {
-                let label = format!("{} → {}", old.name, new.name);
+                let label = format!("{} → {}", old.name(), new.name());
                 Some(ViewScope::new(self.snapshot.repo_env(repo)?, source, label))
             }
             Scope::Compare { ref old, ref new } => {

@@ -165,8 +165,39 @@ impl HjDesk {
             .on_action(cx.listener(|desk, _: &Swap, window, cx| desk.swap_changes_compare(window, cx)))
             .child(measure)
             .child(scope_bar)
+            .children(self.branch_update_notice(cx))
             .child(div().flex_1().min_h_0().min_w_0().child(body))
             .into_any_element()
+    }
+
+    fn branch_update_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (id, message) = match self.changes.branch_update {
+            BranchUpdate::Current => return None,
+            BranchUpdate::Moved { .. } => ("diff-branch-moved", "Branch changed"),
+            BranchUpdate::Unavailable => ("diff-branch-unavailable", "Branch unavailable. Showing the original commits."),
+        };
+        Some(
+            h_flex()
+                .flex_none()
+                .flex_wrap()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .bg(cx.theme().muted)
+                .text_size(UI_FONT)
+                .child(div().id(id).accessibility_id(id).test_support().role(Role::Label).aria_label(message).child(message))
+                .when(matches!(self.changes.branch_update, BranchUpdate::Moved { .. }), |row| {
+                    row.child(
+                        Button::new("diff-update-comparison").accessibility_id("diff-update-comparison").small().desk_label("Update comparison").on_click(
+                            cx.listener(|desk, _, window, cx| {
+                                let BranchUpdate::Moved { old, new } = &desk.changes.branch_update else { return };
+                                desk.reopen_comparison(Scope::BranchTips { old: old.clone(), new: new.clone() }, window, cx);
+                            }),
+                        ),
+                    )
+                })
+                .into_any_element(),
+        )
     }
 
     fn changes_scope_bar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -196,8 +227,14 @@ impl HjDesk {
             .border_color(border)
             .when_some(tips, |bar, (scope, old, new)| {
                 let branch = |name: &str| div().min_w_0().truncate().text_ellipsis_middle().child(name.to_owned());
-                let description =
-                    format!("{} · {} ({}) → {} ({}) · Committed changes only", scope.repo, old.name, scope::short(&old.sha), new.name, scope::short(&new.sha));
+                let description = format!(
+                    "{} · {} ({}) → {} ({}) · Committed changes only",
+                    scope.repo,
+                    old.name(),
+                    scope::short(&old.sha),
+                    new.name(),
+                    scope::short(&new.sha)
+                );
                 bar.child(
                     h_flex()
                         .id("diff-scope-label")
@@ -212,9 +249,9 @@ impl HjDesk {
                         .font_family(mono.clone())
                         .text_size(UI_FONT)
                         .font_semibold()
-                        .child(branch(&old.name))
+                        .child(branch(old.name()))
                         .child(div().flex_none().text_color(muted).child("→"))
-                        .child(branch(&new.name))
+                        .child(branch(new.name()))
                         .tooltip(move |window, cx| Tooltip::new(description.clone()).build(window, cx)),
                 )
             })
@@ -635,6 +672,11 @@ impl HjDesk {
             Scope::Compare { old, new } => std::mem::swap(old, new),
             _ => return,
         }
+        self.reopen_comparison(source, window, cx);
+    }
+
+    fn reopen_comparison(&mut self, source: Scope, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(scope) = self.changes.scope.as_ref() else { return };
         let Some(mut next) = self.diff_scope(&scope.repo, source) else { return };
         next.order_ancestors = false;
         let path = self.changes.current.as_ref().and_then(Current::selected_path).or(self.changes.pending_path.as_deref());

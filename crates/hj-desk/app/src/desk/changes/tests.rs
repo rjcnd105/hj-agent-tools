@@ -155,6 +155,63 @@ fn branch_comparison_from_work_keeps_the_file_on_swap_and_returns_to_the_graph(c
 }
 
 #[gpui_kit::test]
+fn branch_comparison_offers_new_commits_without_replacing_the_open_diff(cx: &mut TestAppContext) {
+    let (handle, desk, runner, _) = demo(cx);
+    let root = cx.read(|cx| desk.read(cx).snapshot.repo_env(REPO).unwrap().path.clone());
+    frame(cx, handle, |window, cx| window.click("graph-show-refs", cx));
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| {
+        let mut refs = window.within("graph-refs-list");
+        let remote = refs.find_by_label("origin/dev").path().last().unwrap().clone();
+        refs.right_click(remote, cx);
+    });
+    choose_compare(cx, handle);
+    frame(cx, handle, |window, _| {
+        assert_eq!(window.find("diff-stat").label(), Some("1 file +1 −0"));
+        assert!(window.try_find("diff-update-comparison").is_none());
+    });
+
+    runner.run(&git::git(&root).args(["branch", "origin/dev", "main"])).unwrap().ok().unwrap();
+    runner.run(&git::git(&root).args(["update-ref", "refs/remotes/origin/dev", PAGING])).unwrap().ok().unwrap();
+    frame(cx, handle, |window, cx| desk.update(cx, |desk, cx| desk.git_changed(vec![crate::desk::RepoChanged(REPO.into())], window, cx)));
+    settle(cx, handle);
+    frame(cx, handle, |window, _| {
+        assert_eq!(window.find("diff-stat").label(), Some("1 file +1 −0"));
+        assert_eq!(window.find("diff-update-comparison").label(), Some("Update comparison"));
+    });
+    type_key(cx, handle, "s");
+    frame(cx, handle, |window, cx| window.click("diff-update-comparison", cx));
+    settle(cx, handle);
+    frame(cx, handle, |window, _| {
+        assert_eq!(window.find("diff-scope-label").label(), Some("origin/dev → main"));
+        assert_eq!(window.find("diff-stat").label(), Some("2 files +0 −2"));
+        assert!(window.try_find("diff-update-comparison").is_none());
+    });
+
+    runner.run(&git::git(&root).args(["merge", "--ff-only", "dev"])).unwrap().ok().unwrap();
+    frame(cx, handle, |window, cx| desk.update(cx, |desk, cx| desk.refresh(crate::desk::RefreshKind::Keep, window, cx)));
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| {
+        window.click("diff-file-src/paging.ts", cx);
+        window.click("diff-update-comparison", cx);
+    });
+    settle(cx, handle);
+    frame(cx, handle, |window, _| {
+        assert_eq!(window.find("diff-stat").label(), Some("1 file +0 −1"));
+        assert_eq!(window.find("diff-file-src/paging.ts").selected(), Some(true));
+    });
+
+    runner.run(&git::git(&root).args(["update-ref", "-d", "refs/remotes/origin/dev"])).unwrap().ok().unwrap();
+    frame(cx, handle, |window, cx| desk.update(cx, |desk, cx| desk.refresh(crate::desk::RefreshKind::Keep, window, cx)));
+    settle(cx, handle);
+    frame(cx, handle, |window, _| {
+        assert_eq!(window.find("diff-stat").label(), Some("1 file +0 −1"));
+        assert!(window.try_find("diff-update-comparison").is_none());
+        assert_eq!(window.find("diff-branch-unavailable").label(), Some("Branch unavailable. Showing the original commits."));
+    });
+}
+
+#[gpui_kit::test]
 fn toolbar_branch_search_can_compare_even_when_checkout_is_blocked(cx: &mut TestAppContext) {
     let (handle, desk, runner, _) = demo(cx);
     let root = cx.read(|cx| desk.read(cx).snapshot.repo_env(REPO).unwrap().path.clone());
@@ -227,6 +284,13 @@ fn comparisons_follow_the_linked_checkout_behind_a_symlink_even_after_detaching(
     let (handle, desk) = crate::desk::cache_tests::open_with(cx, config, backend, Duration::ZERO);
     wait_for_first_snapshot(cx, &desk);
     frame(cx, handle, |window, cx| {
+        use hj_desk_core::action;
+        let owner = desk.read(cx);
+        let env = owner.snapshot.env(&owner.session.as_ref().unwrap().config);
+        let target = Target::Worktree { repo: REPO.into(), tree: linked.clone() };
+        let menu = action::menu(&target, &env);
+        assert!(menu.iter().any(|item| item.id == "worktree.remove" && item.disabled.is_some()));
+        assert!(action::plan("worktree.remove", &target, &action::Answers::new(), &env).is_err());
         assert_eq!(window.find("toolbar-branch").label(), Some(format!("Branch {MAIL}").as_str()));
         window.right_click(format!("work-item-shop-{PAGING}"), cx);
     });

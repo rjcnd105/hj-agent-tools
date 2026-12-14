@@ -1231,6 +1231,7 @@ impl HjDesk {
     }
 
     fn present_snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.changes.sync_branch_tips(&self.snapshot);
         self.sync_needs_you(window, cx);
         self.update_deploy_waiting();
         self.apply_pending_reveal();

@@ -2270,8 +2270,8 @@ pub fn plan(id: &str, target: &Target, answers: &Answers, env: &Env) -> Result<V
                 "branch.apply-patch" => Ok(vec![run_in(dir.unwrap_or(main), &["apply", required(answers, "path", "a patch file")?])]),
                 DIFF_HEAD => {
                     let head = repo_env.comparison_head(branch, kind).map_err(anyhow::Error::msg)?;
-                    let old = BranchTip { name: head.branch.clone().unwrap_or_else(|| "HEAD".into()), sha: head.sha.clone() };
-                    let new = BranchTip { name: branch.clone(), sha: sha.clone() };
+                    let old = BranchTip { branch: head.branch.clone().map(|name| (name, RefKind::Local)), sha: head.sha.clone() };
+                    let new = BranchTip { branch: Some((branch.clone(), kind.clone())), sha: sha.clone() };
                     open_diff(Scope::BranchTips { old, new }, None)
                 }
                 "branch.diff-wip" => open_diff(compare_draft(sha, main), None),

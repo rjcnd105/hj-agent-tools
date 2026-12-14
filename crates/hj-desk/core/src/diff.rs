@@ -26,8 +26,15 @@ pub enum Rev {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BranchTip {
-    pub name: String,
+    /// None denotes a detached HEAD. Local and remote branches can have the same short name.
+    pub branch: Option<(String, git::RefKind)>,
     pub sha: String,
+}
+
+impl BranchTip {
+    pub fn name(&self) -> &str {
+        self.branch.as_ref().map_or("HEAD", |(name, _)| name.as_str())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
