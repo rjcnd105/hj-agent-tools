@@ -166,6 +166,7 @@ impl HjDesk {
             .child(measure)
             .child(scope_bar)
             .children(self.branch_update_notice(cx))
+            .children(self.resolution_bar(cx))
             .child(div().flex_1().min_h_0().min_w_0().child(body))
             .into_any_element()
     }

@@ -4,6 +4,7 @@
 //! drop, buttons and the GitKraken parity check all read the same two functions.
 
 mod auto_start;
+mod changes;
 mod git_agent;
 mod groups;
 
@@ -15,6 +16,7 @@ pub use groups::{DROP_PR_AGENT, GIT_AGENT, START_WITH_AGENT};
 use crate::config::{Config, ServerSpec};
 use crate::diff::{BranchTip, Hunk, Rev, Scope};
 use crate::forge::{ForgeRef, MergeStrategy, NewPullRequest, PrState, PullRequest};
+use crate::git::operation::{Finish, IndexEdit, Operation};
 use crate::git::{Branch, Change, RefKind, Remote, Worktree, git};
 use crate::herdr::{self, AgentSpec, Terminal};
 use crate::packet::{RepoContext, Task};
@@ -45,6 +47,8 @@ pub struct RepoEnv {
     /// Undo/Redo hold executable commands built from the current reflog; never cache them.
     #[serde(skip)]
     pub undo: undo::Offers,
+    #[serde(skip)]
+    pub operations: BTreeMap<PathBuf, Operation>,
     /// Where the repository's own checkout pulls from and pushes to.
     pub tracking: Tracking,
 }
@@ -245,6 +249,7 @@ pub enum Target {
         unstaged: Option<Change>,
     },
     Hunk(Hunk),
+    Resolution(crate::diff::Resolution),
     /// The uncommitted changes of a worktree as a whole.
     Changes {
         dir: PathBuf,
@@ -459,6 +464,15 @@ pub enum ForgeOp {
 pub enum Step {
     Run(Cmd),
     ApplyHunk(Hunk),
+    Index {
+        dir: PathBuf,
+        edit: IndexEdit,
+    },
+    FinishOperation {
+        dir: PathBuf,
+        operation: Box<Operation>,
+        how: Finish,
+    },
     GenerateMessage {
         cmd: Cmd,
         key_prefix: String,
@@ -513,7 +527,7 @@ pub fn success_class(id: &str, steps: &[Step]) -> Option<SuccessClass> {
         | "pr.comment" | "pr.delete-branch" | "ticket.transition" | "ticket.assign-me" | "ticket.comment" | "tickets.status" => RemoteWrite,
         "attachment.save" | "branch.apply-patch" | "branch.create-here" | "branch.delete" | "branch.delete-force" | "branch.ff-head"
         | "branch.merge-into-head" | "branch.pull" | "branch.rebase-head-onto" | "branch.rename" | "branch.set-upstream" | "changes.commit"
-        | "changes.discard-all" | "changes.stash" | "commit.cherry-pick" | "commit.patch" | "commit.rebase-head-onto" | "commit.reset"
+        | "changes.continue" | "changes.abort" | "changes.discard-all" | "changes.stash" | "commit.cherry-pick" | "commit.patch" | "commit.rebase-head-onto" | "commit.reset"
         | "commit.revert" | "commit.reword" | "commit.worktree" | "commits.cherry-pick" | "drop.cherry-pick" | "drop.ff" | "drop.merge" | "drop.rebase" | "drop.reset"
         | "file.delete" | "file.discard" | "file.ignore" | "file.patch" | "file.restore" | "file.stash" | "pr.worktree" | "remote.add"
         | "remote.edit" | "remote.remove" | "repo.branch" | "repo.cleanup" | "repo.pull" | "repo.redo" | "repo.stash" | "repo.stash-pop"
@@ -521,7 +535,7 @@ pub fn success_class(id: &str, steps: &[Step]) -> Option<SuccessClass> {
         | "work.start" | START_AUTO | "worktree.create" | "worktree.lock" | "worktree.prune" | "worktree.remove" | "worktree.remove-branch"
         | "worktree.unlock" | "review.dismiss" => LastingChange,
         "agent.ask" | "agent.interrupt" | "agent.kill" | "agent.reply" | "agent.send" | "branch.checkout" | "changes.stage-all"
-        | "changes.unstage-all" | "commit.checkout" | "file.mark-resolved" | "file.stage" | "file.stage-hunk" | "file.unstage-hunk" | "file.take" | "file.unstage" | GIT_AGENT | DROP_PR_AGENT
+        | "changes.unstage-all" | "commit.checkout" | "file.mark-resolved" | "file.resolve" | "file.stage" | "file.stage-hunk" | "file.unstage-hunk" | "file.take" | "file.unstage" | GIT_AGENT | DROP_PR_AGENT
         | "pr.checkout" | REVIEW_PULL_REQUESTS | "review.start" | "review.commit" | "repo.stash-apply" | "server.start" | "server.stop" | "server.stop-here" | "stash.apply" | "tag.checkout" | "work.checkout" => SmallLocalStep,
         "agent.focus" | "attachment.copy" | "attachment.open" | DIFF_HEAD | "branch.diff-wip" | "branch.open-forge" | "branch.rebase-head-interactive"
         | "changes.generate-message" | "commit.diff-wip" | "commit.open-forge" | "commit.rebase-head-interactive" | "copy.address" | "copy.link"
@@ -1206,15 +1220,21 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
                 }
             });
         }
+        Target::Resolution(_) => {
+            m.add("file.resolve", "Save and stage");
+        }
         Target::Hunk(hunk) => {
             let (id, label) = hunk.action();
             m.add(id, label);
         }
-        Target::File { path, staged, unstaged, .. } => {
+        Target::File { dir, path, staged, unstaged } => {
             let conflicted = *unstaged == Some(Change::Conflicted);
             if conflicted {
-                m.add("file.take:ours", "Resolve with ours");
-                m.add("file.take:theirs", "Resolve with theirs");
+                let (ours, theirs) = changes::operation(env, dir).map_or(("ours", "theirs"), Operation::sides);
+                for (side, description) in [("ours", ours), ("theirs", theirs)] {
+                    m.add(format!("file.take:{side}"), format!("Use {description}…"))
+                        .confirm(format!("Replace all of {path} with the {description} version and stage it? Any manual edits in this file will be lost."));
+                }
                 m.add("file.mark-resolved", "Mark resolved");
             } else {
                 if unstaged.is_some() {
@@ -1305,28 +1325,7 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
             m.add("remote.edit", format!("Edit {name}…")).ask(vec![text("url", "URL", url.clone())]);
             m.add("remote.remove", format!("Remove {name}")).confirm(format!("Remove the remote {name}? Its remote branches disappear from this repository."));
         }
-        Target::Changes { dir } => {
-            let branch = env.repos.iter().flat_map(|r| &r.worktrees).find(|t| &t.path == dir).and_then(|t| t.branch.clone()).unwrap_or_default();
-            m.add("diff.open", "Open Draft in Changes");
-            m.add("changes.stage-all", "Stage all changes");
-            m.add("changes.unstage-all", "Unstage all changes");
-            m.add("changes.stash", "Stash all changes…").ask(vec![text("message", "Stash message", "")]);
-            m.add("changes.discard-all", "Discard all changes").confirm("Discard every uncommitted change in this worktree? This cannot be undone.");
-            m.sep();
-            m.add("changes.generate-message", "Generate commit message")
-                .disabled_if(env.config.commit.generator.is_empty().then_some("no generator command in settings"));
-            m.add("changes.commit", "Commit…").ask(vec![
-                Field {
-                    key: "message".into(),
-                    label: "Message".into(),
-                    kind: FieldKind::Multiline,
-                    initial: commit_template(&env.config.commit.template, &branch),
-                },
-                check("amend", "Amend previous commit", false),
-                check("push", "Push after commit", env.config.commit.push_after),
-                check("no_verify", "Skip git hooks", env.config.commit.skip_hooks),
-            ]);
-        }
+        Target::Changes { dir } => changes::menu(&mut m, dir, env),
         Target::PullRequests { prs } => {
             let agents = &env.config.agents;
             let problem = if prs.is_empty() {
@@ -2400,6 +2399,12 @@ pub fn plan(id: &str, target: &Target, answers: &Answers, env: &Env) -> Result<V
                 _ => unknown(id),
             }
         }
+        Target::Resolution(file) => {
+            if id != "file.resolve" {
+                return unknown(id);
+            }
+            Ok(vec![Step::Index { dir: file.dir().to_owned(), edit: IndexEdit::Resolve(file.clone()) }])
+        }
         Target::Hunk(hunk) => {
             if id != hunk.action().0 {
                 return unknown(id);
@@ -2409,12 +2414,20 @@ pub fn plan(id: &str, target: &Target, answers: &Answers, env: &Env) -> Result<V
         Target::File { dir, path, unstaged, .. } => {
             let run = |args: &[&str]| Step::Run(git(dir).env("GIT_LITERAL_PATHSPECS", "1").args(args.iter().copied()));
             match name {
-                "file.stage" | "file.mark-resolved" => Ok(vec![run(&["add", "--", path])]),
-                "file.unstage" => Ok(vec![run(&["reset", "--quiet", "--", path])]),
+                "file.stage" | "file.unstage" | "file.mark-resolved" | "file.take" => {
+                    let edit = match (name, param) {
+                        ("file.stage", _) => IndexEdit::Stage(Some(path.clone())),
+                        ("file.unstage", _) => IndexEdit::Unstage(Some(path.clone())),
+                        ("file.mark-resolved", _) => IndexEdit::MarkResolved(path.clone()),
+                        ("file.take", "ours") => IndexEdit::TakeOurs(path.clone()),
+                        ("file.take", "theirs") => IndexEdit::TakeTheirs(path.clone()),
+                        _ => return unknown(id),
+                    };
+                    Ok(vec![Step::Index { dir: dir.clone(), edit }])
+                }
                 "file.discard" => {
                     Ok(vec![if *unstaged == Some(Change::Untracked) { run(&["clean", "-f", "--", path]) } else { run(&["restore", "--", path]) }])
                 }
-                "file.take" if matches!(param, "ours" | "theirs") => Ok(vec![run(&["checkout", &format!("--{param}"), "--", path]), run(&["add", "--", path])]),
                 "file.stash" => Ok(vec![run(&["stash", "push", "--include-untracked", "--", path])]),
                 "file.ignore" => {
                     let file = path.rsplit('/').next().unwrap_or(path);
@@ -2439,57 +2452,7 @@ pub fn plan(id: &str, target: &Target, answers: &Answers, env: &Env) -> Result<V
                 _ => unknown(id),
             }
         }
-        Target::Changes { dir } => {
-            let run = |args: &[&str]| Step::Run(git(dir).args(args.iter().copied()));
-            match name {
-                "diff.open" => open_diff(Scope::Draft { dir: dir.clone() }, None),
-                "changes.stage-all" => Ok(vec![run(&["add", "--all"])]),
-                "changes.unstage-all" => Ok(vec![run(&["reset", "--quiet", "--", "."])]),
-                "changes.discard-all" => Ok(vec![run(&["reset", "--hard"]), run(&["clean", "-fd"])]),
-                "changes.stash" => Ok(vec![match answer(answers, "message") {
-                    "" => run(&["stash", "push", "--include-untracked"]),
-                    message => run(&["stash", "push", "--include-untracked", "-m", message]),
-                }]),
-                // The generator reads the staged diff on stdin; its answer comes back as the report's output.
-                "changes.generate-message" => {
-                    let commit = &env.config.commit;
-                    if commit.generator.is_empty() {
-                        bail!("no generator command in settings");
-                    }
-                    let branch = branch_of(target, env).unwrap_or_default();
-                    let template = &commit.template;
-                    let key_prefix = commit_key_prefix(template, &branch);
-                    let key_prefix =
-                        key_prefix.filter(|prefix| answers.get("summary").is_none_or(|summary| starts_with_commit_prefix(summary, prefix))).unwrap_or_default();
-                    let mut prompt = "Write a git commit message for the staged diff on stdin. One summary line of at most 72 characters, then a blank line and a short body only when the change needs one. Print only the message.".to_owned();
-                    if !key_prefix.is_empty() {
-                        prompt.push_str(&format!(" Start the summary with: {key_prefix}"));
-                    }
-                    if !commit.instructions.is_empty() {
-                        prompt.push_str(&format!(" {}", commit.instructions));
-                    }
-                    let script = r#"git diff --cached --quiet && { echo "nothing is staged" >&2; exit 1; }; git diff --cached | "$@""#;
-                    let cmd = Cmd::new("sh").args(["-c", script, "sh"]).args(commit.generator.iter().map(String::as_str)).arg(prompt).cwd(dir);
-                    Ok(vec![Step::GenerateMessage { cmd, key_prefix }])
-                }
-                "changes.commit" => {
-                    let message = required(answers, "message", "a commit message")?;
-                    let mut args = vec!["commit", "-m", message];
-                    if checked(answers, "amend") {
-                        args.push("--amend");
-                    }
-                    if checked(answers, "no_verify") {
-                        args.push("--no-verify");
-                    }
-                    let mut steps = vec![run(&args)];
-                    if checked(answers, "push") {
-                        steps.push(run(&["push", "--set-upstream", "origin", "HEAD"]));
-                    }
-                    Ok(steps)
-                }
-                _ => unknown(id),
-            }
-        }
+        Target::Changes { dir } => changes::plan(dir, id, target, answers, env),
         Target::PullRequests { prs } if id == REVIEW_PULL_REQUESTS => {
             let agent = required(answers, "agent", "an Agent")?;
             let agent = env.config.agents.iter().find(|configured| configured.name == agent).ok_or_else(|| anyhow!("No such Agent in settings"))?;

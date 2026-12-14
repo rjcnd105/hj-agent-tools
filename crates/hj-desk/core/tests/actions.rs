@@ -163,6 +163,7 @@ impl TestDesk {
                 worktrees: git::worktrees(&System, &repo.path).unwrap(),
                 server: repo.server.clone(),
                 undo: undo::offers(&System, &repo.path).unwrap(),
+                operations: git::operation::Operation::read(&System, &repo.path).unwrap().map(|op| (repo.path.clone(), op)).into_iter().collect(),
                 physical_path: None,
                 tracking: Tracking::of(&git::branches(&System, &repo.path).unwrap(), &git::remotes(&System, &repo.path).unwrap()),
             })
@@ -1115,6 +1116,105 @@ fn commit_tag_and_stash_menus_do_what_they_say() {
     desk.git("git checkout -q -- a.txt");
     desk.ok(&stash, "stash.pop", &[]);
     assert_eq!(desk.git("git stash list"), "");
+}
+
+fn conflicting_checkout(rebase: bool) -> TestDesk {
+    let desk = TestDesk::new();
+    desk.git(
+        "git checkout -qb topic && echo feature > a.txt && git commit -qam 'feature' &&
+        echo next > later.txt && git add later.txt && git commit -qm 'next' &&
+        git checkout -q main && echo base > a.txt && git commit -qam 'base'",
+    );
+    desk.git(if rebase { "git checkout -q topic && ! git rebase main" } else { "! git merge topic -m merge" });
+    assert!(desk.git("git ls-files -u").contains("a.txt"));
+    desk
+}
+
+#[test]
+fn unresolved_markers_are_not_a_resolution() {
+    let desk = conflicting_checkout(false);
+    let dir = desk.repo.clone();
+    let file = Target::File { dir: dir.clone(), path: "a.txt".into(), staged: None, unstaged: Some(Change::Conflicted) };
+    let unmerged = desk.git("git ls-files -u");
+    let report = desk.pick(&file, "file.mark-resolved", &[]);
+    assert!(!report.ok(), "unresolved markers must not be staged");
+    assert_eq!(desk.git("git ls-files -u"), unmerged);
+    for id in ["changes.stage-all", "changes.unstage-all"] {
+        let changes = Target::Changes { dir: dir.clone() };
+        assert!(desk.disabled(&changes, id).is_some() || !desk.pick(&changes, id, &[]).ok());
+        assert_eq!(desk.git("git ls-files -u"), unmerged);
+    }
+}
+
+#[test]
+fn saved_resolutions_are_bound_to_previewed_bytes_and_index_stages() {
+    use hj_desk_core::diff::Conflict;
+    let desk = conflicting_checkout(false);
+    let path = desk.repo.join("a.txt");
+    let preview = Conflict::read(&System, &desk.repo, "a.txt").unwrap();
+    let target = Target::Resolution(preview.resolve("mixed\r\nlast line".to_owned()));
+    let stages = desk.git("git ls-files -u");
+    std::fs::write(&path, "manual edit\n").unwrap();
+    assert!(!desk.pick(&target, "file.resolve", &[]).ok());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "manual edit\n");
+    assert_eq!(desk.git("git ls-files -u"), stages);
+    std::fs::write(&path, preview.source()).unwrap();
+    desk.ok(&target, "file.resolve", &[]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "mixed\r\nlast line");
+    assert_eq!(desk.git("git ls-files -u"), "");
+    assert_eq!(desk.git("git show :a.txt"), "mixed\r\nlast line");
+    assert!(!desk.pick(&target, "file.resolve", &[]).ok());
+}
+
+#[test]
+fn merge_and_rebase_continue_only_the_reviewed_checkout() {
+    for rebase in [false, true] {
+        let desk = conflicting_checkout(rebase);
+        let dir = desk.repo.clone();
+        let file = Target::File { dir: dir.clone(), path: "a.txt".into(), staged: None, unstaged: Some(Change::Conflicted) };
+        let changes = Target::Changes { dir: dir.clone() };
+        let operation = || git::operation::Operation::read(&System, &dir).unwrap().unwrap();
+        let first = operation();
+        assert_eq!(first.conflicts, ["a.txt"]);
+        assert_eq!(first.title(), if rebase { "Rebase 1/2 · topic" } else { "Merge in progress" });
+        assert!(desk.disabled(&changes, "changes.continue").is_some());
+        if rebase {
+            assert_eq!(first.sides().1, "commit being replayed");
+            desk.ok(&file, "file.take:theirs", &[]);
+        } else {
+            std::fs::write(dir.join("a.txt"), "hand edit\n").unwrap();
+            desk.ok(&file, "file.mark-resolved", &[]);
+        }
+        assert!(operation().conflicts.is_empty());
+        assert!(!desk.pick(&file, "file.take:ours", &[]).ok(), "a stale conflict choice cannot overwrite resolved edits");
+        assert!(desk.disabled(&changes, "changes.continue").is_none());
+        desk.ok(&changes, "changes.continue", &[]);
+        assert!(git::operation::Operation::read(&System, &dir).unwrap().is_none());
+        assert_eq!(desk.git("git show HEAD:a.txt"), if rebase { "feature" } else { "hand edit" });
+        assert_eq!(desk.git("git show HEAD:later.txt"), "next");
+        assert_eq!(desk.git("git branch --show-current"), if rebase { "topic" } else { "main" });
+    }
+}
+
+#[test]
+fn abort_recovers_the_starting_head_and_does_not_run_on_a_different_operation() {
+    use hj_desk_core::git::operation::{Finish, Operation};
+    for rebase in [true, false] {
+        let desk = conflicting_checkout(rebase);
+        let dir = desk.repo.clone();
+        let original = desk.git("git rev-parse ORIG_HEAD");
+        let op = Operation::read(&System, &dir).unwrap().unwrap();
+        let changes = Target::Changes { dir: dir.clone() };
+        desk.ok(&changes, "changes.abort", &[]);
+        assert_eq!(desk.git("git rev-parse HEAD"), original);
+        assert_eq!(desk.git("git status --short"), "");
+        desk.git("git checkout -q main && git commit --allow-empty -qm newer && ! git merge topic -m merge");
+        let step = Step::FinishOperation { dir: dir.clone(), operation: Box::new(op), how: Finish::Abort };
+        let before = desk.git("git ls-files -u");
+        assert!(!exec::run(&[step], &Services { runner: &desk.runner, tickets: &Trackers::default(), forges: &desk.forges }).ok());
+        assert_eq!(desk.git("git ls-files -u"), before);
+        assert!(Operation::read(&System, &dir).unwrap().is_some());
+    }
 }
 
 #[test]

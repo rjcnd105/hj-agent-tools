@@ -2,6 +2,7 @@
 //! nothing under `.git`, so they are safe beside an agent that is committing.
 
 pub mod graph;
+pub mod operation;
 
 use crate::forge::ForgeRef;
 use crate::run::{Cmd, DEADLINE, Lines, Runner};

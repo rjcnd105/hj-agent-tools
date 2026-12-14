@@ -822,7 +822,14 @@ pub fn lane(target: &Target, steps: &[Step], snapshot: &Snapshot) -> Lane {
     if steps.iter().all(|step| match step {
         Step::View(_) | Step::Ticket { .. } | Step::Forge { .. } => true,
         Step::Run(cmd) => matches!(cmd.program.as_str(), "open" | "pbcopy" | "hc" | "herdr-app"),
-        Step::ApplyHunk(_) | Step::GenerateMessage { .. } | Step::InWorktree { .. } | Step::StartInHerdr(_) | Step::StartAuto(_) | Step::GitAgent(_) => false,
+        Step::Index { .. }
+        | Step::FinishOperation { .. }
+        | Step::ApplyHunk(_)
+        | Step::GenerateMessage { .. }
+        | Step::InWorktree { .. }
+        | Step::StartInHerdr(_)
+        | Step::StartAuto(_)
+        | Step::GitAgent(_) => false,
     }) {
         return Lane::Free;
     }
@@ -839,6 +846,7 @@ pub fn lane(target: &Target, steps: &[Step], snapshot: &Snapshot) -> Lane {
         | Target::CommitFile { repo, .. }
         | Target::Drop { repo, .. } => Some(repo.as_str()),
         Target::Hunk(hunk) => snapshot.repo_at(hunk.dir()),
+        Target::Resolution(file) => snapshot.repo_at(file.dir()),
         Target::File { dir, .. } | Target::Changes { dir } => snapshot.repo_at(dir),
         Target::Ticket { .. } | Target::Tickets { .. } => {
             let mut repo = None;
@@ -1013,14 +1021,20 @@ fn read_repos(snapshot: &mut Snapshot, repos: &[&config::Repo], backend: &Backen
         .flat_map(|(ix, part)| part.worktrees.iter().filter(|tree| !tree.prunable).map(move |tree| (ix, tree.path.clone(), OnceLock::new())))
         .collect();
     each_bounded(jobs, &worktrees, |(_, path, result)| {
-        let _ = result.set(diff::draft_stat(backend.runner.as_ref(), path).ok());
+        let runner = backend.runner.as_ref();
+        let _ = result.set((diff::draft_stat(runner, path).ok(), git::operation::Operation::read(runner, path)));
     });
+    let mut operations = vec![BTreeMap::new(); parts.len()];
     for (ix, path, result) in worktrees {
-        if let Some(stat) = result.into_inner().flatten().filter(|stat| stat.files != 0) {
+        let Some((stat, operation)) = result.into_inner() else { continue };
+        if let Some(operation) = read_part("Git operation", operation, &mut parts[ix].errors) {
+            operations[ix].insert(path.clone(), operation);
+        }
+        if let Some(stat) = stat.filter(|stat| stat.files != 0) {
             parts[ix].data.drafts.insert(path, stat);
         }
     }
-    for ((repo, part), default) in repos.iter().zip(parts).zip(defaults) {
+    for (((repo, part), default), operations) in repos.iter().zip(parts).zip(defaults).zip(operations) {
         let RepoParts { data, branches, worktrees, stashes, tags, remotes, undo, mut errors } = part;
         let path = &repo.path;
         let base = repo
@@ -1044,6 +1058,7 @@ fn read_repos(snapshot: &mut Snapshot, repos: &[&config::Repo], backend: &Backen
             worktrees,
             server: repo.server.clone(),
             undo: undo.unwrap_or_default(),
+            operations,
             tracking: Tracking::of(&branches, &remotes),
         });
         snapshot.repos.push(RepoData { branches, stashes, tags, remotes, error: (!errors.is_empty()).then(|| errors.join("\n")), ..data });

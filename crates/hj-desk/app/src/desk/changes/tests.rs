@@ -386,6 +386,66 @@ fn changes_tab_shows_the_draft_of_the_mail_worktree(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn resolve_preview_undo_and_continue_in_a_linked_checkout(cx: &mut TestAppContext) {
+    let (handle, desk, runner, dir) = demo(cx);
+    let path = dir.join("README.md");
+    let run = |args: &[&str]| runner.run(&git::git(&dir).args(args.iter().copied())).unwrap();
+    let git = |args: &[&str]| run(args).ok().unwrap();
+    git(&["add", "--all"]);
+    git(&["commit", "-qm", "Base for conflict"]);
+    git(&["checkout", "-qb", "bring-in"]);
+    std::fs::write(&path, "incoming\n").unwrap();
+    git(&["commit", "-qam", "change theirs"]);
+    git(&["checkout", "-q", MAIL]);
+    std::fs::write(&path, "mine\n").unwrap();
+    git(&["commit", "-qam", "change ours"]);
+    assert_eq!(run(&["merge", "bring-in", "-m", "combine"]).code, 1);
+    let source = std::fs::read_to_string(&path).unwrap();
+    frame(cx, handle, |window, cx| desk.update(cx, |desk, cx| desk.refresh(crate::desk::RefreshKind::Keep, window, cx)));
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| window.click(format!("work-item-shop-{MAIL}"), cx));
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| {
+        assert!(window.find("git-operation").label().unwrap().contains("Merge in progress · 1 conflict"));
+        window.click("operation-review", cx);
+    });
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("resolution-status").label(), Some("0/1 chosen · README.md"));
+        assert_source(window, "mine");
+        assert_source(window, "incoming");
+        window.click(("accept-current", 0usize), cx);
+    });
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("resolution-status").label(), Some("1/1 chosen · README.md"));
+        desk.update(cx, |desk, cx| desk.reload_visible_changes(window, cx));
+    });
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| window.click(("undo-resolution", 0usize), cx));
+    settle(cx, handle);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+    frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("resolution-status").label(), Some("0/1 chosen · README.md"));
+        window.click(("accept-both", 0usize), cx);
+    });
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| window.click("resolution-save", cx));
+    settle(cx, handle);
+    assert_eq!(git(&["show", ":README.md"]), "mine\nincoming\n");
+    frame(cx, handle, |window, cx| {
+        assert!(window.find("git-operation").label().unwrap().contains("Ready to continue"));
+        assert!(window.try_find("resolution-save").is_none());
+        window.click("operation-continue", cx);
+    });
+    settle(cx, handle);
+    frame(cx, handle, |window, _| assert!(window.try_find("git-operation").is_none()));
+    assert_eq!(git(&["show", "HEAD:README.md"]), "mine\nincoming\n");
+    assert_eq!(git(&["status", "--short"]), "");
+    no_editor(&runner);
+}
+
+#[gpui_kit::test]
 fn stage_and_unstage_a_hunk_without_leaving_the_diff(cx: &mut TestAppContext) {
     let (handle, _, runner, dir) = demo(cx);
     let path = dir.join("README.md");
@@ -411,6 +471,8 @@ fn stage_and_unstage_a_hunk_without_leaving_the_diff(cx: &mut TestAppContext) {
     frame(cx, handle, |window, cx| {
         window.find("detail-staged-README.md");
         window.find("detail-unstaged-README.md");
+        assert_source(window, "leave");
+        assert!(source(window, "ship").is_none(), "the staged hunk must leave Unstaged immediately");
         window.click("diff-staged", cx);
     });
     settle(cx, handle);

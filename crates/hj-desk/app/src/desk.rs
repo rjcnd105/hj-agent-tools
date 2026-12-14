@@ -24,6 +24,7 @@ mod inbox;
 mod menus;
 #[cfg(test)]
 mod multi_repo_panes_tests;
+mod operation;
 mod palette;
 #[cfg(test)]
 mod palette_binding_tests;
@@ -2850,7 +2851,9 @@ impl Render for HjDesk {
         self.sync_graph(cx);
         let rem = window.rem_size();
         let viewport = window.bounds().size;
-        let pane_height = (viewport.height - (TITLEBAR_H + TOOLBAR_H + FOOTER_H).to_pixels(rem)).max(px(0.));
+        let operation = self.render_git_operation(cx);
+        let progress_height = if operation.is_some() { SECTION_HEADER_H.to_pixels(rem) } else { px(0.) };
+        let pane_height = (viewport.height - (TITLEBAR_H + TOOLBAR_H + FOOTER_H).to_pixels(rem) - progress_height).max(px(0.));
         self.prepare_left_split(pane_height, rem, window, cx);
         let show_detail = self.has_detail_selection();
         let summary_open = self.summary_open(window);
@@ -2993,6 +2996,7 @@ impl Render for HjDesk {
             }))
             .child(self.render_titlebar(summary_open, cx))
             .child(self.render_toolbar(window, cx))
+            .children(operation)
             .child(div().relative().flex_1().min_h_0().child(panes).children(overlay))
             .children(self.render_activity(cx))
             .child(self.render_status(cx))

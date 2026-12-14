@@ -26,6 +26,7 @@ fn repo(id: &str, worktrees: Vec<Worktree>) -> RepoEnv {
         base: "main".into(),
         worktrees,
         undo: Default::default(),
+        operations: Default::default(),
         physical_path: None,
         tracking: Tracking::NoRemote,
         forge: None,

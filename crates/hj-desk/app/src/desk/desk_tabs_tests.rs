@@ -295,6 +295,7 @@ fn toolbar_checkout_options_only_need_refs_and_occupied_worktrees() {
         worktrees,
         server: None,
         undo: Default::default(),
+        operations: Default::default(),
         physical_path: None,
         tracking: action::Tracking::NoRemote,
     };

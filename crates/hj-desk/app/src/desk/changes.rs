@@ -1,4 +1,5 @@
 //! Centre-pane Git changes. IO is driven by scope, viewport and Git events.
+mod conflicts;
 mod scope;
 #[cfg(test)]
 mod tests;
@@ -49,11 +50,12 @@ struct Document {
     file: DiffFile,
     note: Option<SharedString>,
     hunks: Vec<Hunk>,
+    conflict: Option<Box<conflicts::Preview>>,
 }
 
 impl Document {
     fn note(path: &str, note: impl Into<SharedString>) -> Self {
-        Self { file: DiffFile::unchanged(path.to_owned(), ""), note: Some(note.into()), hunks: Vec::new() }
+        Self { file: DiffFile::unchanged(path.to_owned(), ""), note: Some(note.into()), hunks: Vec::new(), conflict: None }
     }
 }
 
@@ -179,16 +181,26 @@ impl ChangesPane {
         let Some(current) = &self.current else { return };
         let files = current.slots.iter().map(|slot| slot.displayed().file.clone()).collect::<Vec<_>>();
         if let Some(diff) = &self.diff {
-            diff.update(cx, |diff, cx| diff.set_files_anchored(files, cx));
+            diff.update(cx, |diff, cx| {
+                diff.set_files_anchored(files, cx);
+                for slot in &current.slots {
+                    slot.displayed().restore_choices(diff, cx);
+                }
+            });
         } else {
-            self.diff = Some(cx.new(|cx| DiffState::new(files, cx)));
+            let diff = cx.new(|cx| DiffState::new(files, cx));
+            cx.subscribe(&diff, HjDesk::record_conflict_choice).detach();
+            self.diff = Some(diff);
         }
     }
 
     fn sync_file(&self, index: usize, cx: &mut Context<HjDesk>) {
         if let Some((current, diff)) = self.current.as_ref().zip(self.diff.as_ref()) {
-            let file = current.slots[index].displayed().file.clone();
-            diff.update(cx, |diff, cx| diff.replace_file(index, file, cx));
+            let doc = current.slots[index].displayed();
+            diff.update(cx, |diff, cx| {
+                diff.replace_file(index, doc.file.clone(), cx);
+                doc.restore_choices(diff, cx);
+            });
         }
     }
 }
@@ -338,6 +350,19 @@ impl HjDesk {
         }
     }
 
+    // Do not wait for a filesystem event to remove stale hunk / conflict actions.
+    pub(super) fn refresh_edited_checkout(&mut self, target: &Target, window: &mut Window, cx: &mut Context<Self>) {
+        let dir = match target {
+            Target::Hunk(hunk) => hunk.dir(),
+            Target::Resolution(file) => file.dir(),
+            Target::File { dir, .. } | Target::Changes { dir } => dir.as_path(),
+            _ => return,
+        };
+        if matches!(self.visible_review_scope().map(|s|&s.source), Some(Scope::Draft{dir:visible}|Scope::Staging{dir:visible,..}) if visible == dir) {
+            self.reload_visible_changes(window, cx);
+        }
+    }
+
     pub(super) fn reload_visible_changes_in(&mut self, changed: &std::collections::BTreeSet<String>, window: &mut Window, cx: &mut Context<Self>) {
         if self.changes.scope.as_ref().is_some_and(|scope| changed.contains(&scope.repo)) {
             self.reload_visible_changes(window, cx);
@@ -420,7 +445,12 @@ impl HjDesk {
 
     fn install_changes(&mut self, list: Changes, path: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let prior = self.changes.current.take();
-        let selected = path.as_deref().and_then(|path| list.files.iter().position(|file| file.path == path)).unwrap_or(0);
+        let resolving = prior.as_ref().and_then(|prior| prior.list.files.get(prior.selected)).is_some_and(|file| file.change == Change::Conflicted);
+        let selected = path
+            .as_deref()
+            .and_then(|path| list.files.iter().position(|file| file.path == path))
+            .or_else(|| list.files.iter().position(|file| resolving && file.change == Change::Conflicted))
+            .unwrap_or(0);
         if let Some(prior) = prior {
             let mut carried: BTreeMap<_, _> = prior.list.files.iter().zip(prior.slots).map(|(file, slot)| (file.path.as_str(), slot.patch)).collect();
             let slots = list.files.iter().map(|file| new_slot(&file.path, carried.remove(file.path.as_str()))).collect();
@@ -487,12 +517,13 @@ impl HjDesk {
             };
             let list = current.list.clone();
             let root = scope.root.clone();
+            let editable = matches!(scope.source, Scope::Draft { .. } | Scope::Staging { .. });
             let runner = session.backend.runner.clone();
             let revision = self.changes.revision;
             #[cfg(test)]
             let delay = self.changes.delay_patch.take_if(|(file, _)| *file == index).map(|(_, gate)| gate);
             let task = cx.spawn_in(window, async move |desk, cx| {
-                let patch = cx.background_spawn(async move { read_patch(runner.as_ref(), &root, &list, index) }).await;
+                let patch = cx.background_spawn(async move { read_patch(runner.as_ref(), &root, &list, index, editable) }).await;
                 #[cfg(test)]
                 if let Some(delay) = delay {
                     delay.wait().await;
@@ -503,7 +534,7 @@ impl HjDesk {
                     }
                     desk.changes.patches.remove(&index);
                     if let Some(slot) = desk.changes.current.as_mut().and_then(|current| current.slots.get_mut(index)) {
-                        slot.patch = patch;
+                        slot.patch = patch.carry_choices(&mut slot.patch);
                         if !slot.showing_file || slot.whole.is_none() {
                             desk.changes.sync_file(index, cx);
                         }
@@ -706,7 +737,7 @@ fn display_text(text: &str, patch: bool) -> String {
     result
 }
 
-fn read_patch(runner: &dyn hj_desk_core::run::Runner, root: &Path, list: &Changes, index: usize) -> Document {
+fn read_patch(runner: &dyn hj_desk_core::run::Runner, root: &Path, list: &Changes, index: usize, editable: bool) -> Document {
     let path = &list.files[index].path;
     let patch = match diff::patch(runner, root, list, path) {
         Ok(patch) => patch,
@@ -720,7 +751,8 @@ fn read_patch(runner: &dyn hj_desk_core::run::Runner, root: &Path, list: &Change
                 Note::BinaryNew => "Binary file · no text diff",
                 Note::Empty => "Empty file",
                 Note::ModeOnly => "No text diff (mode change only)",
-                Note::Unmerged => "Unmerged file · resolve the conflict to see its diff",
+                Note::Unmerged if editable => return conflicts::preview(runner, &list.new, path),
+                Note::Unmerged => "Open Unstaged to resolve this conflict",
                 Note::Unreadable => "Cannot preview this file (binary, too large, or unreadable)",
             },
         );
@@ -736,13 +768,14 @@ fn read_patch(runner: &dyn hj_desk_core::run::Runner, root: &Path, list: &Change
         return Document::note(path, "Could not read this patch");
     }
     let note = patch.cut.then(|| format!("Showing the first 5000 of {} diff lines", patch.rows).into());
-    Document { file, note, hunks: list.hunks(path, patch) }
+    Document { file, note, hunks: list.hunks(path, patch), conflict: None }
 }
 
 fn read_file(runner: &dyn hj_desk_core::run::Runner, root: &Path, source: &Rev, path: &str, deleted: bool) -> Document {
     match diff::file_at(runner, root, source, path) {
         Ok(FileText::Text(text)) => Document {
             file: DiffFile::unchanged(path.to_owned(), &display_text(&text, false)),
+            conflict: None,
             hunks: Vec::new(),
             note: if deleted { Some("Deleted in this change · showing the last version".into()) } else { text.is_empty().then(|| "Empty file".into()) },
         },

@@ -340,6 +340,7 @@ fn same_target(a: &Target, b: &Target) -> bool {
         (Target::Worktree { repo: ar, tree: a }, Target::Worktree { repo: br, tree: b }) => (ar, &a.path) == (br, &b.path),
         (Target::Changes { dir: a }, Target::Changes { dir: b }) => a == b,
         (Target::Hunk(a), Target::Hunk(b)) => a.dir() == b.dir() && a.path() == b.path(),
+        (Target::Resolution(a), Target::Resolution(b)) => a.dir() == b.dir() && a.path() == b.path(),
         (Target::File { dir: ad, path: ap, .. }, Target::File { dir: bd, path: bp, .. }) => (ad, ap) == (bd, bp),
         (Target::Ticket { ticket: a, .. }, Target::Ticket { ticket: b, .. }) => a.key == b.key && a.source == b.source,
         (Target::Agent { terminal: a }, Target::Agent { terminal: b }) | (Target::Server { terminal: a }, Target::Server { terminal: b }) => {
@@ -1138,6 +1139,9 @@ impl HjDesk {
                 }
                 _ => {}
             }
+        }
+        if running.lane != Lane::Free {
+            self.refresh_edited_checkout(&running.target, window, cx);
         }
         self.refresh_with_detail(if fetch_forge { RefreshKind::Fetch } else { RefreshKind::Keep }, window, cx);
         self.start_ready_actions(window, cx);

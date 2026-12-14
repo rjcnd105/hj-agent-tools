@@ -48,6 +48,7 @@ fn recent_roots_keep_only_bounded_history_plus_active_and_important_refs() {
         forge: None,
         server: None,
         undo: Default::default(),
+        operations: Default::default(),
         physical_path: None,
         tracking: Tracking::Detached,
         worktrees: vec![

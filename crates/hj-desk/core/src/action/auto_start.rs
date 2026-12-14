@@ -298,6 +298,7 @@ mod tests {
             worktrees: vec![checkout],
             server: settings.server.clone(),
             undo: Default::default(),
+            operations: Default::default(),
             physical_path: None,
             tracking: Tracking::NoRemote,
         };

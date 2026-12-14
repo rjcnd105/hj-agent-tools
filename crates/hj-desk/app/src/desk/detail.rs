@@ -1796,6 +1796,7 @@ impl HjDesk {
 
     fn render_files(&self, repo: &str, dir: &Path, cx: &Context<Self>) -> AnyElement {
         let rows = self.detail.files.clone();
+        let conflicts = rows.iter().any(|row| matches!(row, FileRow::File { change: Change::Conflicted, .. }));
         let selected = self.detail.file_selected;
         let (repo, dir) = (repo.to_owned(), dir.to_path_buf());
         let owner = cx.entity().downgrade();
@@ -1844,7 +1845,7 @@ impl HjDesk {
                                         .ghost()
                                         .xsmall()
                                         .label(button)
-                                        .disabled(*count == 0)
+                                        .disabled(*count == 0 || conflicts)
                                         .loading(running)
                                         .on_click(move |_, window, cx| activate(window, cx)),
                                 );
@@ -3248,6 +3249,15 @@ impl HjDesk {
     }
 
     fn render_commit_box(&self, form: &CommitBox, files: &[FileStatus], cx: &Context<Self>) -> AnyElement {
+        if let Some(op) = self.snapshot.repo_at(&form.dir).and_then(|repo| self.snapshot.repo_env(repo)).and_then(|repo| repo.operations.get(&form.dir)) {
+            return div()
+                .px_3()
+                .py_2()
+                .text_size(UI_FONT)
+                .text_color(cx.theme().muted_foreground)
+                .child(format!("{} · Review staged files, then continue above.", op.title()))
+                .into_any_element();
+        }
         let target = Target::Changes { dir: form.dir.clone() };
         let (chars, warning) = form.counter(cx);
         let theme = cx.theme();

@@ -48,6 +48,8 @@ pub fn describe(step: &Step) -> String {
     match step {
         Step::Run(cmd) | Step::GenerateMessage { cmd, .. } => cmd.display(),
         Step::ApplyHunk(hunk) => format!("{} · {}", hunk.action().1, hunk.path()),
+        Step::Index { edit, .. } => edit.describe(),
+        Step::FinishOperation { operation, how, .. } => format!("{how:?} {}", operation.name()),
         Step::InWorktree { branch, cmd, .. } => {
             format!("in the worktree of {branch}: {}", cmd.display())
         }
@@ -124,6 +126,8 @@ impl<'step> StartWorktrees<'step> {
 fn run_one<'step>(step: &'step Step, services: &Services, report: &mut Report, worktrees: &mut StartWorktrees<'step>) -> Result<()> {
     match step {
         Step::ApplyHunk(hunk) => hunk.apply(services.runner)?,
+        Step::Index { dir, edit } => edit.apply(services.runner, dir)?,
+        Step::FinishOperation { dir, operation, how } => operation.finish(services.runner, dir, *how)?,
         Step::Run(cmd) => {
             report.output = cmd.run_for_report(services.runner)?;
         }

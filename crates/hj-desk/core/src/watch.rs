@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 const DEBOUNCE: Duration = Duration::from_millis(150);
-const TREES: [&str; 2] = ["refs", "worktrees"];
+const TREES: [&str; 4] = ["refs", "worktrees", "rebase-merge", "rebase-apply"];
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RepoChanged(pub String);
@@ -265,7 +265,10 @@ fn relevant(path: &Path) -> bool {
     let mut parts = path.iter().map(|part| part.to_string_lossy());
     let Some(root) = parts.next() else { return false };
     match root.as_ref() {
-        "HEAD" | "packed-refs" | "index" | "FETCH_HEAD" => parts.next().is_none(),
+        "HEAD" | "packed-refs" | "index" | "FETCH_HEAD" | "MERGE_HEAD" | "REBASE_HEAD" => parts.next().is_none(),
+        "rebase-merge" | "rebase-apply" => {
+            parts.next().is_none_or(|file| matches!(file.as_ref(), "msgnum" | "end" | "next" | "last" | "stopped-sha" | "original-commit" | "head-name"))
+        }
         "refs" => !parts.any(|part| part.ends_with(".lock")),
         "worktrees" => {
             parts.next().is_none_or(|name| !name.ends_with(".lock"))

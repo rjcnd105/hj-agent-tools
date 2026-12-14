@@ -81,7 +81,7 @@ impl Hunk {
         if p.side == StageSide::Staged {
             cmd = cmd.arg("--reverse");
         }
-        runner.run(&cmd.arg("-").stdin(patch))?.ok()?;
+        runner.run_action(&cmd.arg("-").stdin(patch))?.ok()?;
         Ok(())
     }
 }
