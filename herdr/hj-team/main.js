@@ -3690,7 +3690,12 @@ export default class Team extends View {
 
   render(cx) {
     modConfig.wake(this, cx);
-    if (!checking() && !modConfig.isCurrent()) return div();
+    if (!checking() && !modConfig.isCurrent()) {
+      const t = theme();
+      return v_flex().id("teams").size_full().bg(t.background).p(14).gap(8).text_color(t.foreground).text_size(13)
+        .child(div().font_semibold().child(props()?.dialog ? "Team" : "Teams"))
+        .child(div().text_size(12).text_color(t.muted).child("Loading settings…"));
+    }
     const t = theme(), p = props();
     if (!teamConfig.enabled) return div().p(8).text_color(t.muted).child("Team is disabled.");
     if (p?.dialog) {

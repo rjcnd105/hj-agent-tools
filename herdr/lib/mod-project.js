@@ -56,6 +56,8 @@ async function probe(exec, machine, cwd, home) {
   return { root, machine, tracked: tracked === "1" };
 }
 
+const STALE_PENDING_MS = 8_000;
+
 // Git identity (including failure) is cached per cwd. Index contents are not: a branch
 // switch or staging .herdr must stop further settings reads/writes in a known checkout.
 export async function projectOf({ exec, home }, { machine = null, cwd } = {}, { fresh = false } = {}) {
@@ -64,12 +66,18 @@ export async function projectOf({ exec, home }, { machine = null, cwd } = {}, { 
   if (fresh) return probe(exec, machine, cwd, home);
   const roots = cacheFor(rootsByExec, exec);
   const key = JSON.stringify([machine, cwd]);
-  if (!roots.has(key)) {
-    const entry = {};
+  const existing = roots.get(key);
+  if (!existing || (existing.pending && Date.now() - existing.startedAt >= STALE_PENDING_MS)) {
+    const entry = { startedAt: Date.now(), pending: null, root: undefined };
     entry.pending = probe(exec, machine, cwd, home).then((project) => {
-      entry.root = project?.root;
-      entry.pending = null;
+      if (roots.get(key) === entry) {
+        entry.root = project?.root;
+        entry.pending = null;
+      }
       return project;
+    }, (error) => {
+      if (roots.get(key) === entry) roots.delete(key);
+      throw error;
     });
     roots.set(key, entry);
   }
@@ -80,10 +88,13 @@ export async function projectOf({ exec, home }, { machine = null, cwd } = {}, { 
   // Share only overlapping checks, not past answers about the current index.
   const checks = cacheFor(checksByExec, exec);
   const index = JSON.stringify([machine, root]);
-  if (!checks.has(index)) {
-    checks.set(index, git(exec, root, ["ls-files", "-z", "--", ".herdr"], machine)
-      .finally(() => checks.delete(index)));
+  const activeCheck = checks.get(index);
+  if (!activeCheck || Date.now() - activeCheck.startedAt >= STALE_PENDING_MS) {
+    const check = { startedAt: Date.now(), promise: null };
+    check.promise = git(exec, root, ["ls-files", "-z", "--", ".herdr"], machine)
+      .finally(() => { if (checks.get(index) === check) checks.delete(index); });
+    checks.set(index, check);
   }
-  const entries = await checks.get(index);
+  const entries = await checks.get(index).promise;
   return entries == null ? null : { root, machine, tracked: entries.length > 0 };
 }

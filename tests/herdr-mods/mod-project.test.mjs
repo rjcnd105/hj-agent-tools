@@ -226,3 +226,46 @@ test("sync starts nothing on unchanged keys and coalesces focus changes without 
   await h.jobs[3];
   assert.deepEqual(h.notifications.map(({ config }) => config.count), [7, 9], "absent Project files do not trigger duplicate notifications");
 });
+
+test("projectOf recovers from a rejected or hung probe/index check instead of poisoning the cache", async (t) => {
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  let calls = 0, homeThrows = true;
+  const never = new Promise(() => {});
+  const io = {
+    home: () => {
+      if (homeThrows) throw new Error("transient home failure");
+      return "/home/user";
+    },
+    exec: async (_cmd, args) => {
+      calls++;
+      if (args[2] === "-c") {
+        if (args[1] === "/hung-repo" && calls === 1) return never;
+        return { code: 0, stdout: [args[1], "", "0"].join("\0") };
+      }
+      if (args[1] === "/hung-index" && calls === 2) return never;
+      return { code: 0, stdout: "" };
+    },
+  };
+
+  // 1. A hung probe must not trap future callers after the staleness window passes.
+  const firstHung = projectOf(io, { cwd: "/hung-repo" });
+  void firstHung;
+  now += 9_000;
+  homeThrows = false;
+  assert.deepEqual(await projectOf(io, { cwd: "/hung-repo" }), { root: "/hung-repo", machine: null, tracked: false });
+
+  // 2. A rejected probe (e.g. home() threw) must not leave a permanently rejected entry in roots.
+  homeThrows = true;
+  await assert.rejects(projectOf(io, { cwd: "/reject-repo" }), /transient home failure/);
+  homeThrows = false;
+  assert.deepEqual(await projectOf(io, { cwd: "/reject-repo" }), { root: "/reject-repo", machine: null, tracked: false });
+
+  // 3. A hung index check must not block future checks on the same repo after staleness.
+  calls = 0;
+  assert.deepEqual(await projectOf(io, { cwd: "/hung-index" }), { root: "/hung-index", machine: null, tracked: false });
+  const stuckIndex = projectOf(io, { cwd: "/hung-index" });
+  void stuckIndex;
+  now += 9_000;
+  assert.deepEqual(await projectOf(io, { cwd: "/hung-index" }), { root: "/hung-index", machine: null, tracked: false });
+});

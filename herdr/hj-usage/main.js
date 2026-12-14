@@ -248,7 +248,9 @@ export default class Usage extends View {
     this.lastManualAt = -Infinity;
     if (checking() || !this.isStatus) return;
     const syncPanel = ({ config }, cx) => {
-      this.setPanelOpen(this.wantOpen && config.enabled, cx);
+      const want = this.wantOpen && config.enabled;
+      if (this.open !== want) this.setPanelOpen(want, cx);
+      else if (want && window()?.visible !== false) this.refresh(cx);
       cx.notify();
     };
     modConfig.mount(this, cx, {
@@ -394,8 +396,12 @@ export default class Usage extends View {
   }
 
   setOpen(open, cx) {
+    const changed = this.wantOpen !== open;
     this.wantOpen = open;
-    this.setPanelOpen(open && modConfig.isCurrent() && usageConfig?.enabled === true, cx);
+    if (open && !modConfig.isCurrent()) modConfig.wake(this, cx);
+    const target = open && modConfig.isCurrent() && usageConfig?.enabled === true;
+    if (this.open !== target) this.setPanelOpen(target, cx);
+    else if (changed) cx.notify();
   }
 
   setPanelOpen(open, cx) {

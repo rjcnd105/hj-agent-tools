@@ -142,6 +142,9 @@ export function createModConfig({
     const base = cloneValue(defaults);
     return !settings && validate ? validate(base, defaults) : base;
   };
+  const STALE_SCHEDULE_MS = 1_500;
+  const STALE_SUPERSEDE_MS = 2_000;
+  const STALE_RELOAD_MS = 12_000;
   let cachedDir = null;
   let dirPromise = null;
   let saving = Promise.resolve();
@@ -149,6 +152,7 @@ export function createModConfig({
   let watcher = null;
   let lastRaw, lastProjectRaw, hasSnapshot = false;
   let requested, completed, reloading, scheduled, latest;
+  let reloadEpoch = 0;
 
   async function readEnv(name) {
     for (const cmd of ["/usr/bin/printenv", "printenv"]) {
@@ -255,10 +259,66 @@ export function createModConfig({
     return write;
   }
 
+  function isTaskDead(task) {
+    try { return task?.is_done?.() === true; } catch { return true; }
+  }
+
+  function pruneStaleScheduled() {
+    if (!scheduled) return;
+    if (isTaskDead(scheduled.handle?.task) || (!scheduled.started && Date.now() - scheduled.startedAt >= STALE_SCHEDULE_MS)) {
+      scheduled = null;
+    }
+  }
+
+  function pruneStaleReload() {
+    if (!reloading) return;
+    const age = Date.now() - reloading.startedAt;
+    const dead = isTaskDead(reloading.handle?.task);
+    const superseded = !sameContext(reloading.ticket, contextNow()) && age >= STALE_SUPERSEDE_MS;
+    if (dead || superseded || age >= STALE_RELOAD_MS) {
+      reloadEpoch++;
+      reloading = null;
+    }
+  }
+
+  function notifyView(view, entry, event, result, activeOwner, activeCx) {
+    const fn = entry.options[event];
+    if (!fn) return;
+    const targetCx = view === activeOwner && activeCx ? activeCx : entry.cx;
+    try { fn(result, targetCx); } catch {}
+  }
+
+  function attachWaiter(view, entry, cx, target) {
+    if (!target || entry.waiting === target) return;
+    entry.waiting = target;
+    try {
+      cx.spawn(async (ownCx) => {
+        try {
+          const result = await target;
+          if (entry.waiting === target) entry.waiting = null;
+          if (!views.has(view)) return;
+          if (isCurrent() && result) {
+            try {
+              if (entry.options.onReady) entry.options.onReady(result, ownCx);
+              else ownCx?.notify?.();
+            } catch {}
+          } else if (!isCurrent()) {
+            sync(ownCx, { owner: view });
+          }
+        } catch {
+          if (entry.waiting === target) entry.waiting = null;
+        }
+      });
+    } catch {
+      if (entry.waiting === target) entry.waiting = null;
+    }
+  }
+
   function stopWatcher() {
     if (!watcher) return;
     watcher.active = false;
     watcher.pending?.cancel?.();
+    watcher.handle?.task?.cancel?.();
     watcher = null;
   }
 
@@ -269,28 +329,43 @@ export function createModConfig({
   // retryMs, a hidden one at once (after reloading what changed meanwhile).
   function run(state, cx) {
     state.parked = 0;
+    state.started = false;
+    state.startedAt = Date.now();
+    const handle = { task: null };
+    state.handle = handle;
     request(true);
-    cx.spawn(async (cx) => {
-      const { options } = state;
-      let failed = false;
-      try {
-        let result = await reload(cx);
-        while (state.active && (options.shown?.() ?? true)) {
-          state.pending = options.watchFolder(result.dir);
-          const paths = await state.pending;
-          if (!state.active) return;
-          if (!paths?.length) { failed = true; break; }
-          request(true);
-          result = await reload(cx);
-          if (!state.active) return;
-          for (const { cx: viewCx, options: viewOpts } of views.values()) viewOpts.onFolderChange?.(result, viewCx);
+    try {
+      handle.task = cx.spawn(async (cx) => {
+        if (state.handle !== handle) return;
+        state.started = true;
+        const { options } = state;
+        let failed = false;
+        try {
+          let result = await reload(cx, { owner: state.owner, handle });
+          while (state.active && state.handle === handle && (options.shown?.() ?? true)) {
+            state.pending = options.watchFolder(result.dir);
+            const paths = await state.pending;
+            if (!state.active || state.handle !== handle) return;
+            if (!paths?.length) { failed = true; break; }
+            request(true);
+            result = await reload(cx, { owner: state.owner, handle });
+            if (!state.active || state.handle !== handle) return;
+            for (const [view, entry] of [...views.entries()]) notifyView(view, entry, "onFolderChange", result, state.owner, cx);
+          }
+        } catch {
+          failed = true;
         }
-      } catch {
-        failed = true;
+        if (state.handle === handle) {
+          state.pending = null;
+          if (state.active) { state.parked = Date.now(); state.failed = failed; }
+        }
+      });
+    } catch {
+      if (state.handle === handle && state.active) {
+        state.parked = Date.now();
+        state.failed = true;
       }
-      state.pending = null;
-      if (state.active) { state.parked = Date.now(); state.failed = failed; }
-    });
+    }
   }
 
   function contextNow() {
@@ -309,12 +384,21 @@ export function createModConfig({
     return true;
   }
 
-  function reload(cx) {
-    return reloading ??= Promise.resolve().then(async () => {
+  function reload(cx, { owner = null, handle = null } = {}) {
+    pruneStaleReload();
+    if (reloading) return reloading.promise;
+    const epoch = ++reloadEpoch;
+    const active = { promise: null, epoch, owner, handle, startedAt: Date.now(), ticket: requested };
+    const promise = (async () => {
+      await Promise.resolve();
       try {
         for (;;) {
+          if (reloadEpoch !== epoch) return latest;
           const ticket = requested;
+          active.ticket = ticket;
+          active.startedAt = Date.now();
           const result = await readSnapshot(ticket, true);
+          if (reloadEpoch !== epoch) return latest;
           if (ticket !== requested) continue;
           const contextChanged = !sameContext(completed, ticket);
           completed = ticket;
@@ -324,30 +408,33 @@ export function createModConfig({
             hasSnapshot = true;
             lastRaw = result.raw;
             lastProjectRaw = projectRaw;
-            onConfig?.(result, cx);
-            watcher?.options.onConfig?.(result);
-            for (const { cx: viewCx, options: viewOpts } of views.values()) viewOpts.onChange?.(result, viewCx);
+            try { onConfig?.(result, cx); } catch {}
+            try { watcher?.options.onConfig?.(result); } catch {}
+            for (const [view, entry] of [...views.entries()]) notifyView(view, entry, "onChange", result, owner, cx);
           } else if (contextChanged) {
             // Views that gate work on isCurrent also need to wake for equal bytes in a new context.
-            for (const { cx: viewCx, options: viewOpts } of views.values()) viewOpts.onReady?.(result, viewCx);
+            for (const [view, entry] of [...views.entries()]) notifyView(view, entry, "onReady", result, owner, cx);
           }
           if (ticket === requested) return result;
         }
       } finally {
-        reloading = null;
+        if (reloading === active) reloading = null;
       }
-    });
+    })();
+    active.promise = promise;
+    reloading = active;
+    return promise;
   }
 
   function startWatcher(owner, cx, options) {
     if (checking?.() || watcher) return;
-    run(watcher = { owner, options, active: true, pending: null, parked: 0, failed: false }, cx);
+    run(watcher = { owner, options, active: true, pending: null, parked: 0, failed: false, started: false, startedAt: 0, handle: null }, cx);
   }
 
   /** Keep the view's AsyncContext from init for notifications after an async load. */
   function mount(view, cx, options) {
     if (checking?.()) return;
-    views.set(view, { cx, options });
+    views.set(view, { cx, options, waiting: null });
     if (!watcher) startWatcher(view, cx, options);
   }
 
@@ -355,8 +442,22 @@ export function createModConfig({
   function wake(view, cx) {
     const state = watcher, mounted = views.get(view);
     if (!mounted) return;
+    if (state && !state.parked) {
+      const deadWatcher = isTaskDead(state.handle?.task)
+        || (!state.started && Date.now() - state.startedAt >= STALE_SCHEDULE_MS);
+      if (deadWatcher) {
+        state.pending?.cancel?.();
+        state.pending = null;
+        state.parked = 1;
+        state.failed = false;
+      }
+    }
     if (!state?.parked || (state.failed && Date.now() - state.parked < (mounted.options.retryMs ?? 30000))) {
-      sync(cx);
+      sync(cx, { owner: view });
+      if (!isCurrent()) {
+        const pending = reloading ?? scheduled;
+        if (pending && pending.owner && pending.owner !== view) attachWaiter(view, mounted, cx, pending.promise);
+      }
       return;
     }
     state.owner = view; state.options = mounted.options;
@@ -365,29 +466,55 @@ export function createModConfig({
 
   function unmount(view) {
     views.delete(view);
-    if (watcher?.owner !== view) return;
-    stopWatcher();
-    const next = views.entries().next();
-    if (!next.done) {
-      const [nextView, { cx, options }] = next.value;
-      startWatcher(nextView, cx, options);
+    if (scheduled?.owner === view) scheduled = null;
+    if (reloading?.owner === view) {
+      reloadEpoch++;
+      reloading = null;
+    }
+    if (watcher?.owner === view) {
+      stopWatcher();
+      const next = views.entries().next();
+      if (!next.done) {
+        const [nextView, { cx, options }] = next.value;
+        startWatcher(nextView, cx, options);
+      }
+      return;
+    }
+    if (!isCurrent() && !reloading && !scheduled) {
+      const next = views.entries().next();
+      if (!next.done) {
+        const [nextView, { cx }] = next.value;
+        sync(cx, { owner: nextView });
+      }
     }
   }
 
   // Render compares only the current key. One load drains to the latest request; a superseded
   // snapshot is never published. Mod views sharing this reader also share the in-flight load.
-  function sync(cx, { force = false } = {}) {
+  function sync(cx, { force = false, owner = null } = {}) {
     if (checking?.() || !(force || revision || (where && projectKeys.size))) return Promise.resolve(latest);
+    pruneStaleScheduled();
+    pruneStaleReload();
     const changed = request(force);
-    if (reloading || scheduled || !changed) return reloading ?? scheduled ?? Promise.resolve(latest);
-    return scheduled = new Promise((resolve, reject) => {
-      cx.spawn(async (cx) => {
-        // Defer even if a host starts the callback synchronously during render.
-        await Promise.resolve();
-        scheduled = null;
-        try { resolve(await reload(cx)); } catch (error) { reject(error); }
-      });
+    if (reloading || scheduled || !changed) return reloading?.promise ?? scheduled?.promise ?? Promise.resolve(latest);
+    const entry = { promise: null, handle: { task: null }, owner, startedAt: Date.now(), started: false };
+    scheduled = entry;
+    const promise = new Promise((resolve, reject) => {
+      try {
+        entry.handle.task = cx.spawn(async (cx) => {
+          entry.started = true;
+          // Defer even if a host starts the callback synchronously during render.
+          await Promise.resolve();
+          if (scheduled === entry) scheduled = null;
+          try { resolve(await reload(cx, { owner, handle: entry.handle })); } catch (error) { reject(error); }
+        });
+      } catch (error) {
+        if (scheduled === entry) scheduled = null;
+        reject(error);
+      }
     });
+    entry.promise = promise;
+    return promise;
   }
 
   return { resolveDir, resolvePath, load, loadSafe, save, sync, isCurrent, mount, wake, unmount };

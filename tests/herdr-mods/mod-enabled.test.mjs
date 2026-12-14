@@ -243,13 +243,9 @@ for (const [mod, props, disabledText, defaultDelay] of [
     assert.deepEqual([m.commands.length, m.reads.length], beforeMove, "the queued tick cannot work under the previous Project");
     for (let frame = 0; frame < 2; frame++) {
       const text = await m.render();
-      if (mod === "team") {
-        assert.deepEqual(text, []);
-      } else {
-        assert.ok(text.includes("Loading settings…"));
-        assert.ok(m.hasElement(mod === "usage" ? "usage-gauge" : mod), "the control or panel stays visible");
-        assert.ok(!text.includes(disabledText), "the new Project has no confirmed config while its read is blocked");
-      }
+      assert.ok(text.includes("Loading settings…"));
+      assert.ok(m.hasElement(mod === "usage" ? "usage-gauge" : mod === "team" ? "teams" : mod), "the control or panel stays visible");
+      assert.ok(!text.includes(disabledText), "the new Project has no confirmed config while its read is blocked");
     }
     assert.deepEqual(m.projectExecs.slice(1), [{ cwd: "/other", on: "remote" }]);
     assert.equal(m.commands.length, beforeMove[0], "no panel commands during the Project read");
@@ -305,7 +301,9 @@ test("Usage keeps its gauge and accepts an open request before Project settings 
   m.view.init(null, m.cx);
   await m.render();
   assert.ok(m.hasElement("usage-gauge"));
+  const beforeClick = m.notifications();
   m.view.setOpen(true, m.cx);
+  assert.equal(m.notifications(), beforeClick + 1, "clicking the gauge while settings are still loading notifies immediately");
   assert.ok((await m.render()).includes("Loading settings…"));
   assert.equal(m.commands.length, 0);
   assert.equal(m.activeTimers().length, 0);
