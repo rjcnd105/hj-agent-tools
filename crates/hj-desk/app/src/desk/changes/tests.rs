@@ -103,7 +103,12 @@ fn type_key(cx: &mut TestAppContext, handle: AnyWindowHandle, key: &str) {
 }
 
 fn no_editor(runner: &DemoRunner) {
-    assert!(runner.commands().iter().all(|cmd| cmd.program != "open" && cmd.program != "zed" && cmd.program != "cursor"));
+    assert!(
+        runner
+            .commands()
+            .iter()
+            .all(|cmd| cmd.program != "open" && cmd.program != "zed" && cmd.program != "cursor" && !cmd.args.iter().any(|arg| arg == "--diff"))
+    );
 }
 
 fn long_file(runner: &DemoRunner, dir: &Path) {
@@ -123,6 +128,50 @@ fn choose_compare(cx: &mut TestAppContext, handle: AnyWindowHandle) {
         popup.click(compare.path().last().unwrap().clone(), cx);
     });
     settle(cx, handle);
+}
+
+#[gpui_kit::test]
+fn comparison_in_zed_uses_the_visible_direction_and_only_the_requested_file(cx: &mut TestAppContext) {
+    let (handle, _, runner, _) = demo(cx);
+    let latest = || runner.commands().into_iter().rev().find(|cmd| cmd.args.first().is_some_and(|s| s == "--diff")).expect("Zed comparison");
+    frame(cx, handle, |window, cx| window.right_click(format!("work-item-shop-{PAGING}"), cx));
+    choose_compare(cx, handle);
+    frame(cx, handle, |window, cx| window.click("diff-open-comparison", cx));
+    settle(cx, handle);
+    let all = latest();
+    assert!(!Path::new(&all.args[1]).join("src/paging.ts").exists());
+    assert!(Path::new(&all.args[2]).join("src/paging.ts").is_file());
+    frame(cx, handle, |window, cx| window.click("diff-swap", cx));
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| window.click("diff-open-editor-src/paging.ts", cx));
+    settle(cx, handle);
+    let single = latest();
+    assert!(Path::new(&single.args[1]).join("src/paging.ts").is_file());
+    assert!(!Path::new(&single.args[2]).join("src/paging.ts").exists());
+    assert_eq!(std::fs::read_dir(&single.args[1]).unwrap().count(), 1);
+    type_key(cx, handle, "escape");
+    assert!(Path::new(&all.args[2]).join("src/paging.ts").is_file(), "edits are not removed while Zed still needs them");
+}
+
+#[gpui_kit::test]
+fn graph_commit_opens_a_comparison_against_head_in_zed_without_checkout(cx: &mut TestAppContext) {
+    let (handle, desk, runner, _) = demo(cx);
+    let repo = cx.read(|cx| desk.read(cx).snapshot.repo_env(REPO).unwrap().path.clone());
+    let rev = |name: &str| runner.run(&git::git(&repo).args(["rev-parse", name])).unwrap().ok().unwrap().trim().to_owned();
+    let head = rev("HEAD");
+    let selected = rev(PAGING);
+    frame(cx, handle, |window, cx| window.right_click(format!("graph-commit-{selected}"), cx));
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| {
+        let mut popup = window.within("popup-menu");
+        let item = popup.find_by_label("Compare with HEAD in Zed");
+        popup.click(item.path().last().unwrap().clone(), cx);
+    });
+    settle(cx, handle);
+    let cmd = runner.commands().into_iter().find(|cmd| cmd.args.first().is_some_and(|s| s == "--diff")).expect("Zed comparison");
+    assert!(cmd.args[1].ends_with(&selected[..8]) && cmd.args[2].ends_with(&head[..8]));
+    assert_eq!(rev("HEAD"), head);
+    assert!(!cx.read(|cx| desk.read(cx).changes.active));
 }
 
 #[gpui_kit::test]

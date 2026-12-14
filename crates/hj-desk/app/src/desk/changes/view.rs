@@ -337,6 +337,21 @@ impl HjDesk {
             })
             .when(list.is_none() && self.changes.load.is_some(), |bar| bar.child(div().id("diff-stat").test_support().text_color(muted).child("Loading…")))
             .child(div().flex_1())
+            .when_some(self.editor_comparison(None), |bar, (repo, diff)| {
+                let busy = self.menus.is_running(&Target::Repo { repo: repo.clone() }, "commit.diff-editor");
+                let label = format!("Open in {}", diff.editor.name);
+                let tip = format!("{} → {} · Committed files only", scope::short(&diff.old), scope::short(&diff.new));
+                bar.child(
+                    Button::new("diff-open-comparison")
+                        .accessibility_id("diff-open-comparison")
+                        .small()
+                        .outline()
+                        .desk_label(label)
+                        .tooltip(tip)
+                        .loading(busy)
+                        .on_click(cx.listener(move |desk, _, window, cx| desk.open_editor_diff(&repo, diff.clone(), window, cx))),
+                )
+            })
             .children(self.render_review_controls(cx))
             .when_some(scope.filter(|scope| matches!(scope.source, Scope::Compare { .. } | Scope::BranchTips { .. })), |bar, scope| {
                 let problem = scope.swap_problem();
@@ -541,7 +556,9 @@ impl HjDesk {
             annotations.push(DiffAnnotation::line(id.clone(), pos.clone()));
             actions.insert(pos, (id, hunk.clone()));
         }
-        let editor = self.session.as_ref().is_some_and(|session| !session.config.editors.is_empty()) && matches!(current.list.new, Rev::Worktree(_));
+        let comparison = self.editor_comparison(None).is_some();
+        let editor =
+            comparison || (self.session.as_ref().is_some_and(|session| !session.config.editors.is_empty()) && matches!(current.list.new, Rev::Worktree(_)));
         div()
             .id("diff-view")
             .accessibility_id("diff-view")
@@ -686,10 +703,17 @@ impl HjDesk {
                             )
                             .child(
                                 Button::new(format!("diff-open-editor-{path}"))
+                                    .accessibility_id(format!("diff-open-editor-{path}"))
                                     .xsmall()
                                     .ghost()
                                     .desk_label("↗")
-                                    .tooltip(if editor { "Open in editor" } else { "This version is not in a worktree or no editor is configured" })
+                                    .tooltip(if comparison {
+                                        "Compare this file in editor (O)"
+                                    } else if editor {
+                                        "Open in editor"
+                                    } else {
+                                        "This version is not in a worktree or no editor is configured"
+                                    })
                                     .disabled(!editor)
                                     .on_click(move |_, window, cx| {
                                         let _ = editor_owner.update(cx, |desk, cx| desk.open_changes_editor(&editor_path, window, cx));
@@ -718,7 +742,20 @@ impl HjDesk {
         cx.notify();
     }
 
+    fn editor_comparison(&self, file: Option<String>) -> Option<(String, diff::EditorDiff)> {
+        if self.changes.load.is_some() || self.changes.problem.is_some() {
+            return None;
+        }
+        let scope = self.visible_review_scope()?;
+        let editor = self.session.as_ref()?.config.editors.first()?;
+        let diff = self.changes.current.as_ref()?.list.editor_diff(&scope.root, editor, file)?;
+        Some((scope.repo.clone(), diff))
+    }
+
     fn open_changes_editor(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((repo, diff)) = self.editor_comparison(Some(path.to_owned())) {
+            return self.open_editor_diff(&repo, diff, window, cx);
+        }
         let Some(current) = &self.changes.current else { return };
         let Some(index) = current.index(path) else { return };
         let Rev::Worktree(dir) = &current.list.new else { return };

@@ -138,11 +138,16 @@ impl RepoEnv {
         if self.head().is_some() { "Compare with current branch" } else { "Compare with HEAD" }
     }
 
-    fn comparison_head(&self, name: &str, kind: &RefKind) -> Result<&Worktree, &'static str> {
+    fn committed_head(&self) -> Result<&Worktree, &'static str> {
         let tree = self.configured_worktree().ok_or("No checkout found for this repository")?;
         if tree.sha.bytes().all(|b| b == b'0') {
             return Err("HEAD has no commits yet");
         }
+        Ok(tree)
+    }
+
+    fn comparison_head(&self, name: &str, kind: &RefKind) -> Result<&Worktree, &'static str> {
+        let tree = self.committed_head()?;
         if *kind == RefKind::Local && tree.branch.as_deref() == Some(name) {
             return Err("This is the current branch");
         }
@@ -539,7 +544,7 @@ pub fn success_class(id: &str, steps: &[Step]) -> Option<SuccessClass> {
         | "changes.unstage-all" | "commit.checkout" | "file.mark-resolved" | "file.resolve" | "file.stage" | "file.stage-hunk" | "file.unstage-hunk" | "file.take" | "file.unstage" | GIT_AGENT | DROP_PR_AGENT
         | "pr.checkout" | REVIEW_PULL_REQUESTS | "review.start" | "review.commit" | "repo.stash-apply" | "server.start" | "server.stop" | "server.stop-here" | "stash.apply" | "tag.checkout" | "work.checkout" => SmallLocalStep,
         "agent.focus" | "attachment.copy" | "attachment.open" | DIFF_HEAD | "branch.diff-wip" | "branch.open-forge" | "branch.rebase-head-interactive"
-        | "changes.generate-message" | "commit.diff-wip" | "commit.open-forge" | "commit.rebase-head-interactive" | "copy.address" | "copy.link"
+        | "changes.generate-message" | "commit.diff-wip" | "commit.diff-head" | "commit.diff-editor" | "commit.open-forge" | "commit.rebase-head-interactive" | "copy.address" | "copy.link"
         | "copy.name" | "copy.path" | "copy.sha" | "copy.subject" | "copy.url" | "diff.open" | "diff.file" | "drop.compare" | "drop.rebase-interactive" | "file.blame" | "file.diff"
         | "file.discard-hunks" | "file.history" | "file.stage-hunks" | "file.unstage-hunks" | "herdr.open" | "open.default" | "open.editor"
         | "open.finder" | "open.herdr" | "open.url" | "pr.copy-link" | "remote.fetch" | "repo.fetch" | "ticket.copy-key" | "ticket.copy-link"
@@ -606,6 +611,7 @@ pub enum ViewOp {
         scope: Scope,
         file: Option<String>,
     },
+    EditorDiff(Box<crate::diff::EditorDiff>),
     CopyImage(Attachment),
     SaveImage(Attachment),
     ShowPr {
@@ -1126,6 +1132,13 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
             m.add("commit.rebase-head-onto", format!("Rebase {head} onto this commit"));
             m.sep();
             m.add("diff.open", "Show changes");
+            if !is_head {
+                let problem = repo_env.committed_head().err();
+                m.add("commit.diff-head", "Compare with HEAD").disabled_if(problem);
+                if let Some(editor) = env.config.editors.first() {
+                    m.add("commit.diff-editor", format!("Compare with HEAD in {}", editor.name)).disabled_if(problem);
+                }
+            }
             m.add("commit.diff-wip", "Compare with working directory");
             m.add("commit.patch", "Create patch from commit");
             groups::link_items(&mut m, env, repo_env, "commit.open-forge", subject);
@@ -2304,6 +2317,21 @@ pub fn plan(id: &str, target: &Target, answers: &Answers, env: &Env) -> Result<V
                 "commit.reword" => Ok(vec![run(&["commit", "--amend", "--only", "-m", required(answers, "message", "a commit message")?])]),
                 "commit.worktree" => worktree_at(repo_env, sha, answers),
                 "diff.open" => open_diff(Scope::Commit { sha: sha.clone() }, None),
+                "commit.diff-head" | "commit.diff-editor" => {
+                    let head = &repo_env.committed_head().map_err(anyhow::Error::msg)?.sha;
+                    ensure!(head != sha, "This commit is already HEAD");
+                    if name == "commit.diff-head" {
+                        return open_diff(compare(head, sha), None);
+                    }
+                    let editor = env.config.editors.first().ok_or_else(|| anyhow!("No editor configured"))?;
+                    Ok(vec![Step::View(ViewOp::EditorDiff(Box::new(crate::diff::EditorDiff {
+                        root: main.clone(),
+                        editor: editor.clone(),
+                        old: sha.clone(),
+                        new: head.clone(),
+                        file: None,
+                    })))])
+                }
                 "commit.diff-wip" => open_diff(compare_draft(sha, main), None),
                 "copy.link" => Ok(vec![copy(repo_env.forge.as_ref().ok_or_else(|| anyhow!("no host"))?.commit_url(sha))]),
                 "commit.patch" => Ok(vec![run(&["format-patch", "-1", sha, "-o", &main.to_string_lossy()])]),

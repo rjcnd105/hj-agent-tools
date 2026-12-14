@@ -77,6 +77,7 @@ pub fn describe(step: &Step) -> String {
         Step::View(ViewOp::Solo(rev)) => format!("show only {rev} in the graph"),
         Step::View(ViewOp::Reveal(rev)) => format!("go to {rev} in the graph"),
         Step::View(ViewOp::Diff { .. }) => "open Changes".into(),
+        Step::View(ViewOp::EditorDiff(diff)) => format!("compare {} → {} in {}", diff.old, diff.new, diff.editor.name),
         Step::View(ViewOp::CopyImage(_)) => "copy image".into(),
         Step::View(ViewOp::SaveImage(_)) => "save image".into(),
         Step::View(ViewOp::ShowPr { repo, id }) => format!("view pull request #{id} in {repo}"),

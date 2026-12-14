@@ -2033,6 +2033,62 @@ fn branch_and_worktree_actions_protect_both_the_configured_and_main_checkouts() 
 }
 
 #[test]
+fn an_editor_comparison_exports_only_the_reviewed_commits_and_never_the_checkout() {
+    let mut fixture = WorkspaceMenu::new();
+    let desk = &fixture.desk;
+    desk.git("mkdir 'my src' && echo original > 'my src/a[1].txt' && echo gone > removed.txt && git add . && git commit -qm base");
+    let base = desk.git("git rev-parse HEAD");
+    desk.git("echo edited > 'my src/a[1].txt' && git rm -q removed.txt && echo new > added.txt && ln -s ../outside link && git add . && git commit -qm next");
+    let head = desk.git("git rev-parse HEAD");
+    desk.git("echo staged > added.txt && git add added.txt && echo local > 'my src/a[1].txt' && echo ignore > untracked");
+    fixture.repos = desk.repos();
+    let target = desk.commit(&base);
+    let env = fixture.env();
+    let items = menu(&target, &env);
+    assert!(items.iter().any(|i| i.id == "commit.diff-editor" && i.label == "Compare with HEAD in Zed" && i.submenu.is_none()));
+    assert!(!menu(&desk.commit("HEAD"), &env).iter().any(|i| i.id == "commit.diff-editor"));
+    let steps = plan("commit.diff-editor", &target, &Answers::new(), &env).unwrap();
+    let [Step::View(ViewOp::EditorDiff(diff))] = steps.as_slice() else { panic!("editor action") };
+    assert_eq!((&diff.old, &diff.new), (&base, &head));
+    let git_state = || desk.git("git status --short && git diff && git diff --cached && git rev-parse HEAD");
+    let before = git_state();
+    let folder = diff.open(&desk.runner).unwrap();
+    let cmd = desk.runner.seen.lock().unwrap().last().unwrap().clone();
+    let [flag, left, right] = cmd.args.as_slice() else { panic!("{cmd:?}") };
+    assert_eq!(flag, "--diff");
+    let (left, right) = (Path::new(left), Path::new(right));
+    assert!(left.starts_with(folder.path()) && right.starts_with(folder.path()));
+    let read = |p: &Path, name: &str| std::fs::read_to_string(p.join(name)).unwrap();
+    assert_eq!(read(left, "my src/a[1].txt"), "original\n");
+    assert_eq!(read(right, "my src/a[1].txt"), "edited\n");
+    assert_eq!(read(left, "removed.txt"), "gone\n");
+    assert!(!left.join("added.txt").exists() && !right.join("removed.txt").exists());
+    assert_eq!(read(right, "added.txt"), "new\n");
+    assert!(!right.join("untracked").exists() && !right.join("a.txt").exists());
+    assert!(!right.join("link").is_symlink());
+    assert_eq!(read(right, "link"), "../outside");
+    assert!(right.join("added.txt").metadata().unwrap().permissions().readonly());
+    assert_eq!(before, git_state());
+    drop(folder);
+    assert!(!left.exists() && !right.exists());
+    let mut reversed = diff.clone();
+    std::mem::swap(&mut reversed.old, &mut reversed.new);
+    reversed.file = Some("my src/a[1].txt".into());
+    let _dir = reversed.open(&desk.runner).unwrap();
+    let cmd = desk.runner.seen.lock().unwrap().last().unwrap().clone();
+    let left = Path::new(&cmd.args[1]);
+    assert_eq!(read(left, "my src/a[1].txt"), "edited\n");
+    assert!(!left.join("added.txt").exists());
+    reversed.editor = env.config.editors[1].clone();
+    let _dir = reversed.open(&desk.runner).unwrap();
+    let cmd = desk.runner.seen.lock().unwrap().last().unwrap().clone();
+    assert_eq!(cmd.program, "open");
+    assert_eq!(&cmd.args[..2], ["-a", "Cursor"]);
+    let patch = std::fs::read_to_string(&cmd.args[2]).unwrap();
+    assert!(patch.contains("-edited\n+original") && !patch.contains("added.txt"));
+}
+
+#[test]
 fn branch_diff_compares_committed_tips_in_order_without_touching_the_checkout() {
     use hj_desk_core::diff::{self, Rev};
 

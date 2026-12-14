@@ -1447,6 +1447,7 @@ impl UiState {
                 self.reveal = Some((repo.to_owned(), rev));
             }
             ViewOp::Diff { .. }
+            | ViewOp::EditorDiff(_)
             | ViewOp::CopyImage(_)
             | ViewOp::SaveImage(_)
             | ViewOp::ShowPr { .. }

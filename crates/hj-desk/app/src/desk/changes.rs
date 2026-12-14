@@ -8,6 +8,8 @@ mod view;
 use self::scope::BranchUpdate;
 pub(super) use self::scope::ViewScope;
 use super::HjDesk;
+use crate::model::Lane;
+use anyhow::{anyhow, bail};
 use gpui_kit::component::diff::{DiffFile, DiffLinePosition, DiffLineRange, DiffParseOptions, DiffSide, DiffState};
 use gpui_kit::{App, AppContext as _, Context, Entity, FocusHandle, KeyBinding, SharedString, Task, Window, actions};
 use hj_desk_core::{
@@ -116,6 +118,8 @@ pub(super) struct ChangesPane {
     queue: VecDeque<usize>,
     patches: BTreeMap<usize, Task<()>>,
     viewers: BTreeMap<usize, Task<()>>,
+    // The editor may load more files after the CLI exits or Changes closes.
+    editor_diffs: Vec<tempfile::TempDir>,
     #[cfg(test)]
     delay_patch: Option<(usize, tests::ReadGate)>,
     #[cfg(test)]
@@ -144,6 +148,7 @@ impl ChangesPane {
             queue: VecDeque::new(),
             patches: BTreeMap::new(),
             viewers: BTreeMap::new(),
+            editor_diffs: Vec::new(),
             #[cfg(test)]
             delay_patch: None,
             #[cfg(test)]
@@ -206,6 +211,32 @@ impl ChangesPane {
 }
 
 impl HjDesk {
+    pub(super) fn open_editor_diff(&mut self, repo: &str, diff: diff::EditorDiff, window: &mut Window, cx: &mut Context<Self>) {
+        let repo = repo.to_owned();
+        let target = Target::Repo { repo: repo.clone() };
+        if self.menus.is_running(&target, "commit.diff-editor") {
+            return;
+        }
+        self.enqueue_local_task(
+            (target, Lane::Free),
+            ("commit.diff-editor", "Opening comparison in editor"),
+            move |desk| {
+                let session = desk.session.as_ref().ok_or_else(|| anyhow!("No repository open"))?;
+                if !session.config.repo(&repo).is_some_and(|r| r.path == diff.root) || !session.config.editors.contains(&diff.editor) {
+                    bail!("The repository or editor changed. Reopen the comparison first.");
+                }
+                let runner = session.backend.runner.clone();
+                Ok(move || diff.open(runner.as_ref()))
+            },
+            |desk, result, window, cx| match result {
+                Ok(folder) => desk.changes.editor_diffs.push(folder),
+                Err(err) => desk.action_error(format!("{err:#}"), window, cx),
+            },
+            window,
+            cx,
+        );
+    }
+
     pub(super) fn changes_action_target(&self, window: &Window, cx: &App) -> Option<Target> {
         if !self.changes.active || !self.changes.focus.contains_focused(window, cx) {
             return None;

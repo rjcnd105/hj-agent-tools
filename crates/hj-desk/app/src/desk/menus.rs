@@ -854,6 +854,11 @@ impl HjDesk {
                     match &op {
                         ViewOp::CopyImage(file) => self.write_ticket_image(file.clone(), false, success_toast, window, cx),
                         ViewOp::SaveImage(file) => self.write_ticket_image(file.clone(), true, success_toast, window, cx),
+                        ViewOp::EditorDiff(diff) => {
+                            if let Some(repo) = job.prepared.view_repo.as_deref() {
+                                self.open_editor_diff(repo, *diff.clone(), window, cx);
+                            }
+                        }
                         ViewOp::Review(intent) => self.apply_review_action(intent.clone(), window, cx),
                         ViewOp::StartWithAgent(start) => self.open_branch_start_work(start.clone(), window, cx),
                         _ => self.apply_view_op(job.prepared.view_repo.as_deref(), op.clone(), window, cx),

@@ -1,9 +1,11 @@
 //! Read-only Git views. The worktree is always the new side, including untracked files.
 
 mod conflict;
+mod editor;
 mod staging;
 
 pub use conflict::{Conflict, Resolution};
+pub use editor::EditorDiff;
 
 pub use staging::{Hunk, HunkAnchor, StageSide};
 
