@@ -115,6 +115,7 @@ impl SelectItem for BranchOption {
 struct BranchOptions {
     options: Vec<BranchOption>,
     visible: Vec<usize>,
+    checkout: Option<(SharedString, gpui_kit::WeakEntity<super::HjDesk>)>,
 }
 
 impl BranchOptions {
@@ -124,7 +125,7 @@ impl BranchOptions {
         let mut seen = HashSet::new();
         options.retain(|item| seen.insert(item.value.clone()));
         let visible = (0..options.len()).collect();
-        Self { options, visible }
+        Self { options, visible, checkout: None }
     }
 
     fn filter(&mut self, query: &str) {
@@ -157,6 +158,35 @@ impl SelectDelegate for BranchOptions {
         Some(&self.options[*self.visible.get(index.row)?])
     }
 
+    fn render_item(&self, _: IndexPath, item: &BranchOption, checked: bool, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+        let (repo, owner) = self.checkout.as_ref()?;
+        if checked {
+            return None;
+        }
+        let (repo, owner, name) = (repo.clone(), owner.clone(), item.title());
+        Some(
+            div()
+                .w_full()
+                .child(item.render(window, cx))
+                .on_mouse_down(gpui_kit::MouseButton::Right, move |event, window, cx| {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    if let Some(focus) = window.focused(cx) {
+                        focus.dispatch_action(&gpui_kit::base::actions::Cancel, window, cx);
+                    }
+                    let (repo, owner, name, position) = (repo.clone(), owner.clone(), name.clone(), event.position);
+                    window.defer(cx, move |window, cx| {
+                        let _ = owner.update(cx, |desk, cx| {
+                            if let Some(target) = desk.toolbar_branch_target(&repo, &name) {
+                                desk.open_menu(target, position, window, cx);
+                            }
+                        });
+                    });
+                })
+                .into_any_element(),
+        )
+    }
+
     fn position<V: PartialEq>(&self, value: &V) -> Option<IndexPath>
     where
         BranchOption: SelectItem<Value = V>,
@@ -187,20 +217,18 @@ impl BranchPicker {
             }
             _ => initial,
         };
-        Self::new(branches.iter().filter_map(|branch| names.value(branch).map(|value| BranchOption::new(branch, value, None))), initial, window, cx)
+        let items = branches.iter().filter_map(|branch| names.value(branch).map(|value| BranchOption::new(branch, value, None)));
+        Self::new(BranchOptions::new(items.collect()), initial, window, cx)
     }
 
-    pub(super) fn for_checkout<'a>(
-        options: impl IntoIterator<Item = (&'a str, Option<&'static str>)>,
-        initial: &str,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self {
-        Self::new(options.into_iter().map(|(name, disabled)| BranchOption::from_names(name, name, false, disabled)), initial, window, cx)
+    pub(super) fn for_checkout(repo: &str, checkout: &super::ToolbarCheckout, window: &mut Window, cx: &mut Context<super::HjDesk>) -> Self {
+        let items = checkout.branches.iter().map(|(name, disabled)| BranchOption::from_names(name, name, false, *disabled));
+        let mut options = BranchOptions::new(items.collect());
+        options.checkout = Some((repo.to_owned().into(), cx.weak_entity()));
+        Self::new(options, checkout.head.as_deref().unwrap_or("detached"), window, cx)
     }
 
-    fn new(options: impl IntoIterator<Item = BranchOption>, initial: &str, window: &mut Window, cx: &mut App) -> Self {
-        let options = BranchOptions::new(options.into_iter().collect());
+    fn new(options: BranchOptions, initial: &str, window: &mut Window, cx: &mut App) -> Self {
         let state = cx.new(|cx| SelectState::new(options, None, window, cx).searchable(true));
         let mut picker = Self { state, fallback: SharedString::default() };
         picker.set_value(initial, window, cx);

@@ -155,6 +155,43 @@ fn branch_comparison_from_work_keeps_the_file_on_swap_and_returns_to_the_graph(c
 }
 
 #[gpui_kit::test]
+fn toolbar_branch_search_can_compare_even_when_checkout_is_blocked(cx: &mut TestAppContext) {
+    let (handle, desk, runner, _) = demo(cx);
+    let root = cx.read(|cx| desk.read(cx).snapshot.repo_env(REPO).unwrap().path.clone());
+    frame(cx, handle, |window, cx| window.click("toolbar-branch", cx));
+    frame(cx, handle, |window, cx| {
+        assert!(window.find("branch-option-dev").bounds().size.width >= px(200.), "short branch names should have a full row to click");
+        window.right_click("branch-option-dev", cx);
+    });
+    settle(cx, handle);
+    frame(cx, handle, |window, _| {
+        window.within("popup-menu").find_by_label("Compare with current branch");
+    });
+    type_key(cx, handle, "escape");
+    frame(cx, handle, |window, _| {
+        assert!(window.try_find("popup-menu").is_none());
+        assert!(window.try_find("changes-pane").is_none());
+    });
+    for branch in [PAGING, MAIL] {
+        frame(cx, handle, |window, cx| window.click("toolbar-branch", cx));
+        frame(cx, handle, |window, cx| window.input(branch, cx));
+        settle(cx, handle);
+        frame(cx, handle, |window, cx| window.right_click(format!("branch-option-{branch}"), cx));
+        settle(cx, handle);
+        frame(cx, handle, |window, _| {
+            assert!(window.try_find(format!("branch-option-{branch}")).is_none(), "the picker should close on right-click");
+        });
+        choose_compare(cx, handle);
+        frame(cx, handle, |window, _| {
+            assert_eq!(window.find("diff-scope-label").label(), Some(format!("main → {branch}").as_str()));
+            assert_eq!(window.find("toolbar-branch").label(), Some("Branch main"));
+        });
+        type_key(cx, handle, "escape");
+        assert_eq!(runner.run(&git::git(&root).args(["branch", "--show-current"])).unwrap().ok().unwrap().trim(), "main");
+    }
+}
+
+#[gpui_kit::test]
 fn branch_comparison_from_a_graph_chip_does_not_flip_an_older_target(cx: &mut TestAppContext) {
     let (handle, desk, runner, _) = demo(cx);
     let root = cx.read(|cx| desk.read(cx).snapshot.repo_env(REPO).unwrap().path.clone());

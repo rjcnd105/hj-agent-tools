@@ -2437,8 +2437,7 @@ impl HjDesk {
         if self.toolbar_branch.as_ref().is_some_and(|picker| Arc::ptr_eq(&picker.checkout, checkout)) {
             return;
         }
-        let head = checkout.head.as_deref().unwrap_or("detached");
-        let picker = BranchPicker::for_checkout(checkout.branches.iter().map(|(name, reason)| (name.as_str(), *reason)), head, window, cx);
+        let picker = BranchPicker::for_checkout(repo, checkout, window, cx);
         let repo = repo.clone();
         let _selection = picker.on_select(window, cx, {
             let repo = repo.clone();
@@ -2453,30 +2452,17 @@ impl HjDesk {
         if let Some(picker) = self.toolbar_branch.as_mut().filter(|picker| picker.repo == repo) {
             picker.picker.set_value(checkout.head.as_deref().unwrap_or("detached"), window, cx);
         }
-        if checkout.head.as_deref() == Some(name) {
-            return;
+        if checkout.head.as_deref() != Some(name)
+            && let Some(target) = self.toolbar_branch_target(repo, name)
+        {
+            self.invoke(target, "branch.checkout", window, cx);
         }
-        let Some(branch) = self
-            .snapshot
-            .repos
-            .iter()
-            .find(|data| data.id == repo)
-            .and_then(|data| data.branches.iter().find(|branch| branch.kind == RefKind::Local && branch.name == name))
-        else {
-            return;
-        };
-        self.invoke(
-            Target::Branch {
-                repo: repo.to_owned(),
-                name: branch.name.clone(),
-                kind: RefKind::Local,
-                upstream: branch.upstream.clone(),
-                sha: branch.sha.clone(),
-            },
-            "branch.checkout",
-            window,
-            cx,
-        );
+    }
+
+    fn toolbar_branch_target(&self, repo: &str, name: &str) -> Option<Target> {
+        let picker = self.toolbar_branch.as_ref().filter(|picker| picker.repo == repo)?;
+        let active = self.active_repository().filter(|active| active.id == repo && active.path == picker.checkout.path)?;
+        model::Selection::InRepo { repo: active.id.clone(), kind: model::SelectionKind::Local, name: name.to_owned() }.branch_target(&self.snapshot)
     }
 
     fn fetch_all_repositories(&mut self, window: &mut Window, cx: &mut Context<Self>) {
