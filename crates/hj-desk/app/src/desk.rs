@@ -84,7 +84,7 @@ use tickets::TicketsPane;
 use work::WorkPane;
 use worktrees::WorktreesPane;
 
-gpui_kit::assets::icon_assets!(ToolbarIcons, [Archive, ArchiveRestore, ArrowDownToLine, GitBranch, GitBranchPlus, Redo2, Undo2]);
+gpui_kit::assets::icon_assets!(ToolbarIcons, [Archive, ArchiveRestore, ArrowDownToLine, Blend, GitBranch, GitBranchPlus, Redo2, Undo2]);
 
 const FILTER_PLACEHOLDER: &str = "Filter Desk";
 const FILTER_LABEL: &str = "Filter Tickets, Work, Worktrees and Pull requests";
@@ -270,6 +270,7 @@ struct ToolbarBranchPicker {
 
 struct RepoToolbar {
     checkout: Option<Arc<ToolbarCheckout>>,
+    current_unavailable: Option<&'static str>,
     ahead: u32,
     behind: u32,
     items: Vec<MenuItem>,
@@ -1500,7 +1501,7 @@ impl HjDesk {
             });
             let previous = self.toolbar.as_ref().filter(|(id, _)| *id == repo.id).and_then(|(_, toolbar)| toolbar.checkout.as_ref());
             let checkout = self.snapshot.repos.iter().find(|data| data.id == repo.id).map(|data| ToolbarCheckout::for_repo(repo, &data.branches, previous));
-            (repo.id.clone(), RepoToolbar { checkout, ahead, behind, items, pr })
+            (repo.id.clone(), RepoToolbar { checkout, current_unavailable: repo.committed_head().err(), ahead, behind, items, pr })
         });
     }
 
@@ -2556,6 +2557,18 @@ impl HjDesk {
                 }
             });
         let branch_picker = self.toolbar_branch.as_ref().map(|entry| entry.picker.toolbar(head, toolbar_icon(AssetIcon::GitBranch), cx));
+        let unavailable = self.toolbar.as_ref().map_or(Some("No repository"), |(_, toolbar)| toolbar.current_unavailable);
+        let current = toolbar_glyph(
+            Button::new("toolbar-current").accessibility_id("toolbar-current").ghost().small(),
+            "toolbar-current",
+            toolbar_icon(AssetIcon::Blend),
+            24.,
+            cx,
+        )
+        .accessibility_label("Current")
+        .tooltip(format!("Current · {}", unavailable.unwrap_or("Show checked-out commit in Graph")))
+        .disabled(unavailable.is_some())
+        .on_click(cx.listener(|desk, _, window, cx| desk.show_current_commit(window, cx)));
         let pr_badge = self.toolbar.as_ref().and_then(|(_, toolbar)| toolbar.pr.as_ref()).map(|(number, target, item)| {
             let state = if matches!(target, Target::PullRequest { pr, .. } if pr.state == PrState::Draft) { "draft" } else { "open" };
             let label: SharedString = format!("Pull request #{number} · {state}").into();
@@ -2632,6 +2645,7 @@ impl HjDesk {
             .when_some(branch_picker, |row, picker| row.child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(theme.muted_foreground)).child(picker))
             .children(pr_badge)
             .child(divider())
+            .child(current)
             .when(!more, |row| {
                 row.children(TOOLBAR_HISTORY.iter().map(|command| command_button(command, toolbar_icon(command.icon), 0, None))).child(divider())
             })

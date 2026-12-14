@@ -526,7 +526,7 @@ fn toolbar_controls_match_the_compact_geometry(cx: &mut TestAppContext) {
         assert_eq!(row.size.height, px(28.));
         let fetch = window.find("toolbar-fetch");
         assert_eq!(fetch.label(), Some("Fetch"));
-        for id in ["toolbar-fetch", "toolbar-pull", "toolbar-pull-menu", "toolbar-push", "toolbar-actions", "desk-filter", "desk-refresh"] {
+        for id in ["toolbar-current", "toolbar-fetch", "toolbar-pull", "toolbar-pull-menu", "toolbar-push", "toolbar-actions", "desk-filter", "desk-refresh"] {
             let control = window.find(id).bounds();
             assert_eq!(control.size.height, px(24.), "{id}");
             assert!((control.center().y - row.center().y).abs() <= px(1.), "{id}");
@@ -547,6 +547,7 @@ fn toolbar_folds_the_d7_groups_in_narrow_viewports(cx: &mut TestAppContext) {
     let always = [
         "toolbar-repo",
         "toolbar-branch",
+        "toolbar-current",
         "toolbar-fetch",
         "toolbar-pull",
         "toolbar-pull-menu",

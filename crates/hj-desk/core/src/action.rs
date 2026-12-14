@@ -138,7 +138,7 @@ impl RepoEnv {
         if self.head().is_some() { "Compare with current branch" } else { "Compare with HEAD" }
     }
 
-    fn committed_head(&self) -> Result<&Worktree, &'static str> {
+    pub fn committed_head(&self) -> Result<&Worktree, &'static str> {
         let tree = self.configured_worktree().ok_or("No checkout found for this repository")?;
         if tree.sha.bytes().all(|b| b == b'0') {
             return Err("HEAD has no commits yet");

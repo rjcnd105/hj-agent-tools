@@ -382,7 +382,13 @@ struct History {
     error: Option<String>,
     tip: Option<String>,
     tip_row: Option<usize>,
-    reveal_from: Option<usize>,
+    reveal: Option<TipReveal>,
+}
+
+#[derive(Clone, Copy)]
+struct TipReveal {
+    from: usize,
+    center: bool,
 }
 
 /// Indices belong to the installed history: paging appends rows; a reset drops them.
@@ -400,6 +406,12 @@ struct CommitAction {
 }
 
 impl History {
+    fn reveal_tip(&mut self, tip: Option<String>, center: bool) {
+        self.reveal = tip.as_ref().map(|_| TipReveal { from: 0, center });
+        self.tip_row = None;
+        self.tip = tip;
+    }
+
     fn selected_commit<'a>(&self, selection: Option<&'a Selection>) -> Option<&'a str> {
         match selection? {
             Selection::InRepo { repo, kind: Kind::Commit, name } if *repo == self.repo => Some(name),
@@ -812,7 +824,7 @@ impl GraphPane {
                 error: None,
                 tip: None,
                 tip_row: None,
-                reveal_from: None,
+                reveal: None,
             };
             (history, UniformListScrollHandle::new())
         });
@@ -1053,6 +1065,28 @@ impl HjDesk {
         }
     }
 
+    pub(super) fn show_current_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = self.active_repository() else { return };
+        let Ok(head) = repo.committed_head() else { return };
+        let selection = in_repo(&repo.id, Kind::Commit, &head.sha);
+        let sha = head.sha.clone();
+        self.close_changes(window, cx);
+        self.graph.refs_mode = false;
+        self.graph.author_picker = None;
+        self.graph.horizontal_scroll.set_offset(Default::default());
+        self.ui.reveal = None;
+        if let Some(history) = &mut self.graph.history {
+            history.selection = None;
+            if (history.error.is_some() || !history.authors.selected.is_empty()) && (history.stale || !history.rows.iter().any(|row| row.commit.sha == sha)) {
+                history.authors.selected.clear();
+                history.replace_on_next_load();
+            }
+            // Recenter even when this commit is already selected and visible.
+            history.reveal_tip(Some(sha), true);
+        }
+        self.select_graph_revision(selection, window, cx);
+    }
+
     pub(super) fn sync_graph(&mut self, cx: &mut Context<Self>) {
         let desk = self.desk().map(|desk| desk.name.as_str());
         let desk_changed = desk != self.graph.desk.as_deref();
@@ -1099,21 +1133,23 @@ impl HjDesk {
         let tip = self.graph_tip(&history.repo);
         if tip != history.tip.as_deref() {
             let tip = tip.map(str::to_owned);
-            let history = self.graph.history.as_mut().unwrap();
-            history.reveal_from = tip.as_ref().map(|_| 0);
-            history.tip_row = None;
-            history.tip = tip;
+            self.graph.history.as_mut().unwrap().reveal_tip(tip, false);
         }
         let history = self.graph.history.as_mut().unwrap();
         history.drafts.sync(&self.snapshot, &history.repo, &history.rows, &self.graph.scroll);
-        if let Some(from) = history.reveal_from
+        if let Some(TipReveal { from, center }) = history.reveal
+            && !history.stale
             && let Some(rows) = history.rows.get(from..).filter(|rows| !rows.is_empty())
         {
             if let Some(ix) = rows.iter().position(|row| Some(row.commit.sha.as_str()) == history.tip.as_deref()).map(|ix| from + ix) {
                 let head = history.drafts.list_index(ix);
                 let prior = ix.checked_sub(1).map_or(0, |ix| history.drafts.list_index(ix) + 1);
-                self.graph.scroll.scroll_to_item(head, ScrollStrategy::Nearest);
-                if prior < head {
+                if center {
+                    self.graph.scroll.scroll_to_item_strict(head, ScrollStrategy::Center);
+                } else {
+                    self.graph.scroll.scroll_to_item(head, ScrollStrategy::Nearest);
+                }
+                if !center && prior < head {
                     // The Draft belongs with this HEAD; reveal both when near the leading edge.
                     let scroll = self.graph.scroll.0.borrow();
                     if px(prior as f32 * ROW) + scroll.base_handle.offset().y < px(0.) {
@@ -1122,15 +1158,18 @@ impl HjDesk {
                     }
                 }
                 history.tip_row = Some(ix);
-                history.reveal_from = None;
+                history.reveal = None;
             } else {
                 // Repaints don't re-scan commits that preceded the next page.
-                history.reveal_from = Some(history.rows.len());
+                history.reveal = Some(TipReveal { from: history.rows.len(), center });
             }
         }
-        // Selecting an older tip can reveal it after explicit paging, but
-        // never grows the current commit window on its own.
-        if history.error.is_none() && (history.stale || history.rows.is_empty()) {
+        // Only Current explicitly requests more pages. Ordinary selections wait for Load more.
+        let seeking_head = history.more
+            && history.reveal.is_some_and(|reveal| reveal.center)
+            && history.authors.selected.is_empty()
+            && self.snapshot.repo_env(&history.repo).and_then(RepoEnv::configured_worktree).is_some_and(|head| Some(&head.sha) == history.tip.as_ref());
+        if history.error.is_none() && (history.stale || history.rows.is_empty() || seeking_head) {
             self.load_graph_page(cx);
         }
     }
@@ -1229,8 +1268,8 @@ impl HjDesk {
                             history.tip_row = history.tip.as_ref().and_then(|tip| history.rows.iter().position(|row| row.commit.sha == *tip));
                             history.drafts = DraftRows::default();
                             history.selection = None;
-                            if history.reveal_from.is_some() {
-                                history.reveal_from = Some(0);
+                            if let Some(reveal) = &mut history.reveal {
+                                reveal.from = 0;
                             }
                         } else {
                             history.rows.extend(page.rows);

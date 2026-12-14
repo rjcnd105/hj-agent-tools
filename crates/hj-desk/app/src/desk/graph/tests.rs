@@ -1136,8 +1136,7 @@ fn graph_walk_commands(runner: &crate::demo::DemoRunner, path: &std::path::Path)
     runner.commands().into_iter().filter(|cmd| cmd.program == "git" && cmd.args.iter().map(String::as_str).take(prefix.len()).eq(prefix)).collect()
 }
 
-#[gpui_kit::test]
-fn graph_only_loads_more_on_request_and_reveals_old_branch_with_the_same_walk(cx: &mut TestAppContext) {
+fn paged_graph_demo() -> (hj_desk_core::config::Config, model::Backend, PathBuf) {
     use hj_desk_core::run::Runner as _;
     use std::fmt::Write as _;
 
@@ -1165,6 +1164,105 @@ fn graph_only_loads_more_on_request_and_reveals_old_branch_with_the_same_walk(cx
         }
     }
     runner.run(&git::git(&path).args(["fast-import", "--quiet"]).stdin(history)).unwrap().ok().unwrap();
+    (config, backend, path)
+}
+
+#[gpui_kit::test]
+fn toolbar_current_finds_a_detached_head_on_later_pages_and_recenters_it(cx: &mut TestAppContext) {
+    use hj_desk_core::run::Runner as _;
+
+    let (config, backend, path) = paged_graph_demo();
+    let runner = backend.demo_runner.as_ref().unwrap().clone();
+    let git = |args: &[&str]| runner.run(&git::git(&path).args(args.iter().copied())).unwrap().ok().unwrap();
+    git(&["checkout", "-q", "--detach", "old-walk"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let id = format!("graph-commit-{}", head.trim());
+    let (handle, desk) = super::super::cache_tests::open_with(cx, config, backend, Duration::ZERO);
+    crate::tests::wait_for_first_snapshot(cx, &desk);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(id.clone()).is_none());
+        window.click("graph-show-refs", cx);
+        assert_eq!(window.find("toolbar-current").label(), Some("Current"));
+        window.click("toolbar-current", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        let centered = |window: &mut Window| {
+            let row = window.find(id.clone());
+            assert_eq!(row.selected(), Some(true));
+            assert!((row.bounds().center().y - window.find("graph-list").bounds().center().y).abs() <= px(1.));
+        };
+        window.render_frame(cx);
+        centered(window);
+        let graph = &desk.read(cx).graph;
+        let history = graph.history.as_ref().unwrap();
+        assert_eq!(history.rows.len(), 3 * DEFAULT_COMMIT_LIMIT, "stop after finding HEAD");
+        graph.scroll.scroll_to_item_strict(history.drafts.list_index(history.tip_row.unwrap()), ScrollStrategy::Top);
+        window.render_frame(cx);
+        assert!(window.find(id.clone()).bounds().center().y < window.find("graph-list").bounds().center().y);
+        window.click("toolbar-current", cx);
+        window.render_frame(cx);
+        centered(window);
+    })
+    .unwrap();
+    assert_eq!(graph_walk_commands(&runner, &path).len(), 1);
+    assert_eq!(git(&["rev-parse", "HEAD"]), head);
+}
+
+#[gpui_kit::test]
+fn toolbar_current_is_disabled_before_the_first_commit(cx: &mut TestAppContext) {
+    let (mut config, backend) = crate::demo::build().unwrap();
+    let path = backend.state_dir.join("unborn");
+    backend.runner.run(&git::git(&backend.state_dir).args(["init", "-q", "unborn"])).unwrap().ok().unwrap();
+    config.repos.iter_mut().find(|repo| repo.id == "shop").unwrap().path = path;
+    config.save(&backend.config_path).unwrap();
+    let (handle, desk) = super::super::cache_tests::open_with(cx, config, backend, Duration::ZERO);
+    crate::tests::wait_for_first_snapshot(cx, &desk);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let button = window.find("toolbar-current");
+        assert_eq!(button.disabled(), Some(true));
+        assert_eq!(button.description(), Some("Current · HEAD has no commits yet"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn toolbar_current_returns_from_changes_and_reveals_the_checkout_despite_an_author_filter(cx: &mut TestAppContext) {
+    let (handle, desk, _, _) = checkout_demo(cx);
+    let id = desk.update(cx, |desk, cx| {
+        let head = desk.active_repository().unwrap().configured_worktree().unwrap().sha.clone();
+        desk.change_graph_authors("shop", Some(("missing@example.test", true)), cx);
+        format!("graph-commit-{head}")
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(id.clone()).is_none());
+        window.click("graph-show-changes", cx);
+        assert!(desk.read(cx).changes.active);
+        window.click("toolbar-current", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(id).selected(), Some(true));
+        assert!(!desk.read(cx).changes.active);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn graph_only_loads_more_on_request_and_reveals_old_branch_with_the_same_walk(cx: &mut TestAppContext) {
+    use hj_desk_core::run::Runner as _;
+
+    let (config, backend, path) = paged_graph_demo();
+    let runner = backend.demo_runner.as_ref().unwrap().clone();
+    let git = |args: &[&str]| runner.run(&git::git(&path).args(args.iter().copied())).unwrap().ok().unwrap();
     let old_tip = git(&["rev-parse", "old-walk"]).trim().to_owned();
     let log_count = || {
         let walks = graph_walk_commands(&runner, &path);
