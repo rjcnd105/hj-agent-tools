@@ -5,6 +5,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+/// A pinned block up to this size travels in the message, which saves the agent
+/// a turn. The measured average is 300 bytes.
+const INLINE_BLOCK: usize = 2048;
+
 #[derive(Clone, Copy, clap::ValueEnum, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -693,6 +697,18 @@ pub enum Update {
     Delete,
 }
 
+/// Fail before a patch is published when its reply could not be saved. The
+/// caller holds the store lock, so a thread deleted meanwhile is seen.
+pub(super) fn check_reply(dir: &Path, artifact_id: &str, thread: &str, body: &str) -> Result<()> {
+    let (owner, _) = split_id(thread)?;
+    ensure!(
+        owner == artifact_id,
+        "comment {thread} belongs to another artifact"
+    );
+    Threads::read(dir, owner)?.thread_index(thread)?;
+    nonempty_body(body.to_owned()).map(drop)
+}
+
 pub fn update(root: &Path, thread: String, update: Update) -> Result<String> {
     let (artifact_id, _) = split_id(&thread)?;
     let dir = artifact(root, artifact_id)?;
@@ -1077,6 +1093,7 @@ fn agent_message(
     }
     if let Some(anchor) = &thread.anchor {
         if let Some(current) = thread.locate(doc, m.row.version) {
+            let mut inline = None;
             write!(out, "Block: {}", current.block).unwrap();
             if let Some(row) = current.row {
                 write!(out, " · row {row}").unwrap();
@@ -1086,9 +1103,12 @@ fn agent_message(
                 if let Some(heading) = &block.heading {
                     writeln!(out, "Under: {heading}").unwrap();
                 }
-                if let Some(quote) = current.quote {
+                if let Some(quote) = &current.quote {
                     writeln!(out, "At: {quote:?}").unwrap();
-                } else {
+                }
+                if block.source.len() <= INLINE_BLOCK {
+                    inline = Some(block.source.trim_end_matches(['\r', '\n']));
+                } else if current.quote.is_none() {
                     let prose = wire::prose_view(block);
                     let text = prose
                         .as_ref()
@@ -1100,7 +1120,14 @@ fn agent_message(
             }
             let block = shell_arg(&current.block);
             let version = shell_arg(&m.row.version.to_string());
-            writeln!(out, "{body}\nChange only this block.\nRead: {ade} read --block {block} -- {artifact_arg}\nPatch: {ade} patch --block {block} --version {version} -- {artifact_arg} '-'").unwrap();
+            writeln!(out, "{body}\nChange only this block.").unwrap();
+            if let Some(source) = inline {
+                writeln!(out, "Source:\n{source}\nEnd of source.").unwrap();
+            } else {
+                writeln!(out, "Read: {ade} read --block {block} -- {artifact_arg}").unwrap();
+            }
+            writeln!(out, "Patch: {ade} patch --block {block} --version {version} --reply-to {} --reply '<what changed>' -- {artifact_arg} '-'", shell_arg(&thread.id)).unwrap();
+            return out;
         } else {
             writeln!(out, "Outdated block: {}", anchor.block).unwrap();
             if let Some(quote) = &anchor.quote {
@@ -1108,7 +1135,8 @@ fn agent_message(
             }
             writeln!(
                 out,
-                "{body}\nThe anchor no longer resolves; confirm the target before editing."
+                "{body}\nThe anchor no longer resolves; confirm the target before editing.\nOutline: {ade} outline -- {artifact_arg}\nNew draft: {}",
+                recovery_fix(ade, &m.row.id)
             )
             .unwrap();
         }

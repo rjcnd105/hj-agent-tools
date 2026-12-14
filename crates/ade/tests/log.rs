@@ -806,7 +806,8 @@ fn remind_checks_index_before_hc_and_matches_the_creation_time() {
     no_output(&remind(Some("t9"), "999", &[], &s));
     assert_eq!(fs::read_to_string(&probe).unwrap(), "called\n");
     let note = stdout(&remind(Some("t9"), "42", &[], &s));
-    assert!(note.starts_with(&format!("[ade] Reports this session wrote: {latest} \"The follow-up\"; {} \"The owner's routes\".\n", s.id)), "{note}");
+    assert!(note.starts_with(&format!("[ade] Only if the owner is asking a question about {latest} \"The follow-up\" or {} \"The owner's routes\": first run ", s.id)), "{note}");
+    assert_eq!(note.lines().count(), 1);
     assert!(note.contains(&format!(
         "ade --store {} log qa",
         quote(s.root.canonicalize().unwrap().to_str().unwrap())
@@ -827,15 +828,16 @@ fn remind_checks_index_before_hc_and_matches_the_creation_time() {
     let raw_question = format!("\t\r\n\n{question} \t\r\n\n");
     let file = s.tmp.path().join("owner's answer.md");
     let command = context
-        .split_once("run this before your answer:\n")
+        .split_once(": first run ")
         .unwrap()
         .1
-        .split_once("Otherwise ignore this note.")
+        .split_once(" with your whole chat answer on stdin.")
         .unwrap()
         .0
         .replace("<id>", &quote(&s.id))
-        .replace("'<the question as asked>'", &quote(&raw_question))
-        .replace("'<answer file>'", &quote(file.to_str().unwrap()));
+        .replace("'<as asked>'", &quote(&raw_question))
+        + " < "
+        + &quote(file.to_str().unwrap());
     let markdown = "  **결론:** 지연이 줄었다.  \r\n\r\n- 두 번째 문단은 `$HOME`을 그대로 보여 준다.\n\n```sh\necho '일치'\nEOF\n```";
     let before = s.files();
     let mut first = None;

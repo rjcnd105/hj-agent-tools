@@ -426,7 +426,8 @@ fn a06_invalid_or_duplicate_block_ids_are_regenerated_and_commands_quote_argumen
     let b = c.block(0, 0);
     let pin = c.pin(&b, &[]);
     let show = c.run(&["comment", "show", pass(&pin).trim(), "--for-agent"]);
-    assert!(pass(&show).contains(&format!("read --block '{b}' -- '{}'", c.id)));
+    assert!(pass(&show).contains(&format!("patch --block '{b}' ")));
+    assert!(pass(&show).contains(&format!(" -- '{}' '-'", c.id)));
     assert!(pass(&show).contains("'\\''quote'\\'''"));
 }
 

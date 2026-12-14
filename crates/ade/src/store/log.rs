@@ -452,7 +452,6 @@ pub fn list(root: &Path, id: &str) -> Result<Vec<Value>> {
 }
 
 pub fn remind(root: &Path) -> Option<String> {
-    use std::fmt::Write as _;
     let address = std::env::var("HC_TERMINAL_ID")
         .ok()
         .filter(|s| !s.is_empty())?;
@@ -474,12 +473,10 @@ pub fn remind(root: &Path) -> Option<String> {
     if reports.is_empty() {
         return None;
     }
-    let ade = ade_invocation(root);
-    let mut text = format!(
-        "[ade] Reports this session wrote: {}.\n",
-        reports.join("; ")
-    );
-    writeln!(text, "If the owner typed the message above to understand that work (a question, not a request to do or change something, and not an [Artifact …] or agent message), save the exact answer you will give in chat to a temporary file without adding or removing line breaks. Then run this before your answer:").unwrap();
-    writeln!(text, "{ade} log qa <id> --question '<the question as asked>' --answer - < '<answer file>'\nOtherwise ignore this note.").unwrap();
-    Some(text)
+    // This lands in the context of every prompt, so it stays one line.
+    Some(format!(
+        "[ade] Only if the owner is asking a question about {}: first run {} log qa <id> --question '<as asked>' --answer - with your whole chat answer on stdin.\n",
+        reports.join(" or "),
+        short_invocation(root)
+    ))
 }

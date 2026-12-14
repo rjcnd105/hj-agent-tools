@@ -5,6 +5,7 @@ ADE 보고서의 발행·검사·조회 CLI. 저장소 경로는 `--store`, `ADE
 ```sh
 ade check report.ade.md
 id=$(ade publish report.ade.md --model my-model)
+ade list                                  # 보고서마다 한 줄: id | status | title | ask
 ade list --live 't7@1796712345000,home/t9@1796712346000' --limit 24 --json
 ade view "$id" --json
 ```
@@ -20,6 +21,19 @@ ade view "$id" --json
 - Herdr 안에서 실행하면 `hc get --json`의 현재 terminal identity를 기록한다. `--model`을 주면 그 값을 쓴다. 옵션을 생략하면 첫 발행은 launch argv에서 모델을 읽고, 재발행은 직전 발행본과 터미널 주소·생성 시각이 같을 때만 모델을 이어받는다. 작성자가 다르거나 신원을 확인할 수 없는 재발행에서는 모델을 비운다. Herdr 밖에서 발행한 보고서는 Ended로 분류된다.
 
 `check`와 `publish`는 문장부호(`ko-punct`), 번역투(`ko-style`), 거친 표현(`ko-rough`)을 줄 번호와 고치는 예시로 알려 준다. 발행을 막지는 않는다. 숫자 사이의 en dash, 코드, Markdown 링크의 목적지, `출처`, `states`의 `미확인` 열 내용은 검사에서 제외한다. `에 의해`, `할 수 있`, `것이다`는 표현별로 세 번째부터 알린다. 요청은 `ask: 캐시 키 되돌리기 승인 (5분)`처럼 쓴다.
+
+## 전용 작성기
+
+```sh
+ade write --to ~/.local/share/ade-drafts/ci-cache.ade.md - ci.log <<'NOTES'
+캐시 키를 되돌리면 6분 20초. 누가 되돌릴지는 아직 정하지 않았다.
+NOTES
+ade write --guide   # 작성기가 따르는 안내문
+```
+
+`write`는 자료 파일과 stdin 메모(`-`)를 작성 모델에 넘기고, 받은 보고서를 검사해 초안으로 저장한 뒤 `Publish:` 명령과 원문을 출력한다. 발행은 사실을 대조한 에이전트가 그 명령으로 한다. 틀린 숫자가 정식 버전으로 남지 않게 하기 위해서다. 모델은 도구, 하네스, 세션 없이 안내문(`src/write/guide.md`)과 자료만 본다. 검사에서 오류나 경고가 나오면 진단을 붙여 한 번만 다시 쓰게 한다. 고친 글의 오류가 처음보다 많거나 두 번째 호출이 실패하면 첫 글을 쓴다. `no-mark`는 다시 쓰게 하지 않는다. 모델에 돌려보내면 없는 이상 징후를 지어내라는 요청이 되기 때문이다. 두 글은 같은 폴더의 임시 파일에서 검사하고 `--to`에는 마지막에 한 번만 쓴다. 그 사이 같은 이름의 파일이 생기면 덮어쓰지 않고 보고서를 둔 경로를 알린다. 오류가 남으면 초안을 남기고 실패로 끝난다. `--to`에 이미 파일이 있거나 다른 아티팩트가 그 경로로 발행한 적이 있으면 모델을 부르기 전에 거부한다. 작성하는 동안 다른 아티팩트가 그 경로를 차지하면 `Publish:` 명령의 `publish --new`가 거부한다.
+
+기본 모델은 `openai-codex/gpt-6.3-astra:medium`이고 PATH의 `pi`로 호출한다. `--writer`나 `ADE_WRITER`에 `provider/model:thinking`을 주면 바뀐다. 호출 한 번은 140초에서 끊어서 두 번 불러도 5분을 넘지 않는다. `Publish:` 명령이 `--model`로 작성 모델을 넘겨 카드에 그 이름이 남고, 작성자에는 발행한 터미널이 남아 코멘트는 그 에이전트에게 간다.
 
 ## 영상 첨부
 
@@ -68,13 +82,13 @@ ade count --unseen
 
 `view`의 `pins`와 `feedback`은 각각 댓글 스레드 배열이다(`id`, `kind`, `version`, `created_ms`, `body`, `resolved`, `replies`). Pin에는 작성 당시의 `anchor`, 현재 `location`, `outdated`가 붙는다. `location.range`도 현재 블록의 `md` 기준이다. 인용 Pin은 원래 블록 내부에서만 다시 찾는다. 행 Pin은 같은 블록 안에서 모든 셀의 값과 위치가 같은 행이 한 번만 나오면 이동한다. 빈 칸과 셀 안의 `|`도 구분한다. `::states` 행 Pin은 당시 발행 버전의 원본 셀을 비교한다. 화면에 똑같이 `미확인`으로 표시되더라도 빈 칸과 직접 적은 `미확인`은 다른 셀이다. 이전 CLI가 남긴 행 Pin도 당시 발행 버전에서 셀을 다시 확인한다. 위치를 찾지 못하면 `location: null`이다. `comments --open`은 해결되지 않은 코멘트를 모두 보여 주고, 위치가 사라진 Pin에는 `outdated`를 표시한다. `open_pins`도 해결되지 않은 코멘트를 모두 센다.
 
-댓글 추가·답글·해결·다시 열기·삭제는 `a/<artifact>/comments/`에 기록당 JSON 파일 하나를 추가하고 새 기록 ID를 출력한다. `reply`, `resolve`, `reopen`, `delete`에는 최초 `add`의 스레드 ID를 넘긴다. `comment show <id> --for-agent`와 `deliver claim <id>`에는 원문이나 답글 ID를 넘긴다. 작성자가 종료돼 다른 수신자를 골랐다면 `comment show`에 `--alternate-recipient`를 더하면 원 작성자도 메시지에 표시된다. 전달 메시지에는 코멘트 ID와 답글 명령이 있다. Pin에는 지정한 블록을 읽고 stdin으로 패치하는 명령이, Feedback에는 최신 원본 경로에서 다시 발행하는 명령과 새 경로에 초안을 만드는 `read --to` 명령이 붙는다.
+댓글 추가·답글·해결·다시 열기·삭제는 `a/<artifact>/comments/`에 기록당 JSON 파일 하나를 추가하고 새 기록 ID를 출력한다. `reply`, `resolve`, `reopen`, `delete`에는 최초 `add`의 스레드 ID를 넘긴다. `comment show <id> --for-agent`와 `deliver claim <id>`에는 원문이나 답글 ID를 넘긴다. 작성자가 종료돼 다른 수신자를 골랐다면 `comment show`에 `--alternate-recipient`를 더하면 원 작성자도 메시지에 표시된다. 전달 메시지에는 코멘트 ID와 답글 명령이 있다. Pin에는 2 KB 이하인 블록의 원문과, stdin으로 패치하면서 답글까지 남기는 명령이(더 큰 블록에는 원문 대신 읽는 명령이), Feedback에는 최신 원본 경로에서 다시 발행하는 명령과 새 경로에 초안을 만드는 `read --to` 명령이 붙는다.
 
 `ade deliver claim <id>`는 실제로 발송하지 않고 해당 기기에서 발송 권한을 선점해 토큰을 출력한다. 보내기 직전에 `ade deliver refresh <id> --token <token>`으로 현재 선점을 갱신한다. 전송 실패가 확인되면 `ade deliver release <id> --token <token>`으로 해제한다. 발송 기록 없이 60초가 지난 선점은 다시 가져올 수 있다. 전송이 수락되면 `ade deliver sent <id>`, 수신이 확인되면 `ade deliver delivered <id>`로 기록한다. 두 상태에서는 선점이나 해제가 다시 성공하지 않는다. 호출자는 선점이 교체됐을 때 다른 호출자의 기록을 바꾸지 않도록 `release`, `sent`, `delivered`에 `--token <token>`을 넘긴다. 열람 버전과 발송 기록은 `.local/`에 따로 둔다. `seen --version`에는 화면에 표시한 버전을 넘긴다. 발행이 먼저 끝나도 표시하지 않은 새 버전까지 읽음으로 처리하지 않는다. 뷰어는 `hc send --json`의 종료 코드와 오류 종류가 발송 전 거절을 함께 나타낼 때에만 선점을 즉시 해제한다: `not_found`(3), `blocked`(9), `status_mismatch`(10), `finished`(11). 연결 끊김, 시간 초과, 알림 파일 쓰기 오류로 발송 여부를 알 수 없으면 선점을 유지한다. 토큰은 로컬 기록만 보호한다. 외부 전송이 선점 만료 뒤에 끝나거나, 전송이 수락된 뒤 `sent`를 기록하기 전에 프로세스가 종료되면, 후속 발송과 중복될 수 있다.
 
 `ade deliver claim <id> --route hc-send|notice-file`은 전송 방식도 선점에 기록한다. `ade deliver status <id> --json`은 저장소를 수정하지 않고 `state`, `token`, `claimed_ms`, `age_ms`, `route`, `comment`를 반환한다. `state`는 `unclaimed`, `claimed`, `sent`, `delivered` 중 하나다. `claimed_ms`는 마지막 선점이나 갱신 시각(Unix 밀리초), `age_ms`는 그 뒤 지난 시간이다. 수락·수신 기록 이후에도 선점 시각은 유지한다. `unclaimed` 상태에서는 `token`, 두 시각 필드, `route`가 모두 `null`이다. 방식 없이 선점했거나 이전 CLI가 만든 기록은 `route: null`이다. `comment`는 `exists`, `resolved`, `outdated`를 담는다. 삭제된 댓글이나 답글은 `exists: false`이고, 알려지지 않은 댓글 ID는 종료 코드 `1`을 반환한다.
 
-`patch`는 지정한 블록의 원문이 `--version`에서 읽은 것과 최신 버전에서 같은 경우에만 변경한다. 블록 종류는 유지해야 한다. Typed 블록을 바꿀 때는 여는 `::kind`와 닫는 `::`를 함께 넣는다. 전체 보고서를 다시 검사하며, 이웃 블록의 경계나 절 구조가 바뀌면 발행하지 않는다. 블록 ID와 원래 작성자는 유지한다. `patch`는 저장소에만 새 버전을 만들며 초안을 읽거나 쓰지 않는다.
+`patch`는 지정한 블록의 원문이 `--version`에서 읽은 것과 최신 버전에서 같은 경우에만 변경한다. 블록 종류는 유지해야 한다. Typed 블록을 바꿀 때는 여는 `::kind`와 닫는 `::`를 함께 넣는다. 전체 보고서를 다시 검사하며, 이웃 블록의 경계나 절 구조가 바뀌면 발행하지 않는다. 블록 ID와 원래 작성자는 유지한다. `patch`는 저장소에만 새 버전을 만들며 초안을 읽거나 쓰지 않는다. `--reply-to <스레드> --reply <내용>`을 주면 발행한 뒤 그 스레드에 답글을 남긴다. 스레드가 없거나 답글이 비어 있으면 패치도 발행하지 않는다.
 
 ## 히스토리
 
@@ -93,7 +107,7 @@ ade log remind --hook claude
 
 기록은 `a/<id>/log/`에 JSON 파일 하나씩 덧붙인다. 선택, 질문, 숨김은 새 버전을 만들거나 `index.tsv`·읽음 상태를 바꾸지 않는다. `publish`와 `patch`는 새 버전이 저장될 때만 바뀐 블록 ID를 기록한다. 첫 `publish`는 선택 기록 명령을 stderr에 한 줄로 안내한다. 버전 기록을 쓰지 못하면 `log-write`를 경고하고 발행은 성공한다. `log hide`는 기록을 지우지 않고 목록에서 숨기며, 그 기록에 달린 댓글은 남긴다. 깨진 기록은 경고하고 건너뛴다.
 
-`view --json`의 schema는 1이다. `history`는 보이는 `choice`, `qa`, `version`을 시간순으로 반환하며, 기존 저장소에 기록이 없으면 `[]`다. `log list --json`은 같은 배열을 반환한다. 연결한 블록이 최신 버전에 없으면 `block`은 `null`이고, `changed`는 최신 버전에 남은 블록만 담는다. `changed_n`은 발행 당시의 변경 수다. `by`는 다른 터미널이 남긴 기록에만 이름이나 주소를 담는다. `log remind`는 현재 터미널의 발행 후보가 인덱스에 있을 때만 `hc get`으로 주소와 생성 시각을 확인하고 최신 3개까지 안내한다. 일치하는 보고서가 없으면 아무것도 출력하지 않는다. 질문에 답할 때는 채팅에 보낼 원문을 임시 파일에 저장한 뒤 `--answer - < '답변 파일'`로 넘기라고 안내한다. 이렇게 하면 셸이 원문에 줄바꿈을 덧붙이지 않는다. 세션 대화는 읽지 않는다.
+`view --json`의 schema는 1이다. `history`는 보이는 `choice`, `qa`, `version`을 시간순으로 반환하며, 기존 저장소에 기록이 없으면 `[]`다. `log list --json`은 같은 배열을 반환한다. 연결한 블록이 최신 버전에 없으면 `block`은 `null`이고, `changed`는 최신 버전에 남은 블록만 담는다. `changed_n`은 발행 당시의 변경 수다. `by`는 다른 터미널이 남긴 기록에만 이름이나 주소를 담는다. `log remind`는 현재 터미널의 발행 후보가 인덱스에 있을 때만 `hc get`으로 주소와 생성 시각을 확인하고 최신 3개까지 안내한다. 일치하는 보고서가 없으면 아무것도 출력하지 않는다. 프롬프트마다 컨텍스트에 쌓이므로 안내는 한 줄이다. 채팅에 쓸 답 전체를 stdin으로 넘기라고 안내하고, 셸이 덧붙인 끝 줄바꿈은 `log qa`가 지운다. 세션 대화는 읽지 않는다.
 
 ```sh
 question=$(ade comment add "$id" --entry "$entry" --prompt '왜')

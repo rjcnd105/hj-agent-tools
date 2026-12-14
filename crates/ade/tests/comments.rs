@@ -819,10 +819,11 @@ fn agent_delivery_addresses_one_block_and_identifies_an_alternate_assignment() {
         "--alternate-recipient",
     ]);
     assert!(show.starts_with("Author: Original agent (ended)\n[Artifact pin]"));
-    assert!(show.contains("Block starts: \"😀 Here is the quoted part.\""));
-    assert!(show.contains(&format!(" read --block '{b}' -- '{}'", c.id)));
+    assert!(show.contains("\nSource:\n😀 Here is the quoted part.\nEnd of source.\n"));
+    assert!(!show.contains(" read --block"));
     assert!(show.contains(&format!(
-        " patch --block '{b}' --version '1' -- '{}' '-'",
+        " patch --block '{b}' --version '1' --reply-to '{}' --reply '<what changed>' -- '{}' '-'",
+        id.trim(),
         c.id
     )));
     assert!(show.contains("Change only this block."));
@@ -831,6 +832,101 @@ fn agent_delivery_addresses_one_block_and_identifies_an_alternate_assignment() {
         !c.run(&["comment", "show", id.trim(), "--for-agent"])
             .contains("(ended)")
     );
+}
+
+// The delivered command alone finishes a pin: one block changed, one reply saved.
+#[test]
+fn the_delivered_pin_command_patches_and_replies_in_one_run() {
+    let c = Case::new();
+    let block = c.block_ids().remove(0);
+    let pin = c.pin(&block);
+    let show = c.run(&["comment", "show", pin.trim(), "--for-agent"]);
+    let command = show
+        .lines()
+        .find_map(|l| l.strip_prefix("Patch: "))
+        .unwrap()
+        .replace("<what changed>", "문장을 줄였다");
+    let run = |text: &str| {
+        Command::new("/bin/sh")
+            .env("ADE_TEST_BIN", env!("CARGO_BIN_EXE_ade"))
+            .env_remove("HC_TERMINAL_ID")
+            .args([
+                "-c",
+                &format!(
+                    "ade() {{ \"$ADE_TEST_BIN\" \"$@\"; }}\nprintf '%s\\n' \"$TEXT\" | {command}"
+                ),
+            ])
+            .env("TEXT", text)
+            .output()
+            .unwrap()
+    };
+    // A refused patch leaves no reply behind.
+    fail(run("## A heading is not this block"), "");
+    assert_eq!(c.view()["pins"][0]["replies"], json!([]));
+    ok(run("Here is the shorter quoted part."));
+    let view = c.view();
+    assert_eq!(view["version"], 2);
+    assert_eq!(view["pins"][0]["replies"][0]["body"], "문장을 줄였다");
+    assert_eq!(view["pins"][0]["resolved"], false);
+
+    // A reply that cannot be saved stops the patch before it is published.
+    let version = view["version"].to_string();
+    let other = format!("{}.{}", c.id, "0".repeat(32));
+    for (thread, reply) in [(other.as_str(), "x"), (pin.trim(), " ")] {
+        let mut cmd = c.cmd(&["patch", &c.id, "--block", &block, "--version", &version]);
+        cmd.args(["--reply-to", thread, "--reply", reply])
+            .arg(&c.source);
+        fail(cmd.output().unwrap(), "");
+        assert_eq!(c.view()["version"], 2);
+    }
+}
+
+// Opening the pipe proves the command is already waiting for the new text.
+#[cfg(unix)]
+#[test]
+fn a_pin_deleted_while_the_patch_is_written_stops_the_patch() {
+    let c = Case::new();
+    let block = c.block_ids().remove(0);
+    let pin = c.pin(&block);
+    let pipe = c.source.with_file_name("new-text");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let patch = c
+        .cmd(&["patch", &c.id, "--block", &block, "--version", "1"])
+        .args(["--reply-to", pin.trim(), "--reply", "고쳤다"])
+        .arg(&pipe)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut text = fs::OpenOptions::new().write(true).open(&pipe).unwrap();
+    c.run(&["comment", "delete", pin.trim()]);
+    std::io::Write::write_all(&mut text, b"Text nobody wants any more.\n").unwrap();
+    drop(text);
+    fail(patch.wait_with_output().unwrap(), "unknown comment thread");
+    assert_eq!(c.view()["version"], 1);
+}
+
+#[test]
+fn a_pin_on_a_large_block_is_read_by_command() {
+    let c = Case::new();
+    let long = "가나다라 ".repeat(200);
+    c.publish(&REPORT.replace("An independent paragraph stays put.", long.trim()));
+    let block = c.block_ids().remove(1);
+    let pin = ok(c
+        .cmd(&["comment", "add", &c.id, "--block", &block, "--version", "2"])
+        .args(["--body", "줄여 주세요."])
+        .output()
+        .unwrap());
+    let show = c.run(&["comment", "show", pin.trim(), "--for-agent"]);
+    assert!(show.contains("Block starts: \"가나다라"));
+    assert!(show.contains(&format!(" read --block '{block}' -- ")));
+    assert!(!show.contains("Source:") && show.len() < 1500, "{show}");
 }
 
 #[test]

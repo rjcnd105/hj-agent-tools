@@ -5,6 +5,7 @@ mod overview;
 mod report;
 mod store;
 mod wire;
+mod write;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -40,6 +41,24 @@ enum Action {
         /// Republish as this artifact (default: look up the canonical input path).
         #[arg(long)]
         id: Option<String>,
+        /// Refuse when another report was published from this path.
+        #[arg(long, conflicts_with = "id")]
+        new: bool,
+    },
+    /// Have the writer model turn material into a draft, and print it with the command that publishes it.
+    Write {
+        /// Files with the facts; '-' reads notes from stdin.
+        #[arg(required_unless_present = "guide")]
+        material: Vec<PathBuf>,
+        /// New draft file for the report; later edits are published from it.
+        #[arg(long, required_unless_present = "guide")]
+        to: Option<PathBuf>,
+        /// Pi model as provider/model:thinking.
+        #[arg(long, env = "ADE_WRITER", default_value = write::WRITER)]
+        writer: String,
+        /// Print the guide the writer follows, for writing a report by hand.
+        #[arg(long, conflicts_with_all = ["material", "to"])]
+        guide: bool,
     },
     /// List all Live artifacts and one keyset page of Ended artifacts.
     List {
@@ -120,6 +139,12 @@ enum Action {
         /// Version from which the replacement was prepared.
         #[arg(long)]
         version: u64,
+        /// Comment thread that asked for the change; needs --reply.
+        #[arg(long, requires = "reply")]
+        reply_to: Option<String>,
+        /// Reply to save on that thread once the patch is published.
+        #[arg(long, requires = "reply_to", allow_hyphen_values = true)]
+        reply: Option<String>,
         file: PathBuf,
     },
 }
@@ -451,23 +476,21 @@ fn output(value: &impl serde::Serialize, compact: bool) -> Result<()> {
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Action::Check { file } => {
-            let src = std::fs::read_to_string(&file)
-                .with_context(|| format!("read {}", file.display()))?;
-            let (doc, mut ds) = report::parse(&src);
-            if !ds.iter().any(|d| d.level == report::Level::Error) {
-                ds.extend(media::check(&file, &doc)?);
-                ds.sort_by_key(|d| d.line);
-            }
-            let (errors, warnings) = diagnostics(&file, &ds);
+            let (errors, warnings) = diagnostics(&file, &write::check(&file)?);
             println!("{}: {errors} errors, {warnings} warnings", file.display());
             if errors > 0 {
                 return Ok(ExitCode::FAILURE);
             }
         }
-        Action::Publish { file, model, id } => {
+        Action::Publish {
+            file,
+            model,
+            id,
+            new,
+        } => {
             let root = store_path(cli.store)?;
             let author = store::author();
-            match store::publish(&root, &file, id.as_deref(), author, model)? {
+            match store::publish(&root, &file, id.as_deref(), author, model, new)? {
                 store::Publish::Written(row, ds) => {
                     diagnostics(&file, &ds);
                     if row.version == 1 {
@@ -487,6 +510,27 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     diagnostics(&file, &ds);
                     return Ok(ExitCode::FAILURE);
                 }
+            }
+        }
+        Action::Write { guide: true, .. } => print!("{}", write::GUIDE),
+        Action::Write {
+            material,
+            to,
+            writer,
+            ..
+        } => {
+            let to = to.context("--to is required")?;
+            let root = store_path(cli.store)?;
+            let draft = write::write(&root, &material, &to, &writer)?;
+            diagnostics(&to, &draft.found);
+            println!(
+                "{}\n\n{}",
+                store::publish_line(&root, &to, &write::label(&writer)),
+                draft.source.trim_end()
+            );
+            if write::errors(&draft.found) > 0 {
+                eprintln!("fix: edit {} before you publish it", to.display());
+                return Ok(ExitCode::FAILURE);
             }
         }
         Action::List {
@@ -509,7 +553,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 size,
                 after.as_deref(),
             )?;
-            output(&list, json)?;
+            if json {
+                output(&list, true)?;
+            } else {
+                print!("{list}");
+            }
         }
         Action::View { id, cache, json } => {
             let view = store::view(&store_path(cli.store)?, &id, cache.as_deref())?;
@@ -552,8 +600,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
             id,
             block,
             version,
+            reply_to,
+            reply,
             file,
         } => {
+            let root = store_path(cli.store)?;
+            let reply = reply_to.zip(reply);
             let src = if file == Path::new("-") {
                 let mut text = String::new();
                 io::stdin().read_to_string(&mut text)?;
@@ -562,7 +614,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 std::fs::read_to_string(&file)
                     .with_context(|| format!("read {}", file.display()))?
             };
-            match store::patch(&store_path(cli.store)?, &id, &block, version, &src)? {
+            match store::patch(&root, &id, &block, version, &src, reply.as_ref())? {
                 store::Patch::Rejected(ds) => {
                     diagnostics(&file, &ds);
                     return Ok(ExitCode::FAILURE);
@@ -570,6 +622,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 store::Patch::Published(row, ds) => {
                     diagnostics(&file, &ds);
                     println!("{}", row.id);
+                    if let Some((thread, body)) = reply {
+                        let fix = format!(
+                            "v{} is published but the reply is not saved; fix: run {} comment reply",
+                            row.version,
+                            store::ade_invocation(&root)
+                        );
+                        let reply = Update::Reply {
+                            body,
+                            resolve: false,
+                        };
+                        println!("{}", comments::update(&root, thread, reply).context(fix)?);
+                    }
                 }
             }
         }

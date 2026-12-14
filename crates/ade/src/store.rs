@@ -19,6 +19,7 @@ use wait_timeout::ChildExt;
 pub mod comments;
 mod drafts;
 pub mod log;
+pub use drafts::{draft_owner, publish_line};
 
 const REPORT: &str = "report.ade.md";
 const LOCK: &str = ".lock";
@@ -604,8 +605,20 @@ fn shell_path(path: &Path) -> String {
 }
 
 pub fn ade_invocation(root: &Path) -> String {
-    let absolute = fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
+    // Before the first publish the store does not exist yet.
+    let absolute = fs::canonicalize(root).or_else(|_| std::path::absolute(root));
+    let absolute = absolute.unwrap_or_else(|_| root.to_owned());
     format!("ade --store {}", shell_path(&absolute))
+}
+
+/// `ade` alone when it already means this store in the caller's shell.
+fn short_invocation(root: &Path) -> String {
+    let default = std::env::var_os("HOME").map(|home| Path::new(&home).join(".local/share/ade"));
+    if std::env::var_os("ADE_STORE").is_none() && default.as_deref() == Some(root) {
+        "ade".into()
+    } else {
+        ade_invocation(root)
+    }
 }
 
 fn recovery_fix(ade: &str, id: &str) -> String {
@@ -658,6 +671,7 @@ pub fn publish(
     id: Option<&str>,
     mut author: Author,
     model: Option<String>,
+    new: bool,
 ) -> Result<Publish> {
     use drafts::{Merge, MergeContext, diagnostic};
     use report::Level::{Error, Warn};
@@ -691,6 +705,15 @@ pub fn publish(
         return Ok(Publish::Unchanged(owner.into(), vec![]));
     }
     let owner = path_owner(&rows, &input)?;
+    if new && let Some(owner) = owner {
+        // Running the same command twice is fine; another report is not.
+        let latest = read_meta(&artifact(root, owner)?, owner)?;
+        ensure!(
+            digest(&fs::read(&input)?) == latest.report_sha256,
+            "{} already belongs to artifact {owner}; fix: save another report under a new file name, or update that one with ade publish without --new",
+            input.display()
+        );
+    }
     let fixed_id = id.or(owner);
     let id = fixed_id.map(str::to_owned).map_or_else(unique_id, Ok)?;
     let dir = artifact(root, &id)?;
@@ -1085,6 +1108,27 @@ pub enum List {
     After(Page),
 }
 
+/// One line per report for an agent looking for an ID; `--json` has the rest.
+impl std::fmt::Display for List {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let (live, page) = match self {
+            Self::Initial(list) => (list.live.as_slice(), &list.ended),
+            Self::After(page) => (&[][..], page),
+        };
+        for ListRow { row, .. } in live.iter().chain(&page.rows) {
+            write!(f, "{} | {} | {}", row.id, row.status, row.title)?;
+            if let Some(ask) = &row.ask {
+                write!(f, " | {ask}")?;
+            }
+            writeln!(f)?;
+        }
+        if let Some(next) = &page.next {
+            writeln!(f, "more: --after {next}")?;
+        }
+        Ok(())
+    }
+}
+
 pub fn list(
     root: &Path,
     live: &str,
@@ -1375,9 +1419,13 @@ pub fn patch(
     target: &str,
     observed: u64,
     replacement: &str,
+    reply: Option<&(String, String)>,
 ) -> Result<Patch> {
     let dir = artifact(root, id)?;
     let _lock = lock(root, true)?;
+    if let Some((thread, body)) = reply {
+        comments::check_reply(&dir, id, thread, body)?;
+    }
     let m = read_meta(&dir, id)?;
     let (old_source, before, _) = open_revision(&revision_path(&dir, &m), Some(&m.report_sha256))?;
     let block = find_block(&before, target)?;

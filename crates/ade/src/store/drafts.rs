@@ -7,6 +7,33 @@ use std::{
 
 pub(super) type Bases = std::collections::BTreeMap<PathBuf, u64>;
 
+/// The artifact that already publishes from `path`, even when the file is gone.
+pub fn draft_owner(root: &Path, path: &Path) -> Result<Option<String>> {
+    if !root.try_exists()? {
+        return Ok(None);
+    }
+    // The index holds canonical paths. The folder can be gone as well, so
+    // resolve the part that still exists and keep the rest as written.
+    let path = std::path::absolute(path)?;
+    let canonical = path
+        .ancestors()
+        .find_map(|up| Some(fs::canonicalize(up).ok()?.join(path.strip_prefix(up).ok()?)));
+    let _lock = lock(root, false)?;
+    let rows = index(root)?;
+    Ok(path_owner(&rows, &canonical.unwrap_or(path))?.map(str::to_owned))
+}
+
+/// The command that publishes a fact-checked draft under its writer's name.
+pub fn publish_line(root: &Path, draft: &Path, model: &str) -> String {
+    let path = fs::canonicalize(draft).unwrap_or_else(|_| draft.to_owned());
+    format!(
+        "Publish: {} publish --new --model {} -- {}",
+        short_invocation(root),
+        shell_arg(model),
+        shell_path(&path)
+    )
+}
+
 pub(super) struct Snapshot {
     pub source: String,
     metadata: fs::Metadata,

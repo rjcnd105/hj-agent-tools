@@ -47,7 +47,8 @@ fn republish_preserves_unchanged_blocks_across_edit_move_duplicate_and_crlf() {
         let f = t.path().join("input.ade.md");
         let first = format!("{HEAD}{A}{B}");
         fs::write(&f, &first).unwrap();
-        let Publish::Written(row, _) = publish(&root, &f, None, Author::default(), None).unwrap()
+        let Publish::Written(row, _) =
+            publish(&root, &f, None, Author::default(), None, false).unwrap()
         else {
             panic!("first publication must write a version");
         };
@@ -59,7 +60,8 @@ fn republish_preserves_unchanged_blocks_across_edit_move_duplicate_and_crlf() {
             .collect::<HashMap<_, _>>();
         let new = format!("{HEAD}{new_body}");
         fs::write(&f, &new).unwrap();
-        let Publish::Written(re, _) = publish(&root, &f, None, Author::default(), None).unwrap()
+        let Publish::Written(re, _) =
+            publish(&root, &f, None, Author::default(), None, false).unwrap()
         else {
             panic!("changed source must write a version");
         };
@@ -324,7 +326,8 @@ fn index_can_be_rebuilt_from_artifacts() {
     let f = t.path().join("input.ade.md");
     let root = t.path().join("store");
     fs::write(&f, HEAD).unwrap();
-    let Publish::Written(row, _) = publish(&root, &f, None, Author::default(), None).unwrap()
+    let Publish::Written(row, _) =
+        publish(&root, &f, None, Author::default(), None, false).unwrap()
     else {
         panic!("first publication must write a version");
     };
