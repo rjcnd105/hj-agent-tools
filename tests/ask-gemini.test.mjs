@@ -13,6 +13,11 @@ import {
 } from "../scripts/ask-gemini.mjs";
 
 describe("ask-gemini parseArgs", () => {
+  it("allows 300 seconds by default and honors longer explicit response timeouts", () => {
+    assert.equal(parseArgs(["hello"]).timeoutSec, 300);
+    assert.equal(parseArgs(["--timeout", "450", "hello"]).timeoutSec, 450);
+  });
+
   it("parses flags, comma-separated files, concise, out, and positional prompt", () => {
     const opts = parseArgs([
       "-c",

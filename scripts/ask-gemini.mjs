@@ -10,7 +10,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { dirname, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const DEFAULT_TIMEOUT_SEC = 180;
+export const DEFAULT_TIMEOUT_SEC = 300;
 const FAST_POLL_MS = 800;
 const FULL_POLL_MS = 1200;
 const MAX_PROMPT_BYTES = 220_000;

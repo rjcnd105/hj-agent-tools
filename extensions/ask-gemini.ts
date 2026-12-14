@@ -9,6 +9,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { DEFAULT_TIMEOUT_SEC, parseArgs } from "../scripts/ask-gemini.mjs";
 
 const SCRIPT_PATH = resolve(dirname(fileURLToPath(import.meta.url)), "..", "scripts", "ask-gemini.mjs");
 const INLINE_RESPONSE_LIMIT = 12_000;
@@ -108,7 +109,9 @@ async function runAskGemini(
   signal?: AbortSignal
 ): Promise<AskGeminiResult> {
   const argv = [SCRIPT_PATH, "--json", "--cwd", cwd, ...cliArgs, "--", prompt];
-  const res = await pi.exec("node", argv, { cwd, signal, timeout: 210_000 });
+  // The response timer starts after sending. Allow extra time for setup and capture.
+  const timeout = parseArgs(cliArgs).timeoutSec * 1000 + 30_000;
+  const res = await pi.exec("node", argv, { cwd, signal, timeout });
   if (res.code !== 0) {
     const detail = (res.stderr || res.stdout || `exit code ${res.code}`).trim();
     throw new Error(detail);
@@ -202,7 +205,7 @@ export default function askGeminiExtension(pi: ExtensionAPI): void {
         Type.String({ description: "Optional path to save full response Markdown to disk" })
       ),
       timeoutSec: Type.Optional(
-        Type.Number({ description: "Max seconds to wait for Gemini.app response (default 180)" })
+        Type.Number({ description: `Max seconds to wait for Gemini.app response (default ${DEFAULT_TIMEOUT_SEC})` })
       ),
     }),
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
