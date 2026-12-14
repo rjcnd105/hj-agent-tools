@@ -68,6 +68,14 @@ _Avoid_: Checkout, working copy, clone, workspace
 A **Worktree**'s uncommitted state, including untracked files, seen as one commit whose parent is HEAD.
 _Avoid_: WIP, working copy, stash, staged changes
 
+**Staged**:
+The part of a **Draft** that differs between HEAD and the Git index. **Unstaged** changes to the same file stay out of the commit.
+_Avoid_: Full diff, selected files
+
+**Unstaged**:
+The part of a **Draft** that differs between the index and the files in the **Worktree**, including untracked files.
+_Avoid_: All changes, untracked files (when tracked edits are included)
+
 **Start Work**:
 The one step that turns chosen **Tickets** into **Work Items**: in each chosen **Repository** a branch, and by choice a **Worktree**, a **Server** and an **Agent**. Started from a branch in the Graph, Worktrees or Work, it keeps that branch, gives it a **Worktree** if it has none, and takes its **Tickets** from the branch name.
 _Avoid_: Create branch, kick off, begin, check out

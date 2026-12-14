@@ -53,9 +53,12 @@ test('a Work branch compares both directions without a checkout', async ({ scree
   await menu.getByRole('menuitem', 'Compare with current branch').tap();
 
   const scope = screen.getByTestId('diff-scope-label');
+  const editor = screen.getByTestId('diff-open-comparison');
   await expect(scope).toHaveAccessibleName('main → dev');
+  await expect(editor).toHaveAccessibleName('Open in Zed');
   await screen.getByTestId('diff-swap').tap();
   await expect(scope).toHaveAccessibleName('dev → main');
+  await expect(editor).toBeVisible();
   await desktop.keyboard.press('Escape');
   await expect(screen.getByTestId('changes-pane')).toHaveCount(0);
   await expect(screen.getByRole('combobox', 'Branch main', { exact: true })).toHaveValue('main');

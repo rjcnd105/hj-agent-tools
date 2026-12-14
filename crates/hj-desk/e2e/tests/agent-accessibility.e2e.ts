@@ -33,6 +33,23 @@ test('a native AX client can address demo landmarks and switch panes', async ({ 
   await expect(screen.getByTestId('inbox')).toHaveAccessibleName('Needs you');
 });
 
+test('stage a hunk and review the index without closing Changes', async ({ app, screen }) => {
+  await app.open();
+  const work = screen.getByRole('list', 'Work items and refs');
+  await work.getByRole('group', /^feature\/[^,]+-password-reset-mail, blocked agent(?:,|$)/).tap();
+  await screen.getByTestId('detail-review-staged').tap();
+  await expect(screen.getByTestId('diff-mode-diff-src/mail.ts')).toBeVisible();
+  await expect(screen.getByTestId('diff-mode-diff-README.md')).toHaveCount(0);
+  await screen.getByTestId('diff-unstaged').tap();
+  await screen.getByRole('button', 'Stage hunk', { exact: true }).tap();
+  await expect(screen.getByTestId('detail-toggle-staged-README.md')).toBeVisible();
+  await screen.getByTestId('diff-staged').tap();
+  await expect(screen.getByTestId('diff-mode-diff-README.md')).toBeVisible();
+  await screen.getByTestId('detail-toggle-staged-README.md').tap();
+  await expect(screen.getByTestId('detail-toggle-unstaged-README.md')).toBeVisible();
+  await expect(screen.getByTestId('diff-mode-diff-src/mail.ts')).toBeVisible();
+});
+
 test('same-name Settings Views retain distinct native identities after reorder', async ({ app, screen }) => {
   await app.open();
   await expect(screen.getByTestId('toolbar-repo')).toHaveAccessibleName('Repository shop', { timeout: 15_000 });
