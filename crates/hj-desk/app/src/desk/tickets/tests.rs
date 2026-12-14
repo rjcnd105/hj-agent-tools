@@ -420,6 +420,79 @@ fn view_creation_plus_stays_at_the_right_of_the_ticket_tabs(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn saved_watching_does_not_show_an_unscoped_cache_or_query_outside_the_current_jira_projects(cx: &mut TestAppContext) {
+    use hj_desk_core::fixture;
+    let (mut config, backend) = crate::demo::build().unwrap();
+    let shop = config.desk_mut(SHOP).unwrap();
+    let projects = std::mem::take(&mut shop.projects);
+    let watching = shop.watching_view("jira");
+    let original = "watcher = currentUser() AND statusCategory != Done ORDER BY updated DESC";
+    assert_eq!(watching.query, original);
+    shop.views = vec![watching.clone()];
+    let cached = TicketView {
+        tracker_id: watching.tracker.clone(),
+        tracker: shop.tracker("jira").unwrap().clone(),
+        query: original.into(),
+        group_by: watching.group_by,
+        fetched_at: 1,
+        tickets: vec![fixture::ticket("GR-1", "Unrelated project", "Open", None), fixture::ticket("ABC-1", "In this Desk", "Open", None)],
+    };
+    let shop = config.desk(SHOP).unwrap();
+    crate::model::save_cache(&backend.state_dir, &config, shop, &Snapshot::default(), Some((watching.id.clone(), cached))).unwrap();
+    config.desk_mut(SHOP).unwrap().projects = projects;
+    config.save(&backend.config_path).unwrap();
+    let (path, state) = (backend.config_path.clone(), backend.state_dir.clone());
+    let delay = Duration::from_secs(10);
+    let (handle, desk) = super::super::cache_tests::open_with(cx, config, backend, delay);
+    cx.run_until_parked();
+    frame(cx, handle, |window, cx| {
+        assert!(desk.read(cx).session.is_none());
+        assert!(window.try_find("tickets-row-GR-1").is_none());
+        assert!(desk.read(cx).summary_views().iter().all(|(_, view)| view.tickets.iter().all(|ticket| ticket.key.project() != "GR")));
+    });
+    cx.executor().advance_clock(delay);
+    wait_for_first_snapshot(cx, &desk);
+    cx.run_until_parked();
+    let expected = format!("project = ABC AND {original}");
+    cx.read(|cx| assert!(desk.read(cx).tickets.searches.contains(&(SHOP.into(), expected.clone()))));
+    let config = Config::load(&path).unwrap();
+    let shop = config.desk(SHOP).unwrap();
+    let cache = crate::model::load_cache(&state, &config, shop).unwrap();
+    assert_eq!(cache.data.ticket_views["watching"].query, expected);
+}
+
+#[test]
+fn jira_starter_views_follow_their_own_tracker_without_rewriting_custom_queries() {
+    use hj_desk_core::config::{Desk, DeskTracker, Project};
+    let mut desk = Desk {
+        trackers: vec![
+            DeskTracker::new("jira", Tracker::jira("acme.atlassian.net", "me@example.test")),
+            DeskTracker::new("other", Tracker::jira("other.atlassian.net", "me@example.test")),
+        ],
+        ..Default::default()
+    };
+    let query = |desk: &Desk, view: &View| ViewQuery::new(desk, view).unwrap().text;
+    let mut mine = desk.starter_view();
+    let mut watched = desk.watching_view("jira");
+    let other = desk.watching_view("other");
+    desk.projects = [("ABC", "jira"), ("GR", "other"), ("XYZ", "jira")]
+        .map(|(key, tracker)| Project { key: key.into(), tracker: tracker.into(), ..Default::default() })
+        .into();
+    for view in [&mine, &watched] {
+        assert_eq!(query(&desk, view), format!("project in (ABC, XYZ) AND {}", view.query));
+    }
+    assert_eq!(query(&desk, &other), format!("project = GR AND {}", other.query));
+    watched = desk.watching_view("jira");
+    desk.projects.remove(0);
+    assert_eq!(query(&desk, &watched), desk.watching_view("jira").query);
+    mine.query = "project = XYZ AND assignee = currentUser() ORDER BY priority".into();
+    watched.query = "watcher = currentUser() AND labels = release ORDER BY created DESC".into();
+    for view in [&mine, &watched] {
+        assert_eq!(query(&desk, view), view.query);
+    }
+}
+
+#[gpui_kit::test]
 fn watching_view_is_added_selected_and_disabled_without_a_settings_watch(cx: &mut TestAppContext) {
     const ADD: &str = r#"Add "Watching" view"#;
 

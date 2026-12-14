@@ -9,6 +9,7 @@ use crate::ticket::{GroupBy, TicketKey};
 use crate::workitem::BranchNaming;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -669,6 +670,9 @@ impl Repo {
     }
 }
 
+const JIRA_MINE: &str = "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC";
+const JIRA_WATCHING: &str = "watcher = currentUser() AND statusCategory != Done ORDER BY updated DESC";
+
 impl Desk {
     /// Whether this text can name a desk: 1 to 40 letters, digits, spaces,
     /// dashes, dots or underscores, with no space at either end. The name is
@@ -733,7 +737,7 @@ impl Desk {
             tracker: id.into(),
             query: match self.tracker(id) {
                 Some(Tracker::Linear { .. }) => r#"{"assignee":{"isMe":{"eq":true}},"state":{"type":{"nin":["completed","canceled"]}}}"#.into(),
-                _ => format!("{}assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC", self.project_scope(id)),
+                _ => format!("{}{JIRA_MINE}", self.project_scope(id)),
             },
             group_by: GroupBy::Status,
         }
@@ -750,10 +754,32 @@ impl Desk {
             tracker: id.into(),
             query: match self.tracker(id) {
                 Some(Tracker::Linear { .. }) => r#"{"subscribers":{"some":{"isMe":{"eq":true}}},"state":{"type":{"nin":["completed","canceled"]}}}"#.into(),
-                _ => format!("{}watcher = currentUser() AND statusCategory != Done ORDER BY updated DESC", self.project_scope(id)),
+                _ => format!("{}{JIRA_WATCHING}", self.project_scope(id)),
             },
             group_by: GroupBy::Status,
         }
+    }
+
+    /// Use the same JQL for search and cache identity. Old starter Views were
+    /// saved without a scope, or with the Projects listed when they were created.
+    pub fn view_query<'a>(&self, view: &'a View) -> Cow<'a, str> {
+        let saved = Cow::Borrowed(view.query.as_str());
+        let clause = match view.id.as_str() {
+            "mine" => JIRA_MINE,
+            "watching" => JIRA_WATCHING,
+            id if id.strip_prefix("watching-").is_some_and(|suffix| suffix.parse::<u32>().is_ok()) => JIRA_WATCHING,
+            _ => return saved,
+        };
+        let Some(prefix) = view.query.strip_suffix(clause) else { return saved };
+        // Recognize only prefixes emitted by project_scope, never arbitrary user JQL.
+        let generated = prefix.is_empty()
+            || prefix.strip_prefix("project = ").and_then(|s| s.strip_suffix(" AND ")).is_some_and(Project::is_key)
+            || prefix.strip_prefix("project in (").and_then(|s| s.strip_suffix(") AND ")).is_some_and(|keys| keys.split(", ").all(Project::is_key));
+        if !generated || !matches!(self.tracker(&view.tracker), Some(Tracker::Jira { .. })) {
+            return saved;
+        }
+        let scope = self.project_scope(&view.tracker);
+        if scope.is_empty() || scope == prefix { saved } else { Cow::Owned(format!("{scope}{clause}")) }
     }
 
     /// The JQL prefix limiting a starter View to this Desk's Projects on the Tracker; empty when it lists none.

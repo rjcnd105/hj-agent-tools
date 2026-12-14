@@ -313,7 +313,7 @@ impl ViewQuery {
             key: ViewKey { desk: desk.name.clone(), id: view.id.clone() },
             tracker_id: view.tracker.clone(),
             tracker: desk.tracker(&view.tracker)?.clone(),
-            text: view.query.clone(),
+            text: desk.view_query(view).into_owned(),
         })
     }
 

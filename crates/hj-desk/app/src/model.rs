@@ -399,7 +399,7 @@ fn write_desk_cache(state_dir: &Path, config: &Config, desk: &Desk, snapshot: &S
     data.ticket_views.extend(dirty.views.into_iter().map(|(id, view)| (id, Arc::unwrap_or_clone(view))));
     data.ticket_views.retain(|id, cached| {
         desk.views.iter().any(|view| {
-            view.id == *id && view.query == cached.query && view.tracker == cached.tracker_id && desk.tracker(&view.tracker) == Some(&cached.tracker)
+            view.id == *id && desk.view_query(view) == cached.query && view.tracker == cached.tracker_id && desk.tracker(&view.tracker) == Some(&cached.tracker)
         })
     });
     store::save(&dir, &name, SNAPSHOT_VERSION, &data)
