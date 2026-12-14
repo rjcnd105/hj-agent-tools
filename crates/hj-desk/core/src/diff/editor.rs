@@ -49,8 +49,11 @@ impl EditorDiff {
         let paths = self.file.as_deref().into_iter().collect::<Vec<_>>();
         let app = self.editor.app.strip_suffix(".app").unwrap_or(&self.editor.app);
         let cmd = if matches!(app, "Zed" | "Zed Preview" | "Zed Nightly") {
-            let left = tmp.path().join(format!("before-{}", &self.old[..8]));
-            let right = tmp.path().join(format!("after-{}", &self.new[..8]));
+            // Zed uses the CLI working directory as the project, even with absolute --diff paths.
+            let project = tmp.path().join(format!("{} → {}", &self.old[..8], &self.new[..8]));
+            fs::create_dir(&project)?;
+            let left = project.join(format!("before-{}", &self.old[..8]));
+            let right = project.join(format!("after-{}", &self.new[..8]));
             for side in [&left, &right] {
                 fs::create_dir(side)?;
             }
@@ -62,7 +65,7 @@ impl EditorDiff {
             ensure!(!entries.is_empty(), "No changed file contents. Check file modes in Changes.");
             export(runner, &self.root, &entries)?;
             let cli = format!("/Applications/{app}.app/Contents/MacOS/cli");
-            Cmd::new(if Path::new(&cli).is_file() { &cli } else { "zed" }).arg("--diff").arg(left.to_string_lossy()).arg(right.to_string_lossy())
+            Cmd::new(if Path::new(&cli).is_file() { &cli } else { "zed" }).cwd(project).arg("--diff").arg(left.to_string_lossy()).arg(right.to_string_lossy())
         } else {
             // Apps registered via open -a do not share a directory comparison protocol.
             let file = tmp.path().join(format!("{}..{}.diff", &self.old[..8], &self.new[..8]));

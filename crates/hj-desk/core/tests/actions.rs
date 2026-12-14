@@ -2057,7 +2057,10 @@ fn an_editor_comparison_exports_only_the_reviewed_commits_and_never_the_checkout
     let [flag, left, right] = cmd.args.as_slice() else { panic!("{cmd:?}") };
     assert_eq!(flag, "--diff");
     let (left, right) = (Path::new(left), Path::new(right));
-    assert!(left.starts_with(folder.path()) && right.starts_with(folder.path()));
+    let project = folder.path().join(format!("{} → {}", &base[..8], &head[..8]));
+    assert_eq!(cmd.cwd.as_deref(), Some(project.as_path()), "Zed must not open the launch directory (often /)");
+    assert_eq!(left.parent(), Some(project.as_path()));
+    assert_eq!(right.parent(), Some(project.as_path()));
     let read = |p: &Path, name: &str| std::fs::read_to_string(p.join(name)).unwrap();
     assert_eq!(read(left, "my src/a[1].txt"), "original\n");
     assert_eq!(read(right, "my src/a[1].txt"), "edited\n");
