@@ -16,8 +16,8 @@
 		"deploy": "bun run bundle && if [ -z \"$VAULT\" ]; then echo 'VAULT is not set; skipping deploy'; else mkdir -p \"$VAULT/.obsidian/plugins/voice-context\" && cp main.js manifest.json styles.css \"$VAULT/.obsidian/plugins/voice-context/\" && echo \"deployed to $VAULT\"; fi"
 	},
 	"devDependencies": {
-		"@types/bun": "^1.4.4",
-		"obsidian": "^1.14.4",
+		"@types/bun": "^1.4.5",
+		"obsidian": "^1.16.0",
 		"typescript": "^7.0.2"
 	}
 }
