@@ -77,6 +77,7 @@ fn offered() -> BTreeSet<String> {
         worktrees: trees.clone(),
         server: None,
         undo: Default::default(),
+        physical_path: None,
         tracking: Tracking::Tracking { branch: "main".into(), upstream: "origin/main".into() },
     }];
     let terminal = Terminal {

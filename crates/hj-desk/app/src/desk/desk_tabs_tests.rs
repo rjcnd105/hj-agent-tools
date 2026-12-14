@@ -295,6 +295,7 @@ fn toolbar_checkout_options_only_need_refs_and_occupied_worktrees() {
         worktrees,
         server: None,
         undo: Default::default(),
+        physical_path: None,
         tracking: action::Tracking::NoRemote,
     };
     // This is the same iterator the popup consumes; it has no action Env or WorkItem list.

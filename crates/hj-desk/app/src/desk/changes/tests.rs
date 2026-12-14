@@ -212,6 +212,44 @@ fn branch_comparison_from_a_graph_chip_does_not_flip_an_older_target(cx: &mut Te
     assert_eq!(runner.run(&git::git(&root).args(["branch", "--show-current"])).unwrap().ok().unwrap().trim(), "dev");
 }
 
+#[cfg(unix)]
+#[gpui_kit::test]
+fn comparisons_follow_the_linked_checkout_behind_a_symlink_even_after_detaching(cx: &mut TestAppContext) {
+    let (mut config, backend) = crate::demo::build().unwrap();
+    let repo = config.repos.iter_mut().find(|repo| repo.id == REPO).unwrap();
+    let runner = backend.demo_runner.as_ref().unwrap().clone();
+    let trees = git::worktrees(runner.as_ref(), &repo.path).unwrap();
+    let linked = trees.iter().find(|t| t.branch.as_deref() == Some(MAIL)).unwrap();
+    let alias = repo.path.with_file_name("linked-alias");
+    std::os::unix::fs::symlink(&linked.path, &alias).unwrap();
+    repo.path = alias.clone();
+    config.save(&backend.config_path).unwrap();
+    let (handle, desk) = crate::desk::cache_tests::open_with(cx, config, backend, Duration::ZERO);
+    wait_for_first_snapshot(cx, &desk);
+    frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("toolbar-branch").label(), Some(format!("Branch {MAIL}").as_str()));
+        window.right_click(format!("work-item-shop-{PAGING}"), cx);
+    });
+    choose_compare(cx, handle);
+    frame(cx, handle, |window, _| assert_eq!(window.find("diff-scope-label").label(), Some(format!("{MAIL} → {PAGING}").as_str())));
+    type_key(cx, handle, "escape");
+
+    runner.run(&git::git(&alias).args(["switch", "--detach", "-q"])).unwrap().ok().unwrap();
+    frame(cx, handle, |window, cx| desk.update(cx, |desk, cx| desk.refresh(crate::desk::RefreshKind::Keep, window, cx)));
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| window.right_click(format!("work-item-shop-{PAGING}"), cx));
+    frame(cx, handle, |window, cx| {
+        let mut popup = window.within("popup-menu");
+        let compare = popup.find_by_label("Compare with HEAD");
+        popup.click(compare.path().last().unwrap().clone(), cx);
+    });
+    settle(cx, handle);
+    frame(cx, handle, |window, _| {
+        assert_eq!(window.find("diff-scope-label").label(), Some(format!("HEAD → {PAGING}").as_str()));
+        assert_source(window, "export const pageSize = 20;");
+    });
+}
+
 #[gpui_kit::test]
 fn branch_comparison_from_refs_names_a_remote_even_when_the_tips_match(cx: &mut TestAppContext) {
     let (handle, _, _, _) = demo(cx);

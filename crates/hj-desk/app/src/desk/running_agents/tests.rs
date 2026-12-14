@@ -47,6 +47,7 @@ fn classifies_the_whole_snapshot_by_link_then_repository_without_leaking_review_
         worktrees,
         server: None,
         undo: Default::default(),
+        physical_path: None,
         tracking: Tracking::NoRemote,
     };
     let snapshot = Snapshot { items, envs: vec![env], terminals, ..Default::default() };

@@ -163,6 +163,7 @@ impl TestDesk {
                 worktrees: git::worktrees(&System, &repo.path).unwrap(),
                 server: repo.server.clone(),
                 undo: undo::offers(&System, &repo.path).unwrap(),
+                physical_path: None,
                 tracking: Tracking::of(&git::branches(&System, &repo.path).unwrap(), &git::remotes(&System, &repo.path).unwrap()),
             })
             .collect()
@@ -1855,6 +1856,24 @@ fn branch_actions_follow_the_configured_checkout_not_the_main_worktree() {
     fixture.repos[0].worktrees = git::worktrees(&System, &linked).unwrap();
     assert_eq!(fixture.repos[0].head(), None);
     assert!(!menu(&fixture.desk.branch("dev"), &fixture.env()).iter().any(|action| action.id == "branch.merge-into-head"));
+}
+
+#[test]
+fn branch_and_worktree_actions_protect_both_the_configured_and_main_checkouts() {
+    let mut fixture = WorkspaceMenu::new();
+    fixture.repos[0].path = fixture.repos[0].dir_of(WORKSPACE_BRANCH).unwrap().to_owned();
+    let env = fixture.env();
+    for tree in &fixture.repos[0].worktrees {
+        let target = Target::Worktree { repo: "app".into(), tree: tree.clone() };
+        let items = menu(&target, &env);
+        for action in ["worktree.remove", "worktree.remove-branch", "worktree.remove-branch-remote"] {
+            assert!(!items.iter().any(|item| item.id == action && item.disabled.is_none()), "{action} at {:?}", tree.path);
+            assert!(plan(action, &target, &Answers::new(), &env).is_err());
+        }
+        let branch = fixture.desk.branch(tree.branch.as_deref().unwrap());
+        assert!(!menu(&branch, &env).iter().any(|item| item.id == "worktree.remove"));
+        assert!(plan("worktree.remove", &branch, &Answers::new(), &env).is_err());
+    }
 }
 
 #[test]

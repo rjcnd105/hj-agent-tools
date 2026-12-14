@@ -503,6 +503,7 @@ impl Snapshot {
             .filter(|(env, data)| {
                 before.get(env.id.as_str()).is_none_or(|(old, old_data)| {
                     env.path != old.path
+                        || env.physical_path != old.physical_path
                         || env.base != old.base
                         || env.forge != old.forge
                         || env.worktrees != old.worktrees
@@ -754,6 +755,7 @@ impl Snapshot {
             (None, None, None, None) => true,
             (Some(before), Some(after), Some(old), Some(new)) => {
                 before.path == after.path
+                    && before.physical_path == after.physical_path
                     && before.worktrees == after.worktrees
                     && old.branches == new.branches
                     && old.stashes == new.stashes
@@ -794,6 +796,7 @@ impl Snapshot {
                 data.tags.clone_from(&old.tags);
                 data.remotes.clone_from(&old.remotes);
                 env.worktrees.clone_from(&old_env.worktrees);
+                env.physical_path.clone_from(&old_env.physical_path);
             }
             if data.pr_error.is_some() && env.forge == old_env.forge {
                 data.prs.clone_from(&old.prs);
@@ -1026,9 +1029,15 @@ fn read_repos(snapshot: &mut Snapshot, repos: &[&config::Repo], backend: &Backen
             .or_else(|| branches.iter().find(|branch| branch.is_head).map(|branch| branch.name.clone()))
             .unwrap_or_else(|| "main".into());
         snapshot.items.extend(workitem::build(&repo.id, &branches, &worktrees, &data.prs, &snapshot.terminals));
+        let physical_path = if worktrees.is_empty() || worktrees.iter().any(|tree| &tree.path == path) {
+            None
+        } else {
+            path.canonicalize().ok().filter(|dir| worktrees.iter().any(|tree| &tree.path == dir))
+        };
         snapshot.envs.push(RepoEnv {
             id: repo.id.clone(),
             path: path.clone(),
+            physical_path,
             base,
             forge: backend.forge_refs.get(&repo.id).cloned(),
             worktrees,

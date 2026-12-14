@@ -890,7 +890,7 @@ pub(super) fn graph_roots(data: Option<&model::RepoData>, env: &RepoEnv, scope: 
     if scope != GraphScope::Current {
         // Review Worktrees are excluded by the Snapshot. Include detached tips
         // even if they also happen to be tagged or on an omitted branch.
-        for tree in env.worktrees.iter().filter(|tree| !tree.prunable && tree.path != env.path) {
+        for tree in env.worktrees.iter().filter(|tree| !tree.prunable && tree.path != env.checkout_path()) {
             match &tree.branch {
                 Some(branch) if scope == GraphScope::Recent => {
                     revisions.insert(format!("refs/heads/{branch}"));
@@ -977,12 +977,9 @@ pub(super) fn graph_roots(data: Option<&model::RepoData>, env: &RepoEnv, scope: 
 }
 
 fn graph_head_changed(old: &RepoEnv, new: &RepoEnv) -> bool {
-    let old_head = old.worktrees.iter().find(|tree| tree.path == old.path);
-    let new_head = new.worktrees.iter().find(|tree| tree.path == new.path);
-    match (old_head, new_head) {
+    match (old.configured_worktree(), new.configured_worktree()) {
         (Some(old), Some(new)) => old.sha != new.sha || old.branch.is_some() != new.branch.is_some(),
-        // Git reports physical Worktree paths; a configured alias may match none.
-        // In that case, don't substitute main HEAD or do filesystem I/O on the UI thread.
+        // An incomplete Worktree read must not substitute the main HEAD.
         (None, None) => old
             .worktrees
             .iter()

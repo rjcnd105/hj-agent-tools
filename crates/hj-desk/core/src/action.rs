@@ -38,6 +38,9 @@ pub struct RepoEnv {
     pub base: String,
     pub forge: Option<ForgeRef>,
     pub worktrees: Vec<Worktree>,
+    /// Git reports physical Worktree paths even when the configured path is a symlink.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_path: Option<PathBuf>,
     pub server: Option<ServerSpec>,
     /// Undo/Redo hold executable commands built from the current reflog; never cache them.
     #[serde(skip)]
@@ -103,15 +106,23 @@ impl RepoEnv {
         let mut blockers = HashMap::with_capacity(self.worktrees.len());
         for tree in &self.worktrees {
             if let Some(name) = tree.branch.as_deref() {
-                blockers.entry(name).or_insert_with(|| local_checkout_blocker(&self.path, &tree.path));
+                blockers.entry(name).or_insert_with(|| local_checkout_blocker(self.checkout_path(), &tree.path));
             }
         }
         blockers
     }
 
+    pub fn checkout_path(&self) -> &Path {
+        self.physical_path.as_deref().unwrap_or(&self.path)
+    }
+
     /// The configured checkout can itself be a linked Worktree.
     pub fn configured_worktree(&self) -> Option<&Worktree> {
-        self.worktrees.iter().find(|tree| tree.path == self.path)
+        self.worktrees.iter().find(|tree| tree.path == self.checkout_path())
+    }
+
+    fn protects_checkout(&self, path: &Path) -> bool {
+        path == self.path || path == self.checkout_path() || self.worktrees.iter().any(|tree| tree.is_main && tree.path == path)
     }
 
     /// The branch checked out in the repository's own checkout.
@@ -1014,7 +1025,7 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
             m.add(DIFF_HEAD, repo_env.compare_head_label()).disabled_if(repo_env.comparison_head(name, kind).err());
             m.add("branch.diff-wip", "Compare with working directory");
             if is_local {
-                m.add("branch.checkout", format!("Checkout {name}")).disabled_if(dir.map(|dir| local_checkout_blocker(&repo_env.path, dir)));
+                m.add("branch.checkout", format!("Checkout {name}")).disabled_if(dir.map(|dir| local_checkout_blocker(repo_env.checkout_path(), dir)));
                 m.add("branch.pull", "Pull (fast-forward only)").disabled_if(upstream.is_none().then_some("no upstream"));
                 m.add("branch.push", if upstream.is_some() { "Push".to_owned() } else { "Push and set upstream".to_owned() });
                 m.add("branch.set-upstream", "Set upstream…").ask(vec![branch_field(
@@ -1051,7 +1062,7 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
             m.section("Destructive");
             if is_local {
                 m.add("branch.push-force", "Force push (with lease)").confirm(format!("Overwrite {name} on the remote with your local branch?"));
-                if let Some(d) = dir.filter(|&d| d != repo_env.path) {
+                if let Some(d) = dir.filter(|d| !repo_env.protects_checkout(d)) {
                     m.add("worktree.remove", "Remove worktree").confirm(format!("Remove the worktree at {}? The branch stays.", d.display()));
                 }
                 m.add("branch.delete", format!("Delete {name}"))
@@ -1181,7 +1192,7 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
             m.add("copy.path", "Copy path");
             review_scope_items(&mut m, target, env);
             m.section("Destructive");
-            let why = tree.is_main.then_some("the repository's own checkout");
+            let why = (tree.is_main || env.repo(repo).is_ok_and(|repo| repo.protects_checkout(&tree.path))).then_some("the repository's own checkout");
             m.add("worktree.remove", "Remove worktree").confirm(format!("Remove the worktree at {}? The branch stays.", tree.path.display())).disabled_if(why);
             if let Some(branch) = &tree.branch {
                 m.add("worktree.remove-branch", "Remove worktree and delete branch")
@@ -2623,7 +2634,7 @@ fn start_pr(env: &Env, repo: &RepoEnv, source: &str, push_first: bool, answers: 
 }
 
 fn remove_worktree(env: &Env, repo: &RepoEnv, dir: &Path, branch: &str) -> Result<Vec<Step>> {
-    if dir == repo.path {
+    if repo.protects_checkout(dir) {
         bail!("the repository's own checkout cannot be removed");
     }
     let mut steps = stop_servers(env, &repo.id, dir);
