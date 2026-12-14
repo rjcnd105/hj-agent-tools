@@ -153,7 +153,9 @@ fn mr4_ticket_dots_and_pr_chip_spell_out_all_links(cx: &mut TestAppContext) {
         window.simulate_mouse_move(dots.bounds().center(), cx);
         window.render_frame(cx);
     });
-    cx.executor().advance_clock(Duration::from_secs(1));
+    // Advance past GPUI's 500ms tooltip delay without crossing the 1s test settings watcher poll,
+    // which would reload the on-disk config and drop the in-memory reversed repo order above.
+    cx.executor().advance_clock(Duration::from_millis(600));
     cx.run_until_parked();
     frame(cx, handle, |window, _| {
         for (index, line) in branch_lines.iter().rev().enumerate() {

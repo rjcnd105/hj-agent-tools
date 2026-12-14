@@ -1,14 +1,14 @@
 # Local changes to gpui-component
 
-Upstream: `gpui-component` **0.12.0** from crates.io, copied unchanged from the registry source
-(`~/.cargo/registry/src/index.crates.io-*/gpui-component-0.12.0`). `crates/hj-desk/Cargo.toml` points
+Upstream: `gpui-component` **1.0.0** from crates.io, copied unchanged from the registry source
+(`~/.cargo/registry/src/index.crates.io-*/gpui-component-1.0.0`). `crates/hj-desk/Cargo.toml` points
 `[patch.crates-io]` here. Every local change is listed below and marked `hj-desk patch` in the code.
 When upgrading, copy the new release and re-apply each entry, or drop it if upstream fixed it.
 
+Dropped on 1.0.0 upgrade (absorbed upstream): S94 `theme/mono_font.rs`, S94 `theme/system_font.rs`, S118 `diff/mod.rs` `render_notice` (replaced by upstream `Diff::notice`), S131 `select.rs` `SelectState::display_title`, and the `highlight_first` half of S131 `list/list.rs`.
+
 | Slice | File | Function | What | Why |
 | --- | --- | --- | --- | --- |
-| S94 | `src/theme/mono_font.rs` | `installed_default_mono_font_family`, `first_installed`, new `loads_as_itself` | Checks Menlo, then each alternate, one family at a time (`resolve_font` + `get_font_for_id`) instead of listing every installed font on macOS. Other platforms keep the listing. | The listing (`TextSystem::all_font_names`) cost 413–431 ms of main-thread CPU in `theme::init`, before the first frame (S80). The chosen family is the same: Menlo. |
-| S94 | `src/theme/system_font.rs` | `resolve_default_font` | Resolves `.SystemUIFont` first and stops when it lands on a hidden `.`-family (macOS: `.AppleSystemUIFont`), which the platform list never contains; otherwise lists as before. | Same listing, reached through the deferred UI-font probe. On macOS the probe never changed the theme, so the result is the same. |
 | S97 / R90 | `src/sizing.rs` | `input_text_size`, `button_text_size`, `table_cell_size` | Named sizes share a 10 / 11 / 12 / 13 px type scale at the 16 px base rem (`rems(n / 16.)`). | Keep control typography compact while scaling uniformly with window rem zoom. |
 | S97 | `src/menu/menu_item.rs`, `src/menu/popup_menu.rs` | `MenuItemElement::render`, `PopupMenu::new`, `render_item`, `render_key_binding`, `PopupMenu::render`, `item_icon` | 22 px rows, 11 px labels, 10 px shortcut and section styles, 14 px icon/check, 12 px chevron, 1 px separators, scrolling capped by viewport minus 16 px. | Apply the same compact scale to popup and context menu rows, including custom items. |
 | S97 | `src/tooltip.rs` | `Tooltip::render` | 11 px text with a 12 px line box, 8 × 4 px padding, a 1 px border, and maximum width 280 px; shortcuts at 10 px. | Keep tooltip type on the Desk scale and wrap long labels. |
@@ -19,7 +19,5 @@ When upgrading, copy the new release and re-apply each entry, or drop it if upst
 | S118 | `src/diff/state.rs` | `top_file`, `set_files_anchored` | Report the file at the top of the viewport and restore its source line or file header after replacing the document. | Keep the selected file in sync with the diff viewport and avoid jumping to the beginning during refresh. |
 | S118 | `src/diff/state.rs` | `replace_file`, `project_file_rows`, `source_rows` | Project and splice one file's rows, and store each source-row map relative to its file header. | Lazy reads keep other files' selection, measurements and prepared emphasis instead of resetting the entire document. |
 | S118 | `src/diff/state.rs` | `scroll_to_line`, `scroll_to_line_at` | Anchor by row index and use the code-row height for clearance before those rows have been measured. | Enter reveals the selected line below the pinned header at one third of the File Viewer without resetting list measurements. |
-| S118 | `src/diff/mod.rs` | `Diff::render_notice`, `render_list_row` | Allow a custom no-source notice while retaining the default when none is supplied. | The Changes tab can distinguish pending, binary, and unmerged files without building pretend source rows. |
 | S149 | `src/diff/mod.rs` | `Diff::bordered`, `file_header_bar`, `annotation_elements` | Keep the outer frame by default; Changes can opt out. Give adjacent file headers and annotations one stroke at each shared boundary, and omit the pinned header's top stroke. | Split handles and Desk chrome already frame the embedded Diff. Internal separators stay visible without stacking. |
-| S131 | `src/select.rs` | `SelectState::display_title` | Render the committed selection in the trigger even when the list cursor moves. | Typing and arrow keys in a Branch Picker must not report a different base or current checkout before selection. |
-| S131 | `src/list/list.rs` | `ListState::search` | Highlight the first result from the delegate, rather than the previous rows cache; record the dispatched query before awaiting the search task. | An immediate search can move from no matches to selectable matches on the next keystroke. |
+| S131 | `src/list/list.rs` | `ListState::search` | Record the dispatched `last_query` before awaiting the search task. | Prevent duplicate or stale query dedup races when typing rapidly. |

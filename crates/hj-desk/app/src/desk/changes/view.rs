@@ -606,7 +606,7 @@ impl HjDesk {
                             )
                             .into_any_element()
                     })
-                    .render_notice(move |file, _, cx| changes_note(&notice_owner, file.path(), cx))
+                    .notice(move |file, _, cx| Some(changes_note(&notice_owner, file.path(), cx)))
                     .render_header(move |file, window, cx| {
                         let path = file.path().clone();
                         let (index, is_file, request, follow, counts) = owner

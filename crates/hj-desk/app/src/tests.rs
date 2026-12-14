@@ -26,13 +26,14 @@ pub(crate) fn open_demo_with_refs_visible(cx: &mut TestAppContext) -> (AnyWindow
 }
 
 pub(crate) fn open_demo_at_height(cx: &mut TestAppContext, height: f32) -> (AnyWindowHandle, Entity<HjDesk>) {
-    cx.update(|cx| {
+    let open = cx.update(|cx| {
         gpui_kit::init(cx);
         desk::init(cx);
         let mut options = desk::window_options(cx);
         options.window_bounds = Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1440.), px(height)))));
-        gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| HjDesk::new(true, window, cx))).expect("open the demo test window")
-    })
+        gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| HjDesk::new(true, window, cx)))
+    });
+    cx.foreground_executor().block_test(open).expect("open the demo test window")
 }
 
 pub(crate) fn wait_for_first_snapshot(cx: &mut TestAppContext, desk: &Entity<HjDesk>) {

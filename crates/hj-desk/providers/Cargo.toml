@@ -9,10 +9,10 @@ hj-desk-core = { path = "../core" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-ureq = "3.5"
+ureq = "3.6"
 jiff = "1"
-html5ever = "0.27"
-markup5ever_rcdom = "0.3"
+html5ever = "0.40"
+markup5ever_rcdom = "0.40"
 markdown = "1"
 percent-encoding = "2"
 url = "2"

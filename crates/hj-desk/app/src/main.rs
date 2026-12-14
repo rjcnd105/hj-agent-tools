@@ -78,25 +78,28 @@ fn main() -> ExitCode {
         gpui_kit::init(cx);
         desk::init(cx);
         let options = desk::window_options(cx);
-        let (window, desk) = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| desk::HjDesk::new(demo, window, cx))).expect("failed to open window");
-        if !harness {
-            cx.activate(true);
-            return;
-        }
-        if no_occluded_redraw {
-            return;
-        }
-        // gpui builds the accessibility tree only while it draws, and it draws only a window
-        // that shows on screen. A harness reads that tree from a window behind the user's,
-        // so draw it there too, without presenting. A draw is also what notices that an
-        // accessibility client attached, so the loop cannot wait for one before drawing.
-        // A change to the Desk draws at once, so new data does not wait for the next tick.
-        let (changed, wake) = smol::channel::bounded::<()>(1);
-        cx.observe(&desk, move |_, _| {
-            let _ = changed.try_send(());
-        })
-        .detach();
+        let open = gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| desk::HjDesk::new(demo, window, cx)));
         cx.spawn(async move |cx| {
+            let (window, desk) = open.await.expect("failed to open window");
+            if !harness {
+                cx.update(|cx| cx.activate(true));
+                return;
+            }
+            if no_occluded_redraw {
+                return;
+            }
+            // gpui builds the accessibility tree only while it draws, and it draws only a window
+            // that shows on screen. A harness reads that tree from a window behind the user's,
+            // so draw it there too, without presenting. A draw is also what notices that an
+            // accessibility client attached, so the loop cannot wait for one before drawing.
+            // A change to the Desk draws at once, so new data does not wait for the next tick.
+            let (changed, wake) = smol::channel::bounded::<()>(1);
+            cx.update(|cx| {
+                cx.observe(&desk, move |_, _| {
+                    let _ = changed.try_send(());
+                })
+                .detach();
+            });
             loop {
                 let tick = cx.background_executor().timer(std::time::Duration::from_millis(100));
                 if smol::future::or(wake.recv(), async {

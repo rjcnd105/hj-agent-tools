@@ -657,11 +657,11 @@ fn toolbar_kit_menu_and_tooltip_type_matches_the_desk(cx: &mut TestAppContext) {
 
     let menu_font = Rc::new(Cell::new(px(0.)));
     let tooltip_font = Rc::new(Cell::new(px(0.)));
-    let handle = cx.update(|cx| {
+    let open = cx.update(|cx| {
         gpui_kit::init(cx);
-        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-            let menu_probe = menu_font.clone();
-            let tooltip_probe = tooltip_font.clone();
+        let menu_probe = menu_font.clone();
+        let tooltip_probe = tooltip_font.clone();
+        gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
             let menu = PopupMenu::build(window, cx, |popup, window, cx| {
                 popup
                     .label("Section")
@@ -673,9 +673,8 @@ fn toolbar_kit_menu_and_tooltip_type_matches_the_desk(cx: &mut TestAppContext) {
             let tooltip = Tooltip::element(move |_, _| FontProbe(tooltip_probe.clone())).build(window, cx);
             cx.new(|_| Overlays(menu, tooltip))
         })
-        .unwrap()
-        .0
     });
+    let handle = cx.foreground_executor().block_test(open).unwrap().0;
     frame(cx, handle, |window, _| {
         let menu = window.within("popup-menu");
         assert_eq!(menu_font.get(), px(11.));

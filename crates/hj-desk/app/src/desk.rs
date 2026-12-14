@@ -50,7 +50,7 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     notification::Notification,
-    resizable::{h_resizable, resizable_panel},
+    resizable::{ResizableState, h_resizable, resizable_panel},
     status_bar::StatusBar,
     tab::{Tab, TabBar},
     tooltip::Tooltip,
@@ -548,6 +548,9 @@ pub struct HjDesk {
     detail: DetailPane,
     summary: SummaryPane,
     menus: Menus,
+    pane_split: Entity<ResizableState>,
+    pane_seen: [bool; 4],
+    pane_widths: [Option<gpui_kit::Pixels>; 4],
     git_log_view: git_logs::LogView,
     git_log_watch: Option<Task<()>>,
     palette: Option<palette::PaletteHandle>,
@@ -844,6 +847,9 @@ impl HjDesk {
             detail: DetailPane::new(cx),
             summary: SummaryPane::new(cx),
             menus: Menus::new(),
+            pane_split: cx.new(|_| ResizableState::default()),
+            pane_seen: [false; 4],
+            pane_widths: [None; 4],
             git_log_view: git_logs::LogView::default(),
             git_log_watch: None,
             palette: None,
@@ -2895,6 +2901,22 @@ impl Render for HjDesk {
         let left = (rem * 22.).min(left_max);
         let detail = (rem * 26.).min(detail_max);
         let summary_width = (rem * 18.).min(summary_max);
+        let sizes = self.pane_split.read(cx).sizes().clone();
+        for (ix, visible) in [true, true, show_detail, docked].into_iter().enumerate() {
+            if visible && sizes.get(ix).is_some_and(|w| *w > px(0.)) {
+                self.pane_widths[ix] = Some(sizes[ix]);
+            }
+        }
+        // gpui-base 1.0's `shrink_to_container` records a shrunk placeholder into `panel.size`
+        // when a panel that started hidden is revealed for the first time, overriding `size()`.
+        let first_reveal = (show_detail && !self.pane_seen[2]) || (docked && !self.pane_seen[3]);
+        if first_reveal && !sizes.is_empty() {
+            self.pane_split.update(cx, |state, _| state.clear());
+        }
+        self.pane_seen = [true, true, self.pane_seen[2] || show_detail, self.pane_seen[3] || docked];
+        let left = self.pane_widths[0].map(|w| w.clamp(rem * 20., left_max)).unwrap_or(left);
+        let detail = self.pane_widths[2].map(|w| w.clamp(rem * 22., detail_max)).unwrap_or(detail);
+        let summary_width = self.pane_widths[3].map(|w| w.clamp(rem * 16., summary_max)).unwrap_or(summary_width);
         let alt = window.modifiers().alt;
         let panes = if let Some(empty) = self.render_desk_empty(cx) {
             h_flex()
@@ -2912,12 +2934,13 @@ impl Render for HjDesk {
                 .size_full()
                 .child(
                     h_resizable("desk-pane-split")
+                        .with_state(&self.pane_split)
                         .child(
                             resizable_panel()
                                 .size(left)
                                 .size_range(rem * 20. ..left_max)
-                                // Graph takes Detail's freed width, not the left column.
-                                .when(docked || !show_detail, |panel| panel.fixed())
+                                // Graph takes Detail's and Summary's freed width, not the left column.
+                                .fixed()
                                 .child(div().id("desk-left-column").test_support().size_full().child(self.render_left_column(pane_height, window, cx))),
                         )
                         .child(resizable_panel().size_range(rem * 26. ..rem * 200.).child(self.render_graph(window, cx)))

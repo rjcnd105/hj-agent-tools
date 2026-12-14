@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::time::Instant;
 
 pub(super) fn open_with(cx: &mut TestAppContext, config: Config, backend: Backend, connect_delay: Duration) -> (AnyWindowHandle, Entity<HjDesk>) {
-    cx.update(|cx| {
+    let open = cx.update(|cx| {
         gpui_kit::init(cx);
         init(cx);
         let mut options = window_options(cx);
@@ -23,8 +23,9 @@ pub(super) fn open_with(cx: &mut TestAppContext, config: Config, backend: Backen
             Session::new(config, Arc::new(live))
         });
         let initial = InitialSession { config_path, state_dir, connect };
-        gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| HjDesk::open(true, Some(initial), window, cx))).expect("open the demo test window")
-    })
+        gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| HjDesk::open(true, Some(initial), window, cx)))
+    });
+    cx.foreground_executor().block_test(open).expect("open the demo test window")
 }
 
 fn tickets(config: &Config, backend: &Backend) -> model::TicketView {

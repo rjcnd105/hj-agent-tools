@@ -7,7 +7,7 @@ description = "Ticket to worktree desk for agent work, a personal GitKraken repl
 [dependencies]
 hj-desk-core = { path = "../core" }
 hj-desk-providers = { path = "../providers" }
-gpui-kit = "0.12"
+gpui-kit = "1.0"
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -16,5 +16,5 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 tempfile = "3"
 
 [dev-dependencies]
-gpui-kit = { version = "0.12", features = ["test-support"] }
+gpui-kit = { version = "1.0", features = ["test-support"] }
 hj-desk-core = { path = "../core", features = ["test-support"] }

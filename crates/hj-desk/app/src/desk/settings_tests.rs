@@ -663,7 +663,7 @@ fn automation_picker_limits_edits_to_the_selected_project_in_a_desk(cx: &mut Tes
         window.render_frame(cx);
         assert_eq!(window.find("settings-automation-project").expanded(), Some(true));
         let mut picker = window.within("settings-automation-project");
-        let pay = picker.find_by_label("PAY");
+        let pay = picker.find_all("settings-option").into_iter().find(|option| option.label() == Some("PAY")).expect("PAY option");
         picker.within(pay.path()[pay.path().len() - 2].clone()).click("settings-option", cx);
     })
     .unwrap();

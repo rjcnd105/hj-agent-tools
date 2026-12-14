@@ -961,10 +961,11 @@ mod tests {
                 ))
             }
         }
-        let (handle, comment) = cx.update(|cx| {
+        let open = cx.update(|cx| {
             gpui_kit::init(cx);
-            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |_, cx| cx.new(|cx| Comment(cx.focus_handle()))).unwrap()
+            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |_, cx| cx.new(|cx| Comment(cx.focus_handle())))
         });
+        let (handle, comment) = cx.foreground_executor().block_test(open).unwrap();
         cx.update_window(handle, |_, window, cx| {
             let focus = comment.read(cx).0.clone();
             focus.focus(window, cx);

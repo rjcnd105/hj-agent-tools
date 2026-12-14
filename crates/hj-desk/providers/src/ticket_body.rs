@@ -1,7 +1,7 @@
 //! Map service documents to Ticket Body blocks, without loading any remote content.
 
 use hj_desk_core::ticket::{Attachment, BodyBlock as Block, BodySpan as Span, TicketBody};
-use html5ever::{QualName, local_name, namespace_url, ns, tendril::TendrilSink as _};
+use html5ever::{QualName, local_name, ns, tendril::TendrilSink as _};
 use markdown::mdast::Node;
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use percent_encoding::percent_decode_str;
@@ -256,7 +256,8 @@ impl<'a> JiraDocument<'a> {
     pub(super) fn body(&mut self, rendered: Option<&str>, raw: &str) -> TicketBody {
         let blocks = match rendered {
             Some(html) => {
-                let dom = html5ever::parse_fragment(RcDom::default(), Default::default(), QualName::new(None, ns!(html), local_name!("div")), vec![]).one(html);
+                let dom = html5ever::parse_fragment(RcDom::default(), Default::default(), QualName::new(None, ns!(html), local_name!("div")), vec![], false)
+                    .one(html);
                 collect_blocks(self.html_parts(&dom.document, 0))
             }
             None => self.wiki_images(raw),
@@ -350,8 +351,8 @@ impl<'a> JiraDocument<'a> {
             };
         };
         let attrs = attrs.borrow();
-        let attr = |key: &str| attrs.iter().find(|a| a.name.local.as_ref() == key).map(|a| a.value.as_ref());
-        let tag = name.local.as_ref();
+        let attr = |key: &str| attrs.iter().find(|a| &*a.name.local == key).map(|a| a.value.as_ref());
+        let tag: &str = &name.local;
         if matches!(tag, "a" | "span")
             && (attr("data-mention-id").is_some()
                 || attr("class").is_some_and(|class| class.split_ascii_whitespace().any(|name| matches!(name, "user-hover" | "mention"))))
@@ -478,7 +479,7 @@ fn html_text(node: &Handle, depth: usize) -> String {
     }
     match &node.data {
         NodeData::Text { contents } => contents.borrow().to_string(),
-        NodeData::Element { name, .. } if name.local.as_ref() == "br" => "\n".into(),
+        NodeData::Element { name, .. } if &*name.local == "br" => "\n".into(),
         _ => node.children.borrow().iter().map(|child| html_text(child, depth + 1)).collect(),
     }
 }

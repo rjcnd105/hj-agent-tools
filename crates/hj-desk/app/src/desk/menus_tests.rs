@@ -975,6 +975,7 @@ fn multi_start_dialog_only_remembers_repos_on_submit(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn multi_start_dialog_skips_already_started_repos_and_names_the_branch(cx: &mut TestAppContext) {
     let (handle, desk, _) = open_multi_start_fixture(cx, &["shop", "retired"]);
+    cx.update(|cx| cx.set_reduce_motion(true));
     open_start_dialog(cx, handle, &desk, action::START_WORK, &["ABC-136"]);
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
