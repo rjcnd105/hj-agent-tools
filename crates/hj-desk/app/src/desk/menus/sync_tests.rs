@@ -74,6 +74,12 @@ fn sync_errors_keep_redacted_details_and_offer_no_retry(cx: &mut TestAppContext)
 }
 
 // The demo's bare origin already has dev, one commit ahead of main, with src/images.ts added.
+fn assert_sync_language(desk: &HjDesk, verb: &str) {
+    let runner = desk.session.as_ref().unwrap().backend.demo_runner.as_ref().unwrap();
+    let cmd = runner.commands().into_iter().rev().find(|cmd| cmd.program == "git" && cmd.args.get(2).is_some_and(|arg| arg == verb)).unwrap();
+    assert!(cmd.env.iter().any(|(key, value)| key == "LANGUAGE" && value == "C"), "Git's {verb} diagnostics must be recognizable on localized systems");
+}
+
 fn advance_origin(desk: &HjDesk) -> PathBuf {
     let session = desk.session.as_ref().unwrap();
     let shop = session.config.repo("shop").unwrap().path.clone();
@@ -110,6 +116,7 @@ fn rejected_push_offers_fetch_for_the_original_repository(cx: &mut TestAppContex
         let toast = window.find("action-toast-message");
         let message = toast.label().unwrap();
         assert!(message.contains("shop") && message.contains("remote") && message.contains("Fetch"), "{message}");
+        assert_sync_language(desk.read(cx), "push");
         assert_eq!(desk.read(cx).active_repository().unwrap().id, "pay");
         window.click("action-toast-activity", cx);
         window.render_frame(cx);
@@ -159,6 +166,7 @@ fn blocked_pull(cx: &mut TestAppContext, stage: bool, expected: &str) {
         assert!(toast.label().unwrap().contains(expected), "{:?}", toast.label());
         let detail = &desk.read(cx).menus.activity.front().unwrap().failure.as_ref().unwrap().1;
         assert!(detail.contains("src/images.ts"));
+        assert_sync_language(desk.read(cx), "pull");
         window.click("action-toast-changes", cx);
         assert!(desk.read(cx).changes.active);
     })

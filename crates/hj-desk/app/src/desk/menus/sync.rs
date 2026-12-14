@@ -40,6 +40,11 @@ fn details(logs: &GitLogs, desk: &str, seq: u64) -> Option<(String, String)> {
     Some((run.command, lines.join("\n")))
 }
 
+pub(super) fn command(cmd: &hj_desk_core::run::Cmd) -> Option<(&str, &str)> {
+    let [flag, dir, verb, ..] = cmd.args.as_slice() else { return None };
+    (cmd.program == "git" && flag == "-C" && matches!(verb.as_str(), "push" | "pull" | "fetch")).then_some((dir, verb))
+}
+
 pub(super) enum Operation {
     Push,
     Pull(Option<String>),
@@ -66,10 +71,7 @@ impl Operation {
         let failed = report.failed.as_mut()?;
         // exec stops on the first failed step. A commit hook failure isn't a failed push.
         let Step::Run(cmd) = steps.get(report.done.len())? else { return None };
-        let [flag, dir, verb, ..] = cmd.args.as_slice() else { return None };
-        if cmd.program != "git" || flag != "-C" || !matches!(verb.as_str(), "push" | "pull" | "fetch") {
-            return None;
-        }
+        let (dir, verb) = command(cmd)?;
         let recorded = desk.and_then(|desk| details(&session.backend.git.logs, desk, seq));
         // A conflicted merge can report its cause on stdout only. If the log was
         // cleared, use stderr only to pick a static explanation, never as display text.

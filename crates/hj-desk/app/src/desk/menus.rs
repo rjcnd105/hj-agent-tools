@@ -543,6 +543,12 @@ impl HjDesk {
         let session = self.session.clone().expect("action lookup requires a session");
         let mut steps = action::plan(id, target, answers, &self.snapshot.env(&session.config))?;
         for step in &mut steps {
+            // Sync advice reads Git's messages, not its exit code alone. Keep filename encoding intact.
+            if let Step::Run(cmd) = step
+                && sync::command(cmd).is_some()
+            {
+                cmd.env.push(("LANGUAGE".into(), "C".into()));
+            }
             if let Step::StartInHerdr(start) = step {
                 for (detail, comments) in &bound.start_details {
                     if let Some(ticket) = start.tickets.iter_mut().find(|ticket| ticket.key == detail.key && ticket.source == detail.source) {
