@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { pinModel, commentArgs, draftId, entryTarget } from "../../herdr/hj-artifacts/comments-model.js";
 import { historyModel, historyRows } from "../../herdr/hj-artifacts/history-model.js";
+import { extractSourceLinks, openLocalCommand, resolveLinkTarget, sectionRole } from "../../herdr/hj-artifacts/links.js";
+import { fitOverview } from "../../herdr/hj-artifacts/view-model.js";
 import { validReport } from "../../herdr/hj-artifacts/report-schema.js";
 
 const goldenDir = new URL("../../crates/ade/tests/golden/", import.meta.url);
@@ -44,7 +46,7 @@ export function element(type = 'div', source) {
   }});
   return node;
 }
-export const div = () => element(), h_flex = div, v_flex = div, image = div, Button = {}, PathBuilder = {};
+export const div = () => element(), h_flex = div, v_flex = div, image = div, Button = { new: (id) => element('button').id(id) }, PathBuilder = { stroke: div, fill: div };
 export const TextView = { markdown: (id, text) => element('markdown', text).id(id) };
 export const Textarea = { new: () => element('textarea') };
 export const TextareaState = { new: ({ value }) => {
@@ -65,6 +67,7 @@ mocks["./comments.js"] = moduleURL("comments.js", (source) =>
 const { Comments } = await import(mocks["./comments.js"]);
 const { Viewer } = await import(moduleURL("viewer.js"));
 const { state, div } = await import(host);
+globalThis.window ??= { paint_path: div };
 const t = new Proxy({}, { get: (_, token) => String(token) });
 const id = (key) => `sample.${key.toString(16).padStart(32, "0")}`;
 const [first, other, question, issued, revision, ask, qaAsk, oldPin, loose, anchored, orphan] =
@@ -113,7 +116,10 @@ function harness(model = fixture()) {
     settle: () => Promise.all(tasks.splice(0)), flushFocus() { for (const [, fn] of timers.splice(0)) fn(cx); } };
 }
 const nodes = (root) => root?.spec ? [root.spec, ...root.spec.children.flatMap(nodes)] : [];
-const texts = (root) => nodes(root).flatMap(({ children }) => children.filter((child) => typeof child === "string"));
+const texts = (root) => nodes(root).flatMap(({ type, source, children }) => [
+  ...children.filter((child) => typeof child === "string"),
+  ...(type === "markdown" && typeof source === "string" ? [source] : []),
+]);
 const find = (root, id) => nodes(root).find((node) => node.id === id);
 const hit = (root, id, cx, event = "on_click") => {
   const handler = find(root, id)?.events.get(event);
@@ -180,13 +186,13 @@ test("H2.5: switch arms, cancels with Escape or an outside press, and sends only
   const change = `history-confirm-${first}:0`, hide = `history-confirm-${first}:hide`;
   hit(h.draw(), `history-toggle-${first}`, h.cx);
   hit(h.draw(), change, h.cx);
-  assert.deepEqual(find(h.draw(), change).children, ["바꾸기 확인"]);
+  assert.deepEqual(find(h.draw(), change).children, ["변경 요청 보내기"]);
   assert.equal(h.calls.length, 0);
   assert.equal(h.c.escape(h.cx), true);
   hit(h.draw(), change, h.cx);
   hit(h.draw(), change, h.cx, "on_mouse_down_out");
   hit(h.draw(), `history-toggle-${question}`, h.cx);
-  assert.deepEqual(find(h.draw(), change).children, ["이걸로"]);
+  assert.deepEqual(find(h.draw(), change).children, ["이 대안으로 변경"]);
   hit(h.draw(), change, h.cx);
   assert.equal(h.calls.length, 0);
   hit(h.draw(), change, h.cx);
@@ -290,6 +296,27 @@ test("H2.10: choice-only reports do not open the panel and count choices in the 
   c.update(legacy, false);
   assert.deepEqual(c.visibleHistory(), []);
   assert.equal(c.historyTitle(legacy), "히스토리");
+});
+
+test("what the work was for stands above the verdict, takes its own room, and is optional", () => {
+  const { model, opts } = harness();
+  const goal = "보고서를 열지 않고 알아보게 한다. 제목만으로는 구별이 안 됐다.";
+  const withGoal = { ...model, head: { ...model.head, goal: { t: goal } } };
+  assert.ok(validReport(withGoal, model.id));
+  assert.equal(validReport({ ...model, head: { ...model.head, goal: goal } }, model.id), false);
+  const [plain, fitted] = [model, withGoal].map((m) => fitOverview(m, 1000, 5000));
+  assert.ok(fitted.height > plain.height);
+  const draw = (m, fit) => {
+    const viewer = new Viewer({ id: m.id }, { width: 1200, height: 700 }, opts);
+    viewer.data = { model: m };
+    viewer.plan = { variant: "now", fit };
+    return texts(viewer.overview(t, 1000));
+  };
+  const shown = draw(withGoal, fitted);
+  const at = shown.indexOf(goal);
+  assert.equal(shown[at - 1], "목표");
+  assert.ok(at > 0 && at < shown.indexOf(model.head.verdict.t));
+  assert.ok(!draw(model, plain).includes("목표"));
 });
 
 test("H2.12: QA command route exercises the same actions and dump reports history state", async () => {
@@ -463,4 +490,206 @@ test("H2 wire fixture: schema 1 and the current CLI golden project through the s
   assert.ok(texts(h.draw()).includes(`A ${qa.a.split(/\r?\n/, 1)[0]}`));
   hit(h.draw(), `history-toggle-${qa.id}`, h.cx);
   assert.equal(find(h.draw(), `history-answer-${qa.id}`).source, qa.a);
+});
+
+test("choice card surfaces alternatives when collapsed, pairs rationale with options when expanded, and locks pending switch", () => {
+  const model = fixture();
+  model.feedback.push({
+    id: id(140), entry: other, body: "선택을 바꿔 주세요: 작업 순서 → 먼저 전송", intent: "switch",
+    resolved: false, created_ms: 25, version: 1, replies: [],
+  });
+  const h = harness(model);
+  const collapsed = texts(h.draw());
+  assert.ok(collapsed.includes("대안 1개"), "collapsed choice shows alternative count");
+  assert.ok(collapsed.includes("세 번"), "collapsed choice names alternatives");
+  assert.ok(collapsed.includes("변경 요청 중"), "open switch thread marks choice as pending switch");
+
+  // Pending switch marks the requested option and locks duplicate switch clicks.
+  hit(h.draw(), `history-toggle-${other}`, h.cx);
+  const pendingTree = h.draw();
+  assert.equal(find(pendingTree, `history-confirm-${other}:0`), undefined);
+  assert.equal(find(pendingTree, `history-option-${other}:0`).events.has("on_click"), false);
+
+  hit(h.draw(), `history-toggle-${first}`, h.cx);
+  const openTree = h.draw();
+  const openTexts = texts(openTree);
+  assert.ok(openTexts.includes("현재 적용"));
+  assert.ok(openTexts.includes("선택 이유"));
+  assert.ok(openTexts.includes("비추천 이유"));
+  // Clicking the alternative card itself arms it; cancel disarms cleanly.
+  hit(openTree, `history-option-${first}:0`, h.cx);
+  const armedTree = h.draw();
+  assert.deepEqual(find(armedTree, `history-confirm-${first}:0`).children, ["변경 요청 보내기"]);
+  hit(armedTree, `history-cancel-${first}:0`, h.cx);
+  assert.deepEqual(find(h.draw(), `history-confirm-${first}:0`).children, ["이 대안으로 변경"]);
+});
+
+test("links: resolves web, file://, home, and workspace-relative paths while guarding external files and blocking executables", () => {
+  assert.deepEqual(resolveLinkTarget("https://example.com/pr/12"), { kind: "web", url: "https://example.com/pr/12" });
+  assert.deepEqual(resolveLinkTarget("file:///Users/hj/My%20Docs/a.md#L12", { cwd: "/Users/hj/repo" }),
+    { kind: "local", path: "/Users/hj/My Docs/a.md", display: "/Users/hj/My Docs/a.md", inWorkspace: false });
+  assert.deepEqual(resolveLinkTarget("file:///Users/hj/repo/docs/a.md", { cwd: "/Users/hj/repo" }),
+    { kind: "local", path: "/Users/hj/repo/docs/a.md", display: "/Users/hj/repo/docs/a.md", inWorkspace: true });
+  assert.deepEqual(resolveLinkTarget("~/notes/log.txt:42", { cwd: "/Users/hj/repo", homeDir: "/Users/hj" }),
+    { kind: "local", path: "/Users/hj/notes/log.txt", display: "~/notes/log.txt:42", inWorkspace: false });
+  assert.deepEqual(resolveLinkTarget("herdr/hj-artifacts/comments.js:12", { cwd: "/Users/hj/repo" }),
+    { kind: "local", path: "/Users/hj/repo/herdr/hj-artifacts/comments.js", display: "herdr/hj-artifacts/comments.js:12", inWorkspace: true });
+  assert.equal(resolveLinkTarget("../../etc/passwd", { cwd: "/Users/hj/repo" }).kind, "blocked");
+  assert.equal(resolveLinkTarget("/tmp/run.sh", { cwd: "/tmp" }).kind, "blocked");
+  assert.equal(resolveLinkTarget("file:///Applications/Evil.app").kind, "blocked");
+  assert.equal(resolveLinkTarget("javascript:alert(1)").kind, "blocked");
+  assert.deepEqual(resolveLinkTarget("#s1"), { kind: "anchor", fragment: "s1" });
+  assert.deepEqual(openLocalCommand("macos", "/tmp/-weird.md"), { cmd: "/usr/bin/open", args: ["--", "/tmp/-weird.md"] });
+  assert.deepEqual(openLocalCommand("macos", "/tmp/a.md", { background: true }), { cmd: "/usr/bin/open", args: ["-g", "--", "/tmp/a.md"] });
+
+  const extracted = extractSourceLinks([
+    "- [캐시 PR](https://github.com/org/repo/pull/42)",
+    "- [위키](https://en.wikipedia.org/wiki/Foo_(bar))",
+    "- 검증 기록(slices/S15/evidence/README.md) · 11/28~12/05",
+    "- 로컬 로그 file:///Users/hj/My%20Logs/run.log",
+    "- 홈 노트 ~/문서/보고서.md",
+    "- 코드 herdr/hj-artifacts",
+  ].join("\n"));
+  assert.deepEqual(extracted.map(({ label, target, kind }) => ({ label, target, kind })), [
+    { label: "캐시 PR", target: "https://github.com/org/repo/pull/42", kind: "web" },
+    { label: "위키", target: "https://en.wikipedia.org/wiki/Foo_(bar)", kind: "web" },
+    { label: "My Logs/run.log", target: "file:///Users/hj/My%20Logs/run.log", kind: "file" },
+    { label: "evidence/README.md", target: "slices/S15/evidence/README.md", kind: "file" },
+    { label: "문서/보고서.md", target: "~/문서/보고서.md", kind: "file" },
+    { label: "herdr/hj-artifacts", target: "herdr/hj-artifacts", kind: "file" },
+  ]);
+  assert.equal(sectionRole({ level: 3, title: { t: "출처" } }), "sources");
+  assert.equal(sectionRole({ level: 2, title: { t: "출처" } }), "sources");
+  assert.equal(sectionRole({ level: 3, title: { t: "부록 · 세부 수치" } }), "appendix");
+  assert.equal(sectionRole({ level: 2, title: { t: "핵심 결과" } }), "finding");
+});
+
+test("viewer: source links support click, Cmd-click background open, right-click copy, external file consent, appendix toggle, states filter, and decision row click", async () => {
+  const model = golden("all-kinds-v2");
+  model.author = { ...model.author, cwd: "/Users/hj/repo" };
+  model.sections.splice(model.sections.length - 1, 0, {
+    id: "s-app", level: 3, title: { t: "부록" },
+    blocks: [{ id: "b-app", kind: "prose", title: null, ln: [64, 66], md: "보조 세부 기록이다.", sub: "p", marks: [] }],
+  });
+  const sourceSection = model.sections.at(-1);
+  sourceSection.blocks[0].md = "- [PR 링크](https://example.com/pr/1)\n- 로컬 파일 herdr/hj-artifacts/viewer.js\n- 외부 로그 /tmp/outside.log";
+
+  const h = harness(model);
+  const openedUrls = [], copied = [];
+  h.cx.open_url = (url) => openedUrls.push(url);
+  h.cx.write_to_clipboard = (text) => copied.push(text);
+  const inspectPath = async (p, cwd) => {
+    if (p.endsWith("/escape-link.txt")) return { realPath: "/etc/hosts", realCwd: cwd, isRegularFile: true, mode: 0o100644, verified: true };
+    if (p.endsWith("/exec-no-ext")) return { realPath: p, realCwd: cwd, isRegularFile: true, mode: 0o100755, verified: true };
+    return { realPath: p, realCwd: cwd, isRegularFile: true, mode: 0o100644, verified: true };
+  };
+  const viewer = new Viewer({ id: model.id }, { width: 1100, height: 700 },
+    { ...h.opts, homeDir: "/Users/hj", platform: "macos", inspectPath });
+  viewer.data = { model };
+  viewer.comments = h.c;
+  viewer.syncPlan(960, 700);
+  const drawDoc = () => viewer.renderContent({ t, width: 960, stepped: false, selected: null });
+
+  let doc = drawDoc();
+  // Appendix starts collapsed; toggling opens it, and jumpBlock auto-expands it.
+  assert.equal(find(doc, "artifact-body-s-app-block-b-app"), undefined);
+  hit(doc, "artifact-appendix-toggle-s-app", h.cx);
+  doc = drawDoc();
+  assert.ok(find(doc, "artifact-body-s-app-block-b-app"));
+  hit(doc, "artifact-appendix-toggle-s-app", h.cx);
+  assert.equal(find(drawDoc(), "artifact-body-s-app-block-b-app"), undefined);
+  viewer.jumpBlock("b-app", h.cx);
+  assert.ok(find(drawDoc(), "artifact-body-s-app-block-b-app"));
+
+  // Source links: click web URL, Cmd-click workspace file (background -g), right-click copies address.
+  hit(doc, `artifact-source-link-${sourceSection.id}-0`, h.cx);
+  assert.deepEqual(openedUrls, ["https://example.com/pr/1"]);
+  find(doc, `artifact-source-link-${sourceSection.id}-1`).events.get("on_click")({ modifiers: { platform: true } }, h.cx);
+  await h.settle();
+  assert.equal(h.calls.at(-1).bin, "/usr/bin/open");
+  assert.deepEqual(h.calls.at(-1).argv, ["-g", "--", "/Users/hj/repo/herdr/hj-artifacts/viewer.js"]);
+  hit(doc, `artifact-source-link-${sourceSection.id}-1`, h.cx, "on_mouse_down");
+  assert.deepEqual(copied, ["herdr/hj-artifacts/viewer.js"]);
+
+  // External file outside workspace requires explicit confirmation (Esc cancels; confirm opens).
+  const beforeExternal = h.calls.length;
+  hit(doc, `artifact-source-link-${sourceSection.id}-2`, h.cx);
+  await h.settle();
+  assert.equal(h.calls.length, beforeExternal);
+  assert.equal(viewer.pendingLink?.target.path, "/tmp/outside.log");
+  assert.equal(viewer.move("escape", h.cx), true);
+  assert.equal(viewer.pendingLink, null);
+  hit(doc, `artifact-source-link-${sourceSection.id}-2`, h.cx);
+  await h.settle();
+  viewer.openLink(viewer.pendingLink.rawUrl, h.cx, { confirmed: true });
+  await h.settle();
+  assert.deepEqual(h.calls.at(-1).argv, ["--", "/tmp/outside.log"]);
+
+  // Symlink escaping workspace requires explicit consent showing the real target; executable bit is blocked.
+  const beforeSymlink = h.calls.length;
+  viewer.openLink("escape-link.txt", h.cx);
+  await h.settle();
+  assert.equal(h.calls.length, beforeSymlink);
+  assert.equal(viewer.pendingLink?.target.path, "/etc/hosts");
+  viewer.move("escape", h.cx);
+
+  viewer.openLink("exec-no-ext", h.cx);
+  await h.settle();
+  assert.equal(h.calls.length, beforeSymlink);
+  assert.ok(viewer.linkError?.includes("실행 파일"));
+
+  // Blocked path traversal surfaces linkError without invoking exec.
+  const beforeBlocked = h.calls.length;
+  viewer.openLink("../../etc/passwd", h.cx);
+  assert.equal(h.calls.length, beforeBlocked);
+  assert.ok(viewer.linkError);
+
+  // Interactive ::states band filtering preserves wire row IDs and resets cleanly.
+  const statesBlock = model.sections.flatMap((s) => s.blocks).find((b) => b.kind === "states");
+  const statesSec = model.sections.find((s) => s.blocks.includes(statesBlock));
+  const statesPrefix = `artifact-body-${statesSec.id}-block-${statesBlock.id}`;
+  hit(drawDoc(), `${statesPrefix}-group-2`, h.cx);
+  const filtered = drawDoc();
+  assert.equal(find(filtered, `${statesPrefix}-row-0`), undefined);
+  assert.ok(find(filtered, `${statesPrefix}-row-2`));
+  hit(filtered, `${statesPrefix}-filter-clear`, h.cx);
+  assert.ok(find(drawDoc(), `${statesPrefix}-row-0`));
+
+  // Scroll mode renders a compact clickable TOC with right-aligned action badges (`결정 필요 1`) and NO duplicate decision card in overview.
+  // Step mode (step 0) still renders the interactive overview decision card without colliding with body IDs.
+  const decBlock = model.sections.flatMap((s) => s.blocks).find((b) => b.kind === "decision");
+  const decSec = model.sections.find((s) => s.blocks.includes(decBlock));
+  assert.ok(h.c.historyTitle(model).includes("선택 대기 1"), `title=${h.c.historyTitle(model)}`);
+  const decRowId = `artifact-body-${decSec.id}-block-${decBlock.id}-row-0`;
+  const decBtn = `decision-confirm-${decBlock.id}:0`;
+  const overviewBtn = `overview-decision-confirm-${decBlock.id}:0`;
+  const initialDoc = drawDoc();
+  assert.ok(find(initialDoc, "artifact-overview-toc"), "scroll mode renders compact TOC");
+  assert.ok(texts({ spec: find(initialDoc, "artifact-overview-toc") }).includes("결정 필요 1"), "TOC shows right-aligned 결정 필요 1 badge");
+  assert.ok(find(initialDoc, decBtn), "body decision button should render once");
+  assert.equal(find(initialDoc, overviewBtn), undefined, "scroll mode must not duplicate decision card in overview");
+  assert.ok(texts(initialDoc).includes("직접 선택"));
+
+  const stepOverview = viewer.renderContent({ t, width: 1000, stepped: true, selected: null });
+  assert.ok(find(stepOverview, overviewBtn), "step mode step 0 still renders interactive overview decision card");
+
+  // History sidebar shows the pending ::decision at the top of All and Choices, expanded by default.
+  h.c.filter = "Choices";
+  const sideChoices = h.c.sidebar(t, 340, false);
+  const sideBtn = `history-decision-confirm-${decBlock.id}:1`;
+  assert.ok(find(sideChoices, `history-row-decision:${decBlock.id}`), "decision card appears in History Choices");
+  assert.ok(find(sideChoices, sideBtn), "pending decision is expanded by default in History sidebar");
+  hit(sideChoices, sideBtn, h.cx);
+  const sideArmed = h.c.sidebar(t, 340, false);
+  assert.deepEqual(find(sideArmed, sideBtn).children, ["선택 확정 · 보내기"]);
+  h.c.clearHistoryArm(h.cx);
+
+  hit(drawDoc(), decRowId, h.cx);
+  const armedDoc = drawDoc();
+  assert.ok(find(armedDoc, `decision-preview-${decBlock.id}:0`), "staging a decision shows before-confirm impact preview");
+  assert.deepEqual(find(armedDoc, decBtn).children, ["선택 확정 · 보내기"]);
+  hit(armedDoc, decBtn, h.cx);
+  await h.settle();
+  assert.ok(h.calls.at(-1).argv.includes(`--block=${decBlock.id}`));
+  assert.ok(h.calls.at(-1).argv.includes("--row=0"));
 });

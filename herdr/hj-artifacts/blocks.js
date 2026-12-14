@@ -1,35 +1,46 @@
 import { div, image, PathBuilder } from "gpui-kit";
 import { Button, h_flex, v_flex, TextView } from "gpui-base";
 import { bandColumns, compareRows, faceStatsStart, numbered, picturePath, PROSE_MAX, traceGeometry, traceRows } from "./view-model.js";
+import { renderFormBlock, renderRichTable } from "./rich-blocks.js";
 
-export const tone = (t, mark) => ({ "!": t.ansi1, hi: t.ansi1, "+": t.ansi2, gd: t.ansi2,
-  "?": t.ansi3, wn: t.ansi3, 추정: t.ansi3, 예시: t.muted })[mark];
+// Author `:mark[...]` uses cool accent (`hl`) while user passive highlights use warm amber (`t.ansi3`).
+export const tone = (t, mark) => ({ "!": t.ansi1, hi: t.ansi1, warn: t.ansi1, "+": t.ansi2, gd: t.ansi2, ok: t.ansi2,
+  "?": t.ansi3, wn: t.ansi3, 추정: t.ansi3, est: t.ansi3, hl: t.accent, 예시: t.muted })[mark];
 export const label = (s, color, size = 13) => div().min_w(0).whitespace_normal().text_size(size)
   .line_height(`${size + 5}px`).text_color(color).child(s ?? "");
 export const chip = (s, t, color = t.muted) => label(s, color, 11).px(5).rounded(4).bg(t.raised);
 const fraction = (value) => Math.max(0, Math.min(1, value));
+export const highlightFill = (color, fallback, alpha = "38") => (/^#[\da-f]{6}$/i.test(color ?? "") ? `${color}${alpha}` : fallback);
 
-export function markdown(src, marks, id, t, { size = 14, color = t.foreground, weight = 400, selectable = false } = {}) {
+export function markdown(src, marks, id, t, { size = 14, color = t.foreground, weight = 400, selectable = false, onOpenLink = null } = {}) {
   const view = TextView.markdown(id, src).selectable(selectable).scrollable(false).raw_html(false)
-    .text_size(size).line_height(`${size + 5}px`).font_weight(weight).text_color(color);
+    .text_size(size).line_height(`${size + 5}px`).font_weight(weight).text_color(color)
+    .when(Boolean(onOpenLink), (e) => e.on_link_click((url, cx) => onOpenLink(url, cx)));
   for (const [a, b, mark] of marks ?? []) {
     const color = tone(t, mark) ?? t.accent;
-    view.highlight_range(a, b, /^#[\da-f]{6}$/i.test(color) ? `${color}40` : t.selected);
+    view.highlight_range(a, b, highlightFill(color, t.selected, mark === "hl" ? "26" : "38"));
   }
   return view;
 }
 
-export function typed(value, id, t, { size = 13, color = t.foreground, weight = 400, plain = false } = {}) {
+export function typed(value, id, t, { size = 13, color = t.foreground, weight = 400, plain = false, onOpenLink = null } = {}) {
   if (!value) return div();
   const base = tone(t, value.m) ?? color;
   if (plain) return label(value.t, base, size).font_weight(weight);
   if (value.md) {
-    const text = markdown(value.t, value.marks, id, t, { size, color: base, weight });
+    const text = markdown(value.t, value.marks, id, t, { size, color: base, weight, onOpenLink });
     return value.tag ? v_flex().child(text).child(chip(value.tag, t, tone(t, value.tag))) : text;
   }
   if (!value.marks?.length && !value.tag) return label(value.t, base, size).font_weight(weight);
+  // Omit flex gap so Korean particles directly following marked phrases stay attached naturally.
   const row = h_flex().flex_wrap().min_w(0).items_center();
-  const append = (s, mark) => { if (s) row.child(label(s, tone(t, mark) ?? base, size).font_weight(weight)); };
+  const append = (s, mark) => {
+    if (!s) return;
+    if (!mark) { row.child(label(s, base, size).font_weight(weight)); return; }
+    const c = tone(t, mark) ?? t.accent;
+    const node = label(s, mark === "hl" ? t.foreground : c, size).font_weight(mark === "hl" ? 600 : weight);
+    row.child(div().px(3).rounded(3).bg(highlightFill(c, t.raised, mark === "hl" ? "26" : "32")).child(node));
+  };
   let from = 0;
   for (const [a, b, mark] of value.marks ?? []) {
     append(value.t.slice(from, a));
@@ -51,7 +62,7 @@ const ruler = (ctx, node) => node.when(ctx.ruler === true && !ctx.overview && !c
 const pinRow = (ctx, index, node) => ctx.decorateRow && !ctx.overview && !ctx.face
   ? ctx.decorateRow(ctx.blockId, index, ruler(ctx, node)) : ruler(ctx, node);
 const text = (ctx, value, part, style) => typed(value, `${ctx.id}-${part}`, ctx.t,
-  ctx.face ? { ...style, plain: true } : style);
+  ctx.face ? { ...style, plain: true } : { ...style, onOpenLink: ctx.onOpenLink ?? null });
 const NARROW = 300;
 const panel = (t) => v_flex().min_w(0).rounded(6).bg(t.surface).border_1().border_color(t.border);
 const grow = (el) => div().flex_1().min_w(0).child(el);
@@ -228,20 +239,108 @@ function compare(b, ctx) {
 }
 
 function decision(b, ctx) {
-  const { t, width } = ctx;
-  const list = v_flex().gap(4).child(text(ctx, b.q, "question", { weight: 600 }));
+  const { t } = ctx;
+  const interactive = Boolean(ctx.decisionAction && !ctx.face);
+  const solidBg = t.solid ?? t.accent, solidFg = t.solid_foreground ?? t.surface;
+  const surfaceBg = t.background ?? t.surface, hoverBg = t.hover ?? t.raised;
+  const okColor = tone(t, "+") ?? t.accent;
+  const warnColor = tone(t, "?") ?? t.muted;
+  const stop = (_e, cx) => cx.stop_propagation();
+  const actions = interactive ? b.opts.map((r, i) => ctx.decisionAction(b.id, i, r.name.t)) : [];
+  const anyArmed = actions.some((a) => a?.armed);
+  const sentIndex = actions.findIndex((a) => a?.sent);
+  const decided = sentIndex >= 0;
+  const idPrefix = ctx.overview ? `overview-decision` : `decision`;
+  const headerBadge = interactive
+    ? decided
+      ? label("✓ 선택 완료", solidFg, 11).font_semibold().px(6).py(1).rounded(4).bg(okColor).flex_none()
+      : label("직접 선택", solidFg, 11).font_semibold().px(6).py(1).rounded(4).bg(solidBg).flex_none()
+    : null;
+  const statusNote = interactive
+    ? decided
+      ? label(`선택됨 · ${b.opts[sentIndex]?.name?.t ?? ""}`, okColor, 11).font_semibold().max_w(220).truncate().flex_none()
+      : label("안을 눌러 영향 확인 후 확정", t.accent, 11).font_semibold().flex_none()
+    : null;
+  const list = v_flex().gap(8)
+    .when(interactive, (e) => e.p(ctx.overview ? 8 : 10).rounded(8)
+      .bg(decided && !anyArmed ? t.surface : t.raised)
+      .border_1().border_color(decided && !anyArmed ? okColor : t.accent))
+    .child(h_flex().items_center().gap(6).flex_wrap().min_w(0)
+      .when(Boolean(headerBadge), (e) => e.child(headerBadge))
+      .child(grow(text(ctx, b.q, "question", { size: 14, weight: 600 })))
+      .when(Boolean(statusNote), (e) => e.child(statusNote)));
+  const impactLine = (tag, value, part, tagColor) => h_flex().gap(8).items_start().min_w(0)
+    .child(label(tag, tagColor, 11).font_semibold().w(58).px(5).py(1).rounded(4).bg(t.raised).flex_none())
+    .child(grow(text(ctx, value, part, { color: t.foreground, size: 12 })));
   for (const [i, r] of b.opts.entries()) {
-    const name = h_flex().gap(4).items_start().min_w(0).when(r.pick, (e) => e.child(chip("권고", t, t.accent).flex_none()))
-      .child(grow(text(ctx, r.name, `${i}-name`, { weight: 600 })));
-    const pros = text(ctx, r.cons, `${i}-cons`, { color: t.muted });
-    const row = (width >= 440 ? rowPanel(ctx, i) : identify(v_flex(), ctx, rowId(ctx, i))).gap(8).px(8).py(4).rounded(5)
-      .border_1().border_color(r.pick ? t.accent : t.border).bg(r.pick ? t.selected : t.surface);
-    if (width >= 440) row.child(div().w(Math.min(240, width * 0.26)).flex_none().child(name)).child(grow(pros));
-    else row.child(name).child(pros);
+    const action = actions[i] ?? null;
+    const armed = Boolean(action?.armed), sent = Boolean(action?.sent);
+    // Keep recommendation distinct from user selection, and step back a prior sent option while staging a new pick.
+    const activeSent = sent && !anyArmed;
+    const userSelected = armed || activeSent;
+    const badge = sent
+      ? label("내가 선택한 안", activeSent ? solidFg : t.muted, 11).font_semibold().px(6).rounded(4)
+        .bg(activeSent ? okColor : t.raised).flex_none()
+      : r.pick ? chip("에이전트 권고", t, t.accent).font_semibold().flex_none() : null;
+    const radio = div().size(16).mt(1).rounded_full().flex_none().flex().items_center().justify_center()
+      .border_1().border_color(activeSent ? okColor : userSelected ? t.accent : t.muted)
+      .when(activeSent, (e) => e.bg(okColor).text_color(solidFg).text_size(10).font_semibold().child("✓"))
+      .when(armed, (e) => e.child(div().size(8).rounded_full().bg(t.accent)));
+    const hasDetails = Boolean(r.gain || r.cost || r.next || r.revert);
+    const rowBg = userSelected ? t.selected : surfaceBg;
+    const rowBorder = activeSent ? okColor : userSelected ? t.accent : t.border;
+    const confirmBtn = action
+      ? div().id(`${idPrefix}-confirm-${b.id}:${i}`).h(26).px(10).flex_none().flex().items_center().justify_center()
+        .rounded(5).text_size(11).when(armed, (e) => e.font_semibold().bg(solidBg).text_color(solidFg))
+        .when(!armed && !sent, (e) => e.font_medium().border_1().border_color(t.accent).bg(surfaceBg).text_color(action.busy ? t.dim : t.accent))
+        .when(!armed && sent, (e) => e.font_semibold().text_color(okColor))
+        .when(!action.busy && (!sent || armed), (e) => e.cursor_pointer().when(!armed, (n) => n.hover((s) => s.bg(hoverBg)))
+          .on_mouse_down("left", stop).on_click((_e, cx) => action.choose(cx)))
+        .child(armed ? "선택 확정 · 보내기" : sent ? "✓ 선택됨" : "이 안 선택")
+      : null;
+    const headerRow = h_flex().gap(8).items_center().min_w(0)
+      .child(h_flex().gap(6).items_center().flex_1().min_w(0)
+        .when(interactive, (e) => e.child(radio))
+        .when(Boolean(badge), (e) => e.child(badge))
+        .child(grow(text(ctx, r.name, `${i}-name`, { size: 13.5, weight: 600 }))))
+      .when(Boolean(armed), (e) => e.child(label("미리보기 중", t.accent, 11).font_semibold().flex_none()))
+      .when(Boolean(confirmBtn && !armed), (e) => e.child(confirmBtn));
+    const detailList = v_flex().gap(4).min_w(0).when(interactive, (e) => e.pl(22));
+    if (hasDetails) {
+      if (r.gain) detailList.child(impactLine("좋아짐", r.gain, `${i}-gain`, okColor));
+      if (r.cost) detailList.child(impactLine("비용·위험", r.cost, `${i}-cost`, warnColor));
+      if (r.next) detailList.child(impactLine("선택 후", r.next, `${i}-next`, t.accent));
+      if (r.revert) detailList.child(impactLine("되돌림", r.revert, `${i}-revert`, t.muted));
+    } else {
+      detailList.child(text(ctx, r.cons, `${i}-cons`, { color: t.muted, size: 12 }));
+    }
+    const row = identify(v_flex(), ctx, rowId(ctx, i)).w_full().min_w(0).gap(6).px(10).py(9).rounded(6)
+      .border_1().border_color(rowBorder).bg(rowBg)
+      .when(Boolean(action && !armed && !sent && !action.busy), (e) => e.cursor_pointer().hover((s) => s.bg(hoverBg))
+        .on_mouse_down("left", stop).on_click((_e, cx) => action.choose(cx)))
+      .when(Boolean(action && armed), (e) => e.on_mouse_down_out((_e, cx) => action.cancel(cx)))
+      .child(headerRow)
+      .child(detailList);
+    if (action && armed) {
+      const preview = v_flex().id(`${idPrefix}-preview-${b.id}:${i}`).mt(2).p(8).gap(4).rounded(6)
+        .bg(surfaceBg).border_1().border_color(t.accent)
+        .child(label("확정 전 확인 · 이 안을 선택하면 이렇게 진행됩니다", t.accent, 11).font_semibold())
+        .child(label(r.next?.t ? `진행 내용: ${r.next.t}` : `요약: ${r.cons.t}`, t.foreground, 12))
+        .when(Boolean(r.cost?.t), (e) => e.child(label(`감수할 점: ${r.cost.t}`, warnColor, 11.5)))
+        .when(Boolean(r.revert?.t), (e) => e.child(label(`되돌림: ${r.revert.t}`, t.muted, 11.5)))
+        .child(h_flex().pt(4).gap(6).items_center().justify_between().min_w(0)
+          .child(label("확정하면 작성 에이전트에게 선택 결과가 바로 전달됩니다", t.dim, 11).flex_1())
+          .child(h_flex().gap(6).items_center().flex_none()
+            .child(div().id(`${idPrefix}-cancel-${b.id}:${i}`).h(26).px(8).flex().items_center().justify_center()
+              .rounded(5).text_size(11).text_color(t.muted).cursor_pointer().hover((s) => s.bg(hoverBg))
+              .on_mouse_down("left", stop).on_click((_e, cx) => action.cancel(cx)).child("취소"))
+            .child(confirmBtn)));
+      row.child(preview);
+    }
     list.child(pinRow(ctx, i, row));
   }
-  if (b.defer) list.child(h_flex().gap(8).items_start().px(8).py(4).bg(t.surface).rounded(4)
-    .child(chip("미루면", t, tone(t, "?")).flex_none())
+  if (b.defer) list.child(h_flex().gap(8).items_start().px(10).py(6).bg(t.surface).rounded(5).border_l_2().border_color(warnColor)
+    .child(chip("미루면", t, warnColor).flex_none())
     .child(label(b.defer.when, t.muted, 12).flex_none())
     .child(grow(text(ctx, b.defer.what, "defer", { size: 12 }))));
   return list;
@@ -250,13 +349,25 @@ function decision(b, ctx) {
 function stateBand(b, ctx) {
   const { t, width } = ctx;
   const { groups, note } = b.band;
+  const interactive = Boolean(ctx.onToggleStateFilter && ctx.mode !== "band" && !ctx.overview && !ctx.face && b.rows?.length > 0);
+  const activeGroup = interactive && Number.isInteger(ctx.stateFilter) && ctx.stateFilter >= 0 && ctx.stateFilter < groups.length
+    ? ctx.stateFilter : null;
+  const hoverBg = t.hover ?? t.raised;
   const groupPanel = (group, i) => {
     const color = tone(t, group.tone) ?? t.muted;
+    const isActive = activeGroup === i;
     const card = panel(t).p(8).gap(4)
+      .when(interactive, (e) => e.id(`${ctx.id}-group-${i}`).role("button").cursor_pointer()
+        .tooltip(isActive ? "클릭해 필터 해제" : `클릭해 '${group.label}' 항목만 보기`)
+        .when(isActive, (n) => n.border_color(color || t.accent).bg(t.selected))
+        .when(!isActive, (n) => n.hover((s) => s.bg(hoverBg)))
+        .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+        .on_click((_ev, cx) => ctx.onToggleStateFilter(ctx.blockId, isActive ? null : i, cx)))
       .when(Boolean(group.tone), (e) => e.child(div().h(2).w_full().rounded(2).bg(color)))
       .child(h_flex().gap(6).items_center().child(label(group.label, color, 12).font_semibold())
         .child(label(String(group.count), color, 18).font_semibold())
-        .when(typeof group.unknown === "number", (e) => e.child(label(`남은 확인 ${group.unknown}`, t.muted, 11))));
+        .when(typeof group.unknown === "number", (e) => e.child(label(`남은 확인 ${group.unknown}`, t.muted, 11)))
+        .when(isActive, (e) => e.child(div().flex_1()).child(label("선택됨", t.accent, 11).font_semibold())));
     if (!group.items.length) return card;
     const simple = group.items.every((item) => !item.what.length);
     const items = simple ? h_flex().gap(8).flex_wrap().items_start() : v_flex().gap(2);
@@ -276,7 +387,22 @@ function states(b, ctx) {
   const { t, mode } = ctx;
   const out = stateBand(b, ctx);
   if (mode === "band" || !b.head.length) return out;
-  return out.child(table(ctx, b.head.length, b.head, (cell) => numbered(b.rows).map(({ item: r, index: i }) =>
+  const activeGroup = ctx.onToggleStateFilter && !ctx.overview && !ctx.face &&
+    Number.isInteger(ctx.stateFilter) && ctx.stateFilter >= 0 && ctx.stateFilter < b.band.groups.length
+    ? ctx.stateFilter : null;
+  const rows = numbered(b.rows).filter(({ item }) => activeGroup == null || item.group === activeGroup);
+  if (activeGroup != null) {
+    const group = b.band.groups[activeGroup];
+    out.child(h_flex().items_center().gap(6).px(8).py(4).rounded(5).bg(t.raised)
+      .child(label(`필터: ${group.label} (${rows.length}건)`, t.foreground, 11).font_semibold())
+      .child(div().flex_1())
+      .child(div().id(`${ctx.id}-filter-clear`).px(6).py(2).rounded(4).text_size(11).text_color(t.accent)
+        .cursor_pointer().hover((s) => s.bg(t.hover ?? t.selected))
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => ctx.onToggleStateFilter(ctx.blockId, null, cx))
+        .child("전체 보기 ×")));
+  }
+  return out.child(table(ctx, b.head.length, b.head, (cell) => rows.map(({ item: r, index: i }) =>
     pinRow(ctx, i, rowPanel(ctx, i).border_b_1().border_color(t.border).bg(t.surface).children(r.cells.map((c, j) => {
       const color = tone(t, c.tone) ?? t.foreground;
       const value = text(ctx, c, `${i}-${j}`, { color, size: 12, weight: b.state_cols[j] ? 600 : 400 });
@@ -354,13 +480,21 @@ function picture(b, ctx) {
 }
 
 const renderers = { stats, trace, compare, decision, states, todo, image: picture, figure: picture,
+  table: (b, ctx) => renderRichTable(b, ctx, { div, h_flex, v_flex, label, chip, tone, text, identify, rowPanel, pinRow }),
+  form: (b, ctx) => renderFormBlock(b, ctx, { div, h_flex, v_flex, label, chip, tone, text, identify }),
   prose(b, ctx) {
-    const { id, t, face, overview, onSelection, pinHighlights } = ctx;
+    const { id, t, face, overview, onSelection, pinHighlights, onOpenLink, proseSize, proseColor } = ctx;
     if (face) return label(b.md, t.foreground, 12);
-    const view = markdown(b.md, b.marks, `${id}-md`, t, { selectable: !overview });
+    const view = markdown(b.md, b.marks, `${id}-md`, t, {
+      size: proseSize ?? 14, color: proseColor ?? t.foreground, selectable: !overview,
+      onOpenLink: face ? null : onOpenLink,
+    });
     if (!overview) {
       if (onSelection) view.on_selection_change((selection, cx) => onSelection(b, selection, cx));
-      for (const { start, end } of pinHighlights?.(b.id) ?? []) view.highlight_range(start, end, t.selected);
+      for (const item of pinHighlights?.(b.id) ?? []) {
+        const fill = item.kind === "highlight" ? highlightFill(t.ansi3, t.selected) : t.selected;
+        view.highlight_range(item.start, item.end, fill);
+      }
     }
     return ruler(ctx, identify(inset(view).max_w(PROSE_MAX), ctx, `${id}-prose`));
   } };
@@ -394,6 +528,8 @@ export function renderFaceRow(block, t, width) {
       return pair(option?.name.t, option?.pick ? "권고" : null, option?.pick ? t.accent : t.foreground);
     }
     case "todo": return pair(data?.what.t, data?.owner?.t || "담당 미정");
+    case "form": return pair(block.fields?.[0]?.label?.t || "투표·응답", `항목 ${block.fields?.length ?? 0}개`, t.accent);
+    case "table": return single(block.title || `표 · ${block.rows?.length ?? 0}행`, t.muted);
     case "figure": case "image": return single(block.alt, t.muted);
     default: return single(block.md, t.muted);
   }

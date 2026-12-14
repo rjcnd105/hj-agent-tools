@@ -211,6 +211,9 @@ fn clip(mut block: Value) -> Value {
                 g["items"] = json!([]);
             }
         }
+        "form" => {
+            array(&mut block["fields"]).truncate(2);
+        }
         _ => unreachable!("only overview blocks can be projected into a face"),
     }
     if let Some(title) = block["title"].as_str() {

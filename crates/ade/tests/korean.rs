@@ -223,7 +223,7 @@ fn korean_warnings_do_not_block_publish() {
                 .unwrap()
                 .lines()
                 .filter(|line| !line.starts_with("hint: if you chose between options"))
-                .all(|l| l.contains(": warn: ko-"))
+                .all(|l| l.contains(": warn: ko-") || l.contains(": warn: goal-missing: "))
         );
     }
 }

@@ -11,10 +11,19 @@ pub(super) fn legacy_verdict_len(s: &str) -> usize {
 }
 
 fn plain_with_marks(s: &str, spaced_marks: bool) -> String {
+    let s = if s.contains(":mark[") {
+        Cow::Owned(
+            re!(r":mark\[([^\]]+)\](?:\{[a-zA-Z가-힣!+?_-]+\})?")
+                .replace_all(s, "$1")
+                .into_owned(),
+        )
+    } else {
+        Cow::Borrowed(s)
+    };
     let s = if s.contains(['`', '*']) {
         Cow::Owned(s.replace(['`', '*'], ""))
     } else {
-        Cow::Borrowed(s)
+        s
     };
     // A fresh CLI process need not compile the mark patterns for unmarked text.
     let s = if s.contains(['!', '+', '?']) {
@@ -77,6 +86,36 @@ pub(super) fn text(s: &str, line: usize, paragraph: bool, gate: &mut Gate) {
     }
 }
 
+/// Numbers the work gave its own parts (S15, r1, D3, #0f31b5). They carry no
+/// meaning to a reader who did not see the work, so each one is reported once.
+pub(super) fn inner_labels(s: &str, line: usize, seen: &mut BTreeSet<String>, gate: &mut Gate) {
+    // Names of the same shape that readers know from outside the work.
+    const KNOWN: &str = "S3 R2 A4 P0 P1 P2 P3 Q1 Q2 Q3 Q4 M1 M2 M3 M4 M5";
+    for m in re!(r"#[0-9a-f]{6,}|[A-Zr]\d{1,3}").find_iter(s) {
+        let before = s[..m.start()].chars().next_back();
+        let after = s[m.end()..].chars().next();
+        let joined = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        // `카드 작업(S15)` and `S15(카드 작업)` both say what it is.
+        let explained = after == Some('(') || (before == Some('(') && after == Some(')'));
+        let label = m.as_str();
+        if joined(before)
+            || joined(after)
+            || matches!(before, Some('-' | '/' | '.' | '#'))
+            || explained
+            || KNOWN.split(' ').any(|known| known == label)
+            || !seen.insert(label.into())
+        {
+            continue;
+        }
+        gate.warn(
+            line,
+            "inner-label",
+            format!("only those who did the work know {label:?}"),
+            "say what it is in words (S15 → 보고서 카드 작업, r1 → 첫 번째 구현)",
+        );
+    }
+}
+
 pub(super) fn document(
     doc: &Document,
     fields: &HashMap<&str, usize>,
@@ -95,12 +134,25 @@ pub(super) fn document(
     }
     let mut marks = 0;
     let mut seen = HashMap::new();
+    let mut seen_form_fields: HashMap<&str, usize> = HashMap::new();
     for (i, (section, block)) in doc
         .sections
         .iter()
         .flat_map(|s| s.blocks.iter().map(move |b| (s, b)))
         .enumerate()
     {
+        if let BlockData::Form { fields } = &block.data {
+            for f in fields {
+                if let Some(prev_line) = seen_form_fields.insert(f.name.as_str(), f.line) {
+                    gate.error(
+                        f.line,
+                        "duplicate-field",
+                        format!("form field `{}` is already defined at line {prev_line}", f.name),
+                        "give every ::form field across the document a unique name",
+                    );
+                }
+            }
+        }
         if let BlockData::Todo { rows, .. } = &block.data {
             if closed {
                 if let Some(row) = rows

@@ -118,6 +118,7 @@ export default class Artifacts extends View {
         else if (command === "qa-step-space" && this.p.store && this.viewer) this.moveCurrent("space", cx);
         else if (command === "qa-my-turn" && this.p.store && !this.viewer) this.toggleMyTurn(cx);
         else if (command === "back") this.back(cx);
+        else if (command === "leave") { if (this.onPane) this.leave(cx); } // Every copy of the mod gets the command.
         else if (command === "dump" && this.p.store) await this.dump();
         else if (this.p.store && command.startsWith("qa-comments-")) this.viewer?.qaComments(command, cx);
         else if (this.p.store && command.startsWith("qa-history-")) this.viewer?.qaHistory(command, cx);
@@ -375,7 +376,7 @@ export default class Artifacts extends View {
     this.releaseViewer();
     this.viewer = new Viewer(row, { width: this.scroller.width, height: this.scroller.height }, {
       qa: Boolean(this.p.store), location: this.location, delivery: this.delivery, focus: () => this.focusGrid(),
-      timelineScroll: this.timelineScroll,
+      timelineScroll: this.timelineScroll, homeDir: home(), platform: window()?.platform ?? "macos",
       reload: (cx) => this.refreshCurrent(cx), go: (agent) => this.focusAgent(agent),
       onSeen: (location, cx) => { if (this.location === location) this.refresh(cx); },
     });
@@ -412,6 +413,13 @@ export default class Artifacts extends View {
     else useTab();
   }
 
+  /** The mouse's back button and ⌘[: from a report to the list. A draft is kept, so an open editor does not hold it. */
+  leave(cx) {
+    if (this.settingsOpen) this.closeSettings(cx);
+    else if (this.viewer) this.closeViewer(cx);
+    else run("agent.prev"); // What ⌘[ does everywhere else.
+  }
+
   async dump() {
     const path = `${appHome()}/data/${MOD}/qa`;
     try {
@@ -432,11 +440,11 @@ export default class Artifacts extends View {
 
   key(e, cx) {
     const key = e.keystroke;
-    if (key === "escape") this.back(cx);
+    if (key === "escape") { if (!e.is_held) this.back(cx); } // A repeat would go on from the list to the previous tab.
     else if (key === "cmd-r") { this.refreshCurrent(cx); cx.notify(); }
     else if (this.settingsOpen || this.filterFocused) return;
     else if (!this.viewer && (key === "/" || e.key_char === "/")) this.filter.focus();
-    else if (this.viewer && !this.viewer.comments.focused && (key === "[" || key === "]")) {
+    else if (this.viewer && !this.viewer.textFocused() && (key === "[" || key === "]")) {
       const cards = this.rows.flatMap((row) => row.cards ?? []);
       const index = cards.findIndex((row) => row.id === this.viewer.row.id);
       const next = index >= 0 ? cards[index + (key === "[" ? -1 : 1)] : null;
@@ -743,7 +751,7 @@ export default class Artifacts extends View {
       const showing = shownIn(layout(), MOD, (p) => p?.role === "button") && windowVisible();
       this.syncWatch(showing, cx);
       const count = this.unseen ?? 0;
-      return h_flex().size_full().px(4).items_center().justify_center().bg(t.chrome).border_b_1().border_color(t.border)
+      return h_flex().size_full().items_center().bg(t.chrome).border_b_1().border_color(t.border)
         .child(control(t, "artifacts-entry", count ? `보고서 · 새 글 ${count}개` : "보고서",
           h_flex().gap(5).items_center().child(icon("archive")).child("보고서")
             .when(count > 0, (e) => e.child(circle(6, t.accent))), useTab, { selected: tab?.active === true }));
@@ -794,6 +802,7 @@ export default class Artifacts extends View {
         cx.notify();
       })
       .track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
+      .when(Boolean(this.viewer), (e) => e.on_mouse_down("back", (_e, cx) => { cx.stop_propagation(); this.leave(cx); }))
       .child(this.header(t)).child(this.body(t, space, cx))
       .when(Boolean(this.settingsOpen), (e) => e.child(this.settingsView(t)))
       .when(Boolean(this.menu), (e) => e.child(this.cardMenu(t)));

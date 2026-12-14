@@ -1,10 +1,10 @@
 import { div } from "gpui-kit";
 import { h_flex, Textarea, TextareaState, v_flex } from "gpui-base";
 import { exec } from "herdr";
-import { label, markdown } from "./blocks.js";
-import { hasOpenAsk, historyBlock, historyModel, historyRows } from "./history-model.js";
+import { label, markdown, tone } from "./blocks.js";
+import { hasOpenAsk, hasOpenSwitch, historyBlock, historyModel, historyRows, pendingSwitchIndex } from "./history-model.js";
 import { canRetryDelivery, deliveryRecoveryAt, needsDeliveryStatus } from "./comment-delivery.js";
-import { anchorSlot, commentArgs, draftId, Drafts, draftStorageKey, entryTarget, feedbackTarget, pinModel, pinTarget,
+import { anchorSlot, commentArgs, draftId, Drafts, draftStorageKey, entryTarget, feedbackTarget, isHeadAnchor, pinModel, pinTarget,
   PROMPTS, recipientChoice, recipientStorageKey, replyTarget, selectedAnchor } from "./comments-model.js";
 
 const stop = (_e, cx) => cx.stop_propagation();
@@ -28,20 +28,21 @@ export const GUTTER = 28;
 export const SIDEBAR = 340;
 export const SHEET_BREAK = 760;
 
-export function commentControl(t, id, text, act, { tooltip, active = false, color = t.muted, size = 24, outside } = {}) {
+export function commentControl(t, id, text, act, { tooltip, active = false, color = t.muted, size = 24, outside, onMouseDown } = {}) {
   return div().id(id).h(size).min_w(24).px(4).flex_none().flex().items_center().justify_center().rounded(4)
     .text_size(11).text_color(act ? color : t.dim).when(active, (e) => e.bg(t.selected))
     .when(Boolean(tooltip), (e) => e.tooltip(tooltip))
     .when(Boolean(outside), (e) => e.on_mouse_down_out((_event, cx) => outside(cx)))
-    .when(Boolean(act), (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).on_mouse_down("left", stop)
+    .when(Boolean(act), (e) => e.cursor_pointer().hover((s) => s.bg(t.hover))
+      .on_mouse_down("left", (ev, cx) => { cx.stop_propagation(); onMouseDown?.(ev, cx); })
       .on_click((_e, cx) => act(cx))).child(text);
 }
 
 // One instance per retained Viewer. The CLI owns threads and their placement;
 // this object only owns the active composer, picker and view preferences.
 export class Comments {
-  constructor({ id, location, delivery, focus, reload, jump, go, qa, redraw, timelineScroll }) {
-    Object.assign(this, { id, location, delivery, focus, reload, jump, go, qa, redraw, timelineScroll });
+  constructor({ id, location, delivery, focus, reload, jump, go, qa, redraw, timelineScroll, onOpenLink }) {
+    Object.assign(this, { id, location, delivery, focus, reload, jump, go, qa, redraw, timelineScroll, onOpenLink });
     this.renderRevision = 0;
     this.drafts = new Drafts(localStorage, draftStorageKey(location.store, id));
     this.recipientKey = recipientStorageKey(location.store, id);
@@ -49,6 +50,7 @@ export class Comments {
     this.filter = "All";
     this.openOnly = true;
     this.expanded = new Set();
+    this.collapsedDecisions = new Set();
     this.historyBlockFilter = null;
     this.sentAsks = new Map();
     this.askWriteEpoch = 0;
@@ -74,6 +76,7 @@ export class Comments {
     return box;
   }
   change(box, cx) {
+    this.focused = box;
     box.text = box.input.value();
     this.drafts.change(box.target, box.text, (ms, fn) => cx.timer.after(ms, fn), (cx) => this.notify(cx));
     this.notify(cx);
@@ -278,22 +281,40 @@ export class Comments {
     const anchor = selectedAnchor(block, event);
     if (event && this.qa) this.selectionEvent = { block: block.id, text: event.text, range: event.range ?? null, mapped: Boolean(anchor) };
     if (anchor) {
+      this.holdSelection = null;
       this.selection = { anchor, version: this.model.version };
       this.cursor = block.id;
-    } else if (this.selection?.anchor.block === block.id) this.selection = null;
+    } else if (this.selection?.anchor.block === block.id) {
+      // Clicking a button on the selection bar blurs TextView before mouse-up; keep selection until click settles.
+      if (this.holdSelection?.block === block.id) return;
+      this.selection = null;
+    }
     this.notify(cx);
+  }
+  preserveSelection(target, cx) {
+    this.holdSelection = target;
+    cx?.timer?.after?.(250, () => {
+      if (this.holdSelection === target) this.holdSelection = null;
+    });
   }
   anchor(block, row) {
     return row != null ? { block, row } : this.selection?.anchor.block === block ? this.selection.anchor : { block };
   }
   addPin(block, row, cx, anchor = this.anchor(block, row)) {
+    this.holdSelection = null;
     this.cursor = block;
     this.sideKeys = false;
     this.compose(pinTarget(this.model.version, anchor), cx);
   }
-  pinPrompt(block, prompt, cx) {
+  pinPrompt(block, prompt, cx, anchor = this.anchor(block)) {
+    this.holdSelection = null;
     this.cursor = block;
-    this.send(pinTarget(this.model.version, this.anchor(block)), "", prompt, cx);
+    this.send(pinTarget(this.model.version, anchor), "", prompt, cx);
+  }
+  hasHeaderUi() {
+    if (isHeadAnchor(this.selection?.anchor?.block)) return true;
+    if (this.editor && !this.editorSide && this.editor.target.kind === "pin" && isHeadAnchor(this.editor.target.anchor.block)) return true;
+    return (this.projection?.placed ?? []).some((pin) => isHeadAnchor(pin.location?.block) && this.expanded.has(pin.id));
   }
   inspect(pin, cx) {
     if (!pin.location || pin.outdated) return;
@@ -339,7 +360,9 @@ export class Comments {
     if (key === "h") { this.toggle(cx); return true; }
     if (this.open && this.sideKeys && this.historyKey(key, cx)) return true;
     if (key === "c") {
-      const block = blocks.find(({ id }) => id === this.cursor)?.id ?? blocks[0]?.id;
+      const selectedBlock = this.selection?.anchor?.block;
+      const block = (selectedBlock && (isHeadAnchor(selectedBlock) || blocks.some(({ id }) => id === selectedBlock))
+        ? selectedBlock : null) ?? blocks.find(({ id }) => id === this.cursor)?.id ?? blocks[0]?.id;
       if (!block) return false;
       this.jump(block, cx);
       this.addPin(block, null, cx);
@@ -354,7 +377,8 @@ export class Comments {
       const list = this.projection.placed;
       const i = list.findIndex((p) => p.id === this.currentPin);
       const pin = list[i === -1 ? (key === "n" ? 0 : list.length - 1) : (i + (key === "n" ? 1 : -1) + list.length) % list.length];
-      if (pin) this.inspect(pin, cx);
+      if (!pin) return false;
+      this.inspect(pin, cx);
     } else if (key === "enter" || key === "e") {
       const pin = this.projection.placed.find((p) => p.id === this.currentPin);
       if (!pin) return false;
@@ -371,7 +395,28 @@ export class Comments {
   }
   highlights(block) {
     return (this.projection?.at.get(anchorSlot({ block })) ?? []).flatMap((pin) =>
-      !pin.resolved && pin.location.range ? [pin.location.range] : []);
+      !pin.resolved && pin.location.range ? [{ ...pin.location.range, kind: pin.kind ?? "pin" }] : []);
+  }
+  highlightSelection(block, cx, anchor = this.anchor(block, null)) {
+    this.holdSelection = null;
+    if (this.busy || !this.model) return;
+    if (!anchor.range || !anchor.quote) return;
+    const capturedSelection = this.selection;
+    const target = { kind: "highlight", version: this.model.version, anchor };
+    this.busy = `highlight:${block}`;
+    this.error = null;
+    this.errorDetail = null;
+    cx.spawn(async (cx) => {
+      try {
+        await this.ade(commentArgs(this.id, target, "", null));
+        if (this.selection === capturedSelection) this.selection = null;
+        if (!this.closed) this.reload(cx);
+      } catch (error) {
+        this.error = "형광펜 표시를 저장하지 못했습니다.";
+        this.errorDetail = firstLine(error);
+      } finally { this.busy = null; if (!this.closed) this.notify(cx); }
+    });
+    this.notify(cx);
   }
   visibleHistory() { return historyRows(this.history, this.filter, this.openOnly, this.historyBlockFilter); }
   filterHistoryBlock(block, cx) {
@@ -385,6 +430,12 @@ export class Comments {
     this.sideKeys = true;
     this.focus();
     if (row.kind === "version" && !this.history.nested.has(row.id)) { this.jumpHistory(row, cx); return; }
+    if (row.kind === "decision" && row.pickedIndex == null) {
+      if (this.collapsedDecisions.has(row.id)) this.collapsedDecisions.delete(row.id);
+      else this.collapsedDecisions.add(row.id);
+      this.notify(cx);
+      return;
+    }
     if (this.expanded.has(row.id)) this.expanded.delete(row.id);
     else this.expanded.add(row.id);
     if (row.kind === "pin") this.currentPin = row.id;
@@ -453,6 +504,24 @@ export class Comments {
         this.errorDetail = firstLine(error);
       } finally { this.busy = null; if (!this.closed) this.notify(cx); }
     });
+  }
+  confirmDecision(block, row, optionName, cx) {
+    if (this.busy || !this.model) return;
+    const key = `decision:${block}:${row}`;
+    if (this.historyArmed !== key) { this.historyArmed = key; this.notify(cx); return; }
+    this.clearHistoryArm(cx);
+    this.send(pinTarget(this.model.version, { block, row }), `이 안으로 결정합니다: ${optionName}`, null, cx);
+  }
+  decisionAction(block, row, optionName) {
+    if (!this.model) return null;
+    const key = `decision:${block}:${row}`;
+    const armed = this.historyArmed === key;
+    const sent = (this.projection?.at.get(anchorSlot({ block, row })) ?? []).some((pin) => !pin.resolved);
+    return {
+      key, armed, sent, busy: Boolean(this.busy),
+      choose: (cx) => this.confirmDecision(block, row, optionName, cx),
+      cancel: (cx) => { if (this.historyArmed === key) this.clearHistoryArm(cx); },
+    };
   }
   qaHistory(command, cx) {
     const rows = this.visibleHistory();
@@ -523,8 +592,9 @@ export class Comments {
       (box.target.anchor.row == null ? "이 블록의 핀" : `${box.target.anchor.row + 1}행의 핀`) : null;
     return v_flex().id(`comments-compose-${suffix}`).min_w(0).gap(4)
       .when(Boolean(title), (e) => e.child(label(title, t.muted, 11).max_h(52).overflow_hidden()))
-      .child(Textarea.new(box.input).w_full().min_w(0).text_size(12).px(6).py(4).rounded(4)
-        .border_1().border_color(t.input).bg(t.background).text_color(t.foreground))
+      .child(div().w_full().min_w(0).on_mouse_down("left", () => { this.focused = box; })
+        .child(Textarea.new(box.input).w_full().min_w(0).text_size(12).px(6).py(4).rounded(4)
+          .border_1().border_color(t.input).bg(t.background).text_color(t.foreground)))
       .child(h_flex().items_center().gap(4)
         .child(div().flex_1().min_w(0).child(label(hidden ? "숨겨진 항목의 초안" : stale ? `v${box.target.version} 초안` : saved ? "초안 저장됨" : "", t.dim, 11)))
         .when((stale || hidden) && hasText && Boolean(close), (e) => e.child(commentControl(t, `discard-${suffix}`, "버리기", (cx) => {
@@ -537,21 +607,28 @@ export class Comments {
           { tooltip: !this.choice?.recipient ? "먼저 수신자를 선택하세요" : sendLabel, active: !stale && !hidden && !blocking && hasText, color: t.accent })));
   }
   threadView(thread, t, scope, { sidebar = false, outdated = false, header = true } = {}) {
+    const isHighlight = thread.kind === "highlight";
     const summary = thread.location?.quote ?? thread.anchor?.quote;
-    const group = sidebar ? thread.number ? `핀 ${thread.number}` : "의견" : `핀 ${thread.number}`;
+    const group = isHighlight ? `형광펜 ${thread.number ?? ""}`.trim() : sidebar ? thread.number ? `핀 ${thread.number}` : "의견" : `핀 ${thread.number}`;
     const caption = [group, outdated ? `이전 버전 · v${thread.version}` : thread.resolved ? "해결됨" : null].filter(Boolean).join(" · ");
-    const edge = outdated || thread.resolved ? t.border : t.accent;
+    const edge = outdated || thread.resolved ? t.border : isHighlight ? t.ansi3 : t.accent;
     // Inside the report a thread is a card as wide as a paragraph; in the sidebar it is a list entry.
     const entry = v_flex().id(`comment-${scope}-${thread.id}`).min_w(0).gap(3);
-    if (sidebar) entry.p(6).rounded(4).bg(t.background).border_l_2().border_color(edge);
-    else entry.px(10).py(8).max_w(640).rounded(6).bg(t.surface).border_1().border_color(t.border);
+    if (sidebar) {
+      if (header) entry.p(6).rounded(4).bg(t.background).border_l_2().border_color(edge);
+      else entry.px(8).pb(8).pt(6).bg(t.background).border_t_1().border_color(t.border);
+    } else entry.px(10).py(8).max_w(640).rounded(6).bg(t.surface).border_1().border_color(isHighlight ? t.ansi3 : t.border);
     const canJump = sidebar && thread.number && !outdated;
     if (header) entry.child(canJump ? commentControl(t, `locate-${thread.id}`, `${caption} ↗`, (cx) => this.inspect(thread, cx),
-      { tooltip: "이 핀으로 이동", color: t.accent }).self_start() : label(caption, thread.resolved ? t.dim : t.muted, 11));
-    if (summary) entry.child(label(summary, t.muted, 11).truncate());
-    entry.child(label(thread.body, thread.resolved ? t.muted : t.foreground, 12)).child(this.status(thread, t, scope));
-    for (const reply of thread.replies ?? []) entry.child(v_flex().pl(6).border_l_1().border_color(t.border)
-      .child(label(reply.body, t.foreground, 12)).child(this.status(reply, t, scope)));
+      { tooltip: "이 표시로 이동", color: isHighlight ? t.ansi3 : t.accent }).self_start() : label(caption, thread.resolved ? t.dim : isHighlight ? t.ansi3 : t.muted, 11));
+    if (summary) entry.child(div().pl(6).border_l_2().border_color(isHighlight ? t.ansi3 : t.border)
+      .child(isHighlight ? lineClamp(label(summary, t.foreground, 11), 11, 3) : label(summary, t.muted, 11).truncate()));
+    if (thread.body) entry.child(label(thread.body, thread.resolved ? t.muted : t.foreground, 12));
+    entry.child(isHighlight && !thread.body ? label("형광펜 표시 · 에이전트에 전송되지 않음", t.dim, 11) : this.status(thread, t, scope));
+    for (const reply of thread.replies ?? []) entry.child(v_flex().pl(8).py(2).gap(2).border_l_1().border_color(t.border)
+      .child(label(reply.body, t.foreground, 12))
+      .child(this.deliveryItems[reply.id] ? this.status(reply, t, scope)
+        : label(reply.created_ms ? `답글 · ${clock(reply.created_ms)}` : "답글", t.dim, 11)));
     const act = (kind, text, cb) => commentControl(t, `${kind}-${scope}-${thread.id}`, text, this.busy ? null : cb);
     const actions = h_flex().gap(4).items_center();
     if (sidebar) actions.justify_end();
@@ -567,31 +644,51 @@ export class Comments {
     if (this.editor?.target.id === thread.id && this.editorSide === sidebar) entry.child(this.boxView(this.editor, t, `${scope}-${thread.id}`, (cx) => this.endEdit(cx)));
     return entry;
   }
-  decorate(t, block, row, content) {
+  decorate(t, block, row, content, { hidePrompts = false } = {}) {
     const anchor = { block, row }, slot = anchorSlot(anchor), target = this.anchor(block, row);
     const locationId = `${block}${row == null ? "" : `-row-${row}`}`;
-    const here = this.projection.at.get(slot) ?? [];
+    const here = this.projection?.at.get(slot) ?? [];
     const expanded = here.filter(({ id }) => this.expanded.has(id));
     const editor = this.editor && !this.editorSide && this.editor.target.kind === "pin" && anchorSlot(this.editor.target.anchor) === slot;
-    const draft = this.draftEntries.has(draftId(pinTarget(this.model.version, target)));
+    const draft = Boolean(this.model && this.draftEntries?.has(draftId(pinTarget(this.model.version, target))));
     const logCount = row == null ? this.history?.byBlock.get(block)?.length ?? 0 : 0;
     const selected = row == null && target.range;
     const cursor = row == null && this.cursor === block;
+    const onDownHold = selected ? (_ev, cx) => this.preserveSelection(target, cx) : undefined;
     // The open pin is marked in the margin, so the block itself keeps its width and position.
     const rail = v_flex().w(GUTTER).flex_none().items_center().gap(2).border_l_2().border_color(expanded.length ? t.accent : "#00000000")
       .child(commentControl(t, `pin-add-${locationId}`, draft ? "✎" : selected ? "핀" : "+", (cx) => this.addPin(block, row, cx, target),
-        { tooltip: draft ? "핀 초안 이어 쓰기" : row == null ? "블록에 핀 추가 (c)" : `${row + 1}행에 핀 추가`,
-          color: draft || selected || cursor ? t.accent : t.dim, active: Boolean(selected || (cursor && !this.sideKeys)) }))
-      .children(here.map((pin) => commentControl(t, `pin-marker-${pin.id}`, String(pin.number), (cx) => this.expand(pin.id, cx),
-        { active: this.currentPin === pin.id, color: pin.resolved ? t.dim : t.accent, tooltip: pin.resolved ? "해결된 핀" : "핀 열기·닫기" })))
+        { tooltip: draft ? "핀 초안 이어 쓰기" : selected ? "선택한 구절에 질문·의견 달기 (c)" : row == null ? "블록에 핀 추가 (c)" : `${row + 1}행에 핀 추가`,
+          color: draft || selected || cursor ? t.accent : t.dim, active: Boolean(selected || (cursor && !this.sideKeys)), onMouseDown: onDownHold }))
+      .children(here.map((pin) => commentControl(t, `pin-marker-${pin.id}`, pin.kind === "highlight" ? "¶" : String(pin.number),
+        (cx) => this.expand(pin.id, cx),
+        { active: this.currentPin === pin.id, color: pin.resolved ? t.dim : pin.kind === "highlight" ? t.ansi3 : t.accent,
+          tooltip: pin.kind === "highlight" ? "형광펜 표시 열기·닫기" : pin.resolved ? "해결된 핀" : "핀 열기·닫기" })))
       .when(logCount > 0, (e) => e.child(commentControl(t, `history-block-${block}`, logCount === 1 ? "◆" : `◆${logCount}`,
         (cx) => this.filterHistoryBlock(block, cx), { active: this.historyBlockFilter === block, color: t.accent, tooltip: "이 블록의 히스토리" })));
     const body = v_flex().flex_1().min_w(0).gap(4).child(content)
+      .when(Boolean(selected), (e) => {
+        const preview = target.quote.length > 36 ? `${target.quote.slice(0, 36)}…` : target.quote;
+        return e.child(h_flex().id(`selection-bar-${locationId}`).flex_wrap().items_center().gap(4)
+          .px(8).py(4).rounded(6).bg(t.raised).border_1().border_color(t.accent)
+          .child(label(`“${preview}”`, t.muted, 11).max_w(220).truncate())
+          .child(commentControl(t, `selection-comment-${block}`, "질문·의견 달기",
+            !this.busy ? (cx) => this.addPin(block, null, cx, target) : null,
+            { tooltip: "선택한 구절에 질문이나 의견 남기기 (c)", color: t.accent, active: true, size: 22, onMouseDown: onDownHold }))
+          .child(commentControl(t, `pin-highlight-${block}`, "형광펜",
+            !this.busy ? (cx) => this.highlightSelection(block, cx, target) : null,
+            { tooltip: "선택한 구절을 형광펜으로 표시 (에이전트 전송 없음)", color: t.ansi3, active: true, size: 22, onMouseDown: onDownHold }))
+          .children(PROMPTS.map((prompt, i) =>
+            commentControl(t, `pin-prompt-${block}-${i}`, prompt,
+              !this.busy ? (cx) => this.pinPrompt(block, prompt, cx, target) : null,
+              { tooltip: "선택한 구절에 대해 바로 묻기", color: t.muted, size: 20, onMouseDown: onDownHold }))));
+      })
       .children(expanded.map((pin) => this.threadView(pin, t, "inline")))
       .when(Boolean(editor), (e) => e.child(this.boxView(this.editor, t, locationId, (cx) => this.endEdit(cx))));
-    if (row == null) body.child(h_flex().flex_wrap().gap(2).children(PROMPTS.map((prompt, i) =>
-      commentControl(t, `pin-prompt-${block}-${i}`, prompt, !this.busy ? (cx) => this.pinPrompt(block, prompt, cx) : null,
-        { tooltip: "이 요청을 핀으로 남기기", size: 20 }))));
+    if (row == null && !hidePrompts && !selected) body.child(h_flex().flex_wrap().gap(2)
+      .children(PROMPTS.map((prompt, i) =>
+        commentControl(t, `pin-prompt-${block}-${i}`, prompt, !this.busy ? (cx) => this.pinPrompt(block, prompt, cx) : null,
+          { tooltip: "이 요청을 핀으로 남기기", color: t.dim, size: 20 }))));
     return h_flex().id(`comment-anchor-${locationId}`).w_full().min_w(0).flex_none().items_stretch().child(rail).child(body);
   }
   recipientView(t) {
@@ -624,12 +721,134 @@ export class Comments {
       .when(!recipient && !choose, (e) => e.child(label("이 공간에 수신 가능한 에이전트가 없습니다 · 초안은 저장됩니다", t.dim, 11)))
       .when(this.picker, (e) => e.child(div().id("artifact-recipient-options").max_h(164).overflow_y_scrollbar().child(picker)));
   }
-  confirmControl(entry, action, t, text, confirmation) {
+  confirmControl(entry, action, t, text, confirmation, { color = t.muted } = {}) {
     const key = `${entry.id}:${action}`, armed = this.historyArmed === key;
     return commentControl(t, `history-confirm-${key}`, armed ? confirmation : text,
       this.busy ? null : (cx) => this.confirmHistory(entry, action, cx), {
-        active: armed, outside: armed ? (cx) => { if (this.historyArmed === key) this.clearHistoryArm(cx); } : null,
+        active: armed, color: armed && action === "hide" ? t.blocked : color,
+        outside: armed ? (cx) => { if (this.historyArmed === key) this.clearHistoryArm(cx); } : null,
       });
+  }
+  choiceOptionView(row, option, index, t, { pendingSwitch = null } = {}) {
+    const key = `${row.id}:${index}`, armed = this.historyArmed === key;
+    const isPendingThis = pendingSwitch?.index === index;
+    const locked = Boolean(this.busy || pendingSwitch);
+    const solidBg = t.solid ?? t.accent, solidFg = t.solid_foreground ?? t.background;
+    const radio = div().size(16).mt(1).rounded_full().flex_none().flex().items_center().justify_center()
+      .border_1().border_color(isPendingThis ? t.working : armed ? t.accent : t.muted)
+      .when(isPendingThis, (e) => e.child(div().size(8).rounded_full().bg(t.working)))
+      .when(!isPendingThis && armed, (e) => e.child(div().size(8).rounded_full().bg(t.accent)));
+    const confirmBtn = isPendingThis
+      ? label("변경 요청 중", t.working, 11).font_semibold().px(6).rounded(4).bg(t.raised).flex_none()
+      : div().id(`history-confirm-${key}`).h(26).px(8).flex_none().flex().items_center().justify_center()
+        .rounded(5).text_size(11)
+        .when(armed, (e) => e.font_semibold().bg(solidBg).text_color(solidFg))
+        .when(!armed, (e) => e.border_1().border_color(t.border).bg(t.background).text_color(locked ? t.dim : t.foreground))
+        .when(!locked, (e) => e.cursor_pointer().when(!armed, (n) => n.hover((s) => s.bg(t.hover)))
+          .on_mouse_down("left", stop).on_click((_e, cx) => this.confirmHistory(row, index, cx)))
+        .when(armed, (e) => e.on_mouse_down_out((_e, cx) => { if (this.historyArmed === key) this.clearHistoryArm(cx); }))
+        .child(armed ? "변경 요청 보내기" : "이 대안으로 변경");
+    return v_flex().id(`history-option-${key}`).min_w(0).p(8).gap(4).rounded(6)
+      .border_1().border_color(isPendingThis ? t.working : armed ? t.accent : t.border)
+      .bg(armed ? t.selected : isPendingThis ? t.raised : t.surface)
+      .when(!armed && !locked, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover))
+        .on_mouse_down("left", stop).on_click((_e, cx) => this.confirmHistory(row, index, cx)))
+      .child(h_flex().gap(6).items_start().min_w(0).child(radio)
+        .child(label(option.name, t.foreground, 12).font_semibold().flex_1())
+        .when(armed, (e) => e.child(label("선택 중", t.accent, 11).font_semibold().flex_none())))
+      .child(v_flex().pl(22).gap(1).min_w(0)
+        .child(label("비추천 이유", t.dim, 11))
+        .child(label(option.why_not, t.muted, 12)))
+      .child(h_flex().pl(22).pt(2).gap(6).items_center().min_w(0)
+        .when(armed, (e) => e.child(div().flex_1())
+          .child(commentControl(t, `history-cancel-${key}`, "취소", (cx) => this.clearHistoryArm(cx), { color: t.muted })))
+        .when(!armed && !isPendingThis && Boolean(pendingSwitch), (e) => e.child(label("진행 중인 변경 요청이 있습니다", t.dim, 11).flex_1()))
+        .child(confirmBtn));
+  }
+  decisionHistoryRow(row, t, selected, go) {
+    const { id, block, title, question, opts, defer, pickedIndex } = row;
+    const pending = pickedIndex == null;
+    const expanded = pending ? !this.collapsedDecisions.has(id) : this.expanded.has(id);
+    const solidBg = t.solid ?? t.accent, solidFg = t.solid_foreground ?? t.background;
+    const okColor = tone(t, "+") ?? t.accent;
+    const actions = opts.map((opt) => this.decisionAction(block, opt.index, opt.name));
+    const anyArmed = actions.some((a) => a?.armed);
+    const badge = pending
+      ? label("직접 선택", solidFg, 11).font_semibold().px(5).rounded(4).bg(solidBg).flex_none()
+      : label("✓ 선택 완료", solidFg, 11).font_semibold().px(5).rounded(4).bg(okColor).flex_none();
+    const metaRow = h_flex().gap(6).items_center().min_w(0)
+      .child(label(expanded ? "▾" : "▸", t.muted, 11).flex_none())
+      .child(badge)
+      .child(label(pending ? "선택 대기" : opts[pickedIndex]?.name ?? "선택됨", pending ? t.accent : okColor, 11)
+        .font_semibold().flex_1().truncate());
+    const top = v_flex().id(`history-toggle-${id}`).flex_1().min_w(0).gap(3).px(8).py(7)
+      .role("button").cursor_pointer().hover((s) => s.bg(t.hover))
+      .on_mouse_down("left", stop).on_click((_ev, cx) => this.toggleHistoryRow(row, cx))
+      .child(metaRow)
+      .when(Boolean(title), (e) => e.child(label(title, t.dim, 11).truncate()))
+      .child(label(question || "결정이 필요합니다", t.foreground, 12).font_semibold());
+    const card = v_flex().id(`history-row-${id}`).min_w(0).rounded(8).overflow_hidden()
+      .border_1().border_color(selected || pending ? t.accent : okColor).bg(t.background)
+      .child(h_flex().items_start().min_w(0).when(selected, (e) => e.bg(t.selected))
+        .child(top).when(Boolean(go), (e) => e.child(div().pt(4).pr(4).flex_none().child(go))));
+    if (!expanded) return card;
+    const body = v_flex().px(8).pb(8).pt(6).gap(6).min_w(0).border_t_1().border_color(t.border);
+    const warnColor = tone(t, "?") ?? t.working;
+    const micro = (tag, text, color) => h_flex().gap(5).items_start().min_w(0)
+      .child(label(tag, color, 10).font_semibold().w(46).flex_none())
+      .child(label(text, t.foreground, 11).flex_1());
+    for (const [i, opt] of opts.entries()) {
+      const action = actions[i];
+      const armed = Boolean(action?.armed), sent = Boolean(action?.sent);
+      const activeSent = sent && !anyArmed;
+      const userSelected = armed || activeSent;
+      const hasDetails = Boolean(opt.gain || opt.cost || opt.next || opt.revert);
+      const radio = div().size(15).mt(1).rounded_full().flex_none().flex().items_center().justify_center()
+        .border_1().border_color(activeSent ? okColor : userSelected ? t.accent : t.muted)
+        .when(activeSent, (e) => e.bg(okColor).text_color(solidFg).text_size(10).font_semibold().child("✓"))
+        .when(armed, (e) => e.child(div().size(7).rounded_full().bg(t.accent)));
+      const btn = div().id(`history-decision-confirm-${block}:${i}`).h(24).px(8).flex_none().flex().items_center().justify_center()
+        .rounded(5).text_size(11)
+        .when(armed, (e) => e.font_semibold().bg(solidBg).text_color(solidFg))
+        .when(!armed && !sent, (e) => e.font_medium().border_1().border_color(t.accent).bg(t.background).text_color(action?.busy ? t.dim : t.accent))
+        .when(!armed && sent, (e) => e.font_semibold().text_color(okColor))
+        .when(Boolean(action && !action.busy && (!sent || armed)), (e) => e.cursor_pointer()
+          .when(!armed, (n) => n.hover((s) => s.bg(t.hover)))
+          .on_mouse_down("left", stop).on_click((_ev, cx) => action.choose(cx)))
+        .child(armed ? "선택 확정 · 보내기" : sent ? "✓ 선택됨" : "이 안 선택");
+      const details = v_flex().pl(21).gap(3).min_w(0);
+      if (hasDetails) {
+        if (opt.gain) details.child(micro("좋아짐", opt.gain, okColor));
+        if (opt.cost) details.child(micro("비용·위험", opt.cost, warnColor));
+        if (opt.next) details.child(micro("선택 후", opt.next, t.accent));
+        if (opt.revert) details.child(micro("되돌림", opt.revert, t.muted));
+      } else if (opt.cons) {
+        details.child(label(opt.cons, t.muted, 11));
+      }
+      body.child(v_flex().id(`history-decision-option-${block}:${i}`).min_w(0).p(7).gap(4).rounded(6)
+        .border_1().border_color(activeSent ? okColor : userSelected ? t.accent : t.border)
+        .bg(userSelected ? t.selected : t.surface)
+        .when(Boolean(action && !armed && !sent && !action.busy), (e) => e.cursor_pointer().hover((s) => s.bg(t.hover))
+          .on_mouse_down("left", stop).on_click((_ev, cx) => action.choose(cx)))
+        .when(Boolean(action && armed), (e) => e.on_mouse_down_out((_ev, cx) => action.cancel(cx)))
+        .child(h_flex().gap(6).items_start().min_w(0).child(radio)
+          .child(label(opt.name, t.foreground, 12).font_semibold().flex_1())
+          .when(sent, (e) => e.child(label("내 선택", activeSent ? solidFg : t.muted, 10).font_semibold().px(5).rounded(4)
+            .bg(activeSent ? okColor : t.raised).flex_none()))
+          .when(!sent && opt.pick, (e) => e.child(label("에이전트 권고", t.accent, 10).font_semibold().px(5).rounded(4)
+            .bg(t.raised).flex_none())))
+        .child(details)
+        .when(armed, (e) => e.child(div().ml(21).mt(2).p(6).rounded(5).bg(t.background).border_1().border_color(t.accent)
+          .child(label("확정하면 작성 에이전트에게 선택 결과가 전달됩니다", t.accent, 10.5).font_semibold())))
+        .child(h_flex().pl(21).pt(2).gap(4).items_center().justify_end()
+          .when(armed, (e) => e.child(commentControl(t, `history-decision-cancel-${block}:${i}`, "취소",
+            (cx) => action.cancel(cx), { color: t.muted, size: 22 })))
+          .child(btn)));
+    }
+    if (defer) body.child(h_flex().gap(6).items_start().px(7).py(5).rounded(5).bg(t.raised).border_l_2().border_color(tone(t, "?") ?? t.working)
+      .child(label("미루면", tone(t, "?") ?? t.working, 11).font_semibold().flex_none())
+      .child(label(`${defer.when} · ${defer.what}`, t.muted, 11).flex_1()));
+    return card.child(body);
   }
   historyRow(row, t) {
     const { id, kind, thread, outdated } = row;
@@ -637,6 +856,7 @@ export class Comments {
     const expanded = this.expanded.has(id);
     const go = historyBlock(row) ? commentControl(t, `history-jump-${id}`, "↗", (cx) => this.jumpHistory(row, cx),
       { color: t.accent, tooltip: "본문 블록으로 이동" }) : null;
+    if (kind === "decision") return this.decisionHistoryRow(row, t, selected, go);
     const linked = this.history.nested.get(id) ?? [];
     const linkedViews = () => linked.map(({ thread, outdated }) => this.threadView(thread, t, "side", { sidebar: true, outdated }));
     if (kind === "version") {
@@ -652,46 +872,88 @@ export class Comments {
         .child(header.child(title).when(Boolean(go), (e) => e.child(go)))
         .when(expanded && linked.length > 0, (e) => e.children(linkedViews()));
     }
-    const caption = thread ? kind === "pin" ? `핀 ${thread.number}` : "의견" : kind === "choice" ? "선택" : "질문";
-    const detail = thread ? outdated ? `이전 버전 · v${thread.version}` : thread.resolved ? "해결됨" : null
+    const caption = thread ? thread.kind === "highlight" ? `형광펜 ${thread.number ?? ""}`.trim() : kind === "pin" ? `핀 ${thread.number}` : "의견"
+      : kind === "choice" ? "선택" : "질문";
+    const metaDetail = thread ? outdated ? `이전 버전 · v${thread.version}` : thread.resolved ? "해결됨" : null
       : [`v${row.version}`, row.by].filter(Boolean).join(" · ");
-    const top = v_flex().id(`history-toggle-${id}`).flex_1().min_w(0).gap(2).p(6).rounded(4)
-      .role("button").cursor_pointer().when(selected, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
+    const switchPending = kind === "choice" && hasOpenSwitch(this.history, id);
+    const metaRow = h_flex().gap(6).items_center().min_w(0)
+      .child(label(`${expanded ? "▾" : "▸"} ${caption}`, t.muted, 11).font_semibold().flex_none())
+      .when(kind === "choice", (e) => e.child(label(switchPending ? "변경 요청 중" : "적용됨",
+        switchPending ? t.working : t.dim, 11).font_semibold().px(5).rounded(4).bg(t.raised).flex_none()))
+      .when(Boolean(metaDetail), (e) => e.child(label(metaDetail, t.dim, 11).flex_1().truncate()));
+    const top = v_flex().id(`history-toggle-${id}`).flex_1().min_w(0).gap(4).px(8).py(7)
+      .role("button").cursor_pointer().hover((s) => s.bg(t.hover))
       .on_mouse_down("left", stop).on_click((_event, cx) => this.toggleHistoryRow(row, cx))
-      .child(label([expanded ? "▾" : "▸", caption, detail].filter(Boolean).join(" · "), t.muted, 11).truncate());
-    const card = () => v_flex().id(`history-row-${id}`).min_w(0).rounded(6).border_1().border_color(t.border)
-      .child(h_flex().items_start().min_w(0).child(top).when(Boolean(go), (e) => e.child(go)));
+      .child(metaRow);
+    const card = () => v_flex().id(`history-row-${id}`).min_w(0).rounded(8).overflow_hidden()
+      .border_1().border_color(selected ? t.accent : t.border).bg(t.background)
+      .child(h_flex().items_start().min_w(0).when(selected, (e) => e.bg(t.selected))
+        .child(top).when(Boolean(go), (e) => e.child(div().pt(4).pr(4).flex_none().child(go))));
     if (thread) {
-      if (!expanded) top.child(lineClamp(label(thread.body, t.foreground, 12), 12, 2));
+      if (!expanded) {
+        const preview = thread.body || thread.location?.quote || thread.anchor?.quote || "";
+        top.child(lineClamp(label(preview, thread.kind === "highlight" && !thread.body ? t.muted : t.foreground, 12), 12, 2));
+      }
       return card().when(expanded, (e) => e.child(this.threadView(thread, t, "side", { sidebar: true, outdated, header: false })));
     }
     const answerCount = linked.reduce((n, { thread }) => n + thread.replies.length, 0);
     const waiting = this.waitingForAnswer(id);
-    if (kind === "choice") top.child(lineClamp(label(row.what, t.foreground, 12), 12, 2))
-      .child(h_flex().gap(6).items_center().min_w(0)
-        .child(label(`✓ ${row.pick}`, t.foreground, 13).font_semibold().flex_none().max_w("100%").truncate())
-        .child(label(`✕ ${row.over.map(({ name }) => name).join(", ")}`, t.muted, 11).flex_1().truncate()));
-    else top.child(lineClamp(label(`Q ${row.q}`, t.foreground, 12), 12, 2));
-    if (!expanded) {
-      if (kind === "choice") top.child(lineClamp(label(row.why, t.muted, 11), 11, 2));
-      else top.child(label(`A ${row.a.trimStart().split(/\r?\n/, 1)[0]}`, t.muted, 11).truncate());
+    if (kind === "choice") {
+      top.child(expanded ? label(row.what, t.foreground, 13).font_semibold()
+        : lineClamp(label(row.what, t.foreground, 13).font_semibold(), 13, 2));
+      if (!expanded) {
+        top.child(h_flex().gap(6).items_start().min_w(0)
+          .child(label("현재", t.accent, 11).font_semibold().px(5).rounded(4).bg(t.raised).flex_none())
+          .child(lineClamp(label(row.pick, t.foreground, 12).font_medium(), 12, 2).flex_1()));
+        if (row.over.length > 0) {
+          top.child(h_flex().gap(6).items_start().min_w(0)
+            .child(label(`대안 ${row.over.length}개`, t.muted, 11).font_semibold().flex_none())
+            .child(lineClamp(label(row.over.map(({ name }) => name).join(" · "), t.dim, 11), 11, 2).flex_1()));
+        }
+      }
+    } else {
+      top.child(lineClamp(label(`Q ${row.q}`, t.foreground, 12).font_semibold(), 12, 2));
+      if (!expanded) top.child(label(`A ${row.a.trimStart().split(/\r?\n/, 1)[0]}`, t.muted, 11).truncate());
     }
     if (waiting || answerCount || linked.some(({ thread }) => !thread.resolved)) {
-      top.child(label(waiting || !answerCount ? "답 기다리는 중" : `답 ${answerCount}`, t.muted, 11));
+      top.child(label(waiting || !answerCount ? "답 기다리는 중" : `답 ${answerCount}`, waiting ? t.working : t.muted, 11));
     }
     if (!expanded) return card();
-    const body = v_flex().p(6).gap(4).min_w(0);
-    if (kind === "choice") body.child(label(row.why, t.foreground, 12))
-      .children(row.over.map((option, index) => h_flex().gap(4).min_w(0).items_start()
-        .child(v_flex().min_w(0).flex_1().child(label(`✕ ${option.name}`, t.foreground, 12))
-          .child(label(option.why_not, t.muted, 11)))
-        .child(this.confirmControl(row, index, t, "이걸로", "바꾸기 확인"))));
-    else body.child(markdown(row.a, null, `history-answer-${id}`, t, { size: 12 }));
-    return card().child(body.child(h_flex().gap(4).flex_wrap()
+    const body = v_flex().px(8).pb(8).pt(8).gap(6).min_w(0).border_t_1().border_color(t.border);
+    if (kind === "choice") {
+      const solidBg = t.solid ?? t.accent, solidFg = t.solid_foreground ?? t.background;
+      const pendingSwitch = pendingSwitchIndex(this.history, row);
+      const anyArmed = row.over.some((_, i) => this.historyArmed === `${id}:${i}`);
+      const currentDimmed = anyArmed || Boolean(pendingSwitch);
+      if (row.over.length > 0 && !pendingSwitch) {
+        body.child(label("다른 대안을 눌러 작성 에이전트에게 변경을 요청할 수 있습니다", t.dim, 11));
+      }
+      // Keep current applied choice visually calm once an alternative is staged or pending switch,
+      // so two options never look simultaneously selected.
+      body.child(v_flex().min_w(0).p(7).gap(4).rounded(6).border_1()
+        .border_color(currentDimmed ? t.border : t.accent)
+        .bg(currentDimmed ? t.surface : t.raised)
+        .child(h_flex().gap(6).items_start().min_w(0)
+          .child(div().size(16).mt(1).rounded_full().flex_none().flex().items_center().justify_center()
+            .bg(currentDimmed ? t.raised : solidBg).text_color(currentDimmed ? t.muted : solidFg)
+            .text_size(11).font_semibold().child("✓"))
+          .child(label(row.pick, currentDimmed ? t.muted : t.foreground, 12).font_semibold().flex_1())
+          .child(label("현재 적용", currentDimmed ? t.dim : t.accent, 11).font_semibold().px(5).rounded(4)
+            .bg(t.background).border_1().border_color(t.border).flex_none()))
+        .child(v_flex().pl(22).gap(1).min_w(0)
+          .child(label("선택 이유", t.dim, 11))
+          .child(label(row.why, currentDimmed ? t.muted : t.foreground, 12))))
+        .children(row.over.map((option, index) => this.choiceOptionView(row, option, index, t, { pendingSwitch })));
+    } else {
+      body.child(markdown(row.a, null, `history-answer-${id}`, t, { size: 12, onOpenLink: this.onOpenLink }));
+    }
+    return card().child(body.child(h_flex().pt(6).gap(4).items_center().border_t_1().border_color(t.border)
       .child(commentControl(t, `history-ask-${id}`, kind === "choice" ? "왜?" : "더 쉽게",
         !waiting && !this.busy ? (cx) => this.askHistory(row, cx) : null, { color: t.accent }))
       .child(commentControl(t, `history-question-${id}`, "질문", (cx) => this.compose(entryTarget(id), cx, { side: true })))
-      .child(this.confirmControl(row, "hide", t, "숨기기", "숨기기 확인")))
+      .child(div().flex_1())
+      .child(this.confirmControl(row, "hide", t, "숨기기", "숨기기 확인", { color: t.dim })))
       .children(linkedViews())
       .when(this.editorSide && this.editor?.target.kind === "entry" && this.editor.target.id === id,
         (e) => e.child(this.boxView(this.editor, t, `entry-${id}`, (cx) => this.endEdit(cx)))));

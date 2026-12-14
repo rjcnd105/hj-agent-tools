@@ -1,12 +1,17 @@
 use crate::model::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod blocks;
+pub mod formula;
 mod korean;
 mod lint;
+pub mod table;
 mod text;
+pub mod tidy;
 pub use blocks::{cell, cell_with_literals, state_transition};
 pub use lint::{first_sentence, section_lead};
+pub use table::recalculate_source;
+pub use tidy::tidy;
 
 macro_rules! re {
     ($s:literal) => {{
@@ -142,8 +147,15 @@ fn directive(s: &str) -> Option<(&str, &str)> {
     Some(tail.split_at(tail.find(char::is_whitespace).unwrap_or(tail.len())))
 }
 const VERDICT_LIMIT: usize = 140;
+const GOAL_LIMIT: usize = 90;
+/// Advice to the author of a new revision. A published report can predate it.
+const AUTHORING: [&str; 3] = ["goal-missing", "goal-long", "inner-label"];
 const STATUSES: [&str; 5] = ["done", "partial", "blocked", "needs-decision", "info"];
-const HEADER: [(&str, &str); 5] = [
+const HEADER: [(&str, &str); 6] = [
+    (
+        "goal:",
+        "goal: <what this work was to make better, and why that was needed>, or goal: none when the material does not say",
+    ),
     ("> ", "> <finding and next step>"),
     ("status:", "status: partial"),
     ("ask:", "ask: <action> (<effort>), or ask: none"),
@@ -224,7 +236,7 @@ fn parse_header(
                 l.n,
                 "header-order",
                 format!("{prefix} is out of order"),
-                "> verdict → status: → ask: → risk: → gaps:",
+                "goal: → > verdict → status: → ask: → risk: → gaps:",
             );
         }
         expected = expected.max(i + 1);
@@ -265,11 +277,22 @@ fn parse_header(
                     );
                 }
             }
-            "ask:" | "risk:" => {
+            "goal:" | "ask:" | "risk:" => {
                 if value.is_empty() {
                     gate.error(l.n, "header-missing", format!("{prefix} is empty"), fix);
                 }
-                if prefix == "ask:" {
+                if prefix == "goal:" {
+                    header.goal = value.into();
+                    let n = lint::plain(value).chars().count();
+                    if n > GOAL_LIMIT {
+                        gate.warn(
+                            l.n,
+                            "goal-long",
+                            format!("goal is {n} characters (limit {GOAL_LIMIT})"),
+                            "keep what was to get better and why; the result belongs in the verdict",
+                        );
+                    }
+                } else if prefix == "ask:" {
                     header.ask = value.into();
                     let n = crate::wire::plain_label(&cell(value))
                         .into_string()
@@ -321,7 +344,14 @@ fn parse_header(
         }
     }
     for (prefix, fix) in HEADER {
-        if !seen.contains_key(prefix) {
+        if prefix == "goal:" && !seen.contains_key(prefix) {
+            gate.warn(
+                first + 2,
+                "goal-missing",
+                "the report does not say what the work was for",
+                fix,
+            );
+        } else if !seen.contains_key(prefix) {
             gate.error(
                 p.min(lines.len() - 1) + 1,
                 "header-missing",
@@ -333,7 +363,7 @@ fn parse_header(
     (header, p, seen)
 }
 
-const KINDS: &str = "stats, trace, compare, decision, states, todo, figure";
+const KINDS: &str = "stats, trace, compare, decision, states, todo, figure, table, form, asset";
 fn attr_keys(kind: &str) -> Option<&'static [&'static str]> {
     Some(match kind {
         "stats" => &["title", "axis"],
@@ -341,6 +371,9 @@ fn attr_keys(kind: &str) -> Option<&'static [&'static str]> {
         "compare" => &["title", "pick"],
         "decision" => &["title", "pick", "defer"],
         "figure" => &["title", "lang", "alt"],
+        "table" => &["title", "header-columns"],
+        "form" => &["title", "submit"],
+        "asset" => &["id", "type"],
         _ => return None,
     })
 }
@@ -352,7 +385,8 @@ fn attrs(
 ) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     while !input.trim().is_empty() {
-        let Some(m) = re!(r#"^\s*([a-z]+)=(?:"([^"]*)"|([^\s"]+))"#).captures(input) else {
+        let Some(m) = re!(r#"^\s*([a-z][a-z0-9_-]*)=(?:"([^"]*)"|([^\s"]+))"#).captures(input)
+        else {
             gate.error(
                 line,
                 "attr",
@@ -404,11 +438,14 @@ fn make_block(
     }
 }
 
+/// A `name:` header line. The verdict's `> ` is an ordinary quote in the body.
+fn field(s: &str) -> bool {
+    HEADER
+        .iter()
+        .any(|(k, _)| k.ends_with(':') && s.starts_with(k))
+}
 fn body_control(s: &str) -> bool {
-    heading(s).is_some()
-        || directive(s).is_some()
-        || s.trim() == "::"
-        || HEADER[1..].iter().any(|(k, _)| s.starts_with(k))
+    heading(s).is_some() || directive(s).is_some() || s.trim() == "::" || field(s)
 }
 /// Find inline code spans by matching backtick runs of equal length. A shorter
 /// run inside a span is literal; an escaped opening tick cannot start a span.
@@ -614,10 +651,12 @@ fn parse_with_text(
     let lines = lines(source);
     let mut gate = Gate::default();
     let mut korean = korean::Lint::default();
+    let mut labels = BTreeSet::new();
     let mut visit = |node: text::Segment<'_>, gate: &mut Gate| {
         observe(&node);
         if let Some(raw) = node.raw {
             korean.check(raw, *node.lines.start(), gate);
+            lint::inner_labels(raw, *node.lines.start(), &mut labels, gate);
         }
     };
     let (header, mut p, fields) = parse_header(&lines, &mut visit, &mut gate);
@@ -630,6 +669,7 @@ fn parse_with_text(
         blocks: vec![],
     }];
     let mut count = 0;
+    let mut inline_assets: BTreeMap<String, InlineAsset> = BTreeMap::new();
     while p < lines.len() {
         let l = lines[p];
         if l.text.trim().is_empty() {
@@ -637,7 +677,12 @@ fn parse_with_text(
             continue;
         }
         if let Some(title) = heading(l.text) {
-            let level = if source_heading(title) || title.split_whitespace().next() == Some("부록")
+            let level = if source_heading(title)
+                || title == "부록"
+                || title.starts_with("부록 ")
+                || title.starts_with("부록:")
+                || title.starts_with("부록—")
+                || title.starts_with("부록-")
             {
                 3
             } else {
@@ -682,7 +727,7 @@ fn parse_with_text(
             p += 1;
             continue;
         }
-        if HEADER[1..].iter().any(|(k, _)| l.text.starts_with(k)) {
+        if field(l.text) {
             gate.error(
                 l.n,
                 "header-order",
@@ -701,7 +746,7 @@ fn parse_with_text(
                 if next.text.trim() == "::" {
                     break;
                 }
-                if kind != "figure" {
+                if !matches!(kind, "figure" | "asset") {
                     if heading(next.text).is_some() {
                         break;
                     }
@@ -734,7 +779,47 @@ fn parse_with_text(
                 continue;
             }
             let end = j + 1;
-            if let Some(keys) = attr_keys(kind) {
+            if kind == "asset" {
+                let a = attrs(tail, attr_keys("asset").unwrap(), l.n, &mut gate);
+                let id = a.get("id").map(String::as_str).unwrap_or("");
+                let asset_type = a.get("type").map(String::as_str).unwrap_or("svg");
+                if !re!(r"^[a-z0-9][a-z0-9._-]*$").is_match(id) {
+                    gate.error(
+                        l.n,
+                        "bad-asset",
+                        format!("invalid ::asset id `{id}`"),
+                        "::asset id=chart-1 type=svg",
+                    );
+                } else if asset_type != "svg" {
+                    gate.error(
+                        l.n,
+                        "bad-asset",
+                        format!("unsupported inline ::asset type `{asset_type}`"),
+                        "use type=svg for inline assets, or pass --asset id=path to ade publish",
+                    );
+                } else if inline_assets.contains_key(id) {
+                    gate.error(
+                        l.n,
+                        "duplicate-id",
+                        format!("duplicate ::asset id `{id}`"),
+                        "give each ::asset block a unique id",
+                    );
+                } else {
+                    inline_assets.insert(
+                        id.to_owned(),
+                        InlineAsset {
+                            id: id.to_owned(),
+                            kind: asset_type.to_owned(),
+                            content: lines[p + 1..j]
+                                .iter()
+                                .map(|line| line.text)
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                            line: l.n,
+                        },
+                    );
+                }
+            } else if let Some(keys) = attr_keys(kind) {
                 let a = attrs(tail, keys, l.n, &mut gate);
                 let data = blocks::parse(kind, &a, &lines[p + 1..j], l.n, &mut gate);
                 section
@@ -758,7 +843,11 @@ fn parse_with_text(
     if sections.first().is_some_and(|s| s.blocks.is_empty()) {
         sections.remove(0);
     }
-    let document = Document { header, sections };
+    let document = Document {
+        header,
+        sections,
+        assets: inline_assets,
+    };
     text::body(&document, source, |node| visit(node, &mut gate));
     lint::document(&document, &fields, body_line, &mut gate);
     gate.0.sort_by_key(|d| d.line);
@@ -767,6 +856,7 @@ fn parse_with_text(
 
 pub fn parse_published(source: &str) -> (Document, Vec<Diagnostic>) {
     let (doc, mut diagnostics) = parse(source);
+    diagnostics.retain(|d| !AUTHORING.contains(&d.code));
     // Published reports can predate these rules. Keep the new projection and
     // surface the new diagnostics without making an eligible revision unreadable.
     for d in &mut diagnostics {

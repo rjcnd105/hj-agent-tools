@@ -1,11 +1,26 @@
 import { authorKey } from "./model.js";
 
 export const PROMPTS = ["이해 안 됨", "더 깊게", "예시", "근거"];
+export const HEAD_FIELDS = ["goal", "verdict", "ask", "risk"];
+export const headAnchorId = (field) => `head:${field}`;
+export const isHeadAnchor = (block) => typeof block === "string" && block.startsWith("head:");
+export const headAnchorBlocks = (model) => {
+  const head = model?.head;
+  if (!head) return [];
+  return HEAD_FIELDS.flatMap((field) => {
+    const text = head[field];
+    return text?.t ? [{ id: headAnchorId(field), kind: "head", md: text.t }] : [];
+  });
+};
 export const anchorSlot = ({ block, row }) => JSON.stringify([block, row ?? null]);
 
 export function pinModel(model) {
   const at = new Map(), outdated = [], placed = [];
-  const order = new Map(model.sections.flatMap((section) => section.blocks).map(({ id }, i) => [id, i]));
+  const allIds = [
+    ...headAnchorBlocks(model).map(({ id }) => id),
+    ...(model.sections ?? []).flatMap((section) => section.blocks).map(({ id }) => id),
+  ];
+  const order = new Map(allIds.map((id, i) => [id, i]));
   const pins = (model.pins ?? []).map((pin, i) => ({ ...pin, number: i + 1 }));
   for (const pin of pins) {
     const { location } = pin;
@@ -44,6 +59,13 @@ export function draftId(target) {
 export function commentArgs(artifact, target, body, prompt) {
   if (target.kind === "reply") return ["comment", "reply", `--body=${body}`, "--", target.id];
   const args = ["comment", "add"];
+  if (target.kind === "highlight") {
+    const { block, quote, range } = target.anchor;
+    args.push(`--version=${target.version}`, `--block=${block}`, `--quote=${quote}`);
+    if (range) args.push(`--start=${range.start}`, `--end=${range.end}`);
+    args.push("--highlight", "--", artifact);
+    return args;
+  }
   if (target.kind === "pin") {
     const { block, row, quote, range } = target.anchor;
     args.push(`--version=${target.version}`, `--block=${block}`);

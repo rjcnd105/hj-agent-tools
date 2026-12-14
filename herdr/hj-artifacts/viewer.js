@@ -1,11 +1,13 @@
 import { div } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
+import { h_flex, Textarea, TextareaState, v_flex } from "gpui-base";
 import { exec, readTextFile } from "herdr";
 import { Scroller, unzoom } from "./scroller.js";
 import { CACHE } from "./model.js";
-import { chip, label, renderBlock, tone, typed } from "./blocks.js";
-import { BODY_MAX, fitOverview, overviewOrder, OVERVIEW_MAX, picturePath, sectionTarget, SIDE_BY_SIDE, stepTarget, viewArgs } from "./view-model.js";
+import { chip, highlightFill, label, markdown, renderBlock, tone, typed } from "./blocks.js";
+import { headAnchorId, isHeadAnchor } from "./comments-model.js";
+import { BODY_MAX, fitOverview, overviewOrder, OVERVIEW_MAX, picturePath, sectionTarget, SIDE_BY_SIDE, stepTarget, tocBadges, viewArgs } from "./view-model.js";
 import { Comments, GUTTER, SHEET_BREAK, SIDEBAR } from "./comments.js";
+import { extractSourceLinks, isBlockedExecutable, isPathInside, openLocalCommand, resolveLinkTarget, sectionRole } from "./links.js";
 import { validReport } from "./report-schema.js";
 
 const OVERVIEW = "artifact-overview";
@@ -28,21 +30,42 @@ async function readReport(location, id, home) {
 }
 
 export class Viewer {
-  constructor(row, size, { qa = false, location, delivery, focus, reload, go, onSeen, timelineScroll }) {
+  constructor(row, size, { qa = false, location, delivery, focus, reload, go, onSeen, timelineScroll, homeDir = null, platform = "macos", inspectPath = null }) {
     this.row = row;
     this.qa = qa;
+    this.homeDir = homeDir;
+    this.platform = platform;
+    this.inspectPath = inspectPath;
     this.scroll = new Scroller("artifact-report-scroll");
     this.scroll.width = size.width;
     this.scroll.height = size.height;
     this.heights = new Map();
     this.blockHeights = new Map();
     this.headingHeights = new Map();
+    this.openAppendices = new Set();
+    this.stateFilters = new Map();
+    this.formAnswers = {};
+    this.persistedFormAnswers = {};
+    this.formDirtyFields = new Set();
+    this.formFieldRev = new Map();
+    this.formSeq = 0;
+    this.formDocKey = null;
+    this.formSubmitted = false;
+    this.formBusy = false;
+    this.formNotice = null;
+    this.formError = false;
+    this.formInputs = new Map();
+    this.uiRevision = 0;
+    this.linkError = null;
+    this.linkNotice = null;
+    this.pendingLink = null;
     this.paneWidth = size.width || 960;
     this.step = 0;
     this.onSeen = onSeen;
     this.comments = new Comments({ id: row.id, location, delivery, focus, reload, go, qa, timelineScroll,
       redraw: (cx) => this.notify(cx),
-      jump: (block, cx) => this.jumpBlock(block, cx) });
+      jump: (block, cx) => this.jumpBlock(block, cx),
+      onOpenLink: (url, cx) => this.openLink(url, cx) });
   }
 
   attach(cx, content) {
@@ -69,6 +92,8 @@ export class Viewer {
     this.wake = null;
     wake?.();
     this.comments.release();
+    for (const input of this.formInputs.values()) input.release();
+    this.formInputs.clear();
     this.request = null;
     this.versionCheck = null;
   }
@@ -122,7 +147,10 @@ export class Viewer {
         // A publish may win the race between reading meta and the CLI view.
         if (!preservePin || !this.deferVersion(version)) {
           const changed = location !== this.dataLocation || next.model?.version !== this.model?.version;
-          if (next.model) acceptRead(next.model);
+          if (next.model) {
+            acceptRead(next.model);
+            this.syncFormFromModel(next.model);
+          }
           this.data = next;
           this.dataLocation = location;
           this.loadedVersion = version;
@@ -204,6 +232,11 @@ export class Viewer {
   }
 
   jump(id, cx) {
+    const section = this.model?.sections.find((s) => s.id === id);
+    if (section && sectionRole(section) === "appendix" && !this.openAppendices.has(section.id)) {
+      this.openAppendices.add(section.id);
+      this.uiRevision++;
+    }
     const geometry = this.geometry();
     const i = geometry.findIndex((s) => s.id === id);
     if (i < 0) return;
@@ -212,7 +245,16 @@ export class Viewer {
   }
 
   jumpBlock(id, cx) {
+    if (isHeadAnchor(id)) {
+      if (this.flow === "step" && this.step !== 0) this.setStep(0, cx);
+      if (this.scroll.setTop(0)) this.notify(cx);
+      return;
+    }
     const section = this.model?.sections.find((s) => s.blocks.some((b) => b.id === id));
+    if (section && sectionRole(section) === "appendix" && !this.openAppendices.has(section.id)) {
+      this.openAppendices.add(section.id);
+      this.uiRevision++;
+    }
     const sectionY = section && this.geometry().find((s) => s.id === section.id)?.y;
     if (sectionY == null) return;
     const step = this.flow === "step";
@@ -233,7 +275,336 @@ export class Viewer {
     if (this.scroll.setTop(y)) this.notify(cx);
   }
 
+  syncFormFromModel(model) {
+    const docKey = model ? `${model.id}@${model.version}` : null;
+    const state = model?.form;
+    const saved = { ...(state?.answers ?? {}) };
+    this.persistedFormAnswers = saved;
+    if (this.formDocKey !== docKey) {
+      this.formDocKey = docKey;
+      this.formDirtyFields.clear();
+      this.formFieldRev.clear();
+      this.formBusy = false;
+      this.formNotice = null;
+      this.formError = false;
+      this.formFocused = null;
+      this.formAnswers = { ...saved };
+      for (const input of this.formInputs.values()) input.release();
+      this.formInputs.clear();
+    } else {
+      const merged = { ...saved };
+      for (const name of this.formDirtyFields) {
+        if (Object.prototype.hasOwnProperty.call(this.formAnswers, name)) merged[name] = this.formAnswers[name];
+      }
+      this.formAnswers = merged;
+    }
+    this.formSubmitted = Boolean(state?.submitted_ms) && this.formDirtyFields.size === 0;
+    // Pre-create TextareaState instances outside render() (GPUI forbids TextareaState.new during render).
+    for (const section of model?.sections ?? []) {
+      for (const block of section.blocks ?? []) {
+        if (block.kind !== "form") continue;
+        for (const field of block.fields ?? []) {
+          if (field.kind !== "field" || this.formInputs.has(field.name)) continue;
+          const value = typeof this.formAnswers[field.name] === "string" ? this.formAnswers[field.name] : "";
+          const input = TextareaState.new({ rows: 2, placeholder: field.placeholder ?? "내용을 입력해 주세요", value });
+          input.set_auto_grow(2, 4);
+          input.on("focus", () => { this.formFocused = input; });
+          input.on("blur", () => { if (this.formFocused === input) this.formFocused = null; });
+          input.on("change", (_e, cx) => {
+            this.formFocused = input;
+            this.formDirtyFields.add(field.name);
+            this.formFieldRev.set(field.name, (this.formFieldRev.get(field.name) ?? 0) + 1);
+            this.formAnswers = { ...this.formAnswers, [field.name]: input.value() };
+            this.formSubmitted = false;
+            this.formNotice = null;
+            this.formError = false;
+            this.uiRevision++;
+            this.notify(cx);
+          });
+          this.formInputs.set(field.name, input);
+        }
+      }
+    }
+    for (const [name, input] of this.formInputs) {
+      if (this.formDirtyFields.has(name)) continue;
+      const val = typeof this.formAnswers[name] === "string" ? this.formAnswers[name] : "";
+      if (input.value() !== val) input.set_value(val);
+    }
+  }
+
+  formInput(name) {
+    return this.formInputs.get(name) ?? null;
+  }
+
+  persistForm(entries, cx, { submit = false, touched = [] } = {}) {
+    if (this.formBusy) return;
+    const location = this.dataLocation ?? this.comments.location;
+    if (!location) {
+      this.formAnswers = { ...this.persistedFormAnswers };
+      this.formError = true;
+      this.formNotice = "저장소 연결 정보를 찾을 수 없어 응답을 저장하지 못했습니다";
+      this.uiRevision++;
+      this.notify(cx);
+      return;
+    }
+    const data = this.data;
+    const docKey = this.formDocKey;
+    const artifactId = this.row.id;
+    const seq = ++this.formSeq;
+    const sentSet = new Set(touched);
+    const sentRevs = new Map(touched.map((k) => [k, this.formFieldRev.get(k) ?? 0]));
+    this.formBusy = true;
+    this.formError = false;
+    this.formNotice = null;
+    const args = ["--store", location.store, "fill", "--json"];
+    if (submit) args.push("--submit");
+    args.push("--", artifactId, ...entries);
+    cx.spawn(async (cx) => {
+      try {
+        const out = await exec(location.cli, args, { timeout: 10000 });
+        if (out.code !== 0) throw new Error(out.stderr.trim() || `ade fill exited ${out.code}`);
+        const state = JSON.parse(out.stdout);
+        if (this.data !== data || this.formDocKey !== docKey) return;
+        const saved = { ...(state?.answers ?? {}) };
+        this.persistedFormAnswers = saved;
+        // Only clear dirty flags for fields that were NOT edited again while this request was in flight!
+        for (const k of sentSet) {
+          if ((this.formFieldRev.get(k) ?? 0) === sentRevs.get(k)) this.formDirtyFields.delete(k);
+        }
+        // Preserve any concurrent local text edits made while the CLI request was in flight.
+        const merged = { ...saved };
+        for (const k of this.formDirtyFields) {
+          if (Object.prototype.hasOwnProperty.call(this.formAnswers, k)) merged[k] = this.formAnswers[k];
+        }
+        this.formAnswers = merged;
+        this.formSubmitted = Boolean(state?.submitted_ms) && this.formDirtyFields.size === 0;
+        this.formNotice = submit
+          ? (this.formDirtyFields.size === 0 ? "응답이 로컬에 저장됐습니다 ✓" : "저장 도중 수정된 내용이 있습니다. 다시 제출해 주세요.")
+          : null;
+      } catch (error) {
+        if (this.data !== data || this.formDocKey !== docKey) return;
+        // Revert optimistic choice/check clicks only; preserve unsaved textarea edits so retry matches what is on screen.
+        const reverted = { ...this.formAnswers };
+        for (const k of sentSet) {
+          if (this.formInputs.has(k) || (this.formFieldRev.get(k) ?? 0) !== sentRevs.get(k)) continue;
+          if (Object.prototype.hasOwnProperty.call(this.persistedFormAnswers, k)) reverted[k] = this.persistedFormAnswers[k];
+          else delete reverted[k];
+        }
+        this.formAnswers = reverted;
+        this.formError = true;
+        this.formNotice = `응답을 저장하지 못했습니다 · ${String(error?.message ?? error).trim().split(/\r?\n/, 1)[0]}`;
+      } finally {
+        if (this.data === data && this.formDocKey === docKey && this.formSeq === seq) {
+          this.formBusy = false;
+          this.uiRevision++;
+          this.notify(cx);
+        }
+      }
+    });
+    this.uiRevision++;
+    this.notify(cx);
+  }
+
+  deliverForm(block, cx) {
+    if (!this.comments.choice?.recipient) {
+      this.formError = true;
+      this.formNotice = "전달할 수신 에이전트가 없습니다";
+      this.uiRevision++;
+      this.notify(cx);
+      return;
+    }
+    const lines = (block.fields ?? []).map((f) => {
+      const v = this.persistedFormAnswers[f.name];
+      if (!v || (Array.isArray(v) && !v.length)) return null;
+      const text = Array.isArray(v) ? v.join(", ") : String(v);
+      return `- ${f.label?.t ?? f.name}: ${text}`;
+    }).filter(Boolean);
+    if (!lines.length) return;
+    this.comments.send({ kind: "feedback" }, `[투표/폼 응답]\n${lines.join("\n")}`, null, cx);
+    this.formError = false;
+    this.formNotice = "저장된 응답을 에이전트에게 전달했습니다";
+    this.uiRevision++;
+    this.notify(cx);
+  }
+
+  formController() {
+    return {
+      Textarea,
+      answers: this.formAnswers,
+      submitted: this.formSubmitted,
+      busy: this.formBusy,
+      notice: this.formNotice,
+      error: this.formError,
+      canDeliver: Boolean(this.comments.choice?.recipient),
+      textInput: (name) => this.formInput(name),
+      onFocusText: (name) => { const input = this.formInputs.get(name); if (input) this.formFocused = input; },
+      onChoose: (name, value, cx) => {
+        if (this.formBusy) return;
+        this.formAnswers = { ...this.formAnswers, [name]: value };
+        this.formSubmitted = false;
+        this.persistForm([`${name}=${value}`], cx, { touched: [name] });
+      },
+      onToggleBool: (name, value, cx) => {
+        if (this.formBusy) return;
+        this.formAnswers = { ...this.formAnswers, [name]: value };
+        this.formSubmitted = false;
+        this.persistForm([`${name}=${value}`], cx, { touched: [name] });
+      },
+      onToggleMulti: (name, value, cx) => {
+        if (this.formBusy) return;
+        const prev = Array.isArray(this.formAnswers[name]) ? this.formAnswers[name] : [];
+        const next = prev.includes(value) ? prev.filter((v) => v !== value) : [...prev, value];
+        this.formAnswers = { ...this.formAnswers, [name]: next };
+        this.formSubmitted = false;
+        this.persistForm([`${name}=${next.join(",")}`], cx, { touched: [name] });
+      },
+      onSubmit: (block, cx) => {
+        if (this.formBusy) return;
+        const touched = [];
+        const entries = (block.fields ?? []).map((f) => {
+          touched.push(f.name);
+          const raw = f.kind === "field" ? (this.formInputs.get(f.name)?.value() ?? this.formAnswers[f.name] ?? "")
+            : this.formAnswers[f.name];
+          const val = Array.isArray(raw) ? raw.join(",") : String(raw ?? "").replace(/\r\n?/g, "\n").trim();
+          return `${f.name}=${val}`;
+        });
+        this.persistForm(entries, cx, { submit: true, touched });
+      },
+      onDeliver: (block, cx) => this.deliverForm(block, cx),
+    };
+  }
+
+  toggleAppendix(sectionId, cx) {
+    if (this.openAppendices.has(sectionId)) this.openAppendices.delete(sectionId);
+    else this.openAppendices.add(sectionId);
+    this.uiRevision++;
+    this.notify(cx);
+  }
+
+  toggleStateFilter(blockId, groupIndex, cx) {
+    if (groupIndex == null) this.stateFilters.delete(blockId);
+    else this.stateFilters.set(blockId, groupIndex);
+    this.uiRevision++;
+    this.notify(cx);
+  }
+
+  async verifyLocalPath(path, cwd) {
+    if (this.inspectPath) return this.inspectPath(path, cwd);
+    if (this.platform === "windows") return { realPath: path, realCwd: cwd, isRegularFile: false, mode: null, verified: false };
+    const realpathBin = this.platform === "macos" ? "/bin/realpath" : "realpath";
+    const rp = await exec(realpathBin, ["--", path], { timeout: 3000 }).catch(() => null);
+    if (!rp || rp.code !== 0 || !rp.stdout?.trim()) {
+      return { realPath: path, realCwd: null, isRegularFile: false, mode: null, verified: false };
+    }
+    const realPath = rp.stdout.trim();
+    let realCwd = null;
+    if (cwd) {
+      const rc = await exec(realpathBin, ["--", cwd], { timeout: 3000 }).catch(() => null);
+      if (rc?.code === 0 && rc.stdout?.trim()) realCwd = rc.stdout.trim();
+    }
+    const statArgs = this.platform === "macos" ? ["-f", "%HT|%Op", realPath] : ["-c", "%F|%a", realPath];
+    const st = await exec(this.platform === "macos" ? "/usr/bin/stat" : "stat", statArgs, { timeout: 3000 }).catch(() => null);
+    let isRegularFile = false, mode = null;
+    if (st?.code === 0 && st.stdout?.trim()) {
+      const [kind, octal] = st.stdout.trim().split("|");
+      isRegularFile = /regular file/i.test(kind ?? "");
+      const parsed = Number.parseInt(octal ?? "", 8);
+      if (Number.isFinite(parsed)) mode = parsed;
+    }
+    return { realPath, realCwd, isRegularFile, mode, verified: Boolean(st?.code === 0) };
+  }
+
+  openLink(rawUrl, cx, { confirmed = false, background = false } = {}) {
+    const target = resolveLinkTarget(rawUrl, { cwd: this.model?.author?.cwd ?? null, homeDir: this.homeDir });
+    this.linkError = null;
+    this.linkNotice = null;
+    this.pendingLink = null;
+    if (target.kind === "blocked") {
+      this.linkError = target.reason;
+      this.notify(cx);
+      return;
+    }
+    if (target.kind === "anchor") {
+      const frag = target.fragment.toLowerCase();
+      const match = this.model?.sections.find((s) => s.id.toLowerCase() === frag ||
+        (s.title?.t ?? "").trim().toLowerCase().replace(/\s+/g, "-") === frag);
+      if (match) this.jump(match.id, cx);
+      return;
+    }
+    if (target.kind === "web") {
+      try {
+        if (typeof cx?.open_url === "function") cx.open_url(target.url);
+        else throw new Error("open_url unavailable");
+      } catch {
+        this.linkError = `링크를 열지 못했습니다 · ${target.url}`;
+        this.notify(cx);
+      }
+      return;
+    }
+    const data = this.data;
+    const cwd = this.model?.author?.cwd ?? null;
+    cx.spawn(async (cx) => {
+      const info = await this.verifyLocalPath(target.path, cwd);
+      if (this.data !== data) return;
+      const openPath = info.realPath || target.path;
+      if (isBlockedExecutable(openPath, info)) {
+        this.linkError = "실행 파일은 링크로 직접 열 수 없습니다";
+        this.notify(cx);
+        return;
+      }
+      const reallyInside = info.verified && isPathInside(openPath, info.realCwd);
+      if (!reallyInside && !confirmed) {
+        this.pendingLink = { rawUrl, target: { ...target, path: openPath, inWorkspace: false }, background };
+        this.notify(cx);
+        return;
+      }
+      const { cmd, args } = openLocalCommand(this.platform, openPath, { background });
+      let failed = null;
+      try {
+        const out = await exec(cmd, args, { timeout: 10000 });
+        if (out.code !== 0) failed = `파일을 열지 못했습니다 · ${target.display}`;
+      } catch {
+        failed = `파일을 열지 못했습니다 · ${target.display}`;
+      }
+      if (this.data !== data) return;
+      if (this.linkError !== failed) {
+        this.linkError = failed;
+        this.notify(cx);
+      }
+    });
+  }
+
+  copyLink(rawUrl, cx) {
+    this.linkError = null;
+    try {
+      if (typeof cx?.write_to_clipboard === "function") {
+        cx.write_to_clipboard(rawUrl);
+        this.linkNotice = `링크 주소를 복사했습니다 · ${rawUrl}`;
+        this.notify(cx);
+      }
+    } catch { /* ignore clipboard errors */ }
+  }
+
+  textFocused() {
+    return Boolean(this.comments.focused || this.formFocused);
+  }
+
   move(key, cx) {
+    if (key === "escape" && this.pendingLink) {
+      this.pendingLink = null;
+      this.notify(cx);
+      return true;
+    }
+    if (this.formFocused) {
+      if (key === "escape") {
+        this.formFocused.blur();
+        this.formFocused = null;
+        this.comments.focus();
+        this.notify(cx);
+        return true;
+      }
+      return false;
+    }
     const blocks = this.flow === "step" ? this.stepSection?.blocks ?? [] : undefined;
     if (this.comments.key(key, cx, blocks)) return true;
     if (this.comments.focused) return false;
@@ -311,7 +682,8 @@ export class Viewer {
     const previous = this.heights.get(id);
     if (h === previous) return;
     this.heights.set(id, h);
-    if (id === OVERVIEW && this.plan.variant !== "leads" && h > this.plan.height + 1 && this.plan.fit.groups.some((g) => g.blocks.length)) {
+    if (id === OVERVIEW && this.plan.variant !== "leads" && !this.comments?.hasHeaderUi?.() &&
+        h > this.plan.height + 1 && this.plan.fit.groups.some((g) => g.blocks.length)) {
       this.plan.fit = fitOverview(this.model, this.plan.width, this.plan.height, this.plan.fit.folded.length + 1, this.plan.variant);
     }
     if (this.stepBlock && id === this.stepSection?.id) {
@@ -323,60 +695,145 @@ export class Viewer {
     this.notify(cx);
   }
 
-  overview(t, width) {
+  overview(t, width, { stepped = false } = {}) {
     const { head } = this.model;
+    const comments = this.comments;
+    const onOpenLink = (url, cx) => this.openLink(url, cx);
+    const solidBg = t.solid ?? t.accent, solidFg = t.solid_foreground ?? t.surface;
     const callout = (caption, body, color) => h_flex().gap(8).items_start().min_w(0)
       .child(label(caption, color, 11).font_semibold().flex_none())
       .child(div().flex_1().min_w(0).child(body));
-    const view = v_flex().w(width).max_w(width).min_w(0).gap(8)
+    // Render selectable header statements so readers can drag-select any phrase
+    // (e.g. a term inside the hero verdict) and ask, comment, or highlight directly.
+    const headSelectable = (field, value, style) => {
+      const id = headAnchorId(field);
+      const hb = { id, kind: "head", md: value.t };
+      const view = markdown(value.t, value.marks, `${OVERVIEW}-${field}-md`, t, {
+        ...style, color: tone(t, value.m) ?? style.color ?? t.foreground,
+        selectable: true, onOpenLink,
+      });
+      view.on_selection_change((selection, cx) => comments.onSelection(hb, selection, cx));
+      for (const item of comments.highlights(id)) {
+        const fill = item.kind === "highlight" ? highlightFill(t.ansi3, t.selected) : t.selected;
+        view.highlight_range(item.start, item.end, fill);
+      }
+      return value.tag ? v_flex().gap(4).child(view).child(chip(value.tag, t, tone(t, value.tag))) : view;
+    };
+    const headDecorated = (field, node) => comments.decorate(t, headAnchorId(field), null, node, { hidePrompts: true });
+    const view = v_flex().w(width).max_w(width).min_w(0).gap(10)
       .child(h_flex().items_start().gap(8)
-        .child(chip(head.status_label, t, statusColor(t, head.status)).flex_none())
-        .child(div().min_w(0).flex_1().child(typed(head.title, `${OVERVIEW}-title`, t, { weight: 600 }))));
+        .child(chip(head.status_label, t, statusColor(t, head.status)).font_semibold().flex_none())
+        .child(div().min_w(0).flex_1().child(typed(head.title, `${OVERVIEW}-title`, t, { size: 15, weight: 600, onOpenLink }))));
     const order = overviewOrder(this.plan.variant);
     for (const part of order.slice(0, order.indexOf("sections"))) {
-      if (part === "verdict") view.child(typed(head.verdict, `${OVERVIEW}-verdict`, t, { size: 22, weight: 600 }));
+      // Tier 2 (context): goal stays above verdict by contract, styled quietly so verdict leads visually.
+      if (part === "goal" && head.goal) view.child(headDecorated("goal", callout("목표",
+        headSelectable("goal", head.goal, { size: 12, color: t.muted }), t.dim)
+        .pl(8).border_l_2().border_color(t.border)));
+      // Tier 1 (hero): verdict owns the screen through size, contrast, and breathing room.
+      if (part === "verdict") view.child(headDecorated("verdict", div().py(2).child(
+        headSelectable("verdict", head.verdict, { size: 22, weight: 600 }))));
+      // Tier 1 (action): ask sits in a lifted accent card with a solid badge.
       if (part === "ask") view.child(head.ask
-        ? callout("할 일", typed(head.ask, `${OVERVIEW}-ask`, t, { weight: 600 }), t.accent)
-          .px(8).py(6).rounded(5).border_1().border_color(t.accent).bg(t.surface)
-        : label("할 일 없음", t.muted, 12));
-      if (part === "risk" && head.risk) view.child(callout("뒤집힐 수 있는 곳", typed(head.risk, `${OVERVIEW}-risk`, t, { size: 12, color: t.muted }), tone(t, "?")));
-    }
-    view.child(div().h(1).w_full().bg(t.border));
-    const options = { prefix: OVERVIEW, t, width, overview: true };
-    const leads = this.plan.variant === "leads";
-    for (const [i, g] of this.plan.fit.groups.entries()) {
-      const group = v_flex().gap(4).min_w(0)
-        .child(h_flex().id(`${OVERVIEW}-jump-${g.section}`).gap(8).items_start().rounded(4).cursor_pointer()
-          .hover((s) => s.bg(t.hover)).on_mouse_down("left", stop).on_click((_e, cx) => this.jump(g.section, cx))
-          .child(label(titleNumber(i + 1), t.accent, 11).w(20).flex_none())
-          .child(div().flex_1().min_w(0).when(leads, (e) => e.h(20).overflow_hidden())
-            .child(typed(leads ? g.lead ?? g.title : g.title, `${OVERVIEW}-title-${g.section}`, t,
-              { size: leads ? 13 : 14, weight: leads ? 400 : 600 })))
-          .when(!leads, (e) => e.child(label(g.collapsed ? "본문에서 보기 ›" : g.folded.join(" · "), t.dim, 10)
-            .max_w(width < 600 ? 86 : 220).truncate()))
-          .when(leads && Boolean(g.lead), (e) => e.tooltip(g.lead.t)));
-      if (!leads && !g.blocks.length && g.lead) group.child(typed(g.lead, `${OVERVIEW}-lead-${g.section}`, t, { color: t.muted }));
-      for (const { block, mode, todo } of g.blocks) {
-        if (!todo) group.child(renderBlock(block, { ...options, mode }));
-        else if (width >= SIDE_BY_SIDE) {
-          const side = Math.floor((width - 12) * 0.38), primary = width - 12 - side;
-          group.child(h_flex().gap(12).items_start()
-            .child(div().w(primary).flex_none().child(renderBlock(block, { ...options, width: primary, mode })))
-            .child(div().w(side).flex_none().child(renderBlock(todo, { ...options, width: side, mode: "compact" }))));
-        } else group.child(renderBlock(block, { ...options, mode }))
-          .child(renderBlock(todo, { ...options, mode: "compact" }));
+        ? headDecorated("ask", h_flex().gap(8).items_start().min_w(0).px(12).py(9).rounded(6)
+          .border_1().border_color(t.accent).bg(t.raised)
+          .child(label("할 일", solidFg, 11).font_semibold().px(6).rounded(4).bg(solidBg).flex_none())
+          .child(div().flex_1().min_w(0).child(headSelectable("ask", head.ask, { size: 13, weight: 600 }))))
+        : label("할 일 없음", t.dim, 12));
+      // Tier 2 (caveat): risk and open-unknown cue sit directly beneath verdict/ask so qualifiers are never missed.
+      if (part === "risk" && head.risk) view.child(headDecorated("risk", callout("결론이 달라질 수 있는 조건",
+        headSelectable("risk", head.risk, { size: 12, color: t.muted }), tone(t, "?"))
+        .px(10).py(6).rounded(5).bg(t.raised).border_l_2().border_color(tone(t, "?"))));
+      if (part === "risk" && !head.risk && head.gaps.length > 0 && order.includes("gaps")) {
+        view.child(callout("아직 확인하지 못한 사항",
+          label(`${head.gaps.length}건 · 아래에서 확인하세요`, t.muted, 12), tone(t, "?"))
+          .px(10).py(6).rounded(5).bg(t.raised).border_l_2().border_color(tone(t, "?")));
       }
-      view.child(group);
+    }
+    const sectionMap = new Map((this.model.sections ?? []).map((s) => [s.id, s]));
+    const decisionState = (blockId) => {
+      const dec = comments.history?.decisions?.find((d) => d.block === blockId);
+      return dec && dec.pickedIndex != null ? "done" : "pending";
+    };
+    const renderTocChip = (badge) => {
+      if (badge.tone === "accent") {
+        return label(badge.text, t.accent, 11).font_semibold().px(6).py(1).rounded(4)
+          .bg(t.surface).border_1().border_color(t.accent).flex_none();
+      }
+      if (badge.tone === "ok") {
+        const ok = tone(t, "+") ?? t.accent;
+        return label(badge.text, ok, 11).font_semibold().px(6).py(1).rounded(4)
+          .bg(t.surface).border_1().border_color(ok).flex_none();
+      }
+      if (badge.tone === "warn" || badge.tone === "bad") {
+        const c = tone(t, badge.tone === "bad" ? "!" : "?") ?? t.muted;
+        return label(badge.text, c, 11).font_semibold().px(6).py(1).rounded(4)
+          .bg(t.surface).border_1().border_color(c).flex_none();
+      }
+      return label(badge.text, t.dim, 11).px(5).py(1).rounded(4).bg(t.surface).flex_none();
+    };
+    if (!stepped) {
+      // In scroll mode, avoid duplicating full body blocks above the body; render a crisp clickable TOC
+      // with right-aligned action/status micro-badges (e.g. `결정 필요 1`, `미확인 1`, `응답 필요`).
+      if (this.plan.fit.groups.length > 0) {
+        const toc = v_flex().id(`${OVERVIEW}-toc`).min_w(0).p(8).gap(2).rounded(8)
+          .bg(t.raised).border_1().border_color(t.border)
+          .child(h_flex().px(6).pb(4).items_center().justify_between()
+            .child(label("목차", t.muted, 11).font_semibold())
+            .child(label("항목을 누르면 본문으로 이동합니다", t.dim, 11)));
+        for (const [i, g] of this.plan.fit.groups.entries()) {
+          const badges = tocBadges(sectionMap.get(g.section), { decisionState, formSubmitted: this.formSubmitted });
+          toc.child(h_flex().id(`${OVERVIEW}-jump-${g.section}`).gap(8).items_center().px(6).py(5).rounded(5).cursor_pointer()
+            .hover((s) => s.bg(t.hover)).on_mouse_down("left", stop).on_click((_e, cx) => this.jump(g.section, cx))
+            .child(label(titleNumber(i + 1), t.accent, 11).font_semibold().w(20).flex_none())
+            .child(div().flex_1().min_w(0).child(label(g.title?.t ?? "", t.foreground, 13).font_medium().truncate()))
+            .children(badges.map(renderTocChip))
+            .child(label("›", t.dim, 12).flex_none()));
+        }
+        view.child(toc);
+      }
+    } else {
+      view.child(div().h(1).w_full().bg(t.border));
+      const options = {
+        prefix: OVERVIEW, t, width, overview: true, onOpenLink, form: this.formController(),
+        decisionAction: (block, row, name) => comments.decisionAction?.(block, row, name) ?? null,
+      };
+      const leads = this.plan.variant === "leads";
+      for (const [i, g] of this.plan.fit.groups.entries()) {
+        const badges = tocBadges(sectionMap.get(g.section), { decisionState, formSubmitted: this.formSubmitted });
+        const group = v_flex().gap(4).min_w(0)
+          .child(h_flex().id(`${OVERVIEW}-jump-${g.section}`).gap(8).items_center().px(4).py(3).rounded(5).cursor_pointer()
+            .hover((s) => s.bg(t.hover)).on_mouse_down("left", stop).on_click((_e, cx) => this.jump(g.section, cx))
+            .child(label(titleNumber(i + 1), t.accent, 11).font_semibold().w(20).flex_none())
+            .child(div().flex_1().min_w(0).when(leads, (e) => e.h(20).overflow_hidden())
+              .child(typed(leads ? g.lead ?? g.title : g.title, `${OVERVIEW}-title-${g.section}`, t,
+                { size: leads ? 13 : 14, weight: leads ? 400 : 600, onOpenLink })))
+            .children(badges.map(renderTocChip))
+            .when(leads && Boolean(g.lead), (e) => e.tooltip(g.lead.t)));
+        if (!leads && !g.blocks.length && g.lead) group.child(div().pl(32)
+          .child(typed(g.lead, `${OVERVIEW}-lead-${g.section}`, t, { size: 12, color: t.muted, onOpenLink })));
+        for (const { block, mode, todo } of g.blocks) {
+          if (!todo) group.child(renderBlock(block, { ...options, mode }));
+          else if (width >= SIDE_BY_SIDE) {
+            const side = Math.floor((width - 12) * 0.38), primary = width - 12 - side;
+            group.child(h_flex().gap(12).items_start()
+              .child(div().w(primary).flex_none().child(renderBlock(block, { ...options, width: primary, mode })))
+              .child(div().w(side).flex_none().child(renderBlock(todo, { ...options, width: side, mode: "compact" }))));
+          } else group.child(renderBlock(block, { ...options, mode }))
+            .child(renderBlock(todo, { ...options, mode: "compact" }));
+        }
+        view.child(group);
+      }
     }
     if (order.includes("gaps") && head.gaps.length) {
       const items = (width >= SIDE_BY_SIDE ? h_flex() : v_flex()).gap(8).items_start();
       head.gaps.forEach((g, i) => items.child(h_flex().gap(4).min_w(0)
         .when(width >= SIDE_BY_SIDE, (e) => e.flex_1()).child(label("•", tone(t, "?"), 11))
-        .child(div().flex_1().min_w(0).child(typed(g, `${OVERVIEW}-gap-${i}`, t, { size: 12 })))));
-      view.child(v_flex().p(8).gap(4).rounded(5).bg(t.surface).border_l_2().border_color(tone(t, "?"))
-        .child(label(`자료가 답하지 못한 것  ${head.gaps.length}`, tone(t, "?"), 12).font_semibold()).child(items));
+        .child(div().flex_1().min_w(0).child(typed(g, `${OVERVIEW}-gap-${i}`, t, { size: 12, color: t.muted, onOpenLink })))));
+      view.child(v_flex().p(10).gap(6).rounded(6).bg(t.raised).border_l_2().border_color(tone(t, "?"))
+        .child(label(`아직 확인하지 못한 사항  ${head.gaps.length}`, tone(t, "?"), 12).font_semibold()).child(items));
     }
-    return v_flex().id(OVERVIEW).w_full().items_center().flex_none().py(12)
+    return v_flex().id(OVERVIEW).w_full().items_center().flex_none().py(14)
       .on_size_change(({ height }, cx) => this.measure(OVERVIEW, height, cx)).child(view);
   }
 
@@ -396,29 +853,104 @@ export class Viewer {
     });
   }
 
-  fullSection(section, width, t, index, counts) {
+  fullSection(section, width, t, index, counts, { stepped = false, findingNumber = null } = {}) {
     const id = `artifact-body-${section.id}`;
-    const view = v_flex().w(width).min_w(0).gap(12).py(16).border_t_1().border_color(t.border);
+    const role = sectionRole(section);
+    const onOpenLink = (url, cx) => this.openLink(url, cx);
     const size = (map, key) => ({ height }, cx) => {
       const h = unzoom(height);
       if (h !== map.get(key)) { map.set(key, h); this.notify(cx); }
     };
-    if (section.title) view.child(h_flex().id(`${id}-heading`).gap(8).items_start()
-      .on_size_change(size(this.headingHeights, section.id))
-      .child(label(section.level === 2 ? titleNumber(index + 1) : "↳", t.accent, 11).w(20).flex_none())
-      .child(div().flex_1().min_w(0).child(typed(section.title, `${id}-title`, t, { size: 17, weight: 600 }))));
     const comments = this.comments;
-    const options = { prefix: id, t, width: Math.max(1, width - GUTTER), rowGutter: GUTTER, ruler: this.ruler,
+    const hidePrompts = role === "sources";
+    const baseOptions = (innerWidth, extra = {}) => ({
+      prefix: id, t, width: Math.max(1, innerWidth - GUTTER), rowGutter: GUTTER, ruler: this.ruler,
       decorateRow: (block, row, node) => comments.decorate(t, block, row, node),
-      decorateBlock: (block, node) => comments.decorate(t, block.id, null, node)
+      decorateBlock: (block, node) => comments.decorate(t, block.id, null, node, { hidePrompts })
         .on_size_change(size(this.blockHeights, block.id)),
       pinHighlights: (block) => comments.highlights(block),
       onSelection: (block, selection, cx) => comments.onSelection(block, selection, cx),
-      onOpenVideo: (file, cx) => this.openVideo(file, cx) };
-    for (const block of section.blocks) {
-      view.child(renderBlock(block, options));
-      counts[block.kind] = (counts[block.kind] ?? 0) + 1;
+      onOpenVideo: (file, cx) => this.openVideo(file, cx),
+      onOpenLink,
+      decisionAction: (block, row, name) => comments.decisionAction(block, row, name),
+      onToggleStateFilter: (blockId, group, cx) => this.toggleStateFilter(blockId, group, cx),
+      form: this.formController(),
+      ...extra,
+    });
+    const renderBlocksInto = (container, innerWidth, extra = {}) => {
+      for (const block of section.blocks) {
+        const opts = baseOptions(innerWidth, {
+          ...extra,
+          stateFilter: block.kind === "states" ? this.stateFilters.get(block.id) ?? null : null,
+        });
+        container.child(renderBlock(block, opts));
+        counts[block.kind] = (counts[block.kind] ?? 0) + 1;
+      }
+    };
+
+    // Tier 3 (sources): compact muted footer card with direct click / Cmd-click source chips.
+    if (role === "sources") {
+      const links = [];
+      const seen = new Set();
+      for (const block of section.blocks) {
+        if (block.kind !== "prose") continue;
+        for (const item of extractSourceLinks(block.md)) {
+          if (!seen.has(item.target)) { seen.add(item.target); links.push(item); }
+        }
+      }
+      const box = v_flex().w(width).min_w(0).p(12).gap(8).rounded(8).bg(t.raised).border_1().border_color(t.border)
+        .child(h_flex().id(`${id}-heading`).gap(6).items_center().min_w(0)
+          .on_size_change(size(this.headingHeights, section.id))
+          .child(label(section.title?.t ?? "출처", t.muted, 12).font_semibold())
+          .when(links.length > 0, (e) => e.child(label(`링크 ${links.length}개`, t.dim, 11).px(5).rounded(4).bg(t.surface)))
+          .child(div().flex_1())
+          .when(links.length > 0, (e) => e.child(label("클릭: 열기 · ⌘클릭: 배경에서 열기 · 우클릭: 복사", t.dim, 11))));
+      if (links.length > 0) {
+        box.child(h_flex().flex_wrap().gap(6).min_w(0).children(links.map((link, i) =>
+          h_flex().id(`artifact-source-link-${section.id}-${i}`).gap(4).items_center().px(8).py(4).rounded(5)
+            .bg(t.background ?? t.surface).border_1().border_color(t.border).cursor_pointer()
+            .hover((s) => s.bg(t.hover ?? t.selected))
+            .tooltip(`클릭: 열기 · ⌘클릭: 배경에서 열기 · 우클릭: 주소 복사 · ${link.target}`)
+            .on_mouse_down("left", stop)
+            .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.copyLink(link.target, cx); })
+            .on_click((e, cx) => this.openLink(link.target, cx, { background: Boolean(e?.modifiers?.platform) }))
+            .child(label(link.label, t.foreground, 12).font_medium())
+            .child(label("↗", t.accent, 11).flex_none()))));
+      }
+      renderBlocksInto(box, Math.max(1, width - 24), { proseSize: 12, proseColor: t.muted });
+      return v_flex().id(id).w_full().items_center().flex_none().pt(10).pb(20)
+        .on_size_change(({ height }, cx) => this.measure(section.id, height, cx)).child(box);
     }
+
+    // Tier 3 (appendix): collapsed by default so reference details never drown main findings.
+    if (role === "appendix") {
+      const open = stepped || this.openAppendices.has(section.id);
+      const box = v_flex().w(width).min_w(0).rounded(8).bg(t.raised).border_1().border_color(t.border).overflow_hidden()
+        .child(h_flex().id(`artifact-appendix-toggle-${section.id}`).gap(8).items_center().px(12).py(9)
+          .role("button").cursor_pointer().hover((s) => s.bg(t.hover ?? t.selected))
+          .on_size_change(size(this.headingHeights, section.id))
+          .on_mouse_down("left", stop).on_click((_e, cx) => this.toggleAppendix(section.id, cx))
+          .child(label(`${open ? "▾" : "▸"} 참고 부록`, t.muted, 11).font_semibold().px(6).rounded(4).bg(t.surface).flex_none())
+          .child(div().flex_1().min_w(0).child(label(section.title?.t ?? "부록", t.muted, 13).font_semibold().truncate()))
+          .child(label(`항목 ${section.blocks.length}개`, t.dim, 11).flex_none())
+          .child(label(open ? "접기" : "펼치기", t.accent, 11).font_medium().flex_none()));
+      if (open) {
+        const inner = v_flex().px(12).pb(12).pt(8).gap(10).min_w(0).border_t_1().border_color(t.border);
+        renderBlocksInto(inner, Math.max(1, width - 24), { proseSize: 13, proseColor: t.muted });
+        box.child(inner);
+      }
+      return v_flex().id(id).w_full().items_center().flex_none().pt(8).pb(8)
+        .on_size_change(({ height }, cx) => this.measure(section.id, height, cx)).child(box);
+    }
+
+    // Tier 1-2 (finding): numbered findings with clear rhythm and visual dominance.
+    const view = v_flex().w(width).min_w(0).gap(12).py(18).border_t_1().border_color(t.border);
+    if (section.title) view.child(h_flex().id(`${id}-heading`).gap(8).items_start()
+      .on_size_change(size(this.headingHeights, section.id))
+      .child(label(section.level === 2 ? titleNumber(findingNumber ?? (index + 1)) : "참고", t.accent, 11)
+        .font_semibold().px(5).rounded(4).bg(t.raised).flex_none())
+      .child(div().flex_1().min_w(0).child(typed(section.title, `${id}-title`, t, { size: 17, weight: 600, onOpenLink }))));
+    renderBlocksInto(view, width);
     return v_flex().id(id).w_full().items_center().flex_none()
       .on_size_change(({ height }, cx) => this.measure(section.id, height, cx)).child(view);
   }
@@ -426,14 +958,18 @@ export class Viewer {
   renderContent({ t, width, stepped, selected }) {
     const start = this.qa && !this.frame ? Date.now() : null;
     const counts = {};
+    let findingRank = 0;
+    const ranks = new Map(this.model.sections.map((s) => [s.id, sectionRole(s) === "finding" ? ++findingRank : null]));
     const report = v_flex().relative().w_full().flex_none()
-      .when(!stepped || !selected, (e) => e.child(this.overview(t, width)))
+      .when(!stepped || !selected, (e) => e.child(this.overview(t, width, { stepped })))
       .when(!stepped && this.model.sections.length > 0, (e) => e.child(h_flex().id("artifact-body-divider")
         .w_full().h(BODY_DIVIDER_HEIGHT).flex_none().justify_center()
         .child(h_flex().w(width).px(8).items_center().bg(t.raised)
           .child(label("본문", t.muted, 11).font_semibold()))))
-      .children(stepped ? selected ? [this.fullSection(selected, width, t, this.step - 1, counts)] : []
-        : this.model.sections.map((s, i) => this.fullSection(s, width, t, i, counts)));
+      .children(stepped ? selected ? [this.fullSection(selected, width, t, this.step - 1, counts,
+        { stepped: true, findingNumber: ranks.get(selected.id) })] : []
+        : this.model.sections.map((s, i) => this.fullSection(s, width, t, i, counts,
+          { stepped: false, findingNumber: ranks.get(s.id) })));
     if (this.qa) this.blocksDrawn = counts;
     if (start !== null) {
       const build = Date.now() - start;
@@ -452,7 +988,7 @@ export class Viewer {
     const comments = this.comments;
     const recipient = comments.choice?.recipient;
     const key = [this.model, this.plan.fit, input.width, input.stepped, input.selected, section, this.ruler,
-      comments.renderRevision, comments.deliveryItems, recipient?.address, recipient?.created_ms,
+      this.uiRevision, comments.renderRevision, comments.deliveryItems, recipient?.address, recipient?.created_ms,
       JSON.stringify([input.t, ...(comments.draftEntries ?? [])])];
     const redraw = !this.contentKey || key.some((value, i) => value !== this.contentKey[i]);
     this.contentKey = key;
@@ -496,6 +1032,28 @@ export class Viewer {
     const report = this.document({ t, width, stepped, selected }, section, cx);
     const view = v_flex().min_w(0).min_h(0).flex_1()
       .when(Boolean(this.comments.error), (e) => e.child(label(this.comments.error, t.blocked, 11).px(8)))
+      .when(Boolean(this.pendingLink), (e) => {
+        const pending = this.pendingLink;
+        const solidBg = t.solid ?? t.accent, solidFg = t.solid_foreground ?? t.surface;
+        return e.child(h_flex().gap(8).px(10).py(6).items_center().bg(t.raised).border_b_1().border_color(t.border)
+          .child(label(`작업 폴더 바깥 파일 열기 · ${pending.target.path}`, t.foreground, 11).flex_1().truncate())
+          .child(div().id("artifact-link-confirm").px(8).py(3).rounded(4).bg(solidBg).text_color(solidFg)
+            .text_size(11).font_semibold().cursor_pointer()
+            .on_mouse_down("left", stop)
+            .on_click((_ev, cx) => this.openLink(pending.rawUrl, cx, { confirmed: true, background: pending.background }))
+            .child("열기"))
+          .child(chip("취소", t, t.muted).id("artifact-link-cancel").cursor_pointer()
+            .on_mouse_down("left", stop)
+            .on_click((_ev, cx) => { this.pendingLink = null; this.notify(cx); })));
+      })
+      .when(Boolean(this.linkError), (e) => e.child(h_flex().gap(8).px(8).py(4).items_center().bg(t.raised)
+        .child(label(this.linkError, t.blocked, 11).flex_1())
+        .child(chip("닫기", t, t.muted).id("artifact-link-error-close").cursor_pointer()
+          .on_click((_e, cx) => { this.linkError = null; this.notify(cx); }))))
+      .when(Boolean(this.linkNotice), (e) => e.child(h_flex().gap(8).px(8).py(4).items_center().bg(t.raised)
+        .child(label(this.linkNotice, t.muted, 11).flex_1().truncate())
+        .child(chip("닫기", t, t.muted).id("artifact-link-notice-close").cursor_pointer()
+          .on_click((_e, cx) => { this.linkNotice = null; this.notify(cx); }))))
       .when(this.videoError === true, (e) => e.child(label("동영상을 열지 못했습니다", t.blocked, 11).px(8)))
       .when(Boolean(this.pendingVersion), (e) => e.child(h_flex().gap(8).px(8)
         .child(label(`v${this.pendingVersion} 발행됨 · 핀 초안을 저장하거나 닫은 뒤 불러오세요`, t.muted, 11))

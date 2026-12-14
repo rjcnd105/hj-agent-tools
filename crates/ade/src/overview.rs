@@ -40,7 +40,9 @@ fn anomaly(b: &Block) -> bool {
 
 pub fn projection_mode(b: &Block) -> Option<&'static str> {
     match b.data {
-        BlockData::Stats { .. } | BlockData::Decision { .. } => Some("full"),
+        BlockData::Stats { .. } | BlockData::Decision { .. } | BlockData::Form { .. } => {
+            Some("full")
+        }
         BlockData::Trace { .. } => Some("bad"),
         BlockData::Compare { .. } => Some("pick"),
         BlockData::States { .. } => Some("band"),
@@ -93,8 +95,12 @@ pub fn build(doc: &Document) -> Overview {
         };
         for b in &s.blocks {
             let fold = match &b.data {
-                BlockData::Stats { .. } | BlockData::Decision { .. } => None,
-                BlockData::States { .. } | BlockData::Table { .. } => Some("표 접힘".into()),
+                BlockData::Stats { .. } | BlockData::Decision { .. } | BlockData::Form { .. } => {
+                    None
+                }
+                BlockData::States { .. }
+                | BlockData::Table { .. }
+                | BlockData::RichTable(_) => Some("표 접힘".into()),
                 BlockData::Trace { rows, .. } => {
                     let n = rows.iter().filter(|r| !r.anomaly).count();
                     (n > 0).then(|| format!("{n}행 접힘"))

@@ -19,6 +19,7 @@ const anchor = (x) => object(x) && str(x.block) && optional(x.row, nat) && optio
   optional(x.range, (r) => object(r) && nat(r.start) && nat(r.end) && r.end > r.start);
 const message = (x) => object(x) && str(x.id) && str(x.body) && nat(x.created_ms);
 const thread = (x) => message(x) && nat(x.version) && bool(x.resolved) && list(x.replies, message) &&
+  optional(x.kind, (k) => k === "pin" || k === "feedback" || k === "highlight") &&
   optional(x.anchor, anchor) && optional(x.entry, str) && optional(x.intent, (intent) => intent === "ask" || intent === "switch");
 const historyEntry = (x) => {
   if (!object(x) || !str(x.kind)) return false;
@@ -49,11 +50,21 @@ export function validReportBlock(b) {
       list(b.rows, (r) => object(r) && text(r.text) && nullable(r.datum, text) && nullable(r.time, str));
     case "compare": return text(b.corner) && list(b.cols, (c) => object(c) && text(c.head)) &&
       list(b.rows, (r) => object(r) && text(r.name) && list(r.cells, text) && r.cells.length === b.cols.length);
-    case "decision": return text(b.q) && list(b.opts, (r) => object(r) && text(r.name) && text(r.cons)) &&
+    case "decision": return text(b.q) && list(b.opts, (r) => object(r) && text(r.name) && text(r.cons) &&
+      optional(r.gain, text) && optional(r.cost, text) && optional(r.next, text) && optional(r.revert, text)) &&
       nullable(b.defer, (d) => object(d) && str(d.when) && text(d.what));
     case "todo": return nat(b.open) && list(b.rows, (r) => object(r) && text(r.what) && nullable(r.owner, text) && nullable(r.due, text));
     case "states": return object(b.band) && list(b.band.groups, stateGroup) && nullable(b.band.note, str) &&
       list(b.head, text) && list(b.state_cols, bool) && list(b.rows, (r) => object(r) && list(r.cells, text) && r.cells.length === b.head.length);
+    case "table": {
+      const richCell = (c) => object(c) && text(c.text) && nat(c.colspan) && nat(c.rowspan) && bool(c.covered);
+      const richRow = (r) => object(r) && list(r.cells, richCell);
+      return nat(b.header_columns) && list(b.cols, (c) => object(c) && str(c.type)) &&
+        list(b.head_rows, richRow) && list(b.rows, richRow) && nullable(b.caption, text) && nat(b.verified_formulas);
+    }
+    case "form": return nullable(b.submit, str) && list(b.fields, (f) => object(f) && str(f.name) &&
+      (f.kind === "choice" || f.kind === "check" || f.kind === "field") && text(f.label) &&
+      list(f.options, (o) => object(o) && str(o.value) && str(o.label)));
     default: return false;
   }
 }
@@ -63,7 +74,7 @@ export function validReport(model, id) {
       !nat(model.published_ms) || !author(model.author)) return false;
   const { head, overview } = model;
   if (!object(head) || !text(head.title) || !text(head.verdict) || !str(head.status) || !str(head.status_label) ||
-      !nullable(head.ask, text) || !nullable(head.risk, text) || !list(head.gaps, text) ||
+      !optional(head.goal, text) || !nullable(head.ask, text) || !nullable(head.risk, text) || !list(head.gaps, text) ||
       !list(model.sections, (s) => object(s) && str(s.id) && nat(s.level) && nullable(s.title, text) && list(s.blocks, validReportBlock)) ||
       !list(model.pins, (p) => thread(p) && bool(p.outdated) && nullable(p.location, anchor)) ||
       !list(model.feedback, thread) || !optional(model.history, (rows) => list(rows, historyEntry)) || !list(model.warnings, (w) => object(w) && nat(w.ln) && str(w.code) && str(w.msg))) return false;

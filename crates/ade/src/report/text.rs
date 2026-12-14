@@ -132,6 +132,12 @@ pub(super) fn body(doc: &Document, source: &str, mut visit: impl FnMut(Segment<'
                     for row in rows {
                         inline(&row.option.raw, row.line, &mut visit);
                         inline(&row.consequence.raw, row.line, &mut visit);
+                        for extra in [&row.gain, &row.cost, &row.next, &row.revert]
+                            .into_iter()
+                            .flatten()
+                        {
+                            inline(&extra.raw, row.line, &mut visit);
+                        }
                     }
                 }
                 BlockData::Todo { rows, .. } => {
@@ -139,6 +145,23 @@ pub(super) fn body(doc: &Document, source: &str, mut visit: impl FnMut(Segment<'
                         for cell in [&row.what, &row.owner, &row.due] {
                             inline(&cell.raw, row.line, &mut visit);
                         }
+                    }
+                }
+                BlockData::RichTable(rt) => {
+                    for row in rt.header_rows.iter().chain(&rt.rows) {
+                        for cell in &row.cells {
+                            if !cell.covered {
+                                inline(&cell.cell.raw, row.line, &mut visit);
+                            }
+                        }
+                    }
+                    if let Some(cap) = &rt.caption {
+                        inline(&cap.raw, block.line, &mut visit);
+                    }
+                }
+                BlockData::Form { fields } => {
+                    for f in fields {
+                        inline(&f.label.raw, f.line, &mut visit);
                     }
                 }
                 BlockData::Image { .. } | BlockData::Figure { .. } => {}

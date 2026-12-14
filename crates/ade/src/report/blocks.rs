@@ -9,9 +9,47 @@ pub fn cell(raw: &str) -> Cell {
 }
 
 pub fn cell_with_literals(raw: &str, code_ranges: Vec<std::ops::Range<usize>>) -> Cell {
-    let mut marks = Vec::new();
-    let mut text = String::new();
-    let mut end = 0;
+    let mut hits: Vec<(usize, usize, usize, Mark, Option<&str>)> = Vec::new();
+
+    // 1. Scan `:mark[...]{tone}` strictly per non-code segment so backticks like
+    //    `` `:mark[` :mark[정상] `` can never swallow a real mark after the code span.
+    let mut cursor = 0;
+    let mut segments = Vec::new();
+    for r in &code_ranges {
+        if r.start > cursor {
+            segments.push((cursor, r.start));
+        }
+        cursor = cursor.max(r.end);
+    }
+    if cursor < raw.len() {
+        segments.push((cursor, raw.len()));
+    }
+    let mark_re = re!(r":mark\[([^\]]+)\](?:\{([a-zA-Z가-힣!+?_-]+)\})?");
+    for (seg_start, seg_end) in segments {
+        for m in mark_re.captures_iter(&raw[seg_start..seg_end]) {
+            let whole = m.get(0).unwrap();
+            let inner = m.get(1).unwrap().as_str();
+            let tone = m.get(2).map(|t| t.as_str()).unwrap_or("hl");
+            let mark = match tone {
+                "warn" | "anomaly" | "!" => Mark::Anomaly,
+                "ok" | "good" | "+" => Mark::Good,
+                "unknown" | "?" => Mark::Unknown,
+                "est" | "inferred" | "추정" => Mark::Inferred,
+                "example" | "예시" => Mark::Example,
+                _ => Mark::Highlight,
+            };
+            hits.push((
+                seg_start + whole.start(),
+                seg_start + whole.end(),
+                seg_start + whole.end(),
+                mark,
+                Some(inner),
+            ));
+        }
+    }
+
+    // 2. Scan existing ADE `!`/`+`/`?` and `(추정)`/`(예시)` tokens across `raw`,
+    //    allowing `!` immediately before an inline code span (e.g. !`a -> b`).
     for m in re!(r"(?:^|\s)([!+?])[^\s|()]+|\((추정|예시)\)").captures_iter(raw) {
         let whole = m.get(0).unwrap();
         let (mark, start, remove_end) = if let Some(s) = m.get(1) {
@@ -47,17 +85,43 @@ pub fn cell_with_literals(raw: &str, code_ranges: Vec<std::ops::Range<usize>>) -
         {
             continue;
         }
-        text.push_str(&raw[end..start]);
-        end = remove_end;
+        hits.push((start, remove_end, whole.end(), mark, None));
+    }
+
+    hits.sort_by_key(|h| (h.0, std::cmp::Reverse(h.4.is_some())));
+    let mut marks = Vec::new();
+    let mut text = String::new();
+    let mut out_end = 0usize;
+    let mut byte_pos = 0usize;
+    let mut utf16_pos = 0usize;
+    let mut advance_utf16 = |target: usize| -> usize {
+        if target > byte_pos {
+            utf16_pos += raw[byte_pos..target].encode_utf16().count();
+            byte_pos = target;
+        }
+        utf16_pos
+    };
+
+    for (start, remove_end, whole_end, mark, replacement) in hits {
+        if start < out_end {
+            continue;
+        }
+        text.push_str(&raw[out_end..start]);
+        if let Some(inner) = replacement {
+            text.push_str(inner);
+        }
+        out_end = remove_end;
+        let u_start = advance_utf16(start);
+        let u_end = advance_utf16(whole_end);
         marks.push(MarkSpan {
             mark,
             range: Range {
-                start: raw[..start].encode_utf16().count(),
-                end: raw[..whole.end()].encode_utf16().count(),
+                start: u_start,
+                end: u_end,
             },
         });
     }
-    text.push_str(&raw[end..]);
+    text.push_str(&raw[out_end..]);
     let text = text.trim().to_owned();
     let quantity = quantity(&text);
     Cell {
@@ -347,10 +411,20 @@ pub(super) fn parse(
         "decision" => {
             let mut question = Cell::default();
             let mut question_line = line;
-            let mut options = Vec::new();
+            let mut options: Vec<DecisionRow> = Vec::new();
+            let strip_label = |s: &str, labels: &[&str]| -> String {
+                let s = s.trim();
+                for label in labels {
+                    if let Some(rest) = s.strip_prefix(label) {
+                        return rest.trim().into();
+                    }
+                }
+                s.into()
+            };
             for l in rows {
+                let indented = l.text.starts_with([' ', '\t']);
                 let t = l.text.trim();
-                if let Some(v) = t.strip_prefix("- ") {
+                if !indented && let Some(v) = t.strip_prefix("- ") {
                     let c = split_cells(v, true);
                     if c.len() != 2 || c.iter().any(String::is_empty) {
                         gate.error(
@@ -363,8 +437,41 @@ pub(super) fn parse(
                         options.push(DecisionRow {
                             option: cell(&c[0]),
                             consequence: cell(&c[1]),
+                            gain: None,
+                            cost: None,
+                            next: None,
+                            revert: None,
                             line: l.n,
                         });
+                    }
+                } else if !options.is_empty()
+                    && (t.starts_with("+ ")
+                        || t.starts_with("! ")
+                        || t.starts_with("> ")
+                        || t.starts_with("~ ")
+                        || (indented && t.starts_with("- ")))
+                {
+                    let last = options.last_mut().unwrap();
+                    if let Some(v) = t.strip_prefix("+ ") {
+                        let clean = strip_label(v, &["효과:", "좋아짐:", "좋아지는 점:", "이점:"]);
+                        if !clean.is_empty() {
+                            last.gain = Some(cell(&clean));
+                        }
+                    } else if let Some(v) = t.strip_prefix("! ").or_else(|| t.strip_prefix("- ")) {
+                        let clean = strip_label(v, &["감수:", "감수할 점:", "비용·위험:", "비용:", "위험:"]);
+                        if !clean.is_empty() {
+                            last.cost = Some(cell(&clean));
+                        }
+                    } else if let Some(v) = t.strip_prefix("> ") {
+                        let clean = strip_label(v, &["선택 후:", "선택 시:", "다음:", "다음 작업:", "실행:"]);
+                        if !clean.is_empty() {
+                            last.next = Some(cell(&clean));
+                        }
+                    } else if let Some(v) = t.strip_prefix("~ ") {
+                        let clean = strip_label(v, &["되돌림:", "복구:", "롤백:"]);
+                        if !clean.is_empty() {
+                            last.revert = Some(cell(&clean));
+                        }
                     }
                 } else if !question.raw.is_empty() || !options.is_empty() {
                     gate.error(
@@ -471,7 +578,145 @@ pub(super) fn parse(
                 path: None,
             }
         }
+        "table" => {
+            let (table, _) = super::table::parse_rich_table(a, body, line, gate);
+            BlockData::RichTable(table)
+        }
+        "form" => parse_form(&rows, line, gate),
         _ => unreachable!(),
+    }
+}
+
+fn parse_form(rows: &[Line<'_>], line: usize, gate: &mut Gate) -> BlockData {
+    let mut fields = Vec::new();
+    let mut seen = BTreeSet::new();
+    for l in rows {
+        let c = split_cells(l.text, false);
+        let head = part(&c, 0);
+        let mut head_parts = head.split_whitespace();
+        let kind_str = head_parts.next().unwrap_or("");
+        let name = head_parts.next().unwrap_or("");
+        let extra = head_parts.next();
+        let kind = match kind_str {
+            "choice" => FormFieldKind::Choice,
+            "check" => FormFieldKind::Check,
+            "field" => FormFieldKind::Field,
+            _ => {
+                gate.error(
+                    l.n,
+                    "bad-field",
+                    format!("unknown ::form field type `{kind_str}`"),
+                    "choice layout | 질문 | 안 A | 안 B",
+                );
+                continue;
+            }
+        };
+        if name.is_empty() || extra.is_some() || !re!(r"^[a-z][a-z0-9_-]*$").is_match(name) {
+            gate.error(
+                l.n,
+                "bad-field",
+                format!("invalid ::form field name `{name}`"),
+                "use lowercase letters, digits, '-' or '_' starting with a letter",
+            );
+            continue;
+        }
+        if !seen.insert(name.to_owned()) {
+            gate.error(
+                l.n,
+                "bad-field",
+                format!("duplicate ::form field name `{name}`"),
+                "give every form field a unique name",
+            );
+            continue;
+        }
+        let label_raw = part(&c, 1);
+        if label_raw.is_empty() {
+            gate.error(
+                l.n,
+                "bad-field",
+                format!("::form field `{name}` needs a prompt label"),
+                "choice layout | 어떤 안이 좋은가요? | 안 A | 안 B",
+            );
+            continue;
+        }
+        let mut options = Vec::new();
+        let mut placeholder = None;
+        match kind {
+            FormFieldKind::Choice => {
+                for raw_opt in c.iter().skip(2).filter(|s| !s.is_empty()) {
+                    options.push(parse_form_option(raw_opt));
+                }
+                if options.len() < 2 {
+                    gate.error(
+                        l.n,
+                        "bad-field",
+                        format!("choice field `{name}` needs at least two options"),
+                        "choice layout | 질문 | A: 옵션 1 | B: 옵션 2",
+                    );
+                }
+            }
+            FormFieldKind::Check => {
+                for raw_opt in c.iter().skip(2).filter(|s| !s.is_empty()) {
+                    options.push(parse_form_option(raw_opt));
+                }
+            }
+            FormFieldKind::Field => {
+                let ph = part(&c, 2);
+                if !ph.is_empty() {
+                    placeholder = Some(ph.to_owned());
+                }
+            }
+        }
+        let mut opt_values = BTreeSet::new();
+        for o in &options {
+            if kind == FormFieldKind::Check && o.value.contains(',') {
+                gate.error(
+                    l.n,
+                    "bad-field",
+                    format!("checkbox option value `{}` in `{name}` cannot contain a comma", o.value),
+                    "give the option an ASCII slug prefix: slug: label with comma",
+                );
+            }
+            if !opt_values.insert(o.value.clone()) {
+                gate.error(
+                    l.n,
+                    "bad-field",
+                    format!("duplicate option value `{}` in field `{name}`", o.value),
+                    "give each option a unique value or label",
+                );
+            }
+        }
+        fields.push(FormField {
+            name: name.into(),
+            kind,
+            label: cell(label_raw),
+            options,
+            placeholder,
+            line: l.n,
+        });
+    }
+    if fields.is_empty() && !rows.is_empty() {
+        gate.error(line, "bad-field", "::form has no valid fields", "choice pick | 질문 | A | B");
+    }
+    BlockData::Form { fields }
+}
+
+fn parse_form_option(raw: &str) -> FormOption {
+    let (head, desc) = raw
+        .split_once(" — ")
+        .or_else(|| raw.split_once(" -- "))
+        .map(|(h, d)| (h.trim(), Some(d.trim().to_owned()).filter(|s| !s.is_empty())))
+        .unwrap_or((raw.trim(), None));
+    let value = head
+        .split_once(':')
+        .map(|(slug, _)| slug.trim())
+        .filter(|slug| !slug.is_empty() && slug.len() <= 24 && re!(r"^[A-Za-z0-9_-]+$").is_match(slug))
+        .unwrap_or(head)
+        .to_owned();
+    FormOption {
+        value,
+        label: head.to_owned(),
+        desc,
     }
 }
 

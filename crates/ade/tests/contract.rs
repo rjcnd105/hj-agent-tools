@@ -692,7 +692,10 @@ fn face_goldens_hash(files: &FaceGoldens) -> String {
         hash.update((bytes.len() as u64).to_be_bytes());
         hash.update(bytes);
     }
-    format!("{:x}", hash.finalize())
+    hash.finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn check_face_goldens(dir: &Path, projection: u64, generated: FaceGoldens) {

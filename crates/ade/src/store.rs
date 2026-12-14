@@ -18,6 +18,7 @@ use wait_timeout::ChildExt;
 
 pub mod comments;
 mod drafts;
+pub mod form;
 pub mod log;
 pub use drafts::{draft_owner, publish_line};
 
@@ -264,10 +265,18 @@ fn fingerprint(block: &Block) -> String {
             .replace('\r', "\n")
             .as_bytes(),
     );
-    format!("{:x}", h.finalize())
+    hex_lower(&h.finalize())
+}
+pub(super) fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex_lower(&Sha256::digest(bytes))
 }
 fn unique_id() -> Result<String> {
     let mut bytes = [0; 16];
@@ -314,7 +323,7 @@ fn block_map_on_disk(version: &Path, persist_repairs: bool) -> Result<BlockMap> 
             hash.update(b"\0");
             hash.update((i as u64).to_be_bytes());
             hash.update(block.sha256.as_bytes());
-            let digest = format!("{:x}", hash.finalize());
+            let digest = hex_lower(&hash.finalize());
             block.id = format!("b-{}", &digest[..32]);
         }
         if persist_repairs {
@@ -1240,6 +1249,7 @@ pub fn view(root: &Path, id: &str, cache: Option<&Path>) -> Result<wire::View> {
     view.history = history;
     view.pins = pins;
     view.feedback = feedback;
+    view.form = form::view_state(&dir, &doc);
     Ok(view)
 }
 
@@ -1387,16 +1397,7 @@ pub fn outline(root: &Path, id: &str) -> Result<String> {
     let _lock = lock(root, false)?;
     let m = read_meta(&dir, id)?;
     let (doc, _) = read_revision(&revision_path(&dir, &m), Some(&m.report_sha256))?;
-    let h = &doc.header;
-    let gaps = if h.gaps.is_empty() {
-        "none".to_owned()
-    } else {
-        h.gaps.join(" | ")
-    };
-    let mut out = format!(
-        "# {}\n> {}\nstatus: {}\nask: {}\nrisk: {}\ngaps: {}\n",
-        h.title, h.verdict, h.status, h.ask, h.risk, gaps
-    );
+    let mut out = doc.header.lines();
     for section in &doc.sections {
         if let Some(title) = &section.title {
             writeln!(out, "\n## {title}").unwrap();

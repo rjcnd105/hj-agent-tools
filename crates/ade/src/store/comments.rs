@@ -9,11 +9,12 @@ use std::{
 /// a turn. The measured average is 300 bytes.
 const INLINE_BLOCK: usize = 2048;
 
-#[derive(Clone, Copy, clap::ValueEnum, Deserialize, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Pin,
     Feedback,
+    Highlight,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum, Deserialize, Serialize)]
@@ -288,7 +289,10 @@ impl Threads {
     }
 
     pub fn open_pins(&self) -> usize {
-        self.live.iter().filter(|t| !t.resolved).count()
+        self.live
+            .iter()
+            .filter(|t| !t.resolved && !matches!(t.kind, Kind::Highlight))
+            .count()
     }
 
     fn restore_row_keys(&mut self, dir: &Path, latest: &Document, version: u64) {
@@ -437,6 +441,30 @@ fn locate(
     row_key: Option<&[String]>,
     original: bool,
 ) -> Option<Anchor> {
+    if let Some((text, _, _)) = wire::head_anchor(doc, &anchor.block) {
+        if anchor.row.is_some() {
+            return None;
+        }
+        let Some(quote) = anchor.quote.as_deref() else {
+            return Some(anchor.clone());
+        };
+        if anchor.range.and_then(|r| selected(&text, r)) == Some(quote) {
+            return Some(anchor.clone());
+        }
+        let mut hits = occurrences(&text, quote);
+        let hit = hits.next()?;
+        if hits.next().is_some() {
+            return None;
+        }
+        let start = text[..hit].encode_utf16().count();
+        return Some(Anchor {
+            range: Some(Range {
+                start,
+                end: start + quote.encode_utf16().count(),
+            }),
+            ..anchor.clone()
+        });
+    }
     let same = doc.blocks().find(|b| b.id == anchor.block);
     if let Some(row) = anchor.row {
         let key = row_key?;
@@ -491,6 +519,38 @@ fn locate(
 }
 
 fn prepare_anchor(doc: &Document, anchor: &mut Anchor) -> Result<Option<Vec<String>>> {
+    if let Some((text, _, _)) = wire::head_anchor(doc, &anchor.block) {
+        ensure!(anchor.row.is_none(), "header anchors do not support --row");
+        return match (anchor.quote.as_deref(), anchor.range) {
+            (None, None) => Ok(None),
+            (Some(q), Some(range)) => {
+                ensure!(
+                    !q.trim().is_empty() && selected(&text, range) == Some(q),
+                    "quote does not match its header's view text UTF-16 range"
+                );
+                Ok(None)
+            }
+            (Some(q), None) => {
+                ensure!(!q.trim().is_empty(), "quote cannot be empty");
+                let mut hits = occurrences(&text, q);
+                let hit = hits
+                    .next()
+                    .with_context(|| format!("quote not found in {}", anchor.block))?;
+                ensure!(
+                    hits.next().is_none(),
+                    "quote appears more than once in {}; pass --start and --end",
+                    anchor.block
+                );
+                let start = text[..hit].encode_utf16().count();
+                anchor.range = Some(Range {
+                    start,
+                    end: start + q.encode_utf16().count(),
+                });
+                Ok(None)
+            }
+            (None, Some(_)) => bail!("UTF-16 range requires --quote"),
+        };
+    }
     let b = find_block(doc, &anchor.block)?;
     if let Some(r) = anchor.row {
         ensure!(
@@ -518,7 +578,26 @@ fn prepare_anchor(doc: &Document, anchor: &mut Anchor) -> Result<Option<Vec<Stri
             );
             Ok(None)
         }
-        _ => bail!("quote and UTF-16 range must be provided together"),
+        (Some(q), None) => {
+            let prose = wire::prose_view(b).context("quote is for prose blocks only")?;
+            ensure!(!q.trim().is_empty(), "quote cannot be empty");
+            let mut hits = occurrences(&prose.md, q);
+            let hit = hits
+                .next()
+                .with_context(|| format!("quote not found in block {}", b.id))?;
+            ensure!(
+                hits.next().is_none(),
+                "quote appears more than once in block {}; pass --start and --end",
+                b.id
+            );
+            let start = prose.md[..hit].encode_utf16().count();
+            anchor.range = Some(Range {
+                start,
+                end: start + q.encode_utf16().count(),
+            });
+            Ok(None)
+        }
+        (None, Some(_)) => bail!("UTF-16 range requires --quote"),
     }
 }
 
@@ -628,7 +707,14 @@ pub fn add(root: &Path, artifact_id: &str, input: Add) -> Result<String> {
             m.row.version
         );
     }
-    let (body, intent) = if let Some(entry_id) = &entry {
+    let (body, intent) = if matches!(kind, Kind::Highlight) {
+        ensure!(
+            entry.is_none() && switch.is_none() && prompt.is_none(),
+            "highlight cannot use --entry, --switch, or --prompt"
+        );
+        let note = body.map(|b| b.trim().to_owned()).unwrap_or_default();
+        (note, None)
+    } else if let Some(entry_id) = &entry {
         ensure!(
             matches!(kind, Kind::Feedback) && anchor.is_none(),
             "--entry requires whole-report feedback without --block"
@@ -663,7 +749,15 @@ pub fn add(root: &Path, artifact_id: &str, input: Add) -> Result<String> {
             let (doc, _) = read_revision(&revision_path(&dir, &m), Some(&m.report_sha256))?;
             prepare_anchor(&doc, anchor)?
         }
-        (Kind::Pin, None) => bail!("a pin requires --block"),
+        (Kind::Highlight, Some(anchor)) => {
+            ensure!(
+                anchor.quote.is_some(),
+                "a highlight requires --block and --quote"
+            );
+            let (doc, _) = read_revision(&revision_path(&dir, &m), Some(&m.report_sha256))?;
+            prepare_anchor(&doc, anchor)?
+        }
+        (Kind::Pin | Kind::Highlight, None) => bail!("a pin or highlight requires --block"),
         (Kind::Feedback, Some(_)) => bail!("feedback cannot have an anchor"),
         (Kind::Feedback, None) => None,
     };
@@ -1093,6 +1187,33 @@ fn agent_message(
     }
     if let Some(anchor) = &thread.anchor {
         if let Some(current) = thread.locate(doc, m.row.version) {
+            if let Some((_, label, source)) = wire::head_anchor(doc, &current.block) {
+                writeln!(out, "Header: {label} ({})", current.block).unwrap();
+                if let Some(quote) = &current.quote {
+                    writeln!(out, "At: {quote:?}").unwrap();
+                }
+                let draft = shell_path(&m.source_path);
+                writeln!(
+                    out,
+                    "{body}\nWhen this only asks a question, answer in the reply and change nothing. Otherwise update this header line in the draft and republish."
+                )
+                .unwrap();
+                writeln!(out, "Source:\n{source}\nEnd of source.").unwrap();
+                writeln!(
+                    out,
+                    "Draft: {}\nPublish: {ade} publish --id={artifact_arg} -- {draft}\nNew draft: {}",
+                    m.source_path.display(),
+                    recovery_fix(ade, &m.row.id)
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "Reply: {ade} comment reply --body '<your reply>' -- {}",
+                    shell_arg(&thread.id)
+                )
+                .unwrap();
+                return out;
+            }
             let mut inline = None;
             write!(out, "Block: {}", current.block).unwrap();
             if let Some(row) = current.row {
@@ -1200,7 +1321,7 @@ pub fn list_for_agent(root: &Path, id: &str, open: bool) -> Result<String> {
     let mut out = String::new();
     let ade = ade_invocation(root);
     for thread in &threads.live {
-        if open && thread.resolved {
+        if open && (thread.resolved || (matches!(thread.kind, Kind::Highlight) && thread.body.is_empty() && thread.replies.is_empty())) {
             continue;
         }
         if !out.is_empty() {

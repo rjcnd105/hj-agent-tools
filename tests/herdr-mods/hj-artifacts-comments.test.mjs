@@ -87,7 +87,7 @@ async function commentsHarness() {
   const base = new URL("../../herdr/hj-artifacts/", import.meta.url);
   const mocks = {
     herdr: host, "gpui-kit": host, "gpui-base": host,
-    "./blocks.js": data("export const chip = null, label = null, markdown = null, renderBlock = null, tone = null, typed = null;"),
+    "./blocks.js": data("export const chip = null, highlightFill = null, label = null, markdown = null, renderBlock = null, tone = null, typed = null;"),
     "./scroller.js": data("export class Scroller { setTop(top) { this.top = top; } }; export const unzoom = null;"),
     "./comment-delivery.js": data("export const canRetryDelivery = () => false, deliveryRecoveryAt = () => null, needsDeliveryStatus = () => false;"),
   };

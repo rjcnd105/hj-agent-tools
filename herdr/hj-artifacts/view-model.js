@@ -112,24 +112,71 @@ function blockHeight(b, mode, width) {
 }
 
 export function overviewOrder(variant) {
-  if (variant === "ask-first") return ["ask", "verdict", "risk", "sections", "gaps"];
-  if (variant === "leads") return ["verdict", "ask", "sections"];
-  return ["verdict", "ask", "risk", "sections", "gaps"];
+  if (variant === "ask-first") return ["goal", "ask", "verdict", "risk", "sections", "gaps"];
+  if (variant === "leads") return ["goal", "verdict", "ask", "sections"];
+  return ["goal", "verdict", "ask", "risk", "sections", "gaps"];
+}
+
+/** Derive compact right-aligned TOC micro-badges for a section from its live blocks and reader state. */
+export function tocBadges(section, { decisionState = null, formSubmitted = false } = {}) {
+  const badges = [];
+  const blocks = section?.blocks ?? [];
+  let pendingDecisions = 0, doneDecisions = 0;
+  let pendingForms = 0, doneForms = 0;
+  let unverified = 0, failed = 0, openTodos = 0;
+  for (const b of blocks) {
+    if (b.kind === "decision") {
+      if (decisionState?.(b.id) === "done") doneDecisions++;
+      else pendingDecisions++;
+    } else if (b.kind === "form") {
+      if (formSubmitted) doneForms++;
+      else pendingForms++;
+    } else if (b.kind === "states") {
+      for (const g of b.band?.groups ?? []) {
+        if (g.tone === "wn") unverified += g.count ?? 0;
+        else if (g.tone === "hi") failed += g.count ?? 0;
+      }
+    } else if (b.kind === "todo" && (b.open ?? 0) > 0) {
+      openTodos += b.open;
+    }
+  }
+  if (pendingDecisions > 0) badges.push({ text: `결정 필요 ${pendingDecisions}`, tone: "accent" });
+  else if (doneDecisions > 0) badges.push({ text: "선택 완료", tone: "ok" });
+  if (pendingForms > 0) badges.push({ text: pendingForms > 1 ? `응답 필요 ${pendingForms}` : "응답 필요", tone: "accent" });
+  else if (doneForms > 0) badges.push({ text: "제출 완료", tone: "ok" });
+  if (failed > 0) badges.push({ text: `실패 ${failed}`, tone: "bad" });
+  if (unverified > 0) badges.push({ text: `미확인 ${unverified}`, tone: "warn" });
+  if (openTodos > 0) badges.push({ text: `할 일 ${openTodos}`, tone: "warn" });
+  if (badges.length) return badges;
+
+  const kinds = [];
+  const add = (name) => { if (!kinds.includes(name)) kinds.push(name); };
+  for (const b of blocks) {
+    if (b.kind === "stats") add("지표");
+    else if (b.kind === "trace") add("흐름도");
+    else if (b.kind === "compare") add("비교");
+    else if (b.kind === "table") add(b.verified > 0 ? "수식표" : "표");
+    else if (b.kind === "figure" || b.kind === "image") add("차트");
+  }
+  if (kinds.length) badges.push({ text: kinds.slice(0, 2).join(" · "), tone: "muted" });
+  return badges;
 }
 
 export function fitOverview(model, width, height, minimumFolds = 0, variant = "now") {
   const { entries, todo } = overviewEntries(model);
-  const askHeight = model.head.ask ? 18 + lines(model.head.ask, width - 64, 13, 18) : 25;
+  // The verdict's neighbours: what the work was for, and what to do.
+  const asideHeight = (model.head.ask ? 18 + lines(model.head.ask, width - 64, 13, 18) : 25) +
+    (model.head.goal ? 8 + lines(model.head.goal, width - 32, 13, 18) : 0);
   if (variant === "leads") {
     const groups = entries.map((entry) => ({ ...entry, blocks: entry.rank === 1 ? entry.blocks.slice(0, 1) : [], collapsed: false }));
-    return { groups, folded: [], height: 52 + lines(model.head.verdict, width, 22, 28) + askHeight +
+    return { groups, folded: [], height: 52 + lines(model.head.verdict, width, 22, 28) + asideHeight +
       groups.reduce((total, group) => total + 24 + group.blocks.reduce((h, { block, mode }) => h + blockHeight(block, mode, width), 0), 0) };
   }
   const budget = Math.min(OVERVIEW_MAX, height);
   const canFold = entries.filter((entry) => entry.blocks.length).sort((a, b) => b.rank - a.rank);
   const folded = new Set();
   const isPair = ({ block, mode }) => mode === "band" || (block.kind === "stats" && block.rows.length <= 3);
-  const head = 36 + lines(model.head.verdict, width, 22, 28) + askHeight +
+  const head = 36 + lines(model.head.verdict, width, 22, 28) + asideHeight +
     (model.head.risk ? 6 + lines(model.head.risk, width - 110, 12, 17) : 0);
   const gapWidth = model.head.gaps.length && width >= SIDE_BY_SIDE ? (width - 24) / model.head.gaps.length : width;
   const gapLines = model.head.gaps.map((g) => lines(g, gapWidth - 16, 12));

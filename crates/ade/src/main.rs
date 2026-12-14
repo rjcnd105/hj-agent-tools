@@ -32,7 +32,49 @@ struct Cli {
 #[derive(Subcommand)]
 enum Action {
     /// Parse a report and print the publish gate diagnostics.
-    Check { file: PathBuf },
+    Check {
+        file: PathBuf,
+        /// Named local assets for `asset:<id>` references: `id=path` (repeatable).
+        #[arg(long = "asset")]
+        assets: Vec<String>,
+    },
+    /// Recalculate `::table` formula cells in place or to an output file.
+    Recalc {
+        file: PathBuf,
+        /// Write recalculated Markdown to this path instead of stdout.
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+        /// Update the input file in place.
+        #[arg(short = 'i', long, conflicts_with = "output")]
+        in_place: bool,
+    },
+    /// Deterministically normalize Markdown syntax (tables, bullets, headings, emphasis).
+    Tidy {
+        file: PathBuf,
+        /// Write normalized Markdown to this path instead of stdout.
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+        /// Update the input file in place.
+        #[arg(short = 'i', long, conflicts_with = "output")]
+        in_place: bool,
+    },
+    /// Fill `::form` answers without modifying the published report body.
+    Fill {
+        id: String,
+        /// Field assignments as `name=value` (`name=` clears the field).
+        entries: Vec<String>,
+        /// Mark the form as submitted and print JSON state.
+        #[arg(long)]
+        submit: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read current `::form` answers for an artifact.
+    Form {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Publish a version of a report.
     Publish {
         file: PathBuf,
@@ -44,6 +86,9 @@ enum Action {
         /// Refuse when another report was published from this path.
         #[arg(long, conflicts_with = "id")]
         new: bool,
+        /// Bundle named local image/SVG assets for `asset:<id>` references: `id=path` (repeatable).
+        #[arg(long = "asset")]
+        assets: Vec<String>,
     },
     /// Have the writer model turn material into a draft, and print it with the command that publishes it.
     Write {
@@ -165,14 +210,17 @@ enum CommentAction {
         #[arg(long, requires_all = ["block", "version"], conflicts_with = "quote")]
         row: Option<usize>,
         /// Exact quote from the prose block's `view` Markdown (`md`).
-        #[arg(long, requires_all = ["block", "start", "end"])]
+        #[arg(long, requires = "block")]
         quote: Option<String>,
         /// UTF-16 offset in the block's `md` (inclusive).
-        #[arg(long, requires = "quote")]
+        #[arg(long, requires_all = ["quote", "end"])]
         start: Option<usize>,
         /// UTF-16 offset in the block's `md` (exclusive).
-        #[arg(long, requires = "quote")]
+        #[arg(long, requires_all = ["quote", "start"])]
         end: Option<usize>,
+        /// Save a passive passage highlight without requiring a comment body.
+        #[arg(long, requires_all = ["block", "quote"], conflicts_with_all = ["prompt", "entry", "switch"])]
+        highlight: bool,
         #[arg(long, conflicts_with_all = ["prompt", "switch"], allow_hyphen_values = true)]
         body: Option<String>,
         /// Add a pin or a history question with a preset request.
@@ -392,6 +440,7 @@ fn comment(root: &Path, action: CommentAction) -> Result<()> {
             quote,
             start,
             end,
+            highlight,
             body,
             prompt,
             entry,
@@ -405,11 +454,15 @@ fn comment(root: &Path, action: CommentAction) -> Result<()> {
                     .zip(end)
                     .map(|(start, end)| model::Range { start, end }),
             });
-            let kind = kind.unwrap_or(if anchor.is_some() {
-                Kind::Pin
+            let kind = if highlight {
+                Kind::Highlight
             } else {
-                Kind::Feedback
-            });
+                kind.unwrap_or(if anchor.is_some() {
+                    Kind::Pin
+                } else {
+                    Kind::Feedback
+                })
+            };
             println!(
                 "{}",
                 comments::add(
@@ -473,13 +526,111 @@ fn output(value: &impl serde::Serialize, compact: bool) -> Result<()> {
     stdout.write_all(b"\n")?;
     Ok(())
 }
+fn parse_asset_flags(specs: &[String]) -> Result<std::collections::BTreeMap<String, PathBuf>> {
+    let mut map = std::collections::BTreeMap::new();
+    for spec in specs {
+        let (id, path) = spec
+            .split_once('=')
+            .with_context(|| format!("invalid --asset `{spec}`; expected id=path"))?;
+        anyhow::ensure!(!id.is_empty() && !path.is_empty(), "invalid --asset `{spec}`");
+        map.insert(id.to_owned(), PathBuf::from(path));
+    }
+    Ok(map)
+}
+
+fn write_transformed(
+    file: &Path,
+    output: Option<&Path>,
+    in_place: bool,
+    content: &str,
+) -> Result<()> {
+    if in_place {
+        std::fs::write(file, content).with_context(|| format!("write {}", file.display()))?;
+    } else if let Some(out) = output {
+        std::fs::write(out, content).with_context(|| format!("write {}", out.display()))?;
+    } else {
+        print!("{content}");
+    }
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
-        Action::Check { file } => {
+        Action::Check { file, assets } => {
+            let _scope = media::bind_named_assets(parse_asset_flags(&assets)?);
             let (errors, warnings) = diagnostics(&file, &write::check(&file)?);
             println!("{}: {errors} errors, {warnings} warnings", file.display());
             if errors > 0 {
                 return Ok(ExitCode::FAILURE);
+            }
+        }
+        Action::Recalc {
+            file,
+            output,
+            in_place,
+        } => {
+            let src = std::fs::read_to_string(&file)
+                .with_context(|| format!("read {}", file.display()))?;
+            let (updated, count) =
+                report::recalculate_source(&src).map_err(|e| anyhow::anyhow!(e))?;
+            write_transformed(&file, output.as_deref(), in_place, &updated)?;
+            if in_place || output.is_some() {
+                eprintln!("{}: updated {count} formula cell(s)", file.display());
+            }
+        }
+        Action::Tidy {
+            file,
+            output,
+            in_place,
+        } => {
+            let src = std::fs::read_to_string(&file)
+                .with_context(|| format!("read {}", file.display()))?;
+            let (cleaned, notes) = report::tidy(&src);
+            for note in &notes {
+                eprintln!("{}:{}: tidy: {}: {}", file.display(), note.line, note.kind, note.message);
+            }
+            write_transformed(&file, output.as_deref(), in_place, &cleaned)?;
+        }
+        Action::Fill {
+            id,
+            entries,
+            submit,
+            json,
+        } => {
+            let root = store_path(cli.store)?;
+            let mut pairs = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let (k, v) = entry
+                    .split_once('=')
+                    .with_context(|| format!("invalid assignment `{entry}`; expected name=value"))?;
+                pairs.push((k.to_owned(), v.to_owned()));
+            }
+            let state = store::form::fill(&root, &id, &pairs, submit)?;
+            if json {
+                output(&state, true)?;
+            } else {
+                println!(
+                    "{id}: {} answer(s){}",
+                    state.answers.len(),
+                    if state.submitted_ms.is_some() {
+                        " (submitted)"
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
+        Action::Form { id, json } => {
+            let root = store_path(cli.store)?;
+            let state = store::form::read(&root, &id)?;
+            if json {
+                output(&state, true)?;
+            } else if state.answers.is_empty() {
+                println!("no answers");
+            } else {
+                for (k, v) in &state.answers {
+                    println!("{k}: {}", v.display_value());
+                }
             }
         }
         Action::Publish {
@@ -487,7 +638,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             model,
             id,
             new,
+            assets,
         } => {
+            let _scope = media::bind_named_assets(parse_asset_flags(&assets)?);
             let root = store_path(cli.store)?;
             let author = store::author();
             match store::publish(&root, &file, id.as_deref(), author, model, new)? {

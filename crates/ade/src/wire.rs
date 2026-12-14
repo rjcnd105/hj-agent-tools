@@ -6,6 +6,7 @@ use crate::{
     store::{
         Author, Row,
         comments::{Pin, Thread},
+        form::FormState,
     },
 };
 use serde::Serialize;
@@ -25,11 +26,15 @@ pub struct View {
     pub pins: Vec<Pin>,
     pub feedback: Vec<Thread>,
     pub history: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<FormState>,
     warnings: Vec<Warning>,
 }
 #[derive(Serialize)]
 struct Head {
     title: Text,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    goal: Option<Text>,
     status: String,
     status_label: &'static str,
     verdict: Text,
@@ -79,6 +84,7 @@ fn marker(m: Mark) -> &'static str {
         Mark::Unknown => "?",
         Mark::Inferred => "추정",
         Mark::Example => "예시",
+        Mark::Highlight => "hl",
     }
 }
 fn utf16(s: &str) -> usize {
@@ -185,7 +191,17 @@ fn clean(c: &Cell, prose: bool) -> (String, Option<&'static str>, Marks, Option<
             continue;
         }
         append(&mut t, at, a);
-        if matches!(span.mark, Mark::Inferred | Mark::Example) {
+        if c.raw[a..z].starts_with(":mark[")
+            && let Some(close_rel) = c.raw[a + 6..z].find(']')
+        {
+            let start = utf16(&t);
+            let inner_start = a + 6;
+            let inner_end = inner_start + close_rel;
+            append(&mut t, inner_start, inner_end);
+            if utf16(&t) > start {
+                marks.push((start, utf16(&t), marker(span.mark)));
+            }
+        } else if matches!(span.mark, Mark::Inferred | Mark::Example) {
             if prose {
                 let lead = t.trim_end();
                 let start = lead
@@ -234,6 +250,35 @@ pub struct ProseView<'a> {
     sub: &'static str,
     pub md: Cow<'a, str>,
     marks: Marks,
+}
+
+/// Header fields that readers can select, pin, and highlight directly in the
+/// overview. Offsets use UTF-16 code units against the exact wire text
+/// rendered by `Head` (`Text::parse(...)`).
+pub fn head_anchor(doc: &Document, id: &str) -> Option<(String, &'static str, String)> {
+    match id {
+        "head:verdict" if !doc.header.verdict.is_empty() => Some((
+            Text::parse(&doc.header.verdict).into_string(),
+            "결론",
+            format!("> {}", doc.header.verdict),
+        )),
+        "head:goal" if !doc.header.goal.is_empty() && doc.header.goal != "none" => Some((
+            Text::parse(&doc.header.goal).into_string(),
+            "목표",
+            format!("goal: {}", doc.header.goal),
+        )),
+        "head:ask" if !doc.header.ask.is_empty() && doc.header.ask != "none" => Some((
+            Text::parse(&doc.header.ask).into_string(),
+            "할 일",
+            format!("ask: {}", doc.header.ask),
+        )),
+        "head:risk" if !doc.header.risk.is_empty() && doc.header.risk != "none" => Some((
+            Text::parse(&doc.header.risk).into_string(),
+            "결론이 달라질 수 있는 조건",
+            format!("risk: {}", doc.header.risk),
+        )),
+        _ => None,
+    }
 }
 
 /// Both the TextView and its pins use this projection and its UTF-16 offsets.
@@ -673,9 +718,33 @@ fn view_block(
             picked_row,
             defer,
             ..
-        } => json!({"q":Text::cell(question),
-            "opts":rows.iter().enumerate().map(|(i,r)| json!({"name":Text::cell(&r.option),"cons":Text::cell(&r.consequence),"pick":picked_row == &Some(i)})).collect::<Vec<_>>(),
-            "defer":defer.as_ref().map(|d| json!({"when":d.when,"what":Text::cell(&d.what)}))}),
+        } => {
+            let opts: Vec<Value> = rows
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let mut m = serde_json::Map::new();
+                    m.insert("name".into(), json!(Text::cell(&r.option)));
+                    m.insert("cons".into(), json!(Text::cell(&r.consequence)));
+                    m.insert("pick".into(), json!(picked_row == &Some(i)));
+                    if let Some(gain) = &r.gain {
+                        m.insert("gain".into(), json!(Text::cell(gain)));
+                    }
+                    if let Some(cost) = &r.cost {
+                        m.insert("cost".into(), json!(Text::cell(cost)));
+                    }
+                    if let Some(next) = &r.next {
+                        m.insert("next".into(), json!(Text::cell(next)));
+                    }
+                    if let Some(revert) = &r.revert {
+                        m.insert("revert".into(), json!(Text::cell(revert)));
+                    }
+                    Value::Object(m)
+                })
+                .collect();
+            json!({"q":Text::cell(question),"opts":opts,
+                "defer":defer.as_ref().map(|d| json!({"when":d.when,"what":Text::cell(&d.what)}))})
+        }
         BlockData::States {
             table,
             state_cols,
@@ -702,6 +771,69 @@ fn view_block(
                 });
             }
             json!({"lang":lang,"alt":alt,"src":src,"w":picture.map_or(0, |p| p.w),"h":picture.map_or(0, |p| p.h),"code":src.is_none().then_some(code),"note":note})
+        }
+        BlockData::RichTable(rt) => {
+            let cols: Vec<_> = rt
+                .columns
+                .iter()
+                .map(|c| {
+                    json!({
+                        "name": c.name,
+                        "type": c.kind,
+                        "decimals": c.decimals,
+                        "unit": c.unit,
+                        "align": c.align,
+                        "formula": c.formula,
+                    })
+                })
+                .collect();
+            let encode_row = |r: &RichTableRow| {
+                let cells: Vec<_> = r
+                    .cells
+                    .iter()
+                    .map(|rc| {
+                        json!({
+                            "text": Text::cell(&rc.cell),
+                            "colspan": rc.colspan,
+                            "rowspan": rc.rowspan,
+                            "covered": rc.covered,
+                            "formula": rc.formula,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "name": r.name,
+                    "formula": r.formula,
+                    "sum": r.sum_style,
+                    "cells": cells,
+                })
+            };
+            let verified = rt
+                .rows
+                .iter()
+                .flat_map(|r| &r.cells)
+                .filter(|c| c.formula.is_some())
+                .count();
+            json!({
+                "header_columns": rt.header_columns,
+                "cols": cols,
+                "head_rows": rt.header_rows.iter().map(encode_row).collect::<Vec<_>>(),
+                "rows": rt.rows.iter().map(encode_row).collect::<Vec<_>>(),
+                "caption": rt.caption.as_ref().map(Text::cell),
+                "verified_formulas": verified,
+            })
+        }
+        BlockData::Form { fields } => {
+            json!({
+                "submit": b.attrs.get("submit"),
+                "fields": fields.iter().map(|f| json!({
+                    "name": f.name,
+                    "kind": f.kind,
+                    "label": Text::cell(&f.label),
+                    "options": f.options,
+                    "placeholder": f.placeholder,
+                })).collect::<Vec<_>>(),
+            })
         }
     };
     let line_count = b
@@ -780,6 +912,12 @@ pub fn row_cells(block: &Block) -> Vec<Vec<String>> {
             .iter()
             .map(|r| vec![text(&r.what), text(&r.owner), text(&r.due)])
             .collect(),
+        BlockData::RichTable(rt) => rt
+            .rows
+            .iter()
+            .map(|r| r.cells.iter().map(|rc| text(&rc.cell)).collect())
+            .collect(),
+        BlockData::Form { fields } => fields.iter().map(|f| vec![f.name.clone(), text(&f.label)]).collect(),
         _ => Vec::new(),
     }
 }
@@ -842,6 +980,7 @@ pub fn view(
     let opt = |s: &str| (s != "none").then(|| Text::parse(s));
     let head = Head {
         title: Text::parse(&doc.header.title),
+        goal: opt(&doc.header.goal).filter(|_| !doc.header.goal.is_empty()),
         status: doc.header.status.clone(),
         status_label: status_label(&doc.header.status),
         verdict: Text::parse(&doc.header.verdict),
@@ -861,6 +1000,7 @@ pub fn view(
         pins: vec![],
         feedback: vec![],
         history: vec![],
+        form: None,
         warnings,
     }
 }

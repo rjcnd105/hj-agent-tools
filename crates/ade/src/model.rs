@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 #[derive(Default, Serialize)]
 pub struct Header {
     pub title: String,
+    pub goal: String,
     pub verdict: String,
     pub status: String,
     pub ask: String,
@@ -11,10 +12,38 @@ pub struct Header {
     pub gaps: Vec<String>,
 }
 
+impl Header {
+    /// One line per field, as `ade outline` prints them. An old report has no goal.
+    pub fn lines(&self) -> String {
+        let goal = match self.goal.as_str() {
+            "" => String::new(),
+            goal => format!("goal: {goal}\n"),
+        };
+        let gaps = match self.gaps.join(" | ") {
+            none if none.is_empty() => "none".into(),
+            gaps => gaps,
+        };
+        format!(
+            "# {}\n{goal}> {}\nstatus: {}\nask: {}\nrisk: {}\ngaps: {gaps}\n",
+            self.title, self.verdict, self.status, self.ask, self.risk
+        )
+    }
+}
+
 #[derive(Default, Serialize)]
 pub struct Document {
     pub header: Header,
     pub sections: Vec<Section>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub assets: BTreeMap<String, InlineAsset>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct InlineAsset {
+    pub id: String,
+    pub kind: String,
+    pub content: String,
+    pub line: usize,
 }
 
 #[derive(Serialize)]
@@ -103,13 +132,17 @@ pub enum BlockData {
         code: String,
         path: Option<String>,
     },
+    RichTable(RichTable),
+    Form {
+        fields: Vec<FormField>,
+    },
 }
 
 impl BlockData {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Prose { .. } => "prose",
-            Self::Table { .. } => "table",
+            Self::Table { .. } | Self::RichTable(_) => "table",
             Self::Image { .. } => "image",
             Self::Stats { .. } => "stats",
             Self::Trace { .. } => "trace",
@@ -118,6 +151,7 @@ impl BlockData {
             Self::States { .. } => "states",
             Self::Todo { .. } => "todo",
             Self::Figure { .. } => "figure",
+            Self::Form { .. } => "form",
         }
     }
 }
@@ -130,6 +164,7 @@ pub enum Mark {
     Unknown,
     Inferred,
     Example,
+    Highlight,
 }
 
 #[derive(Serialize)]
@@ -217,6 +252,14 @@ pub struct Phase {
 pub struct DecisionRow {
     pub option: Cell,
     pub consequence: Cell,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gain: Option<Cell>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<Cell>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<Cell>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revert: Option<Cell>,
     pub line: usize,
 }
 #[derive(Serialize)]
@@ -248,6 +291,90 @@ pub struct StateGroup {
     pub unknown: usize,
     pub rows: Vec<usize>,
     pub unverified: BTreeMap<usize, Vec<String>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TableAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct RichTableColumn {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub kind: String,
+    pub decimals: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formula: Option<String>,
+    pub align: TableAlign,
+}
+
+#[derive(Default, Serialize)]
+pub struct RichTableCell {
+    pub cell: Cell,
+    pub colspan: usize,
+    pub rowspan: usize,
+    pub covered: bool,
+    #[serde(skip)]
+    pub join_left: bool,
+    #[serde(skip)]
+    pub join_up: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formula: Option<String>,
+}
+
+#[derive(Default, Serialize)]
+pub struct RichTableRow {
+    pub cells: Vec<RichTableCell>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formula: Option<String>,
+    pub sum_style: bool,
+    pub line: usize,
+}
+
+#[derive(Default, Serialize)]
+pub struct RichTable {
+    pub header_columns: usize,
+    pub columns: Vec<RichTableColumn>,
+    pub header_rows: Vec<RichTableRow>,
+    pub rows: Vec<RichTableRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caption: Option<Cell>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FormFieldKind {
+    Choice,
+    Check,
+    Field,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FormOption {
+    pub value: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub desc: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct FormField {
+    pub name: String,
+    pub kind: FormFieldKind,
+    pub label: Cell,
+    pub options: Vec<FormOption>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    pub line: usize,
 }
 
 impl Document {

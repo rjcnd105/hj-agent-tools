@@ -16,8 +16,17 @@ use std::{
 };
 use wait_timeout::ChildExt;
 
-/// What the writer is told, and what an agent reads when it writes by itself.
-pub const GUIDE: &str = include_str!("write/guide.md");
+/// What the writer is told about long material, and what an agent reads when it
+/// writes by itself. Short material gets `BASE` alone, so it stays as cheap.
+pub const GUIDE: &str = concat!(
+    include_str!("write/guide.md"),
+    "\n",
+    include_str!("write/long.md")
+);
+const BASE: &str = include_str!("write/guide.md");
+/// Sources of this many bytes in total are long. Reports on four materials up
+/// to 2 KB lost 1 fact in 12 runs; on one of 16 KB they lost 12 in 3 runs.
+const LONG_BYTES: usize = 8 * 1024;
 /// Pi model as `provider/model:thinking`.
 pub const WRITER: &str = "openai-codex/gpt-6.3-astra:medium";
 /// Two calls fit in the five minutes the skill gives the command. The slowest
@@ -44,8 +53,10 @@ pub fn write(root: &Path, material: &[PathBuf], to: &Path, writer: &str) -> Resu
             to.display()
         );
     }
-    let material = read(material)?;
-    let mut source = ask(writer, &material)?;
+    let (material, bytes) = read(material)?;
+    // Chosen once: the fix prompt also carries a draft, which is not material.
+    let guide = if bytes >= LONG_BYTES { GUIDE } else { BASE };
+    let mut source = ask(writer, guide, &material)?;
     let folder = match to.parent() {
         Some(folder) if !folder.as_os_str().is_empty() => folder,
         _ => Path::new("."),
@@ -60,16 +71,16 @@ pub fn write(root: &Path, material: &[PathBuf], to: &Path, writer: &str) -> Resu
         .tempfile_in(folder)?;
     let mut found = check_as(&mut staged, &source)?;
     // Sent back, "no anomaly is marked" would only ask the writer to invent one.
-    let list: String = found
-        .iter()
-        .filter(|d| d.code != "no-mark")
-        .map(|d| format!("{d}\n"))
-        .collect();
-    if !list.is_empty() {
+    let found_for_writer = || found.iter().filter(|d| d.code != "no-mark");
+    // The whole report is paid for again, up to 144 seconds and $0.46 on long
+    // material. A number that appears twice does not stop the reader.
+    if found_for_writer().any(|d| d.code != "dup-number") {
+        let list: String = found_for_writer().map(|d| format!("{d}\n")).collect();
         let fixed = ask(
             writer,
+            guide,
             &format!(
-                "{material}\n\nPrevious draft:\n{source}\n\n`ade check` diagnostics (fix all errors and warnings, keep natural Korean, output ONLY the complete fixed `.ade.md`):\n{list}"
+                "{material}\n\nPrevious draft:\n{source}\n\n`ade check` diagnostics (fix all errors and warnings, preserve unaffected facts, times and decisions, keep natural Korean, output ONLY the complete fixed `.ade.md`):\n{list}"
             ),
         );
         match fixed {
@@ -126,8 +137,11 @@ pub fn errors(found: &[report::Diagnostic]) -> usize {
         .count()
 }
 
-fn read(material: &[PathBuf]) -> Result<String> {
+/// The material as one prompt, and how many bytes of it are source text.
+fn read(material: &[PathBuf]) -> Result<(String, usize)> {
     let mut parts = Vec::new();
+    let mut links = Vec::new();
+    let mut bytes = 0;
     for path in material {
         let (name, text) = if path == Path::new("-") {
             let mut text = String::new();
@@ -136,12 +150,49 @@ fn read(material: &[PathBuf]) -> Result<String> {
         } else {
             let text =
                 fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-            (path.display().to_string(), text)
+            let display = path.display().to_string();
+            if let Some(url) = file_url(path) {
+                links.push(format!("- {display} -> {url}"));
+            }
+            (display, text)
         };
         ensure!(!text.trim().is_empty(), "{name} is empty");
+        bytes += text.len();
         parts.push(format!("Source file: {name}\n\n{text}"));
     }
-    Ok(parts.join("\n\n"))
+    if !links.is_empty() {
+        parts.push(format!(
+            "Source links (use these as clickable Markdown links in `## 출처`):\n{}",
+            links.join("\n")
+        ));
+    }
+    Ok((parts.join("\n\n"), bytes))
+}
+
+fn file_url(path: &Path) -> Option<String> {
+    let abs = fs::canonicalize(path).ok().or_else(|| {
+        if path.is_absolute() {
+            Some(path.to_path_buf())
+        } else {
+            std::env::current_dir().ok().map(|cwd| cwd.join(path))
+        }
+    })?;
+    let raw = abs.to_str()?;
+    if !raw.starts_with('/') {
+        return None;
+    }
+    let mut out = String::from("file://");
+    for b in raw.bytes() {
+        let safe = b.is_ascii_alphanumeric()
+            || matches!(b, b'/' | b'.' | b'-' | b'_' | b'~' | b':');
+        if safe {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    Some(out)
 }
 
 /// `openai-codex/gpt-6.3-astra:medium` is shown on the card as `gpt-6.3-astra`.
@@ -150,7 +201,7 @@ pub fn label(writer: &str) -> String {
     model.split(':').next().unwrap_or(model).to_owned()
 }
 
-fn ask(writer: &str, prompt: &str) -> Result<String> {
+fn ask(writer: &str, guide: &str, prompt: &str) -> Result<String> {
     // Files, not pipes: neither side can block on a full buffer, and the
     // material stays out of the process list.
     let mut input = tempfile::tempfile()?;
@@ -165,7 +216,7 @@ fn ask(writer: &str, prompt: &str) -> Result<String> {
         .args(["--no-extensions", "--no-skills", "--no-prompt-templates"])
         .args(["--no-themes", "--no-context-files"])
         // An empty addition keeps the user's APPEND_SYSTEM.md out of the call.
-        .args(["--append-system-prompt", "", "--system-prompt", GUIDE])
+        .args(["--append-system-prompt", "", "--system-prompt", guide])
         .current_dir(folder.path())
         // The writer is not the agent of this terminal.
         .env_remove("HC_TERMINAL_ID")

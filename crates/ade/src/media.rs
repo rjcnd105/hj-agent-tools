@@ -7,15 +7,47 @@ use anyhow::{Context, Result, bail, ensure};
 use image::{ImageFormat, ImageReader};
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap},
     fs,
-    io::{self, Cursor},
+    io::{self, Cursor, Read},
+    marker::PhantomData,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::LazyLock,
     time::Duration,
 };
 use wait_timeout::ChildExt;
+
+const MAX_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
+
+thread_local! {
+    static EXTRA_ASSETS: RefCell<BTreeMap<String, PathBuf>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Thread-pinned RAII guard (`!Send`) for `--asset id=path` overrides.
+pub struct AssetScope {
+    prev: BTreeMap<String, PathBuf>,
+    _not_send: PhantomData<*const ()>,
+}
+impl Drop for AssetScope {
+    fn drop(&mut self) {
+        EXTRA_ASSETS.with(|slot| *slot.borrow_mut() = std::mem::take(&mut self.prev));
+    }
+}
+
+/// Scope `--asset id=path` overrides for the current publish/check invocation.
+pub fn bind_named_assets(assets: BTreeMap<String, PathBuf>) -> AssetScope {
+    let prev = EXTRA_ASSETS.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), assets));
+    AssetScope {
+        prev,
+        _not_send: PhantomData,
+    }
+}
+
+fn named_asset_path(id: &str) -> Option<PathBuf> {
+    EXTRA_ASSETS.with(|slot| slot.borrow().get(id).cloned())
+}
 
 mod video;
 
@@ -188,18 +220,30 @@ fn readable_local(base: &Path, target: &str, kind: &str) -> Result<PathBuf> {
 }
 fn image(assets: Option<&StagedAssets>, base: &Path, target: &str) -> Result<Picture> {
     let src = readable_local(base, target, "image")?;
+    image_file(assets, Some(base), &src)
+}
+
+fn image_file(assets: Option<&StagedAssets>, origin: Option<&Path>, src: &Path) -> Result<Picture> {
+    let file = fs::File::open(src)
+        .with_context(|| format!("image is not a readable local file: {}", src.display()))?;
     ensure!(
-        fs::metadata(&src)?.len() <= 50 * 1024 * 1024,
+        file.metadata()?.is_file(),
+        "image is not a readable local file: {}",
+        src.display()
+    );
+    let mut bytes = Vec::new();
+    file.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_IMAGE_BYTES,
         "image exceeds 50 MiB"
     );
-    let bytes = fs::read(&src)?;
     if src
         .extension()
         .and_then(|v| v.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
     {
         let mut picture = svg_asset(assets, std::str::from_utf8(&bytes)?)?;
-        picture.image_dir = Some(base.to_owned());
+        picture.image_dir = origin.map(Path::to_owned);
         return Ok(picture);
     }
     let fmt = image::guess_format(&bytes).context("unrecognized image format")?;
@@ -210,9 +254,25 @@ fn image(assets: Option<&StagedAssets>, base: &Path, target: &str) -> Result<Pic
         w,
         h,
         note: None,
-        image_dir: Some(base.to_owned()),
+        image_dir: origin.map(Path::to_owned),
         video: None,
     })
+}
+
+fn resolve_named_asset(
+    assets: Option<&StagedAssets>,
+    doc: &Document,
+    id: &str,
+) -> Result<Picture> {
+    if let Some(path) = named_asset_path(id) {
+        let canonical = fs::canonicalize(&path)
+            .with_context(|| format!("asset:{id} is not readable: {}", path.display()))?;
+        return image_file(assets, None, &canonical);
+    }
+    if let Some(inline) = doc.assets.get(id) {
+        return svg_asset(assets, &inline.content);
+    }
+    bail!("unknown asset: asset:{id}")
 }
 
 fn inline_pelers(src: &str) -> String {
@@ -395,13 +455,16 @@ fn inspect(
                     // A changed reference must resolve on its own, even if
                     // the block kept its ID. Changed bytes in the original
                     // directory are still a deliberate asset update.
-                    let loaded =
-                        target
-                            .context("image needs a path")
-                            .and_then(|path| match video_ext {
+                    let loaded = target.context("image needs a path").and_then(|path| {
+                        if let Some(asset_id) = path.strip_prefix("asset:") {
+                            resolve_named_asset(assets, doc, asset_id)
+                        } else {
+                            match video_ext {
                                 Some(ext) => video::load(assets, base, path, ext),
                                 None => image(assets, base, path),
-                            });
+                            }
+                        }
+                    });
                     match loaded {
                         Ok(p) => p,
                         Err(e) if assets.is_some() && e.is::<video::TooLarge>() => {
@@ -417,7 +480,23 @@ fn inspect(
                         }
                     }
                 };
-                if p.video.is_some() && p.name.is_some() {
+                let is_unknown_asset = p
+                    .note
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with("unknown asset:"));
+                if is_unknown_asset {
+                    (
+                        p,
+                        "unknown-asset",
+                        "define ::asset id=<name> type=svg or pass --asset <name>=<path>",
+                    )
+                } else if target.is_some_and(|t| t.starts_with("asset:")) && p.note.is_some() {
+                    (
+                        p,
+                        "asset-invalid",
+                        "fix the SVG or image file bound to this asset:<id>",
+                    )
+                } else if p.video.is_some() && p.name.is_some() {
                     (p, "video-preview", video::PREVIEW_FIX)
                 } else if video_ext.is_some() {
                     (

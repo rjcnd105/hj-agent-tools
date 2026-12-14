@@ -10,7 +10,7 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-const GOOD: &str = "# 캐시 키를 바꾼 뒤 빌드가 느려졌다\n> 캐시 키를 되돌리면 빌드가 빨라진다.\nstatus: needs-decision\nask: 캐시 키 되돌리기 승인 (5분)\nrisk: none\ngaps: none\n\n## 캐시가 매번 무효가 됐다\n도구 파일까지 키에 넣어서 매번 다시 빌드한다.\n\n## 출처\n- CI 기록\n";
+const GOOD: &str = "# 캐시 키를 바꾼 뒤 빌드가 느려졌다\ngoal: 느려진 빌드를 되돌린다. 배포마다 기다리는 시간이 늘었다.\n> 캐시 키를 되돌리면 빌드가 빨라진다.\nstatus: needs-decision\nask: 캐시 키 되돌리기 승인 (5분)\nrisk: none\ngaps: none\n\n## 캐시가 매번 무효가 됐다\n도구 파일까지 키에 넣어서 매번 다시 빌드한다.\n\n## 출처\n- CI 기록\n";
 const FAKE: &str = r#"#!/bin/sh
 n=$(($(cat "$LAB/calls" 2>/dev/null || echo 0) + 1))
 echo $n > "$LAB/calls"
@@ -20,6 +20,8 @@ echo "${HC_TERMINAL_ID-unset}" > "$LAB/terminal"
 [ -f "$LAB/answer$n" ] || { echo "first line" >&2; echo "usage limit reached" >&2; exit 1; }
 cat "$LAB/answer$n"
 "#;
+
+const LONG: &str = "## Long material only";
 
 struct Lab(tempfile::TempDir);
 
@@ -50,6 +52,20 @@ impl Lab {
             .arg(self.at("store"))
             .args(args);
         cmd
+    }
+    /// The two parts of the guide: what every call gets, and the long-material part.
+    fn guide(&self) -> (String, String) {
+        let guide = stdout(&self.ade(&["write", "--guide"]).output().unwrap());
+        let at = guide
+            .find(LONG)
+            .expect("the guide has a long-material part");
+        (guide[..at - 1].to_owned(), guide[at..].to_owned())
+    }
+    /// The system prompt of call `n`: the last argument.
+    fn system(&self, n: usize) -> String {
+        let args = self.read(&format!("args{n}"));
+        let (_, system) = args.split_once("\n--system-prompt\n").unwrap();
+        system.strip_suffix('\n').unwrap().to_owned()
     }
     fn write(&self) -> Output {
         self.ade(&["write", "--to"])
@@ -124,10 +140,12 @@ fn one_call_saves_a_draft_and_publishing_is_the_next_command() {
         "Source file: {}\n\nbuild 7m07s",
         lab.at("ci.log").display()
     )));
+    assert!(prompt.contains("Source links (use these as clickable Markdown links in `## 출처`):"));
+    assert!(prompt.contains("file:///"));
+    assert!(prompt.contains("ci.log"));
     let args = lab.read("args1");
     assert!(!args.contains("7m07s"));
-    let guide = stdout(&lab.ade(&["write", "--guide"]).output().unwrap());
-    assert!(args.contains(&guide));
+    assert_eq!(lab.system(1), lab.guide().0);
     assert!(args.starts_with("--model\nopenai-codex/gpt-6.3-astra:medium\n"));
     for isolation in [
         "--no-tools",
@@ -159,12 +177,112 @@ fn diagnostics_go_back_to_the_writer_once() {
 }
 
 #[test]
+fn long_material_adds_its_own_part_of_the_guide() {
+    let half = || "x".repeat(4096);
+    let korean = "가".repeat(2730);
+    // (stdin notes, file, long): the sources count together, in bytes, without their names.
+    for (notes, file, long) in [
+        (None, format!("{korean}x"), false),
+        (None, format!("{korean}xx"), true),
+        (Some(half()), half(), true),
+        (Some(half()), "x".repeat(4095), false),
+    ] {
+        let lab = Lab::new(&[GOOD]);
+        fs::write(lab.at("ci.log"), &file).unwrap();
+        let mut cmd = lab.ade(&["write", "--to"]);
+        cmd.arg(lab.at("drafts/report.ade.md"))
+            .arg(lab.at("ci.log"));
+        if let Some(notes) = &notes {
+            fs::write(lab.at("notes"), notes).unwrap();
+            cmd.arg("-").stdin(fs::File::open(lab.at("notes")).unwrap());
+        }
+        stdout(&cmd.output().unwrap());
+        let (base, extra) = lab.guide();
+        let whole = format!("{base}\n{extra}");
+        assert_eq!(lab.system(1), if long { whole } else { base });
+        assert!(lab.read("prompt1").contains(&file) && !lab.read("args1").contains(&file));
+        assert_eq!(lab.read("calls").trim(), "1");
+    }
+}
+
+#[test]
+fn the_fix_call_keeps_the_guide_of_the_first_call() {
+    // A big draft with diagnostics does not turn short material into long material.
+    let bad = GOOD.replace("status: needs-decision\n", "").replace(
+        "다시 빌드한다.\n",
+        &format!("다시 빌드한다.\n\n{}\n", "긴 설명이다. ".repeat(600)),
+    );
+    let lab = Lab::new(&[&bad, GOOD]);
+    stdout(&lab.write());
+    assert!(lab.read("prompt2").len() > 8192);
+    assert_eq!(
+        (lab.system(1), lab.system(2)),
+        (lab.guide().0, lab.guide().0)
+    );
+
+    // A broken decision table comes back whole, and the long part is there both times.
+    let table = |row: &str| {
+        GOOD.replace(
+            "\n## 출처",
+            &format!(
+                "\n| 안건과 판정 | 유지 | 변경과 후속 작업 |\n|---|---|---|\n{row}\n\n## 출처"
+            ),
+        )
+    };
+    let bad = table("| D1 저장, 변경 | `old/a.js`를 `lib/`로 옮긴다 |");
+    let fixed = table("| D1 저장, 변경 | | `old/a.js`를 `lib/`로 옮긴다 |");
+    let lab = Lab::new(&[&bad, &format!("```markdown\n{fixed}```"), GOOD]);
+    fs::write(lab.at("ci.log"), "x".repeat(8192)).unwrap();
+    let printed = stdout(&lab.write());
+    let prompt = lab.read("prompt2");
+    let (_, found) = prompt.split_once("diagnostics").unwrap();
+    assert!(found.contains("table"), "{found}");
+    assert!(prompt.contains(&bad) && prompt.contains("preserve unaffected facts"));
+    assert!(printed.ends_with(&fixed) && !printed.contains(LONG));
+    assert_eq!(lab.read("drafts/report.ade.md"), fixed);
+    assert_eq!(lab.read("calls").trim(), "2");
+    assert_eq!(lab.system(1), lab.system(2));
+    assert_eq!(lab.system(2).matches(LONG).count(), 1);
+    assert!(!lab.at("store").exists());
+}
+
+#[test]
+fn a_repeated_number_is_not_worth_a_second_call() {
+    let twice = GOOD.replace(
+        "다시 빌드한다.\n",
+        "다시 빌드한다. 한 번에 12분이 걸린다.\n\n| 단계 | 시간 |\n|---|---|\n| 빌드 | 12분 |\n",
+    );
+    let lab = Lab::new(&[&twice, GOOD]);
+    let out = lab.write();
+    assert_eq!(lab.read("calls").trim(), "1");
+    assert_eq!(lab.read("drafts/report.ade.md"), twice);
+    // The caller still sees it.
+    assert!(String::from_utf8_lossy(&out.stderr).contains("dup-number"));
+
+    // With a fault that needs the call anyway, the writer gets both.
+    let lab = Lab::new(&[
+        &twice.replace("CI 기록", "CI 기록\n\n## 시간\nS15에서 쟀다."),
+        GOOD,
+    ]);
+    lab.write();
+    assert_eq!(lab.read("calls").trim(), "2");
+    let prompt = lab.read("prompt2");
+    assert!(prompt.contains("dup-number") && prompt.contains("inner-label"));
+}
+
+#[test]
 fn a_failed_or_worse_fix_keeps_a_publishable_first_draft() {
     let warned = GOOD.replace("느려졌다\n", "느려졌다 — 매번\n");
-    for second in [None, Some("# 제목만 있다\n")] {
+    for (second, material) in [
+        (None, 20),
+        (Some("# 제목만 있다\n"), 20),
+        (None, 9000),
+        (Some("# 제목만 있다\n"), 9000),
+    ] {
         let mut answers = vec![warned.as_str()];
         answers.extend(second);
         let lab = Lab::new(&answers);
+        fs::write(lab.at("ci.log"), "x".repeat(material)).unwrap();
         let out = lab.write();
         assert!(stdout(&out).ends_with(&warned));
         assert!(stderr(&out).contains("ko-punct"));

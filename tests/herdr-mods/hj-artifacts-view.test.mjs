@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
-import { compareRows, faceStatsStart, fitOverview, mediaPath, overviewOrder, sectionTarget, traceRows, viewArgs } from "../../herdr/hj-artifacts/view-model.js";
+import { compareRows, faceStatsStart, fitOverview, mediaPath, overviewOrder, sectionTarget, tocBadges, traceRows, viewArgs } from "../../herdr/hj-artifacts/view-model.js";
 
 const dir = new URL("../../crates/ade/tests/golden/", import.meta.url);
 const files = readdirSync(dir).filter((file) => file.endsWith(".view.json"));
@@ -31,11 +31,13 @@ export const h_flex = div, v_flex = div;
 export const Button = { new: (id) => element("button").id(id) };
 export const PathBuilder = { stroke: div, fill: div };
 export const TextView = { markdown: (_id, src) => element("markdown", src) };
+export const Textarea = { new: () => element("textarea") };
+export const TextareaState = { new: ({ value = "" } = {}) => ({ value: () => value, set_value: (s) => { value = s; }, on() {}, set_auto_grow() {}, release() {} }) };
 `);
 const viewSource = new URL("../../herdr/hj-artifacts/blocks.js", import.meta.url);
 const blocksModule = data(readFileSync(viewSource, "utf8")
   .replace(/from "gpui-(kit|base)"/g, `from "${host}"`)
-  .replace('from "./view-model.js"', `from "${new URL("./view-model.js", viewSource).href}"`));
+  .replace(/from "(\.\/[^"]+)"/g, (_m, spec) => `from "${new URL(spec, viewSource).href}"`));
 const { renderBlock } = await import(blocksModule);
 const { renderFace } = await import(data(readFileSync(new URL("./card-face.js", viewSource), "utf8")
   .replace(/from "gpui-(kit|base)"/g, `from "${host}"`)
@@ -87,9 +89,9 @@ for (const [file, model] of models) test(`${file}: render every block and fit ra
 });
 
 test("overview variants keep document order; leads draws only the rank-one selection and no paired todo", () => {
-  assert.deepEqual(overviewOrder("now"), ["verdict", "ask", "risk", "sections", "gaps"]);
-  assert.deepEqual(overviewOrder("ask-first"), ["ask", "verdict", "risk", "sections", "gaps"]);
-  assert.deepEqual(overviewOrder("leads"), ["verdict", "ask", "sections"]);
+  assert.deepEqual(overviewOrder("now"), ["goal", "verdict", "ask", "risk", "sections", "gaps"]);
+  assert.deepEqual(overviewOrder("ask-first"), ["goal", "ask", "verdict", "risk", "sections", "gaps"]);
+  assert.deepEqual(overviewOrder("leads"), ["goal", "verdict", "ask", "sections"]);
   for (const [file, model] of models) {
     const now = fitOverview(model, 1040, 800, 0, "now");
     assert.deepEqual(fitOverview(model, 1040, 800, 0, "ask-first"), now, file);
@@ -311,6 +313,21 @@ test("section navigation uses measured scroll position; numbers address findings
   assert.equal(sectionTarget(sections, 425, "0"), 0);
 });
 
+test("tocBadges prioritizes pending actions/warnings over passive content hints", () => {
+  assert.deepEqual(tocBadges({ blocks: [{ id: "d1", kind: "decision" }, { id: "t1", kind: "table", verified: 3 }] }),
+    [{ text: "결정 필요 1", tone: "accent" }]);
+  assert.deepEqual(tocBadges({ blocks: [{ id: "d1", kind: "decision" }] }, { decisionState: () => "done" }),
+    [{ text: "선택 완료", tone: "ok" }]);
+  assert.deepEqual(tocBadges({ blocks: [{ id: "f1", kind: "form" }] }, { formSubmitted: false }),
+    [{ text: "응답 필요", tone: "accent" }]);
+  assert.deepEqual(tocBadges({ blocks: [{ id: "f1", kind: "form" }] }, { formSubmitted: true }),
+    [{ text: "제출 완료", tone: "ok" }]);
+  assert.deepEqual(tocBadges({ blocks: [{ id: "s1", kind: "states", band: { groups: [{ tone: "wn", count: 2 }, { tone: "gd", count: 3 }] } }] }),
+    [{ text: "미확인 2", tone: "warn" }]);
+  assert.deepEqual(tocBadges({ blocks: [{ id: "st", kind: "stats" }, { id: "tb", kind: "table", verified: 2 }, { id: "im", kind: "image" }] }),
+    [{ text: "지표 · 수식표", tone: "muted" }]);
+});
+
 test("viewer addresses one report by exact ID and never loads a non-cache asset path", () => {
   assert.deepEqual(viewArgs("/store", "/cache", "--json"), ["--store", "/store", "view", "--cache", "/cache", "--json", "--", "--json"]);
   assert.equal(mediaPath("123f.webp"), "data/hj-artifacts/cache/123f.webp");
@@ -434,12 +451,13 @@ test("an empty ask is explicit in its normal position in all overview compositio
   const render = () => children(viewer.view(t, () => {}, new Map(), null, cx));
   for (const variant of ["now", "ask-first", "leads"]) {
     viewer.setReading("scroll", variant, false);
-    const texts = render().flatMap(({ children }) => children.filter((child) => ["결론", "할 일 없음"].includes(child)));
+    const texts = render().flatMap(({ children, source }) =>
+      [...children, source].filter((child) => ["결론", "할 일 없음"].includes(child)));
     assert.deepEqual(texts, variant === "ask-first" ? ["할 일 없음", "결론"] : ["결론", "할 일 없음"], variant);
   }
   model.head.ask = { t: "승인" };
   const asked = render();
-  assert.ok(asked.some((n) => n.children.includes("승인")));
+  assert.ok(asked.some((n) => n.children.includes("승인") || n.source === "승인"));
   assert.ok(!asked.some((n) => n.children.includes("할 일 없음")));
   const face = { face: 2, title: "제목", verdict: "결론", ask: null };
   assert.ok(!children(renderFace({ face }, { cardWidth: 181, faceHeight: 196 }, t))
@@ -674,4 +692,8 @@ test("an open pin is marked in the margin and its thread card stays beside the t
   const side = comments.threadView(pin, t, "side", { sidebar: true });
   assert.equal(styles(side, "border_l_2").length, 1);
   assert.equal(styles(parts(side).at(-1), "justify_end").length, 1);
+  // Embedded inside an already-bordered History card (`header: false`) must not double up a second left bar.
+  const embedded = comments.threadView(pin, t, "side", { sidebar: true, header: false });
+  assert.equal(styles(embedded, "border_l_2").length, 0);
+  assert.equal(styles(embedded, "border_t_1").length, 1);
 });

@@ -229,8 +229,8 @@ async function gridHarness() {
     };
     export const props = () => state.props, home = () => "/test/home", shared = () => 0;
     export const agents = null, closeOverlay = null, exec = null,
-      layout = null, nextCommand = null, pickFolder = null, readTextFile = null,
-      run = null, setShared = null, terminals = null, writeTextFile = null;
+      layout = null, nextCommand = () => state.commands.shift() ?? new Promise(() => {}), pickFolder = null, readTextFile = null,
+      run = (...args) => state.runs.push(args), setShared = null, terminals = null, writeTextFile = null;
   `);
   const ui = data(`
     export class View {}
@@ -370,6 +370,65 @@ test("a separate QA tab starts its own list and does not wake the inactive norma
   assert.equal(qaCopy.watching, true);
   assert.equal(normalCopy.refreshes, undefined);
   assert.deepEqual(tabAction(state.space, state.panes), { command: "tab.select", args: { id: "normal" }, remember: "qa" });
+});
+
+test("every way back from a report shows the list, and the tab stays", async () => {
+  const { Grid, state } = await gridHarness();
+  state.space = { id: "space", active: true, tabs: [{ id: "normal", active: true }] };
+  state.panes = [{ pane: "pn", tab: "normal", mod: MOD }];
+  state.focus = { tab: "normal", pane: "pn" };
+  const cx = { notify() {}, stop_propagation() {}, timer: { after() {} } };
+  const open = (more) => {
+    state.runs = [];
+    return Object.assign(new Grid(), {
+      role: "grid", p: {}, tabId: "normal", args: {}, pages: { active: null, error: null }, location: { store: "/s" },
+      rows: [], folded: {}, settingsInputs: {}, scroller: { top: 0, height: 0, total: () => 0 }, filter: { blur() {} },
+      handle: { focus() {} }, viewer: { row: { id: "a" }, comments: { escape: () => false }, release() {} },
+      syncConfig() {}, syncGrid() {}, syncWatch() {}, syncQuery() {}, refresh() {}, header() {}, body() {}, settingsView() {},
+    }, more);
+  };
+  const side = (grid) => grid.render(cx).recording.calls.find(([name, button]) => name === "on_mouse_down" && button === "back")?.[2];
+  const escape = (grid, is_held = false) => grid.key({ keystroke: "escape", is_held }, cx);
+
+  for (const back of [(grid) => side(grid)({}, cx), (grid) => grid.leave(cx), escape]) {
+    const grid = open();
+    back(grid);
+    assert.equal(grid.viewer, null);
+    assert.deepEqual(state.runs, []);
+  }
+  // Holding Esc repeats it. The repeats must not go on from the list to the previous tab.
+  const held = open();
+  escape(held);
+  escape(held, true);
+  assert.deepEqual(state.runs, []);
+
+  // A dialog over the report closes first.
+  const settings = open({ settingsOpen: true, closeSettings() { this.settingsOpen = false; } });
+  settings.leave(cx);
+  assert.ok(settings.viewer && !settings.settingsOpen);
+
+  // In the list the chord keeps Herdr's own meaning, and the side button does nothing.
+  const list = open({ viewer: null });
+  assert.equal(side(list), undefined);
+  list.leave(cx);
+  assert.deepEqual(state.runs, [["agent.prev"]]);
+
+  // The chord's command reaches every copy of the mod; only the one with the keyboard answers.
+  // A press of the side button is on the copy itself, so it needs no focus.
+  for (const onPane of [true, false]) {
+    const copy = new Grid();
+    let loop;
+    copy.init(null, { focus_handle: () => ({ focus() {} }), new: (Class) => new Class(), spawn: (fn) => { loop ??= fn; }, notify() {} });
+    Object.assign(copy, open({ onPane }));
+    state.commands = ["leave"];
+    loop(cx);
+    await new Promise((done) => setImmediate(done));
+    assert.equal(copy.viewer === null, onPane);
+    assert.deepEqual(state.runs, []);
+  }
+  const unfocused = open({ onPane: false });
+  side(unfocused)({}, cx);
+  assert.equal(unfocused.viewer, null);
 });
 
 test("watch refreshes same-version history and comments only for the open report or broad notices", async () => {
