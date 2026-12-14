@@ -13,7 +13,7 @@ use groups::{ASK_AGENT_BLOCKED, Opened, agent_launch_items, drop_pr_agent_items,
 pub use groups::{DROP_PR_AGENT, GIT_AGENT, START_WITH_AGENT};
 
 use crate::config::{Config, ServerSpec};
-use crate::diff::{Rev, Scope};
+use crate::diff::{BranchTip, Rev, Scope};
 use crate::forge::{ForgeRef, MergeStrategy, NewPullRequest, PrState, PullRequest};
 use crate::git::{Branch, Change, RefKind, Remote, Worktree, git};
 use crate::herdr::{self, AgentSpec, Terminal};
@@ -117,6 +117,17 @@ impl RepoEnv {
     /// The branch checked out in the repository's own checkout.
     pub fn head(&self) -> Option<&str> {
         self.configured_worktree().and_then(|tree| tree.branch.as_deref())
+    }
+
+    fn comparison_head(&self, name: &str, kind: &RefKind) -> Result<&Worktree, &'static str> {
+        let tree = self.configured_worktree().ok_or("No checkout found for this repository")?;
+        if tree.sha.bytes().all(|b| b == b'0') {
+            return Err("HEAD has no commits yet");
+        }
+        if *kind == RefKind::Local && tree.branch.as_deref() == Some(name) {
+            return Err("This is the current branch");
+        }
+        Ok(tree)
     }
 }
 
@@ -482,7 +493,7 @@ pub fn success_class(id: &str, steps: &[Step]) -> Option<SuccessClass> {
         "agent.ask" | "agent.interrupt" | "agent.kill" | "agent.reply" | "agent.send" | "branch.checkout" | "changes.stage-all"
         | "changes.unstage-all" | "commit.checkout" | "file.mark-resolved" | "file.stage" | "file.take" | "file.unstage" | GIT_AGENT | DROP_PR_AGENT
         | "pr.checkout" | REVIEW_PULL_REQUESTS | "review.start" | "review.commit" | "repo.stash-apply" | "server.start" | "server.stop" | "server.stop-here" | "stash.apply" | "tag.checkout" | "work.checkout" => SmallLocalStep,
-        "agent.focus" | "attachment.copy" | "attachment.open" | "branch.diff-wip" | "branch.open-forge" | "branch.rebase-head-interactive"
+        "agent.focus" | "attachment.copy" | "attachment.open" | DIFF_HEAD | "branch.diff-wip" | "branch.open-forge" | "branch.rebase-head-interactive"
         | "changes.generate-message" | "commit.diff-wip" | "commit.open-forge" | "commit.rebase-head-interactive" | "copy.address" | "copy.link"
         | "copy.name" | "copy.path" | "copy.sha" | "copy.subject" | "copy.url" | "diff.open" | "diff.file" | "drop.compare" | "drop.rebase-interactive" | "file.blame" | "file.diff"
         | "file.discard-hunks" | "file.history" | "file.stage-hunks" | "file.unstage-hunks" | "herdr.open" | "open.default" | "open.editor"
@@ -996,6 +1007,9 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
             m.add("branch.open-forge", "Open on the host").disabled_if(repo_env.forge.is_none().then_some("no Bitbucket or GitHub remote"));
             ticket_links(&mut m, env, name);
             m.section("Git");
+            let label = if head.is_some() { "Compare with current branch" } else { "Compare with HEAD" };
+            m.add(DIFF_HEAD, label).disabled_if(repo_env.comparison_head(name, kind).err());
+            m.add("branch.diff-wip", "Compare with working directory");
             if is_local {
                 m.add("branch.checkout", format!("Checkout {name}")).disabled_if(dir.map(|dir| local_checkout_blocker(&repo_env.path, dir)));
                 m.add("branch.pull", "Pull (fast-forward only)").disabled_if(upstream.is_none().then_some("no upstream"));
@@ -1022,7 +1036,6 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
                 m.add("branch.rename", "Rename…").ask(vec![text("name", "New name", name.clone())]);
             }
             m.add("branch.apply-patch", "Apply patch…").ask(vec![text("path", "Patch file", "")]);
-            m.add("branch.diff-wip", "Compare with working directory");
             m.section("View and copy");
             m.add("view.hide", "Hide in graph");
             m.add("view.solo", "Solo in graph");
@@ -1580,6 +1593,7 @@ fn start_label(config: &Config, tickets: &[Ticket]) -> Option<String> {
     Some(format!("Move the tickets: {}", projects.join(", ")))
 }
 
+pub const DIFF_HEAD: &str = "branch.diff-head";
 pub const START_WORK: &str = "work.start";
 pub const START_AUTO: &str = "work.start-auto";
 pub const REVIEW_PULL_REQUESTS: &str = "prs.review";
@@ -2240,6 +2254,12 @@ pub fn plan(id: &str, target: &Target, answers: &Answers, env: &Env) -> Result<V
                     Ok(vec![run_in(main, &["branch", "-D", branch]), run_in(main, &["push", remote, "--delete", remote_branch])])
                 }
                 "branch.apply-patch" => Ok(vec![run_in(dir.unwrap_or(main), &["apply", required(answers, "path", "a patch file")?])]),
+                DIFF_HEAD => {
+                    let head = repo_env.comparison_head(branch, kind).map_err(anyhow::Error::msg)?;
+                    let old = BranchTip { name: head.branch.clone().unwrap_or_else(|| "HEAD".into()), sha: head.sha.clone() };
+                    let new = BranchTip { name: branch.clone(), sha: sha.clone() };
+                    open_diff(Scope::BranchTips { old, new }, None)
+                }
                 "branch.diff-wip" => open_diff(compare_draft(sha, main), None),
                 "copy.name" => Ok(vec![copy(branch.as_str())]),
                 "copy.sha" => Ok(vec![copy(sha.as_str())]),

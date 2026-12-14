@@ -7,6 +7,7 @@ use gpui_kit::component::{
     h_flex,
     list::ListItem,
     resizable::{h_resizable, resizable_panel, v_resizable},
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::{
@@ -166,6 +167,10 @@ impl HjDesk {
 
     fn changes_scope_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let scope = self.changes.scope.as_ref();
+        let tips = scope.and_then(|scope| match &scope.source {
+            Scope::BranchTips { old, new } => Some((scope, old, new)),
+            _ => None,
+        });
         let list = self.changes.current.as_ref().map(|current| &current.list);
         let theme = cx.theme();
         let (muted, border, success, danger, mono) = (theme.muted_foreground, theme.border, theme.success, theme.danger, theme.mono_font_family.clone());
@@ -185,6 +190,29 @@ impl HjDesk {
             .gap_1()
             .border_b_1()
             .border_color(border)
+            .when_some(tips, |bar, (scope, old, new)| {
+                let branch = |name: &str| div().min_w_0().truncate().text_ellipsis_middle().child(name.to_owned());
+                let description = format!("{} · {} ({}) → {} ({}) · Committed changes only", scope.repo, old.name, scope::short(&old.sha), new.name, scope::short(&new.sha));
+                bar.child(
+                    h_flex()
+                        .id("diff-scope-label")
+                        .accessibility_id("diff-scope-label")
+                        .test_support()
+                        .role(Role::Label)
+                        .aria_label(scope.label.clone())
+                        .when(self.changes.narrow, |row| row.w_full())
+                        .when(!self.changes.narrow, |row| row.max_w(gpui_kit::relative(0.52)))
+                        .min_w_0()
+                        .gap_1()
+                        .font_family(mono.clone())
+                        .text_size(UI_FONT)
+                        .font_semibold()
+                        .child(branch(&old.name))
+                        .child(div().flex_none().text_color(muted).child("→"))
+                        .child(branch(&new.name))
+                        .tooltip(move |window, cx| Tooltip::new(description.clone()).build(window, cx)),
+                )
+            })
             .when(self.changes.narrow && list.is_some_and(|list| !list.files.is_empty()) && self.changes.problem.is_none(), |bar| {
                 let label = if self.changes.file_overlay { "Hide changed files" } else { "Show changed files" };
                 bar.child(
@@ -193,6 +221,7 @@ impl HjDesk {
                         .small()
                         .ghost()
                         .icon(files_icon(self.changes.file_overlay))
+                        .when(tips.is_some(), |button| button.desk_label("Files"))
                         .selected(self.changes.file_overlay)
                         .toggled(self.changes.file_overlay)
                         .accessibility_label(label)
@@ -222,10 +251,11 @@ impl HjDesk {
                     },
                 )))
             })
-            .when_some(scope, |bar, scope| {
+            .when_some(scope.filter(|_| tips.is_none()), |bar, scope| {
                 bar.child(
                     div()
                         .id("diff-scope-label")
+                        .accessibility_id("diff-scope-label")
                         .test_support()
                         .role(Role::Label)
                         .aria_label(scope.label.clone())
@@ -261,17 +291,16 @@ impl HjDesk {
             .when(list.is_none() && self.changes.load.is_some(), |bar| bar.child(div().id("diff-stat").test_support().text_color(muted).child("Loading…")))
             .child(div().flex_1())
             .children(self.render_review_controls(cx))
-            .when_some(scope.filter(|scope| matches!(scope.source, Scope::Compare { .. })), |bar, scope| {
+            .when_some(scope.filter(|scope| matches!(scope.source, Scope::Compare { .. } | Scope::BranchTips { .. })), |bar, scope| {
+                let problem = scope.swap_problem();
                 bar.child(
                     Button::new("diff-swap")
                         .accessibility_id("diff-swap")
                         .small()
                         .ghost()
                         .desk_label("Swap sides")
-                        .disabled(
-                            matches!(scope.source, Scope::Compare { new: Rev::Worktree(_), .. } | Scope::Compare { old: Rev::Worktree(_), .. })
-                                || scope.order_ancestors,
-                        )
+                        .disabled(problem.is_some())
+                        .tooltip(problem.unwrap_or("Swap sides (S)"))
                         .on_click(cx.listener(|desk, _, window, cx| desk.swap_changes_compare(window, cx))),
                 )
             })
@@ -594,13 +623,16 @@ impl HjDesk {
     }
 
     fn swap_changes_compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(mut next) = self.changes.scope.clone() else { return };
-        let Scope::Compare { old, new } = &next.source else { return };
-        if next.order_ancestors || matches!(new, Rev::Worktree(_)) || matches!(old, Rev::Worktree(_)) {
-            return;
+        let Some(scope) = self.changes.scope.as_ref().filter(|scope| scope.swap_problem().is_none()) else { return };
+        let mut source = scope.source.clone();
+        match &mut source {
+            Scope::BranchTips { old, new } => std::mem::swap(old, new),
+            Scope::Compare { old, new } => std::mem::swap(old, new),
+            _ => return,
         }
-        next.label = format!("{} → {}", scope::describe_rev(new), scope::describe_rev(old));
-        next.source = Scope::Compare { old: new.clone(), new: old.clone() };
-        self.open_changes(next, None, window, cx);
+        let Some(mut next) = self.diff_scope(&scope.repo, source) else { return };
+        next.order_ancestors = false;
+        let path = self.changes.current.as_ref().and_then(Current::selected_path).or(self.changes.pending_path.as_deref());
+        self.open_changes(next, path.map(str::to_owned), window, cx);
     }
 }

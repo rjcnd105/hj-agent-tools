@@ -62,6 +62,7 @@ impl ViewScope {
             Scope::Commit { sha } => ScopeKey::Commit(sha.clone()),
             Scope::Branch { tip, base } => ScopeKey::Branch { tip_ref: tip.clone(), base_ref: base.clone() },
             Scope::Pr { .. } => ScopeKey::Pr(self.pr_id?),
+            Scope::BranchTips { old, new } => ScopeKey::Compare { old_sha: old.sha.clone(), new: CompareHead::Commit(new.sha.clone()) },
             Scope::Compare { old: Rev::Sha(old_sha), new } => {
                 let new = match new {
                     Rev::Sha(sha) => CompareHead::Commit(sha.clone()),
@@ -75,18 +76,27 @@ impl ViewScope {
         Some(Subject { repo: self.repo.clone(), scope })
     }
 
+    pub(super) fn swap_problem(&self) -> Option<&'static str> {
+        match &self.source {
+            Scope::Compare { new: Rev::Worktree(_), .. } => Some("The working directory must stay on the right"),
+            Scope::Compare { .. } if self.order_ancestors => Some("Waiting for the commit order"),
+            _ => None,
+        }
+    }
+
     pub fn empty_message(&self) -> String {
         match &self.source {
             Scope::Draft { .. } => "No uncommitted changes".into(),
             Scope::Commit { .. } => "No file changes in this commit".into(),
             Scope::Compare { old, new } => format!("No changes between {} and {}", describe_rev(old), describe_rev(new)),
+            Scope::BranchTips { old, new } => format!("No file changes between {} and {}", old.name, new.name),
             Scope::Branch { base, .. } => format!("No changes vs {base}"),
             Scope::Pr { target, .. } => format!("No changes vs {target}"),
         }
     }
 }
 
-fn short(sha: &str) -> &str {
+pub(super) fn short(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
 }
 
@@ -104,6 +114,10 @@ impl HjDesk {
         match source {
             Scope::Draft { dir } => self.changes_draft_scope(repo, &dir),
             Scope::Commit { sha } => self.changes_commit_scope(repo, &sha, None),
+            Scope::BranchTips { ref old, ref new } => {
+                let label = format!("{} → {}", old.name, new.name);
+                Some(ViewScope::new(self.snapshot.repo_env(repo)?, source, label))
+            }
             Scope::Compare { ref old, ref new } => {
                 let repo = self.snapshot.repo_env(repo)?;
                 let label = format!("{} → {}", describe_rev(old), describe_rev(new));

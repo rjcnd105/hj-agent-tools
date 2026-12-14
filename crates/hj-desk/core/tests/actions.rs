@@ -1858,6 +1858,51 @@ fn branch_actions_follow_the_configured_checkout_not_the_main_worktree() {
 }
 
 #[test]
+fn branch_diff_compares_committed_tips_in_order_without_touching_the_checkout() {
+    use hj_desk_core::diff::{self, Rev};
+
+    let mut fixture = WorkspaceMenu::new();
+    let desk = &fixture.desk;
+    desk.git(
+        "git switch -q dev
+         echo incoming > incoming.txt && git add . && git commit -qm incoming
+         git update-ref refs/remotes/origin/dev HEAD
+         git switch -q main
+         echo local > local.txt && git add . && git commit -qm local
+         git tag dev
+         echo staged > staged.txt && git add staged.txt
+         echo unstaged > a.txt && echo other > untracked.txt",
+    );
+    fixture.repos = desk.repos();
+    let env = fixture.env();
+    let state = || desk.git("git symbolic-ref HEAD && git rev-parse HEAD && git status --porcelain && git diff --cached && git diff");
+    let before = state();
+    let head = desk.git("git rev-parse HEAD");
+    let chosen = desk.git("git rev-parse refs/heads/dev");
+    for name in ["dev", "origin/dev"] {
+        let target = desk.branch(name);
+        let items = menu(&target, &env);
+        let mut git = items.iter().filter(|item| item.title == Some("Git"));
+        let compare = git.next().unwrap();
+        assert_eq!(compare.id, "branch.diff-head");
+        assert_eq!(git.next().unwrap().id, "branch.diff-wip");
+        assert!(compare.disabled.is_none());
+        let steps = plan(&compare.id, &target, &Answers::new(), &env).unwrap();
+        assert_eq!(success_class(&compare.id, &steps), Some(SuccessClass::ReadOrOpen));
+        let [Step::View(ViewOp::Diff { scope, file: None })] = steps.as_slice() else { panic!("expected a read-only diff") };
+        let diff = diff::changes(&System, &desk.repo, scope).unwrap();
+        assert_eq!(diff.old, Rev::Sha(head.clone()));
+        assert_eq!(diff.new, Rev::Sha(chosen.clone()));
+        let files = diff.files.iter().map(|f| (f.path.as_str(), f.change)).collect::<Vec<_>>();
+        assert_eq!(files, [("incoming.txt", Change::Added), ("local.txt", Change::Deleted)]);
+    }
+    assert_eq!(state(), before);
+    let current = desk.branch("main");
+    assert!(!menu(&current, &env).iter().any(|item| item.id == "branch.diff-head" && item.disabled.is_none()));
+    assert!(plan("branch.diff-head", &current, &Answers::new(), &env).is_err());
+}
+
+#[test]
 fn branch_menu_links_each_ticket_once() {
     use hj_desk_core::config::{DeskTracker, Tracker};
 

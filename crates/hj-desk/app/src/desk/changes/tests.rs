@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    demo::{DemoRunner, MAIL},
+    demo::{DemoRunner, MAIL, PAGING},
     tests::{open_demo, wait_for_first_snapshot},
 };
 use gpui_kit::{
@@ -112,6 +112,85 @@ fn long_file(runner: &DemoRunner, dir: &Path) {
     runner.run(&git::git(dir).args(["add", "--", "README.md"])).unwrap().ok().unwrap();
     runner.run(&git::git(dir).args(["commit", "--quiet", "-m", "S118 long test file"])).unwrap().ok().unwrap();
     std::fs::write(dir.join("README.md"), text.replace("ordinary line 005", "first changed line").replace("ordinary line 085", "second changed line")).unwrap();
+}
+
+fn choose_compare(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| {
+        let mut popup = window.within("popup-menu");
+        let compare = popup.find_by_label("Compare with current branch");
+        popup.find_by_label("Compare with working directory");
+        popup.click(compare.path().last().unwrap().clone(), cx);
+    });
+    settle(cx, handle);
+}
+
+#[gpui_kit::test]
+fn branch_comparison_from_work_keeps_the_file_on_swap_and_returns_to_the_graph(cx: &mut TestAppContext) {
+    let (handle, desk, runner, _) = demo(cx);
+    let selected = cx.read(|cx| desk.read(cx).ui.selected.clone());
+    frame(cx, handle, |window, cx| window.right_click(format!("work-item-shop-{PAGING}"), cx));
+    choose_compare(cx, handle);
+    frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("diff-scope-label").label(), Some(format!("main → {PAGING}").as_str()));
+        assert_eq!(window.find("diff-stat").label(), Some("2 files +2 −0"));
+        assert_source(window, "export const pageSize = 20;");
+        window.click("diff-file-src/paging.ts", cx);
+    });
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| window.click("diff-swap", cx));
+    settle(cx, handle);
+    frame(cx, handle, |window, _| {
+        assert_eq!(window.find("diff-scope-label").label(), Some(format!("{PAGING} → main").as_str()));
+        assert_eq!(window.find("diff-stat").label(), Some("2 files +0 −2"));
+        assert_eq!(window.find("diff-file-src/paging.ts").selected(), Some(true));
+    });
+    type_key(cx, handle, "escape");
+    frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("graph-show-history").checked(), Some(true));
+        assert_eq!(desk.read(cx).ui.selected, selected);
+        assert_eq!(desk.read(cx).snapshot.repo_env(REPO).unwrap().head(), Some("main"));
+    });
+    no_editor(&runner);
+}
+
+#[gpui_kit::test]
+fn branch_comparison_from_a_graph_chip_does_not_flip_an_older_target(cx: &mut TestAppContext) {
+    let (handle, desk, runner, _) = demo(cx);
+    let root = cx.read(|cx| desk.read(cx).snapshot.repo_env(REPO).unwrap().path.clone());
+    runner.run(&git::git(&root).args(["switch", "-q", "dev"])).unwrap().ok().unwrap();
+    frame(cx, handle, |window, cx| desk.update(cx, |desk, cx| desk.refresh(crate::desk::RefreshKind::Keep, window, cx)));
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| window.right_click("graph-ref-main", cx));
+    choose_compare(cx, handle);
+    frame(cx, handle, |window, _| {
+        assert_eq!(window.find("diff-scope-label").label(), Some("dev → main"));
+        assert_eq!(window.find("diff-stat").label(), Some("1 file +0 −1"));
+    });
+    type_key(cx, handle, "s");
+    frame(cx, handle, |window, _| {
+        assert_eq!(window.find("diff-scope-label").label(), Some("main → dev"));
+        assert_eq!(window.find("diff-stat").label(), Some("1 file +1 −0"));
+    });
+    assert_eq!(runner.run(&git::git(&root).args(["branch", "--show-current"])).unwrap().ok().unwrap().trim(), "dev");
+}
+
+#[gpui_kit::test]
+fn branch_comparison_from_refs_names_a_remote_even_when_the_tips_match(cx: &mut TestAppContext) {
+    let (handle, _, _, _) = demo(cx);
+    frame(cx, handle, |window, cx| {
+        window.click("graph-show-refs", cx);
+        let mut refs = window.within("graph-refs-list");
+        let remote = refs.find_by_label("origin/main").path().last().unwrap().clone();
+        refs.right_click(remote, cx);
+    });
+    choose_compare(cx, handle);
+    frame(cx, handle, |window, _| {
+        assert_eq!(window.find("diff-scope-label").label(), Some("main → origin/main"));
+        assert_eq!(window.find("diff-empty").label(), Some("No file changes between main and origin/main"));
+    });
+    type_key(cx, handle, "escape");
+    frame(cx, handle, |window, _| assert_eq!(window.find("graph-show-refs").checked(), Some(true)));
 }
 
 #[gpui_kit::test]

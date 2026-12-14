@@ -25,11 +25,18 @@ pub enum Rev {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchTip {
+    pub name: String,
+    pub sha: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scope {
     Draft { dir: PathBuf },
     Commit { sha: String },
     Branch { tip: String, base: String },
     Compare { old: Rev, new: Rev },
+    BranchTips { old: BranchTip, new: BranchTip },
     Pr { source: String, target: String },
 }
 
@@ -130,6 +137,7 @@ fn sides(runner: &dyn Runner, repo: &Path, scope: &Scope) -> Result<(Rev, Rev)> 
             let old = runner.run(&read(repo).args(["merge-base", "--", &base, &tip]))?.ok()?;
             Ok((Rev::Sha(old.trim_end().to_owned()), Rev::Sha(tip)))
         }
+        Scope::BranchTips { old, new } => Ok((Rev::Sha(commit_id(runner, repo, &old.sha)?), Rev::Sha(commit_id(runner, repo, &new.sha)?))),
         Scope::Compare { old, new } => {
             ensure!(!matches!(old, Rev::Worktree(_)), "A Worktree can only be the new side of a diff");
             let resolve = |rev: &Rev| -> Result<Rev> {
