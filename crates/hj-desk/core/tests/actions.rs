@@ -1179,9 +1179,10 @@ fn merge_and_rebase_continue_only_the_reviewed_checkout() {
         assert_eq!(first.title(), if rebase { "Rebase 1/2 · topic" } else { "Merge in progress" });
         assert!(desk.disabled(&changes, "changes.continue").is_some());
         if rebase {
-            assert_eq!(first.sides().1, "commit being replayed");
+            assert_eq!(first.sides(), ("new base plus earlier commits", "commit being replayed"));
             desk.ok(&file, "file.take:theirs", &[]);
         } else {
+            assert_eq!(first.sides(), ("checked-out branch", "branch being merged"));
             std::fs::write(dir.join("a.txt"), "hand edit\n").unwrap();
             desk.ok(&file, "file.mark-resolved", &[]);
         }

@@ -455,7 +455,10 @@ fn resolve_preview_undo_and_continue_in_a_linked_checkout(cx: &mut TestAppContex
     frame(cx, handle, |window, cx| window.click(format!("work-item-shop-{MAIL}"), cx));
     settle(cx, handle);
     frame(cx, handle, |window, cx| {
-        assert!(window.find("git-operation").label().unwrap().contains("Merge in progress · 1 conflict"));
+        let status = window.find("git-operation");
+        let label = status.label().unwrap();
+        assert!(label.contains("Merge in progress · 1 conflict"));
+        assert!(label.contains("Current = checked-out branch · Incoming = branch being merged"), "{label}");
         window.click("operation-review", cx);
     });
     settle(cx, handle);
@@ -483,7 +486,10 @@ fn resolve_preview_undo_and_continue_in_a_linked_checkout(cx: &mut TestAppContex
     settle(cx, handle);
     assert_eq!(git(&["show", ":README.md"]), "mine\nincoming\n");
     frame(cx, handle, |window, cx| {
-        assert!(window.find("git-operation").label().unwrap().contains("Ready to continue"));
+        let status = window.find("git-operation");
+        let label = status.label().unwrap();
+        assert!(label.contains("Ready to continue"));
+        assert!(!label.contains("Incoming ="));
         assert!(window.try_find("resolution-save").is_none());
         window.click("operation-continue", cx);
     });

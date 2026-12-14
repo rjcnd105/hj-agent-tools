@@ -112,8 +112,8 @@ impl Operation {
 
     pub fn sides(&self) -> (&'static str, &'static str) {
         match self.kind {
-            Kind::Merge { .. } => ("current branch", "incoming branch"),
-            Kind::Rebase { .. } => ("rebased base", "commit being replayed"),
+            Kind::Merge { .. } => ("checked-out branch", "branch being merged"),
+            Kind::Rebase { .. } => ("new base plus earlier commits", "commit being replayed"),
         }
     }
 

@@ -47,11 +47,11 @@ impl HjDesk {
         let review = if remaining == 0 { "Review staged" } else { "Resolve" };
         let (review_dir, repo, first) = (dir.clone(), repo.to_owned(), op.conflicts.first().cloned());
         let review_tip = dir.display().to_string();
-        let context = if op.kind.name() == "rebase" {
-            "Current = rebased base · Incoming = commit being replayed"
-        } else {
-            "Current = checked out · Incoming = merging in"
-        };
+        let context = (remaining > 0).then(|| {
+            let (current, incoming) = op.sides();
+            format!("Current = {current} · Incoming = {incoming}")
+        });
+        let announcement = context.as_ref().map_or_else(|| message.clone(), |sides| format!("{message} · {sides}"));
         let command = |key: &'static str, id: &'static str, label: &'static str| {
             let target = target.clone();
             let resume = id == "changes.continue";
@@ -82,13 +82,13 @@ impl HjDesk {
                         .accessibility_id("git-operation")
                         .test_support()
                         .role(Role::Label)
-                        .aria_label(message.clone())
+                        .aria_label(announcement)
                         .min_w_0()
                         .truncate()
                         .font_semibold()
                         .child(message),
                 )
-                .child(div().flex_1().min_w_0().truncate().text_color(cx.theme().muted_foreground).when(remaining > 0, |row| row.child(context)))
+                .child(div().flex_1().min_w_0().truncate().text_color(cx.theme().muted_foreground).children(context))
                 .child(Button::new("operation-review").accessibility_id("operation-review").xsmall().outline().desk_label(review).tooltip(review_tip).on_click(
                     cx.listener(move |desk, _, window, cx| {
                         let side = if first.is_some() { StageSide::Unstaged } else { StageSide::Staged };
