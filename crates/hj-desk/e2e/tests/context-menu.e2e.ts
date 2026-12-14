@@ -36,6 +36,24 @@ test('the Work row menu leads with its agent, keeps editors under Open with and 
   await expect(actions.last()).toHaveAccessibleName(/^Delete/);
 });
 
+test('a Work branch compares both directions without a checkout', async ({ screen, desktop }) => {
+  const work = screen.getByRole('list', 'Work items and refs');
+  await work.getByRole('group', 'dev', { exact: true }).tap();
+  await desktop.keyboard.press('Enter');
+
+  const menu = screen.getByRole('menu');
+  await expect(menu.getByRole('menuitem', 'Compare with working directory')).toBeVisible();
+  await menu.getByRole('menuitem', 'Compare with current branch').tap();
+
+  const scope = screen.getByTestId('diff-scope-label');
+  await expect(scope).toHaveAccessibleName('main → dev');
+  await screen.getByTestId('diff-swap').tap();
+  await expect(scope).toHaveAccessibleName('dev → main');
+  await desktop.keyboard.press('Escape');
+  await expect(screen.getByTestId('changes-pane')).toHaveCount(0);
+  await expect(screen.getByRole('combobox', 'Branch main', { exact: true })).toHaveValue('main');
+});
+
 test('checking out a local branch from its actions moves the toolbar branch', async ({ screen, desktop }) => {
   const work = screen.getByRole('list', 'Work items and refs');
   const dev = work.getByRole('group', 'dev', { exact: true });
