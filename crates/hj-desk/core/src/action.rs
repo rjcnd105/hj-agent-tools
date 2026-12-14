@@ -995,11 +995,6 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
             m.section("Links");
             m.add("branch.open-forge", "Open on the host").disabled_if(repo_env.forge.is_none().then_some("no Bitbucket or GitHub remote"));
             ticket_links(&mut m, env, name);
-            for key in TicketKey::find_all(name) {
-                if let Some(url) = env.config.ticket_url(&key) {
-                    m.add(format!("open.url:{url}"), format!("View issue {key}"));
-                }
-            }
             m.section("Git");
             if is_local {
                 m.add("branch.checkout", format!("Checkout {name}")).disabled_if(dir.map(|dir| local_checkout_blocker(&repo_env.path, dir)));

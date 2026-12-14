@@ -1858,6 +1858,18 @@ fn branch_actions_follow_the_configured_checkout_not_the_main_worktree() {
 }
 
 #[test]
+fn branch_menu_links_each_ticket_once() {
+    use hj_desk_core::config::{DeskTracker, Tracker};
+
+    let mut fixture = WorkspaceMenu::new();
+    let desk = &mut fixture.desk.config.desks[0];
+    desk.trackers.push(DeskTracker::new("jira", Tracker::jira("acme.atlassian.net", "")));
+    desk.projects[0].tracker = "jira".into();
+    let items = menu(&fixture.desk.branch(WORKSPACE_BRANCH), &fixture.env());
+    assert_eq!(items.iter().filter(|item| item.id == "open.url:https://acme.atlassian.net/browse/ABC-1").count(), 1);
+}
+
+#[test]
 fn a_branch_menu_opens_with_agent_and_workspace() {
     let fixture = WorkspaceMenu::new();
     let target = fixture.desk.branch(WORKSPACE_BRANCH);
