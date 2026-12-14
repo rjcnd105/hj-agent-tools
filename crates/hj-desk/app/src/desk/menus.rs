@@ -43,6 +43,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod sync;
+
 pub(super) type OnDone = Box<dyn FnOnce(&mut HjDesk, &Report, &mut Window, &mut Context<HjDesk>)>;
 
 struct Popup {
@@ -168,16 +170,16 @@ struct ActivityLine {
 }
 
 pub(super) fn action_toast(kind: NotificationType, message: SharedString) -> Notification {
-    Notification::new().with_type(kind).content(move |_, _, _| {
-        div()
-            .id("action-toast-message")
-            .test_support()
-            .role(Role::Label)
-            .aria_label(message.clone())
-            .text_size(UI_FONT)
-            .child(message.clone())
-            .into_any_element()
-    })
+    Notification::new().with_type(kind).content(move |_, _, _| toast_message(message.clone()))
+}
+
+fn toast_message(message: SharedString) -> AnyElement {
+    div().id("action-toast-message").test_support().role(Role::Label).aria_label(message.clone()).text_size(UI_FONT).child(message).into_any_element()
+}
+
+enum FailureLink {
+    Branch(String, String),
+    Sync(sync::Recovery),
 }
 
 /// What the status bar says about the last thing the desk did.
@@ -508,6 +510,11 @@ impl HjDesk {
             .find(|i| i.id == id)
             .ok_or_else(|| anyhow!("Action is no longer available"))?;
         if let Some(reason) = &item.disabled {
+            if (matches!(id, "repo.push" | "branch.push" | "branch.pull") || id.starts_with("repo.pull:"))
+                && let Some(hint) = sync::tracking_hint(reason)
+            {
+                bail!("{}: {hint}", item.label);
+            }
             bail!("{}: {reason}", item.label);
         }
         Ok(item)
@@ -645,26 +652,29 @@ impl HjDesk {
         cx.notify();
     }
 
-    /// `existing` is a branch the action could not create because it is already there:
-    /// the toast then selects it in place of linking to Activity.
     fn push_action_failure(
         &self,
         seq: u64,
         message: SharedString,
         fetch_repo: Option<&str>,
-        existing: Option<(String, String)>,
+        link: Option<FailureLink>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // Each failed Repository fetch gets its own Activity link. Other action errors
         // still share one slot, and repeat failures in a slot replace its link.
         struct LatestActionFailure;
-        let toast = action_toast(NotificationType::Error, message);
+        let toast = action_toast(NotificationType::Error, message.clone());
         let toast = match fetch_repo {
             Some(repo) => toast.id1::<LatestActionFailure>(repo.to_owned()),
             None => toast.id::<LatestActionFailure>(),
         };
         let owner = cx.entity().downgrade();
+        let (toast, existing) = match link {
+            Some(FailureLink::Sync(recovery)) => (recovery.toast(toast, message, owner.clone()), None),
+            Some(FailureLink::Branch(repo, branch)) => (toast, Some((repo, branch))),
+            None => (toast, None),
+        };
         window.push_notification(
             toast.action(move |_, _, cx| {
                 let owner = owner.clone();
@@ -953,17 +963,21 @@ impl HjDesk {
             let audit_label = label.clone();
             let seen_after = self.agents_seen_after_action(&item.id, &steps);
             let checked = job.target.clone();
-            let git = job.prepared.desk.map(|name| session.backend.git.for_action(name, seq));
+            let origin = job.prepared.desk;
+            let git = origin.clone().map(|name| session.backend.git.for_action(name, seq));
+            let operation = sync::Operation::capture(&item.id, &checked.target, &self.snapshot);
+            let repo = view_repo.clone();
             let task = cx.spawn_in(window, async move |desk, cx| {
-                let report = cx
+                let (report, sync) = cx
                     .background_spawn(async move {
-                        let report = match checked.validate_live(session.backend.runner.as_ref()) {
+                        let mut report = match checked.validate_live(session.backend.runner.as_ref()) {
                             Ok(()) => {
                                 let runner = git.as_ref().map_or(session.backend.runner.as_ref(), |git| git as &dyn Runner);
                                 exec::run(&steps, &session.backend.services_with(runner))
                             }
                             Err(error) => Report { failed: Some(("Check stash identity".into(), format!("{error:#}"))), ..Report::default() },
                         };
+                        let sync = operation.and_then(|op| op.failure(&mut report, &steps, &session, origin.as_deref(), seq, repo.as_deref()));
                         let mut result = report.done.join("; ");
                         if let Some((step, error)) = &report.failed {
                             if !result.is_empty() {
@@ -972,10 +986,10 @@ impl HjDesk {
                             result.push_str(&format!("Failed: {step}: {error}"));
                         }
                         session.backend.audit.record("action", &audit_label, &result);
-                        report
+                        (report, sync)
                     })
                     .await;
-                let completion = ActionCompletion { fetch_forge, view_repo, success_toast, on_done: job.on_done };
+                let completion = ActionCompletion { fetch_forge, view_repo, success_toast, sync, on_done: job.on_done };
                 let _ = desk.update_in(cx, |desk, window, cx| {
                     if report.failed.is_none() {
                         desk.mark_needs_you_agents_seen(&seen_after, window, cx);
@@ -1041,7 +1055,7 @@ impl HjDesk {
     }
 
     fn finish_action(&mut self, seq: u64, report: Report, completion: ActionCompletion, window: &mut Window, cx: &mut Context<Self>) {
-        let ActionCompletion { fetch_forge, view_repo, success_toast, on_done } = completion;
+        let ActionCompletion { fetch_forge, view_repo, success_toast, sync, on_done } = completion;
         let Some(running) = self.menus.running.remove(&seq) else {
             return;
         };
@@ -1056,9 +1070,11 @@ impl HjDesk {
             log(format!("Warning: {warning}").into(), None);
         }
         let message = if let Some((step, error)) = &report.failed {
-            let line = headline(error);
+            let line = sync.as_ref().map_or_else(|| headline(error), |failure| failure.message.as_str());
             log(line.to_owned().into(), Some((seq, format!("{step}\n\n{error}").into())));
-            let message: SharedString = if report.created.is_empty() {
+            let message: SharedString = if sync.is_some() {
+                line.to_owned()
+            } else if report.created.is_empty() {
                 format!("{} failed: {line}", running.label)
             } else {
                 let numbers = report.created.iter().map(|pr| format!("#{}", pr.id)).collect::<Vec<_>>().join(", ");
@@ -1066,8 +1082,13 @@ impl HjDesk {
                 format!("{subject} {numbers} created; could not {step}: {line}")
             }
             .into();
-            let existing = git::existing_branch(error).and_then(|branch| Some((self.repository_with_branch(&running, branch)?, branch.to_owned())));
-            self.push_action_failure(seq, message.clone(), fetch_repository(&running.target, &running.action), existing, window, cx);
+            let link = match sync {
+                Some(failure) => failure.recovery.map(FailureLink::Sync),
+                None => {
+                    git::existing_branch(error).and_then(|branch| Some(FailureLink::Branch(self.repository_with_branch(&running, branch)?, branch.to_owned())))
+                }
+            };
+            self.push_action_failure(seq, message.clone(), fetch_repository(&running.target, &running.action), link, window, cx);
             Status::Failed(message)
         } else if let Some(warning) = report.warnings.first() {
             let message: SharedString = format!("{} — {}", running.label, headline(warning)).into();
@@ -1610,6 +1631,7 @@ impl HjDesk {
 }
 
 struct ActionCompletion {
+    sync: Option<sync::Failure>,
     fetch_forge: bool,
     view_repo: Option<String>,
     success_toast: bool,

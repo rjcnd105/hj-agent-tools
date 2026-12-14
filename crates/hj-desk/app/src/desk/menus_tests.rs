@@ -11,6 +11,9 @@ use hj_desk_core::{
 };
 use std::time::Duration;
 
+#[path = "menus/sync_tests.rs"]
+mod sync_tests;
+
 #[gpui_kit::test]
 fn git_logs_footer_opens_the_displayed_job_and_restores_focus(cx: &mut TestAppContext) {
     use crate::model::git_logs::{GitStatus, RunScope};
@@ -1860,7 +1863,7 @@ fn action_notifications_distinguish_a_created_pr_from_a_failed_ticket_move(cx: &
                 created: vec![pr],
                 ..Report::default()
             };
-            let completion = ActionCompletion { fetch_forge: false, view_repo: None, success_toast: true, on_done: None };
+            let completion = ActionCompletion { sync: None, fetch_forge: false, view_repo: None, success_toast: true, on_done: None };
             desk.finish_action(seq, report, completion, window, cx);
         });
         window.render_frame(cx);
