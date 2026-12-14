@@ -386,6 +386,61 @@ fn changes_tab_shows_the_draft_of_the_mail_worktree(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn stage_and_unstage_a_hunk_without_leaving_the_diff(cx: &mut TestAppContext) {
+    let (handle, _, runner, dir) = demo(cx);
+    let path = dir.join("README.md");
+    let git = |args: &[&str]| runner.run(&git::git(&dir).args(args.iter().copied())).unwrap().ok().unwrap();
+    let base = (0..36).map(|i| format!("row {i}\n")).collect::<String>();
+    let first = base.replace("row 1\n", "ship\n");
+    let both = first.replace("row 30\n", "leave\n");
+    std::fs::write(&path, &base).unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "-qm", "base for partial commit", "--", "README.md"]);
+    std::fs::write(&path, &both).unwrap();
+
+    frame(cx, handle, |window, cx| window.click(format!("work-item-shop-{MAIL}"), cx));
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| window.click("detail-unstaged-README.md", cx));
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| {
+        assert_source(window, "ship");
+        window.click("diff-file.stage-hunk-README.md-2", cx);
+    });
+    settle(cx, handle);
+    assert_eq!(git(&["show", ":README.md"]), first);
+    frame(cx, handle, |window, cx| {
+        window.find("detail-staged-README.md");
+        window.find("detail-unstaged-README.md");
+        window.click("diff-staged", cx);
+    });
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| {
+        assert_source(window, "ship");
+        assert!(source(window, "leave").is_none());
+        window.click("diff-file.unstage-hunk-README.md-2", cx);
+    });
+    settle(cx, handle);
+    assert_eq!(git(&["show", ":README.md"]), base);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), both);
+    no_editor(&runner);
+}
+
+#[gpui_kit::test]
+fn detail_rows_preview_only_the_part_being_staged_or_committed(cx: &mut TestAppContext) {
+    let (handle, _, _, _) = demo(cx);
+    frame(cx, handle, |window, cx| window.click(format!("work-item-shop-{MAIL}"), cx));
+    settle(cx, handle);
+    for (row, shown, hidden) in [("detail-staged-src/mail.ts", "src/mail.ts", "README.md"), ("detail-unstaged-README.md", "README.md", "src/mail.ts")] {
+        frame(cx, handle, |window, cx| window.click(row, cx));
+        settle(cx, handle);
+        frame(cx, handle, |window, _| {
+            assert_eq!(window.find(format!("diff-file-{shown}")).selected(), Some(true));
+            assert!(window.try_find(format!("diff-file-{hidden}")).is_none(), "a staging preview must not mix both sides");
+        });
+    }
+}
+
+#[gpui_kit::test]
 fn clicking_a_detail_file_row_opens_its_diff(cx: &mut TestAppContext) {
     let (handle, _, runner, _) = demo(cx);
     frame(cx, handle, |window, cx| window.click(format!("work-item-shop-{MAIL}"), cx));

@@ -822,7 +822,7 @@ pub fn lane(target: &Target, steps: &[Step], snapshot: &Snapshot) -> Lane {
     if steps.iter().all(|step| match step {
         Step::View(_) | Step::Ticket { .. } | Step::Forge { .. } => true,
         Step::Run(cmd) => matches!(cmd.program.as_str(), "open" | "pbcopy" | "hc" | "herdr-app"),
-        Step::GenerateMessage { .. } | Step::InWorktree { .. } | Step::StartInHerdr(_) | Step::StartAuto(_) | Step::GitAgent(_) => false,
+        Step::ApplyHunk(_) | Step::GenerateMessage { .. } | Step::InWorktree { .. } | Step::StartInHerdr(_) | Step::StartAuto(_) | Step::GitAgent(_) => false,
     }) {
         return Lane::Free;
     }
@@ -838,6 +838,7 @@ pub fn lane(target: &Target, steps: &[Step], snapshot: &Snapshot) -> Lane {
         | Target::Remote { repo, .. }
         | Target::CommitFile { repo, .. }
         | Target::Drop { repo, .. } => Some(repo.as_str()),
+        Target::Hunk(hunk) => snapshot.repo_at(hunk.dir()),
         Target::File { dir, .. } | Target::Changes { dir } => snapshot.repo_at(dir),
         Target::Ticket { .. } | Target::Tickets { .. } => {
             let mut repo = None;

@@ -32,6 +32,7 @@ use gpui_kit::{
 };
 use hj_desk_core::{
     action::{self, Answers, RefTarget, Target, ViewOp},
+    diff::StageSide,
     forge::{PrComment, PrState, PullRequest, ReviewState},
     git::{self, Change, Commit, FileStatus},
     ticket::{
@@ -1823,21 +1824,23 @@ impl HjDesk {
                                 .text_color(cx.theme().muted_foreground)
                                 .child(label.clone())
                                 .child(div().flex_1())
-                                .when(!staged && rows.len() > 2, |content| {
-                                    content.child(
-                                        Button::new("detail-draft-diff")
-                                            .accessibility_id("detail-draft-diff")
-                                            .xsmall()
-                                            .ghost()
-                                            .desk_label("View diff")
-                                            .on_click(move |_, window, cx| {
-                                                cx.stop_propagation();
-                                                let _ = diff_owner.update(cx, |desk, cx| desk.open_draft_changes(&diff_repo, &diff_dir, None, window, cx));
-                                            }),
-                                    )
+                                .when(if *staged { *count > 0 } else { rows.len() > 2 }, |content| {
+                                    let review = *staged;
+                                    let (id, label) = if review { ("detail-review-staged", "Review staged") } else { ("detail-draft-diff", "Full diff") };
+                                    content.child(Button::new(id).accessibility_id(id).xsmall().ghost().desk_label(label).on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        let _ = diff_owner.update(cx, |desk, cx| {
+                                            if review {
+                                                desk.open_staging(&diff_repo, &diff_dir, StageSide::Staged, None, window, cx);
+                                            } else {
+                                                desk.open_draft_changes(&diff_repo, &diff_dir, None, window, cx);
+                                            }
+                                        });
+                                    }))
                                 })
                                 .child(
                                     Button::new(format!("detail-{name}-all"))
+                                        .accessibility_id(format!("detail-{name}-all"))
                                         .ghost()
                                         .xsmall()
                                         .label(button)
@@ -1848,12 +1851,12 @@ impl HjDesk {
                             (format!("detail-{name}"), label, content.into_any_element())
                         }
                         FileRow::File { staged, file, change } => {
-                            let (name, tooltip) = if *change == Change::Conflicted {
-                                ("conflicted", "Mark resolved")
+                            let (name, verb, tooltip) = if *change == Change::Conflicted {
+                                ("conflicted", "Mark resolved", "Mark resolved")
                             } else if *staged {
-                                ("staged", "Unstage file")
+                                ("staged", "Unstage", "Unstage file")
                             } else {
-                                ("unstaged", "Stage file")
+                                ("unstaged", "Stage", "Stage file")
                             };
                             let symbol = match change {
                                 Change::Added => "A",
@@ -1869,27 +1872,28 @@ impl HjDesk {
                                 .gap_2()
                                 .items_center()
                                 .child(div().w_4().text_color(color).child(symbol))
-                                .child(div().flex_1().min_w_0().truncate().child(file.path.clone()))
+                                .child(div().flex_1().min_w_0().truncate().font_family(cx.theme().mono_font_family.clone()).child(file.path.clone()))
+                                .when(file.staged.is_some() && file.unstaged.is_some(), |row| {
+                                    row.child(div().text_size(ROW_META_FONT).text_color(cx.theme().muted_foreground).child("Partial"))
+                                })
                                 .child(
-                                    Checkbox::new(format!("detail-toggle-{name}-{}", file.path))
-                                        .small()
-                                        .checked(*staged)
-                                        .disabled(running)
-                                        .accessibility_label(tooltip)
+                                    Button::new(format!("detail-toggle-{name}-{}", file.path))
+                                        .accessibility_id(format!("detail-toggle-{name}-{}", file.path))
+                                        .xsmall()
+                                        .ghost()
+                                        .desk_label(verb)
+                                        .loading(running)
+                                        .accessibility_label(format!("{tooltip} · {}", file.path))
                                         .tooltip(tooltip)
                                         .on_click(move |_, window, cx| activate(window, cx)),
                                 );
-                            (
-                                format!("detail-{name}-{}", file.path),
-                                format!("{symbol} {}", file.path),
-                                content.font_family(cx.theme().mono_font_family.clone()).into_any_element(),
-                            )
+                            (format!("detail-{name}-{}", file.path), format!("{symbol} {}", file.path), content.into_any_element())
                         }
                     };
                     let click_owner = owner.clone();
                     let menu_owner = owner.clone();
                     let open = match row {
-                        FileRow::File { file, .. } => Some((repo.clone(), dir.clone(), file.path.clone())),
+                        FileRow::File { file, staged, .. } => Some((repo.clone(), dir.clone(), file.path.clone(), *staged)),
                         FileRow::Group { .. } => None,
                     };
                     let row = ListItem::new(id)
@@ -1906,8 +1910,9 @@ impl HjDesk {
                         .on_click(move |_, window, cx| {
                             let _ = click_owner.update(cx, |this, cx| {
                                 this.detail.file_selected = Some(ix);
-                                if let Some((repo, dir, path)) = &open {
-                                    this.open_draft_changes(repo, dir, Some(path.clone()), window, cx);
+                                if let Some((repo, dir, path, staged)) = &open {
+                                    let side = if *staged { StageSide::Staged } else { StageSide::Unstaged };
+                                    this.open_staging(repo, dir, side, Some(path.clone()), window, cx);
                                 } else {
                                     this.detail.focus.focus(window, cx);
                                 }
@@ -3258,7 +3263,9 @@ impl HjDesk {
         let problem = form.problem(files, cx);
         let review_steps = self.render_review_commit_steps(&form.dir, cx);
         let reviewing = review_steps.is_some();
-        let commit_label = if form.amend && form.push && !reviewing {
+        let commit_label = if !files.iter().any(|f| f.staged.is_some()) {
+            "Stage files first"
+        } else if form.amend && form.push && !reviewing {
             "Amend and push"
         } else if form.amend {
             "Amend"
@@ -3322,6 +3329,7 @@ impl HjDesk {
                     .child(div().flex_1())
                     .child(
                         Button::new("detail-commit-submit")
+                            .accessibility_id("detail-commit-submit")
                             .small()
                             .primary()
                             .label(commit_label)

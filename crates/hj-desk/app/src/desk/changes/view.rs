@@ -293,7 +293,11 @@ impl HjDesk {
                     },
                 )))
             })
-            .when_some(scope.filter(|_| tips.is_none()), |bar, scope| {
+            .when_some(scope, |bar, scope| {
+                let Scope::Staging { side, .. } = scope.source else { return bar };
+                bar.child(self.staging_switch(side, cx))
+            })
+            .when_some(scope.filter(|s| tips.is_none() && !matches!(s.source, Scope::Staging { .. })), |bar, scope| {
                 bar.child(
                     div()
                         .id("diff-scope-label")
@@ -347,6 +351,21 @@ impl HjDesk {
                 )
             })
             .into_any_element()
+    }
+
+    fn staging_switch(&self, side: StageSide, cx: &Context<Self>) -> impl IntoElement {
+        let sides =
+            [("diff-unstaged", StageSide::Unstaged, "Index → working directory"), ("diff-staged", StageSide::Staged, "HEAD → index · what will be committed")];
+        h_flex().gap_1().children(sides.map(|(id, to, hint)| {
+            Button::new(id).accessibility_id(id).xsmall().ghost().desk_label(to.label()).selected(to == side).toggled(to == side).tooltip(hint).on_click(
+                cx.listener(move |desk, _, window, cx| {
+                    if let Some(ViewScope { repo, source: Scope::Staging { dir, .. }, .. }) = desk.changes.scope.clone() {
+                        let path = desk.changes.current.as_ref().and_then(Current::selected_path).map(str::to_owned);
+                        desk.open_staging(&repo, &dir, to, path, window, cx);
+                    }
+                }),
+            )
+        }))
     }
 
     fn changes_content(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -502,7 +521,7 @@ impl HjDesk {
         let note_owner = owner.clone();
         let notice_owner = owner.clone();
         let revision = self.changes.revision;
-        let annotations = current
+        let mut annotations = current
             .list
             .files
             .iter()
@@ -510,6 +529,17 @@ impl HjDesk {
             .filter(|(_, slot)| slot.displayed().note.is_some() && slot.displayed().file.source_lines().next().is_some())
             .map(|(file, _)| DiffAnnotation::file(format!("diff-note-{}", file.path), file.path.clone()))
             .collect::<Vec<_>>();
+        let mut actions = std::collections::HashMap::new();
+        for hunk in current.slots.iter().flat_map(|slot| &slot.displayed().hunks) {
+            let (side, line) = match hunk.anchor() {
+                HunkAnchor::Added(n) => (DiffSide::Modified, n),
+                HunkAnchor::Removed(n) => (DiffSide::Original, n),
+            };
+            let pos = DiffLinePosition::new(hunk.path().to_owned(), side, line);
+            let id = format!("diff-{}-{}-{line}", hunk.action().0, hunk.path());
+            annotations.push(DiffAnnotation::line(id.clone(), pos.clone()));
+            actions.insert(pos, (id, hunk.clone()));
+        }
         let editor = self.session.as_ref().is_some_and(|session| !session.config.editors.is_empty()) && matches!(current.list.new, Rev::Worktree(_));
         div()
             .id("diff-view")
@@ -525,7 +555,39 @@ impl HjDesk {
                     .bordered(false)
                     .syntax_highlight(false)
                     .annotations(annotations)
-                    .render_annotation(move |annotation, _, cx| changes_note(&note_owner, annotation.path(), cx))
+                    .render_annotation(move |annotation, _, cx| {
+                        let Some((id, hunk)) = annotation.position().and_then(|pos| actions.get(pos)) else {
+                            return changes_note(&note_owner, annotation.path(), cx);
+                        };
+                        let (action, label) = hunk.action();
+                        let target = Target::Hunk(hunk.clone());
+                        let owner = note_owner.clone();
+                        let Some(desk) = owner.upgrade() else { return div().into_any_element() };
+                        let desk = desk.read(cx);
+                        let busy = desk.menus.is_running(&target, action);
+                        h_flex()
+                            .w_full()
+                            .px_2()
+                            .justify_end()
+                            .child(
+                                Button::new(id.clone())
+                                    .accessibility_id(id.clone())
+                                    .xsmall()
+                                    .outline()
+                                    .desk_label(label)
+                                    .disabled(desk.changes.load.is_some() || desk.changes.revision != revision)
+                                    .loading(busy)
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        let _ = owner.update(cx, |desk, cx| {
+                                            if desk.changes.revision == revision && !desk.menus.is_running(&target, action) {
+                                                desk.invoke(target.clone(), action, window, cx);
+                                            }
+                                        });
+                                    }),
+                            )
+                            .into_any_element()
+                    })
                     .render_notice(move |file, _, cx| changes_note(&notice_owner, file.path(), cx))
                     .render_header(move |file, window, cx| {
                         let path = file.path().clone();

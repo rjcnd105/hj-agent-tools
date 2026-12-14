@@ -1,5 +1,9 @@
 //! Read-only Git views. The worktree is always the new side, including untracked files.
 
+mod staging;
+
+pub use staging::{Hunk, HunkAnchor, StageSide};
+
 use crate::git::{self, Change};
 use crate::run::{BoundedOutput, Cmd, Runner, StdoutLimit};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -21,6 +25,7 @@ const UNTRACKED_BYTES: usize = 2 * 1024 * 1024;
 pub enum Rev {
     Sha(String),
     Worktree(PathBuf),
+    Index(PathBuf),
     EmptyTree,
 }
 
@@ -40,6 +45,7 @@ impl BranchTip {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scope {
     Draft { dir: PathBuf },
+    Staging { dir: PathBuf, side: StageSide },
     Commit { sha: String },
     Branch { tip: String, base: String },
     Compare { old: Rev, new: Rev },
@@ -132,6 +138,8 @@ fn draft_sides(runner: &dyn Runner, dir: &Path) -> Result<(Rev, Rev)> {
 fn sides(runner: &dyn Runner, repo: &Path, scope: &Scope) -> Result<(Rev, Rev)> {
     match scope {
         Scope::Draft { dir } => draft_sides(runner, dir),
+        Scope::Staging { dir, side: StageSide::Unstaged } => Ok((Rev::Index(dir.clone()), Rev::Worktree(dir.clone()))),
+        Scope::Staging { dir, side: StageSide::Staged } => Ok((draft_sides(runner, dir)?.0, Rev::Index(dir.clone()))),
         Scope::Commit { sha } => {
             let sha = commit_id(runner, repo, sha)?;
             let parents = runner.run(&read(repo).args(["show", "--no-patch", "--format=%P", &sha, "--"]))?.ok()?;
@@ -150,6 +158,7 @@ fn sides(runner: &dyn Runner, repo: &Path, scope: &Scope) -> Result<(Rev, Rev)> 
             let resolve = |rev: &Rev| -> Result<Rev> {
                 match rev {
                     Rev::Sha(sha) => Ok(Rev::Sha(commit_id(runner, repo, sha)?)),
+                    Rev::Index(_) => bail!("Use the staging view to compare the index"),
                     other => Ok(other.clone()),
                 }
             };
@@ -162,6 +171,7 @@ struct Diff<'a> {
     runner: &'a dyn Runner,
     dir: &'a Path,
     worktree: bool,
+    staging: Option<StageSide>,
     revisions: Vec<String>,
 }
 
@@ -169,7 +179,11 @@ impl<'a> Diff<'a> {
     fn new(runner: &'a dyn Runner, repo: &'a Path, old: &Rev, new: &'a Rev) -> Result<Self> {
         ensure!(!matches!(old, Rev::Worktree(_)), "A Worktree can only be the new side of a diff");
         let worktree = matches!(new, Rev::Worktree(_));
-        let dir = if let Rev::Worktree(dir) = new { dir } else { repo };
+        let dir = match new {
+            Rev::Worktree(dir) | Rev::Index(dir) => dir,
+            _ => repo,
+        };
+        let staging = StageSide::between(old, new);
         // hash-object without -w computes the repository's empty tree ID (SHA-1 or SHA-256) without storing it.
         let empty = if matches!(old, Rev::EmptyTree) || matches!(new, Rev::EmptyTree) {
             runner.run(&read(dir).args(["hash-object", "-t", "tree", "--stdin"]))?.ok()?.trim_end().to_owned()
@@ -181,21 +195,23 @@ impl<'a> Diff<'a> {
             .filter_map(|rev| match rev {
                 Rev::Sha(sha) => Some(sha.clone()),
                 Rev::EmptyTree => Some(empty.clone()),
-                Rev::Worktree(_) => None,
+                Rev::Worktree(_) | Rev::Index(_) => None,
             })
             .collect();
-        Ok(Self { runner, dir, worktree, revisions })
+        Ok(Self { runner, dir, worktree, staging, revisions })
     }
 
     fn diff_cmd(&self, flags: &[&str], paths: &[&str], index: Option<&TempIndex>) -> Cmd {
         let cmd = read(self.dir);
         let cmd = if let Some(index) = index { index.for_cmd(cmd) } else { cmd };
-        cmd.args(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--ignore-submodules=none"])
-            .args(flags.iter().copied())
-            .arg("--end-of-options")
-            .args(self.revisions.iter().map(String::as_str))
-            .arg("--")
-            .args(paths.iter().copied())
+        let cmd = cmd.args(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--ignore-submodules=none"]);
+        // An unmerged path can otherwise appear twice (U and M). The worktree listing owns conflicts.
+        let cmd = match self.staging {
+            Some(StageSide::Staged) => cmd.args(["--cached", "--diff-filter=u", "--full-index"]),
+            Some(StageSide::Unstaged) => cmd.args(["--diff-filter=u", "--full-index"]),
+            None => cmd,
+        };
+        cmd.args(flags.iter().copied()).arg("--end-of-options").args(self.revisions.iter().map(String::as_str)).arg("--").args(paths.iter().copied())
     }
 
     fn diff(&self, flags: &[&str], paths: &[&str], index: Option<&TempIndex>) -> Result<String> {
@@ -527,8 +543,11 @@ pub fn file_at(runner: &dyn Runner, repo: &Path, rev: &Rev, path: &str) -> Resul
     if let Rev::Worktree(dir) = rev {
         return disk_text(dir, path, MAX_FILE_BYTES);
     }
-    let Rev::Sha(sha) = rev else { bail!("No file in an empty tree") };
-    let object = format!("{sha}:{path}");
+    let (repo, object) = match rev {
+        Rev::Index(dir) => (dir.as_path(), format!(":0:{path}")),
+        Rev::Sha(sha) => (repo, format!("{sha}:{path}")),
+        _ => bail!("No file in an empty tree"),
+    };
     let size: usize = runner.run(&read(repo).args(["cat-file", "-s", "--", &object]))?.ok()?.trim_end().parse()?;
     if size > MAX_FILE_BYTES {
         return Ok(FileText::TooLarge);
@@ -558,7 +577,7 @@ pub fn worktree_review_digest(runner: &dyn Runner, repo: &Path, changes: &Change
     match &changes.old {
         Rev::Sha(sha) => ("commit", sha.as_str()).hash(&mut hash),
         Rev::EmptyTree => "empty-tree".hash(&mut hash),
-        Rev::Worktree(_) => bail!("A Worktree cannot be the review base"),
+        Rev::Worktree(_) | Rev::Index(_) => bail!("A Worktree or index cannot be the review base"),
     }
     let mut paths: Vec<_> = tracked.into_iter().map(|file| (file.path, file.change)).collect();
     paths.extend(untracked.into_iter().map(|path| (path, Change::Untracked)));

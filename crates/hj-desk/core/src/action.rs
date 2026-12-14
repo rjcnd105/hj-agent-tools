@@ -13,7 +13,7 @@ use groups::{ASK_AGENT_BLOCKED, Opened, agent_launch_items, drop_pr_agent_items,
 pub use groups::{DROP_PR_AGENT, GIT_AGENT, START_WITH_AGENT};
 
 use crate::config::{Config, ServerSpec};
-use crate::diff::{BranchTip, Rev, Scope};
+use crate::diff::{BranchTip, Hunk, Rev, Scope};
 use crate::forge::{ForgeRef, MergeStrategy, NewPullRequest, PrState, PullRequest};
 use crate::git::{Branch, Change, RefKind, Remote, Worktree, git};
 use crate::herdr::{self, AgentSpec, Terminal};
@@ -244,6 +244,7 @@ pub enum Target {
         staged: Option<Change>,
         unstaged: Option<Change>,
     },
+    Hunk(Hunk),
     /// The uncommitted changes of a worktree as a whole.
     Changes {
         dir: PathBuf,
@@ -457,6 +458,7 @@ pub enum ForgeOp {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
     Run(Cmd),
+    ApplyHunk(Hunk),
     GenerateMessage {
         cmd: Cmd,
         key_prefix: String,
@@ -519,7 +521,7 @@ pub fn success_class(id: &str, steps: &[Step]) -> Option<SuccessClass> {
         | "work.start" | START_AUTO | "worktree.create" | "worktree.lock" | "worktree.prune" | "worktree.remove" | "worktree.remove-branch"
         | "worktree.unlock" | "review.dismiss" => LastingChange,
         "agent.ask" | "agent.interrupt" | "agent.kill" | "agent.reply" | "agent.send" | "branch.checkout" | "changes.stage-all"
-        | "changes.unstage-all" | "commit.checkout" | "file.mark-resolved" | "file.stage" | "file.take" | "file.unstage" | GIT_AGENT | DROP_PR_AGENT
+        | "changes.unstage-all" | "commit.checkout" | "file.mark-resolved" | "file.stage" | "file.stage-hunk" | "file.unstage-hunk" | "file.take" | "file.unstage" | GIT_AGENT | DROP_PR_AGENT
         | "pr.checkout" | REVIEW_PULL_REQUESTS | "review.start" | "review.commit" | "repo.stash-apply" | "server.start" | "server.stop" | "server.stop-here" | "stash.apply" | "tag.checkout" | "work.checkout" => SmallLocalStep,
         "agent.focus" | "attachment.copy" | "attachment.open" | DIFF_HEAD | "branch.diff-wip" | "branch.open-forge" | "branch.rebase-head-interactive"
         | "changes.generate-message" | "commit.diff-wip" | "commit.open-forge" | "commit.rebase-head-interactive" | "copy.address" | "copy.link"
@@ -1203,6 +1205,10 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
                         .disabled_if(why);
                 }
             });
+        }
+        Target::Hunk(hunk) => {
+            let (id, label) = hunk.action();
+            m.add(id, label);
         }
         Target::File { path, staged, unstaged, .. } => {
             let conflicted = *unstaged == Some(Change::Conflicted);
@@ -2394,11 +2400,17 @@ pub fn plan(id: &str, target: &Target, answers: &Answers, env: &Env) -> Result<V
                 _ => unknown(id),
             }
         }
+        Target::Hunk(hunk) => {
+            if id != hunk.action().0 {
+                return unknown(id);
+            }
+            Ok(vec![Step::ApplyHunk(hunk.clone())])
+        }
         Target::File { dir, path, unstaged, .. } => {
-            let run = |args: &[&str]| Step::Run(git(dir).args(args.iter().copied()));
+            let run = |args: &[&str]| Step::Run(git(dir).env("GIT_LITERAL_PATHSPECS", "1").args(args.iter().copied()));
             match name {
                 "file.stage" | "file.mark-resolved" => Ok(vec![run(&["add", "--", path])]),
-                "file.unstage" => Ok(vec![run(&["restore", "--staged", "--", path])]),
+                "file.unstage" => Ok(vec![run(&["reset", "--quiet", "--", path])]),
                 "file.discard" => {
                     Ok(vec![if *unstaged == Some(Change::Untracked) { run(&["clean", "-f", "--", path]) } else { run(&["restore", "--", path]) }])
                 }
@@ -2432,7 +2444,7 @@ pub fn plan(id: &str, target: &Target, answers: &Answers, env: &Env) -> Result<V
             match name {
                 "diff.open" => open_diff(Scope::Draft { dir: dir.clone() }, None),
                 "changes.stage-all" => Ok(vec![run(&["add", "--all"])]),
-                "changes.unstage-all" => Ok(vec![run(&["reset", "--quiet"])]),
+                "changes.unstage-all" => Ok(vec![run(&["reset", "--quiet", "--", "."])]),
                 "changes.discard-all" => Ok(vec![run(&["reset", "--hard"]), run(&["clean", "-fd"])]),
                 "changes.stash" => Ok(vec![match answer(answers, "message") {
                     "" => run(&["stash", "push", "--include-untracked"]),

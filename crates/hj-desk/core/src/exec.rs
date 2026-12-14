@@ -47,6 +47,7 @@ impl Report {
 pub fn describe(step: &Step) -> String {
     match step {
         Step::Run(cmd) | Step::GenerateMessage { cmd, .. } => cmd.display(),
+        Step::ApplyHunk(hunk) => format!("{} · {}", hunk.action().1, hunk.path()),
         Step::InWorktree { branch, cmd, .. } => {
             format!("in the worktree of {branch}: {}", cmd.display())
         }
@@ -122,6 +123,7 @@ impl<'step> StartWorktrees<'step> {
 
 fn run_one<'step>(step: &'step Step, services: &Services, report: &mut Report, worktrees: &mut StartWorktrees<'step>) -> Result<()> {
     match step {
+        Step::ApplyHunk(hunk) => hunk.apply(services.runner)?,
         Step::Run(cmd) => {
             report.output = cmd.run_for_report(services.runner)?;
         }
@@ -342,7 +344,7 @@ pub fn launch_review(runner: &dyn Runner, record: &mut review::Review, request: 
                 folder
             }
         }
-        diff::Rev::EmptyTree => bail!("there is no new side to review"),
+        diff::Rev::Index(_) | diff::Rev::EmptyTree => bail!("there is no new side to review"),
     };
     record.folder = Some(folder.clone());
     review::apply_event(record, review::Event::Starting, time::now());

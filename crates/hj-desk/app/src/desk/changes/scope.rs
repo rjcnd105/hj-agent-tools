@@ -85,6 +85,7 @@ impl ViewScope {
     pub fn review_subject(&self) -> Option<Subject> {
         let scope = match &self.source {
             Scope::Draft { dir } => ScopeKey::Draft(dir.clone()),
+            Scope::Staging { .. } => return None,
             Scope::Commit { sha } => ScopeKey::Commit(sha.clone()),
             Scope::Branch { tip, base } => ScopeKey::Branch { tip_ref: tip.clone(), base_ref: base.clone() },
             Scope::Pr { .. } => ScopeKey::Pr(self.pr_id?),
@@ -93,7 +94,7 @@ impl ViewScope {
                 let new = match new {
                     Rev::Sha(sha) => CompareHead::Commit(sha.clone()),
                     Rev::Worktree(dir) => CompareHead::Worktree(dir.clone()),
-                    Rev::EmptyTree => return None,
+                    Rev::Index(_) | Rev::EmptyTree => return None,
                 };
                 ScopeKey::Compare { old_sha: old_sha.clone(), new }
             }
@@ -113,6 +114,7 @@ impl ViewScope {
     pub fn empty_message(&self) -> String {
         match &self.source {
             Scope::Draft { .. } => "No uncommitted changes".into(),
+            Scope::Staging { side, .. } => format!("No {} changes", side.label().to_lowercase()),
             Scope::Commit { .. } => "No file changes in this commit".into(),
             Scope::Compare { old, new } => format!("No changes between {} and {}", describe_rev(old), describe_rev(new)),
             Scope::BranchTips { old, new } => format!("No file changes between {} and {}", old.name(), new.name()),
@@ -131,6 +133,7 @@ pub(super) fn describe_rev(rev: &Rev) -> &str {
         Rev::Sha(sha) if sha.len() >= 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit()) => short(sha),
         Rev::Sha(name) => name,
         Rev::Worktree(_) => "Draft",
+        Rev::Index(_) => "Index",
         Rev::EmptyTree => "empty tree",
     }
 }
@@ -139,6 +142,12 @@ impl HjDesk {
     pub(super) fn diff_scope(&self, repo: &str, source: Scope) -> Option<ViewScope> {
         match source {
             Scope::Draft { dir } => self.changes_draft_scope(repo, &dir),
+            Scope::Staging { ref dir, side } => {
+                let repo = self.snapshot.repo_env(repo)?;
+                let tree = repo.worktrees.iter().find(|tree| &tree.path == dir)?;
+                let title = tree.branch.as_deref().unwrap_or_else(|| short(&tree.sha));
+                Some(ViewScope::new(repo, source, format!("{} · {title}", side.label())))
+            }
             Scope::Commit { sha } => self.changes_commit_scope(repo, &sha, None),
             Scope::BranchTips { ref old, ref new } => {
                 let label = format!("{} → {}", old.name(), new.name());

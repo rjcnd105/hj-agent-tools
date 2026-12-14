@@ -11,7 +11,7 @@ use gpui_kit::component::diff::{DiffFile, DiffLinePosition, DiffLineRange, DiffP
 use gpui_kit::{App, AppContext as _, Context, Entity, FocusHandle, KeyBinding, SharedString, Task, Window, actions};
 use hj_desk_core::{
     action::Target,
-    diff::{self, Changes, FileText, Note, Rev, Scope},
+    diff::{self, Changes, FileText, Hunk, HunkAnchor, Note, Rev, Scope, StageSide},
     git::{self, Change},
 };
 use std::{
@@ -48,11 +48,12 @@ pub(super) fn init(cx: &mut App) {
 struct Document {
     file: DiffFile,
     note: Option<SharedString>,
+    hunks: Vec<Hunk>,
 }
 
 impl Document {
     fn note(path: &str, note: impl Into<SharedString>) -> Self {
-        Self { file: DiffFile::unchanged(path.to_owned(), ""), note: Some(note.into()) }
+        Self { file: DiffFile::unchanged(path.to_owned(), ""), note: Some(note.into()), hunks: Vec::new() }
     }
 }
 
@@ -200,7 +201,7 @@ impl HjDesk {
         let scope = self.changes.scope.as_ref()?;
         let path = self.changes.current.as_ref().and_then(Current::selected_path).or(self.changes.pending_path.as_deref())?;
         match &scope.source {
-            Scope::Draft { dir } => self.detail.draft_file_target(dir, path),
+            Scope::Draft { dir } | Scope::Staging { dir, .. } => self.detail.draft_file_target(dir, path),
             Scope::Commit { sha } => Some(Target::CommitFile { repo: scope.repo.clone(), sha: sha.clone(), path: path.to_owned() }),
             _ => None,
         }
@@ -304,6 +305,19 @@ impl HjDesk {
 
     pub(super) fn open_draft_changes(&mut self, repo: &str, dir: &Path, path: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(scope) = self.changes_draft_scope(repo, dir) {
+            let path = path.or_else(|| {
+                let Scope::Staging { dir: previous, .. } = &self.changes.scope.as_ref()?.source else { return None };
+                if previous != dir {
+                    return None;
+                }
+                self.changes.current.as_ref()?.selected_path().map(str::to_owned)
+            });
+            self.open_changes(scope, path, window, cx);
+        }
+    }
+
+    pub(super) fn open_staging(&mut self, repo: &str, dir: &Path, side: StageSide, path: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(scope) = self.diff_scope(repo, Scope::Staging { dir: dir.to_owned(), side }) {
             self.open_changes(scope, path, window, cx);
         }
     }
@@ -358,7 +372,7 @@ impl HjDesk {
                         }
                         scope.label = format!("{} → {}", scope::describe_rev(old), scope::describe_rev(new));
                     }
-                    if matches!(&scope.source, Scope::Draft { dir } if !dir.is_dir()) {
+                    if matches!(&scope.source, Scope::Draft { dir } | Scope::Staging { dir, .. } if !dir.is_dir()) {
                         return (scope, Err(Problem::MissingWorktree));
                     }
                     let result = diff::changes(runner.as_ref(), &scope.root, &scope.source).map_err(|error| {
@@ -721,13 +735,15 @@ fn read_patch(runner: &dyn hj_desk_core::run::Runner, root: &Path, list: &Change
     if file.path().as_str() != path {
         return Document::note(path, "Could not read this patch");
     }
-    Document { file, note: patch.cut.then(|| format!("Showing the first 5000 of {} diff lines", patch.rows).into()) }
+    let note = patch.cut.then(|| format!("Showing the first 5000 of {} diff lines", patch.rows).into());
+    Document { file, note, hunks: list.hunks(path, patch) }
 }
 
 fn read_file(runner: &dyn hj_desk_core::run::Runner, root: &Path, source: &Rev, path: &str, deleted: bool) -> Document {
     match diff::file_at(runner, root, source, path) {
         Ok(FileText::Text(text)) => Document {
             file: DiffFile::unchanged(path.to_owned(), &display_text(&text, false)),
+            hunks: Vec::new(),
             note: if deleted { Some("Deleted in this change · showing the last version".into()) } else { text.is_empty().then(|| "Empty file".into()) },
         },
         Ok(FileText::Binary) => Document::note(path, "Binary file · no preview"),

@@ -172,6 +172,7 @@ fn target_heading(target: &Target) -> String {
         Target::Commit { sha, .. } => format!("Commit {}", sha.get(..7).unwrap_or(sha)),
         Target::Commits { shas, .. } => format!("{} commits", shas.len()),
         Target::File { path, .. } | Target::CommitFile { path, .. } => path.clone(),
+        Target::Hunk(hunk) => hunk.path().to_owned(),
         Target::Changes { .. } | Target::ReviewScope { .. } => "Changes".into(),
         Target::Review { record } => record.label.clone(),
         Target::Tickets { .. } | Target::Drop { .. } => "Selection".into(),

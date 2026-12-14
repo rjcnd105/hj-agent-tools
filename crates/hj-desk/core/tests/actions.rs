@@ -1118,6 +1118,62 @@ fn commit_tag_and_stash_menus_do_what_they_say() {
 }
 
 #[test]
+fn a_hunk_round_trips_through_the_index_without_touching_another_edit() {
+    use hj_desk_core::diff::{self, FileText, Scope, StageSide};
+
+    let desk = TestDesk::new();
+    let dir = desk.repo.clone();
+    let path = "two [edits].txt";
+    let lines = (0..36).map(|n| format!("row {n:02}")).collect::<Vec<_>>().join("\n");
+    let first = lines.replace("row 02", "first\nextra");
+    let both = first.replace("row 35", "last");
+    let last = lines.replace("row 35", "last");
+    std::fs::write(dir.join(path), &lines).unwrap();
+    desk.git("git add . && git commit -qm base");
+    std::fs::write(dir.join(path), &both).unwrap();
+    let changes = |side| diff::changes(&System, &dir, &Scope::Staging { dir: dir.clone(), side }).unwrap();
+    let targets = |side| {
+        let list = changes(side);
+        let patch = diff::patch(&System, &dir, &list, path).unwrap();
+        list.hunks(path, patch).into_iter().map(Target::Hunk).collect::<Vec<_>>()
+    };
+    let hunks = targets(StageSide::Unstaged);
+    assert_eq!(hunks.len(), 2);
+    desk.ok(&hunks[1], "file.stage-hunk", &[]);
+    let staged = changes(StageSide::Staged);
+    assert_eq!(diff::file_at(&System, &dir, &staged.new, path).unwrap(), FileText::Text(last.clone()));
+    let unstaged = changes(StageSide::Unstaged);
+    assert_eq!(unstaged.old, staged.new);
+    let left = diff::patch(&System, &dir, &unstaged, path).unwrap();
+    assert!(left.text.contains("+first") && !left.text.contains("+last"));
+    assert!(!desk.pick(&hunks[0], "file.stage-hunk", &[]).ok(), "stale preview");
+    assert_eq!(desk.git("git show ':two [edits].txt'"), last);
+    desk.ok(&targets(StageSide::Staged)[0], "file.unstage-hunk", &[]);
+    assert_eq!(desk.git("git diff --cached"), "");
+    desk.ok(&targets(StageSide::Unstaged)[0], "file.stage-hunk", &[]);
+    desk.ok(&Target::Changes { dir: dir.clone() }, "changes.commit", &[("message", "just the first")]);
+    assert_eq!(desk.git("git show 'HEAD:two [edits].txt'"), first);
+    assert_eq!(std::fs::read_to_string(dir.join(path)).unwrap(), both);
+    assert_eq!(targets(StageSide::Unstaged).len(), 1);
+}
+
+#[test]
+fn file_stage_and_unstage_affect_only_the_displayed_literal_path() {
+    let desk = TestDesk::new();
+    let dir = desk.repo.clone();
+    let name = "sample[1].txt";
+    for path in [name, "sample1.txt"] {
+        std::fs::write(dir.join(path), path).unwrap();
+    }
+    let file = |staged, unstaged| Target::File { dir: dir.clone(), path: name.into(), staged, unstaged };
+    desk.ok(&file(None, Some(Change::Untracked)), "file.stage", &[]);
+    assert_eq!(desk.git("git diff --cached --name-only"), name);
+    desk.git("git add sample1.txt");
+    desk.ok(&file(Some(Change::Added), None), "file.unstage", &[]);
+    assert_eq!(desk.git("git diff --cached --name-only"), "sample1.txt");
+}
+
+#[test]
 fn file_and_change_menus_stage_discard_ignore_and_commit() {
     let desk = TestDesk::new();
     let dir = desk.repo.clone();
