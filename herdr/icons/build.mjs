@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const PACKAGES = { lucide: "lucide-static@1.88.0", simple: "simple-icons@16.40.0" };
+const PACKAGES = { lucide: "lucide-static@1.91.0", simple: "simple-icons@16.41.0" };
 const LICENCES = { lucide: ["LICENSE", "LICENSE-lucide.txt"], simple: ["LICENSE.md", "LICENSE-simple-icons.txt"] };
 // Name in the pack: name in the package. herdr/lib/file-icons.js names glyphs by the pack name.
 const GLYPHS = {
