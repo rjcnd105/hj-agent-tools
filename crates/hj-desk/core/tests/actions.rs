@@ -1834,6 +1834,30 @@ fn existing_branch_fields_carry_their_repository_and_scope() {
 }
 
 #[test]
+fn branch_actions_follow_the_configured_checkout_not_the_main_worktree() {
+    let mut fixture = WorkspaceMenu::new();
+    let linked = fixture.repos[0].dir_of(WORKSPACE_BRANCH).unwrap().to_owned();
+    fixture.repos[0].path = linked.clone();
+    sh(&linked, "git commit -qm linked --allow-empty");
+    fixture.repos[0].worktrees = git::worktrees(&System, &linked).unwrap();
+    let target = fixture.desk.branch("main");
+    let actions = menu(&target, &fixture.env());
+    let merge = actions.iter().find(|action| action.id == "branch.merge-into-head").expect("main is not checked out here");
+    assert_eq!(merge.label, format!("Merge main into {WORKSPACE_BRANCH}"));
+    assert!(!menu(&fixture.desk.branch(WORKSPACE_BRANCH), &fixture.env()).iter().any(|action| action.id == "branch.merge-into-head"));
+
+    let picks = Target::Commits { repo: "app".into(), shas: [sh(&linked, "git rev-parse HEAD"), "abc1234".into()].into() };
+    let picks_menu = menu(&picks, &fixture.env());
+    let pick = picks_menu.iter().find(|item| item.id == "commits.cherry-pick").unwrap();
+    assert_eq!(pick.disabled.as_deref(), Some("the selection includes HEAD"));
+
+    sh(&linked, "git switch -q --detach");
+    fixture.repos[0].worktrees = git::worktrees(&System, &linked).unwrap();
+    assert_eq!(fixture.repos[0].head(), None);
+    assert!(!menu(&fixture.desk.branch("dev"), &fixture.env()).iter().any(|action| action.id == "branch.merge-into-head"));
+}
+
+#[test]
 fn a_branch_menu_opens_with_agent_and_workspace() {
     let fixture = WorkspaceMenu::new();
     let target = fixture.desk.branch(WORKSPACE_BRANCH);

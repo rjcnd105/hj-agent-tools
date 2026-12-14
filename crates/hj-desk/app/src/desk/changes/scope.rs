@@ -211,7 +211,7 @@ impl HjDesk {
                 let worktree = match kind {
                     SelectionKind::Item => self.snapshot.item(repo, name).and_then(|item| item.worktree.as_ref()),
                     SelectionKind::Worktree => env.worktrees.iter().find(|tree| tree.path == Path::new(name)),
-                    SelectionKind::Repo => env.worktrees.iter().find(|tree| tree.is_main),
+                    SelectionKind::Repo => env.configured_worktree(),
                     _ => None,
                 };
                 if let Some(tree) = worktree {

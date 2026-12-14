@@ -1655,8 +1655,7 @@ fn short_sha(sha: &str) -> &str {
 }
 
 fn repo_head<'a>(snapshot: &'a Snapshot, repo: &str) -> Option<&'a str> {
-    let env = snapshot.repo_env(repo)?;
-    env.worktrees.iter().find(|tree| tree.path == env.path).map(|tree| tree.sha.as_str())
+    Some(&snapshot.repo_env(repo)?.configured_worktree()?.sha)
 }
 
 #[derive(Clone, Copy)]

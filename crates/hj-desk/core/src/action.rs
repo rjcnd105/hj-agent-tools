@@ -116,7 +116,7 @@ impl RepoEnv {
 
     /// The branch checked out in the repository's own checkout.
     pub fn head(&self) -> Option<&str> {
-        self.worktrees.iter().find(|tree| tree.is_main).and_then(|tree| tree.branch.as_deref())
+        self.configured_worktree().and_then(|tree| tree.branch.as_deref())
     }
 }
 
@@ -1450,7 +1450,7 @@ pub fn multi_cherry_pick_problem(repo: &RepoEnv, shas: &[String]) -> Option<&'st
     if shas.len() < 2 {
         return Some("select at least two commits");
     }
-    let Some(tree) = repo.worktrees.iter().find(|tree| tree.is_main && tree.branch.is_some()) else {
+    let Some(tree) = repo.configured_worktree().filter(|tree| tree.branch.is_some()) else {
         return Some("HEAD is detached");
     };
     shas.contains(&tree.sha).then_some("the selection includes HEAD")
