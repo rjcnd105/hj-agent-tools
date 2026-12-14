@@ -442,7 +442,7 @@ pub fn parse_timestamp(s: &str) -> Option<i64> {
             }
         }
     }
-    if let Ok(zoned) = trimmed.parse::<jiff::Zoned>() {
+    if let Ok(zoned) = trimmed.parse::<jiff::ZonedDateTime>() {
         return Some(zoned.timestamp().as_second());
     }
     // RFC 2822 / X created_at format: "Wed Nov 25 12:34:56 +0000 2026"
