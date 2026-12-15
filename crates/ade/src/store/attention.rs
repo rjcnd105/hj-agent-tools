@@ -101,36 +101,17 @@ pub fn delete(root: &Path, id: &str, version: u64) -> Result<()> {
     rows.retain(|entry| entry.row.id != id);
     let mut confirmed = Confirmations::load(root)?;
     let local = root.join(".local");
-    for path in [local.clone(), local.join("seen"), local.join("claims")] {
+    let claims = local.join("claims");
+    let deleted = local.join("deleted");
+    for path in [&local, &local.join("seen"), &claims, &deleted] {
         if path.try_exists()? {
             ensure!(
-                fs::symlink_metadata(&path)?.is_dir(),
+                fs::symlink_metadata(path)?.is_dir(),
                 "invalid local state directory"
             );
         }
     }
-
-    // Detach the complete tree in one rename. A crash or index failure cannot
-    // resurrect half a report: rebuild ignores names beginning with a dot.
-    let removed = tempfile::Builder::new()
-        .prefix(".delete-")
-        .tempdir_in(parent)?;
-    mark_index_dirty(root)?;
-    fs::rename(&dir, removed.path().join(id))?;
-    finish_index(root, &rows);
-    removed
-        .close()
-        .context("report removed from list but file cleanup failed")?;
-
-    if confirmed.0.remove(id).is_some() {
-        confirmed.save(root)?;
-    }
-    for path in [local.join("seen").join(id), local.join("inbox.json")] {
-        if path.try_exists()? {
-            fs::remove_file(path)?;
-        }
-    }
-    let claims = local.join("claims");
+    let mut cleanup = vec![local.join("seen").join(id), local.join("inbox.json")];
     if claims.try_exists()? {
         for entry in fs::read_dir(claims)? {
             let entry = entry?;
@@ -140,8 +121,46 @@ pub fn delete(root: &Path, id: &str, version: u64) -> Result<()> {
                 .and_then(split_id)
                 .is_some_and(|(owner, _)| owner == id)
             {
-                fs::remove_file(entry.path())?;
+                cleanup.push(entry.path());
             }
+        }
+    }
+    for path in &cleanup {
+        ensure!(
+            !path.try_exists()? || regular_file(path),
+            "invalid local state file: {}",
+            path.display()
+        );
+    }
+
+    // Detach the complete tree in one rename. Index rebuild ignores the staging directory.
+    let removed = tempfile::Builder::new()
+        .prefix(".delete-")
+        .tempdir_in(parent)?;
+    mark_index_dirty(root)?;
+    // A late delivery poll must distinguish permanent deletion from a transient read failure.
+    // This empty marker is consulted only when the report directory is absent.
+    if dir.join("comments").try_exists()? {
+        fs::create_dir_all(&deleted)?;
+        atomic(&deleted.join(id), |_| Ok(()))?;
+    }
+    fs::rename(&dir, removed.path().join(id))?;
+    finish_index(root, &rows);
+
+    // Never report a committed deletion as a failed request. Attempt all remaining cleanup.
+    if let Err(e) = removed.close() {
+        eprintln!("ade: warning: report file cleanup failed: {e}");
+    }
+    if confirmed.0.remove(id).is_some()
+        && let Err(e) = confirmed.save(root)
+    {
+        eprintln!("ade: warning: confirmation cleanup failed: {e:#}");
+    }
+    for path in cleanup {
+        if let Err(e) = fs::remove_file(&path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("ade: warning: cleanup failed for {}: {e}", path.display());
         }
     }
     Ok(())

@@ -612,6 +612,9 @@ fn permanent_delete_checks_the_version_and_removes_only_the_owned_tree() {
     pass(&c.publish("Second."));
     pass(&c.run(&["seen", "--version", "2", &c.id]));
     pass(&c.run(&["confirm", "--version", "2", &c.id]));
+    let added = c.pin(&c.block(0, 0), &[]);
+    let comment = pass(&added).trim();
+    pass(&c.run(&["deliver", "claim", comment]));
     let other = c._tmp.path().join("keep.ade.md");
     fs::write(&other, format!("{HEAD}Other.\n")).unwrap();
     let keep = pass(&c.run(&["publish", other.to_str().unwrap()]))
@@ -636,6 +639,10 @@ fn permanent_delete_checks_the_version_and_removes_only_the_owned_tree() {
     pass(&delete("2"));
     assert!(!c.file("").exists());
     assert!(!c.store.join(".local/seen").join(&c.id).exists());
+    assert!(!c.store.join(".local/claims").join(comment).exists());
+    let receipt = value(&c.run(&["deliver", "status", comment, "--json"]));
+    assert_eq!(receipt["comment"]["exists"], false);
+    assert!(!c.run(&["deliver", "claim", comment]).status.success());
     assert_eq!(
         fs::read_to_string(&c.draft).unwrap(),
         format!("{HEAD}Second.\n")
@@ -650,6 +657,16 @@ fn permanent_delete_checks_the_version_and_removes_only_the_owned_tree() {
         assert_eq!(list["ended"]["rows"][0]["id"], keep);
         fs::write(c.store.join(".index-dirty"), "").unwrap();
     }
+}
+
+#[test]
+fn permanent_delete_preflights_local_cleanup_before_removing_the_report() {
+    let c = Case::new("Keep this.");
+    fs::create_dir_all(c.store.join(".local/inbox.json")).unwrap();
+    let out = c.run(&["delete", "--version", "1", "--yes", &c.id]);
+    assert!(!out.status.success());
+    assert!(c.file("v/1/report.ade.md").is_file());
+    assert_eq!(c.row()["id"], c.id);
 }
 
 #[test]

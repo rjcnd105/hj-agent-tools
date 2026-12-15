@@ -991,6 +991,9 @@ pub fn delivery_status(root: &Path, id: &str) -> Result<DeliveryStatus> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
+    if !dir.try_exists()? && regular_file(&root.join(".local/deleted").join(artifact_id)) {
+        return Ok(DeliveryStatus::empty("unclaimed", DeliveryComment::default()));
+    }
     let m = read_meta(&dir, artifact_id)?;
     let mut threads = Threads::read(&dir, artifact_id)?;
     let comment = match threads.message(id) {

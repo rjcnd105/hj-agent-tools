@@ -756,6 +756,7 @@ export default class Artifacts extends View {
     if (location !== this.location || this.changingReport) return;
     this.changingReport = menu;
     this.reportError = null;
+    let deleted = false;
     const args = ["--store", location.store, deleting ? "delete" : "confirm", "--version", String(row.version),
       ...(deleting ? ["--yes"] : row.confirmed ? ["--undo"] : []), "--", row.id];
     cx.spawn(async (cx) => {
@@ -763,6 +764,8 @@ export default class Artifacts extends View {
         const out = await exec(location.cli, args, { timeout: 15000 });
         if (out.code !== 0) throw new Error(out.stderr.trim() || `ade exited ${out.code}`);
         if (deleting) {
+          deleted = true;
+          if (this.location === location && out.stderr?.trim()) this.reportError = `삭제됨 · 정리 경고: ${firstLine(out.stderr)}`;
           for (const journal of [this.delivery, this.decisions?.ade]) {
             if (!journal) continue;
             const ids = Object.keys(journal.read(location.store)).filter(id => id.startsWith(`${row.id}.`));
@@ -770,7 +773,8 @@ export default class Artifacts extends View {
           }
         }
       } catch (error) {
-        if (this.location === location) this.reportError = firstLine(error).includes("version changed")
+        if (this.location === location) this.reportError = deleted ? `삭제됨 · 알림 정리 실패: ${firstLine(error)}`
+          : firstLine(error).includes("version changed")
           ? "새 버전이 발행됐습니다. 내용을 확인한 뒤 다시 시도하세요."
           : `${deleting ? "삭제" : "확인 상태 변경"} 실패: ${firstLine(error)}`;
       } finally {
