@@ -1110,6 +1110,8 @@ async function mockTeamView() {
       if (key === "when") return (condition, callback) => { if (condition) callback(proxy); return proxy; };
       if (key === "child") return value => { state.children.push(value); return proxy; };
       if (key === "children") return values => { state.children.push(...values); return proxy; };
+      if (key === "w") return value => { state.width = value; return proxy; };
+      if (key === "border_1") return () => { state.border = true; return proxy; };
       if (key === "disabled") return value => { state.disabled = value; return proxy; };
       if (key === "on_click") return callback => { state.click = callback; return proxy; };
       return () => proxy;
@@ -1771,7 +1773,13 @@ test("deriveSliceBoard preserves parallel rework, handles awaiting-po & explicit
   try {
     ui.nodes.length = 0;
     flowWin.renderRunFlowWindow(ui.theme, flowProps, ui.cx);
-    assert.ok(ui.nodes.some(n => n.id === "run-flow-human-panel"), "right sidebar mounts open by default");
+    assert.ok(!ui.nodes.some(n => n.id === "run-flow-human-panel"), "starts closed even with pending decisions");
+    const toggle = ui.nodes.find(n => n.id === "run-flow-human-toggle");
+    assert.ok(toggle.children.includes("결정함 2"));
+    toggle.click(null, ui.cx);
+    ui.nodes.length = 0;
+    flowWin.renderRunFlowWindow(ui.theme, flowProps, ui.cx);
+    assert.equal(ui.nodes.find(n => n.id === "run-flow-human-panel").width, 408);
     assert.equal(ui.nodes.some(n => n.id === "run-flow-human-collapse"), false, "no inner dropdown-like collapse button inside sidebar");
     assert.equal(ui.nodes.filter(n => n.id?.startsWith("compact-") && n.id.endsWith("-row")).length, 2);
     assert.ok(ui.nodes.some(n => n.id === "compact-hc:old999:H9-card"));
@@ -1879,6 +1887,28 @@ test("renderRuns keeps run roles collapsed by default (with and without slices),
   } finally {
     delete globalThis.__teamTestMocks;
   }
+});
+
+test("both flow windows grow and team cards show every comparison before and after preview, without an outer box", async () => {
+  const ui = await mockTeamView();
+  const team = new ui.Team();
+  team.init(null, ui.cx);
+  team.openFlowDiagram({ id: "test", roles: [] });
+  team.openRunFlowWindow("tpo");
+  assert.deepEqual(ui.opened.map(w => [w.props.dialog, w.width, w.height]), [["flow", 1200, 872], ["run-flow", 1360, 872]]);
+  const card = { ...reportCard, state: "open", answer: null };
+  ui.setCards(team, [card]);
+  for (const option of [null, ...card.options]) {
+    if (option) ui.nodes.find(n => n.id === `compact-${card.key}-option-${option.id}`).click(null, ui.cx);
+    ui.nodes.length = 0;
+    team.decisionCard(card, [], { nodes: [] });
+    assert.ok(!ui.nodes.find(n => n.id === `compact-${card.key}-card`).border);
+    for (const opt of card.options) assert.ok(ui.nodes.find(n => n.id === `compact-${card.key}-option-${opt.id}`).border);
+    for (const field of ["gain", "cost", "next", "revert"]) {
+      assert.ok(ui.nodes.some(n => n.children.includes(card.options[0][field])), field);
+    }
+  }
+  assert.equal(ui.calls.length, 0);
 });
 
 test("Runs hides internal in-progress/done slices, renders interactive decision cards (options + inline reply), and keeps ✕ close for needs-human slices", async () => {

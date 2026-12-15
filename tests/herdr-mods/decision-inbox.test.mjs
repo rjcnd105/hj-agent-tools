@@ -722,7 +722,7 @@ test("a manually rerouted expired claim keeps the queued alternate through the n
   assert.deepEqual(h.db.sends, [["t6fr", "Decision: report.1"]]);
 });
 
-test("both card modes show the recovery action and failed-attempt reason, never on an HC receipt", async () => {
+test("the shared card shows the recovery action and failed-attempt reason, never on an HC receipt", async () => {
   const { runInNewContext } = await import("node:vm");
   const src = readFileSync(new URL("../../herdr/lib/decision-view.js", import.meta.url), "utf8")
     .replace(/^import .*;$/gm, "").replace("export function", "function");
@@ -739,18 +739,16 @@ test("both card modes show the recovery action and failed-attempt reason, never 
     Button: { new: element }, div: element, h_flex: element, v_flex: element,
     terminals: () => [], theme: () => ({}), deliveryActionState,
   });
-  for (const mode of ["compact", "full"]) {
-    const draw = (record, deliveryItem) => {
-      labels.length = 0;
-      render(answered(hc, record), { mode, deliveryItem, onRetry() {} });
-      return labels.join(" ");
-    };
-    assert.match(draw(receipt("claimed", hc.recipient, "hc-send", 61000)), /종료.*받을 에이전트 선택/);
-    assert.match(draw(receipt("unclaimed"), { state: "failed", reason: "format offline" }), /format offline.*받을 에이전트 선택/);
-    assert.match(draw(receipt("sent", hc.recipient, "notice-file")), /다시 보내기/);
-    for (const state of ["claimed", "sent", "delivered"]) {
-      assert.doesNotMatch(draw(receipt(state)), /다시 보내기|받을 에이전트 선택/);
-    }
+  const draw = (record, deliveryItem) => {
+    labels.length = 0;
+    render(answered(hc, record), { deliveryItem, onRetry() {} });
+    return labels.join(" ");
+  };
+  assert.match(draw(receipt("claimed", hc.recipient, "hc-send", 61000)), /종료.*받을 에이전트 선택/);
+  assert.match(draw(receipt("unclaimed"), { state: "failed", reason: "format offline" }), /format offline.*받을 에이전트 선택/);
+  assert.match(draw(receipt("sent", hc.recipient, "notice-file")), /다시 보내기/);
+  for (const state of ["claimed", "sent", "delivered"]) {
+    assert.doesNotMatch(draw(receipt(state)), /다시 보내기|받을 에이전트 선택/);
   }
 });
 

@@ -34,6 +34,7 @@ const LAST_USED = "lastUsed";
 const DYNAMIC_MODELS_KEY = "hj-team.dynamicModels";
 const PRESET_TIMEOUT_MS = 8_000, STOP_TIMEOUT_MS = 60_000, LAUNCH_TIMEOUT_MS = 240_000;
 const VISIBLE_PRESET_ROWS = 5;
+const FLOW_HEIGHT = 872, PRESET_FLOW_WIDTH = 1200, RUN_FLOW_WIDTH = 1360, FLOW_INBOX_WIDTH = 408;
 const modConfig = createModConfig({
   settings: declaration, home, exec, readTextFile, checking,
   where: () => projectLocation(spaces(), focused()), revision: () => shared(SETTINGS_REV),
@@ -333,7 +334,7 @@ export default class Team extends View {
         this.activeParent = p.parent ?? null;
         this.parentMenuOpen = false;
         this.inspectorExpanded = false;
-        this.humanPanelOpen = true;
+        this.humanPanelOpen = false;
         this.probedModels = new Map();
         this.probingModels = new Set();
         this.probedModelKeys = new Map();
@@ -891,7 +892,7 @@ export default class Team extends View {
   openFlowDiagram(preset, editCtx = null) {
     if (checking() || !preset) return;
     openOverlay({
-      mod: "hj-team", kind: "dialog", modal: true, width: 1120, height: 820,
+      mod: "hj-team", kind: "dialog", modal: true, width: PRESET_FLOW_WIDTH, height: FLOW_HEIGHT,
       props: { dialog: "flow", preset, ...(editCtx ? { editCtx } : {}) },
     });
   }
@@ -901,7 +902,7 @@ export default class Team extends View {
     const presets = Object.fromEntries(this.presets.map(item => [item.id, { roles: (item.preset?.roles ?? []).map(flowRoleSnapshot), hasServers: Boolean(item.preset?.servers?.length) }]));
     setShared(FLOW_PRESETS, presets);
     openOverlay({
-      mod: "hj-team", kind: "window", key: "hj-team.run-flow", width: 1240, height: 820,
+      mod: "hj-team", kind: "window", key: "hj-team.run-flow", width: RUN_FLOW_WIDTH, height: FLOW_HEIGHT,
       props: { dialog: "run-flow", parent: parent ?? null, presets },
     });
   }
@@ -1803,7 +1804,7 @@ export default class Team extends View {
     const { compactModel, bold, mono, long } = this.flowBits(t, ft);
     const kindTag = { work: "작업", artifact: "산출물", verify: "검토", intake: "분석", loose: "슬라이스", report: "자동 보고" };
     const canvas = this.flow.render(cx, {
-      graph, options: { nodeW: 228, nodeH: 85, pad: 12 }, theme: t, selectionLabels: true, fallbackWidth: 1088, fallbackHeight: 686,
+      graph, options: { nodeW: 228, nodeH: 85, pad: 12 }, theme: t, selectionLabels: true, fallbackWidth: PRESET_FLOW_WIDTH - 32, fallbackHeight: FLOW_HEIGHT - 134,
       lane: l => ({ label: l.data?.label ?? "", kind: l.kind, fillBg: l.kind !== "dock", stack: Boolean(l.stacked), stackDashed: Boolean(l.data?.stackDashed) }),
       node: n => {
         const { kind, role, dedicated, sharedN1 } = n.data ?? {};
@@ -2071,9 +2072,10 @@ export default class Team extends View {
       const h = home();
       return h && cwd.startsWith(h) ? `~${cwd.slice(h.length)}` : cwd;
     };
-    const humanPanelOpen = this.humanPanelOpen ?? true;
+    const { humanPanelOpen } = this;
     const canvas = empty ? null : this.flow.render(cx, {
-      graph, options: { pad: 12 }, theme: t, dock: graph.dock, fallbackWidth: humanPanelOpen ? 920 : 1096, fallbackHeight: 640,
+      graph, options: { pad: 12 }, theme: t, dock: graph.dock,
+      fallbackWidth: RUN_FLOW_WIDTH - 32 - (humanPanelOpen ? FLOW_INBOX_WIDTH : 0), fallbackHeight: FLOW_HEIGHT - 180,
       lane: l => ({ label: l.data?.label ?? "", kind: l.kind, fillBg: false }),
       node: n => {
         const d = n.data ?? {};
@@ -2383,9 +2385,8 @@ export default class Team extends View {
     const totalHumanListCount = graph.cards.length + operatorSlices.length;
     const inboxMessage = this.inbox.error || this.inbox.notice;
     const extraBlockedCount = Math.max(0, summary.need - totalHumanListCount);
-    const showRightPanel = humanPanelOpen;
     const renderRightHumanPanel = () => v_flex().id("run-flow-human-panel")
-      .w(288).h_full().flex_none().min_h(0).bg(t.chrome)
+      .w(FLOW_INBOX_WIDTH).h_full().flex_none().min_h(0).bg(t.chrome)
       .border_l(1).border_color(t.border)
       .on_mouse_down("left", stop)
       .child(h_flex().flex_none().h(32).px(12).gap(6).items_center().min_w(0)
@@ -2395,12 +2396,13 @@ export default class Team extends View {
         .when(totalHumanListCount > 0, el => el.child(badge(t, String(totalHumanListCount), t.ansi3))))
       .when(Boolean(inboxMessage), el => el.child(div().flex_none().mx(10).mt(8).px(8).py(6).rounded(6).bg(t.background)
         .border_1().border_color(t.ansi1).whitespace_normal().text_size(10.5).text_color(t.ansi1).child(inboxMessage)))
-      .child(v_flex().id("run-flow-human-list").flex_1().min_h(0).overflow_y_scrollbar().p(10).gap(8)
+      .child(v_flex().id("run-flow-human-list").flex_1().min_h(0).bg(t.background).overflow_y_scrollbar().p(10).gap(10)
         .when(totalHumanListCount === 0, el => el.child(v_flex().gap(4).p(10).rounded(6).bg(t.background).border_1().border_color(t.border)
           .child(div().text_size(11).font_semibold().text_color(t.muted).child("대기 중인 항목 없음"))
           .child(div().whitespace_normal().text_size(10.5).line_height("15px").text_color(t.dim)
             .child("로그인·권한·시크릿·결정 등 직접 조치가 필요한 막힘이 생기면, PO가 다른 일을 진행해도 여기에 계속 쌓입니다."))))
-        .children(graph.cards.map(card => this.decisionCard(card, runs, graph)))
+        .children(graph.cards.map((card, i) => this.decisionCard(card, runs, graph)
+          .when(i > 0, row => row.pt(10).border_t(1).border_color(t.border))))
         .children(operatorSlices.map(sl => {
           const reason = sl.blockedReason === "round-cap"
             ? "라운드 상한 도달 — PO/사람 개입 필요"
@@ -2480,7 +2482,7 @@ export default class Team extends View {
             ? div().flex_1().flex().items_center().justify_center().text_size(12.5).text_color(t.dim).child("이 PO 아래 실행 중인 팀이나 서브세션이 없습니다")
             : canvas)
           .when(!empty, el => el.child(this.flowInspector(t, ft, [line1, line2, line3], { height: 78, drawer }))))
-        .when(showRightPanel, el => el.child(renderRightHumanPanel())))
+        .when(humanPanelOpen, el => el.child(renderRightHumanPanel())))
       .when(this.parentMenuOpen && canSwitchParent, el => {
         const contentH = allParentGroups.length * 26 + Math.max(0, allParentGroups.length - 1) * 2 + 12;
         const popoverH = Math.min(320, contentH);
@@ -3309,7 +3311,8 @@ export default class Team extends View {
               "현재 작업 중인 역할·서브세션 수")))
             .when(Boolean(countLabel), el => el.child(badge(t, countLabel))))
           .when(expanded, box => box
-            .children(pg.cards.map(item => this.decisionCard(item, pg.runs)))
+            .children(pg.cards.map((item, i) => this.decisionCard(item, pg.runs)
+              .when(i > 0, row => row.pt(10).border_t(1).border_color(t.border))))
             .children(pg.runs.map(renderRunCard))
             .when(pg.subs.length > 0, subBox => subBox.child(v_flex().gap(4).p(8).rounded(6).bg(t.background).border_1().border_color(t.border)
               .child(caption(t, `직접 서브세션 · 프로세스 (${pg.subs.length})`))

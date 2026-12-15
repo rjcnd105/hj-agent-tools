@@ -26,6 +26,19 @@ function liveAgents(card) {
   }).sort((a, b) => rank(a) - rank(b));
 }
 
+// Team replies go to the PO, but a shortcut goes to the role that asked.
+// Do not redirect to a new instance of that role after a refresh.
+function questionAgent(card) {
+  const { run, from } = card.source;
+  const agents = liveAgents(card);
+  if (card.owner !== "hc-team" || !run || !from || from === "parent") {
+    return recipientFor(card, agents)?.recipient;
+  }
+  const matches = agents.filter(term => term.labels?.["hc.team.run"] === run &&
+    term.labels?.["hc.team.role"] === from && term.created_ms <= card.created_ms);
+  return matches.length === 1 ? matches[0] : null;
+}
+
 // Finishing delivery does not replace the answer being edited.
 const sameQuestion = (a, b) => a?.key === b?.key && a?.rev === b?.rev
   && (a?.state === b?.state || (a?.state === "answered" && b?.state === "done"))
@@ -160,6 +173,11 @@ export class InboxView {
     return true;
   }
 
+  focusChat(target) {
+    this.onChat?.();
+    run("agent.focus", { terminal: addressOf(target) });
+  }
+
   begin(card, type, cx, choice = null) {
     if (this.busy || checking()) return;
     this.clear();
@@ -168,11 +186,7 @@ export class InboxView {
     // session at activation; a recycled address must never receive focus.
     if (type === "reply" && card.state === "open" && !sameQuestion(this.pausedReply?.card, card)) {
       const target = recipientFor(card, liveAgents(card))?.recipient;
-      if (target) {
-        this.onChat?.();
-        run("agent.focus", { terminal: addressOf(target) });
-        return;
-      }
+      if (target) return this.focusChat(target);
     }
     const draft = this.draft = { card, type, choice };
     if (type === "reply") {
@@ -398,14 +412,19 @@ export class InboxView {
     return row.child(h_flex().h(1).my(3).bg(t.border)).child(button("cancel", "취소", cx => this.cancel(cx), "x", "Esc"));
   }
 
-  render(card, mode, { sourceAgent, onNode } = {}) {
-    const t = theme(), prefix = `${mode}-${card.key}`;
+  render(card, surface, { sourceAgent, onNode } = {}) {
+    const t = theme(), prefix = `${surface}-${card.key}`;
     const draft = sameQuestion(this.draft?.card, card) ? this.draft : null;
     const picker = sameQuestion(this.contactPicker?.card, card) ? this.contactPicker : null;
     const menu = picker ? (picker.explain ? "explain" : "terminal") : draft?.type === "action" ? "done" : draft?.type;
+    const jumpKey = !card.missing && recipientKey(questionAgent(card));
     const body = renderDecisionCard(card, {
+      onJump: jumpKey && (() => {
+        const current = questionAgent(card);
+        if (recipientKey(current) === jumpKey) this.focusChat(current);
+      }),
       deliveryItem: card.answer?.delivery_id ? this.client.deliveryItem(card) : null,
-      mode, prefix, selected: draft?.choice ?? null, busy: Boolean(this.busy || picker),
+      prefix, selected: draft?.choice ?? null, busy: Boolean(this.busy || picker),
       onPress: (id, event, cx) => this.press(id, event, cx),
       decorate: (id, trigger) => !this.busy && (menu === id || (menu === "retry" && id === "resend"))
         ? this.popup(`${prefix}-${id}`, trigger, this.editor(t, prefix, picker)) : trigger,

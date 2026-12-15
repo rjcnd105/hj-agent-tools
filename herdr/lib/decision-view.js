@@ -9,24 +9,23 @@ const stop = (_event, cx) => cx.stop_propagation();
 // No draft state lives in the renderer: keyboard and pointer changes go to
 // the same preview, and only the explicit confirmation writes an answer.
 export function renderDecisionCard(card, opts = {}) {
-  const { mode, prefix = card.key, busy, selected, onSelect, onConfirm, onReply,
+  const { prefix = card.key, busy, selected, onSelect, onConfirm, onReply,
     onDismiss, onSnooze, onReport, onTerminal, onRetry, onUrl, onArtifact } = opts;
-  const t = theme(), small = mode === "compact", size = small ? 11 : 13;
+  const t = theme(), size = 13;
   const open = card.state === "open", form = card.kind === "form";
   const { answer, source, recommend } = card;
   const editable = !card.missing && !form && (open || Boolean(answer?.delivery_id));
   const line = (text, color = t.muted, bold = false) => div().min_w(0).w_full().whitespace_normal()
     .text_color(color).text_size(size).line_height(`${size + 5}px`).when(bold, el => el.font_semibold()).child(text);
   const control = (id, body, callback, active = false) => Button.new(`${prefix}-${id}`)
-    .flex().items_center().min_w(0).rounded(5).px(small ? 6 : 10).py(small ? 4 : 7)
+    .flex().items_center().min_w(0).rounded(5).px(10).py(7)
     .border_1().border_color(active ? t.ansi4 : t.border).bg(active ? t.selected : t.chrome)
     .text_size(size).text_color(busy || !callback ? t.dim : active ? t.ansi4 : t.foreground)
     .disabled(Boolean(busy || !callback)).on_mouse_down("left", (e, cx) =>
       opts.onPress ? opts.onPress(`${prefix}-${id}`, e, cx) : stop(e, cx))
     .when(Boolean(callback && !busy), el => el.cursor_pointer().hover(s => s.bg(t.hover))
       .on_click((event, cx) => { stop(event, cx); callback(cx); })).child(body);
-  const root = v_flex().id(`${prefix}-card`).min_w(0).flex_none().gap(small ? 5 : 10)
-    .when(small, el => el.p(8).bg(t.background).border_1().border_color(t.border).rounded(7));
+  const root = v_flex().id(`${prefix}-card`).min_w(0).flex_none().gap(10);
   const provenance = [card.report?.title, source.from, source.run, source.slice,
     Number.isInteger(card.importance) && `중요도 ${card.importance}/10`].filter(Boolean).join(" · ");
   if (provenance) root.child(line(provenance));
@@ -46,18 +45,16 @@ export function renderDecisionCard(card, opts = {}) {
     const content = v_flex().w_full().min_w(0).gap(3)
       .child(line(`${index + 1}. ${option.label}${chosen ? " · 선택함" : ""}`, t.foreground, true));
     if (option.summary) content.child(line(option.summary));
-    if (!small || preview || chosen) {
-      for (const [key, title, color] of [
-        ["gain", "좋아짐", t.ansi2], ["cost", "비용·위험", t.ansi3],
-        ["next", "선택 후", t.accent], ["revert", "되돌림", t.muted],
-      ]) {
-        if (!option[key]) continue;
-        content.child(h_flex().w_full().min_w(0).gap(small ? 5 : 8).items_start()
-          .child(div().flex_none().w(58).px(5).py(1).rounded(4).bg(t.raised)
-            .text_size(11).line_height("16px").font_semibold().text_color(color).child(title))
-          .child(div().flex_1().min_w(0).whitespace_normal().text_size(small ? 11 : 12)
-            .line_height(small ? "16px" : "18px").text_color(t.foreground).child(option[key])));
-      }
+    for (const [key, title, color] of [
+      ["gain", "좋아짐", t.ansi2], ["cost", "비용·위험", t.ansi3],
+      ["next", "선택 후", t.accent], ["revert", "되돌림", t.muted],
+    ]) {
+      if (!option[key]) continue;
+      content.child(h_flex().w_full().min_w(0).gap(8).items_start()
+        .child(div().flex_none().w(58).px(5).py(1).rounded(4).bg(t.raised)
+          .text_size(11).line_height("16px").font_semibold().text_color(color).child(title))
+        .child(div().flex_1().min_w(0).whitespace_normal().text_size(12)
+          .line_height("18px").text_color(t.foreground).child(option[key])));
     }
     root.child(control(`option-${option.id}`, content, editable && onSelect && (cx => onSelect(option.id, cx)), preview).w_full());
   }
@@ -85,6 +82,8 @@ export function renderDecisionCard(card, opts = {}) {
   if (card.url) action("url", "링크 열기", onUrl);
   if (card.artifact) action("file", "파일 열기", onArtifact);
   action("explain", "추가 설명", opts.onExplain);
+  actions.child(control("jump", "바로가기", opts.onJump)
+    .tooltip(opts.onJump ? "메시지를 보내지 않고 에이전트 채팅으로 이동" : "질문한 에이전트가 연결되어 있지 않습니다"));
   action("terminal", "터미널에서 대화", onTerminal);
   return root.child(actions);
 }

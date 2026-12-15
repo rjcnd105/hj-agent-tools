@@ -63,6 +63,8 @@ Open a card to see the question, its background, the recommendation, the source 
 
 Follow-up actions (including snooze, dismiss, offline reply and recipient selection) and scope filters open above the card at the pointer, or next to their button when using the keyboard. Click outside to close without submitting. Reopening a reply on the same question restores text put aside this way during the session.
 
+**바로가기** focuses the asking agent without sending a message or changing the current selection. For a team question it targets the role that asked, not the PO who receives the answer. It is disabled when that agent is unavailable.
+
 **추가 설명** asks the agent to explain the tradeoffs and its recommendation in the terminal. **터미널에서 대화** sends the question and options first so you can ask a follow-up without repeating them. Both open the conversation after sending, without recording a decision or submitting your preview. If the original agent is unavailable, pick a live agent or press Esc to cancel.
 
 | Key | Action |

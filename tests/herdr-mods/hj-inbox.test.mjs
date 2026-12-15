@@ -204,6 +204,42 @@ test("keyboard and pointer share a preview; Enter answers once and advances with
   assert.deepEqual(ui.closed, ["win"]);
 });
 
+test("바로가기 changes only chat focus, preserving unread state and the selected option", async () => {
+  const ui = await windowFor([ade]);
+  const before = ui.calls.length, id = `full-${ade.key}-jump`;
+  assert.ok(ui.nodes.has("text:바로가기"));
+  ui.click(id);
+  assert.equal(ui.inbox.view.snapshot.counts.unread, 1);
+  ui.key("1");
+  const preview = ui.inbox.view.draft;
+  ui.click(id);
+  await ui.flush();
+  assert.equal(ui.inbox.view.draft, preview);
+  assert.ok(ui.inbox.focusTimer.canceled);
+  assert.deepEqual(ui.runs, Array(2).fill(["agent.focus", { terminal: ade.recipient.address }]));
+  assert.equal(ui.calls.length, before);
+  assert.equal(ui.outputs.length, 0);
+});
+
+test("바로가기 targets the asking role rather than the PO and never follows an address to a replacement", async () => {
+  const ui = await windowFor([proceed]);
+  const id = `full-${proceed.key}-jump`;
+  ui.agents.push({ ...ui.agents[0], ...proceed.recipient });
+  ui.render();
+  assert.ok(!ui.nodes.get(id).click);
+  const role = { ...ui.agents[0], address: "tdev", machine: "remote", created_ms: proceed.created_ms - 1,
+    labels: { "hc.team.run": proceed.source.run, "hc.team.role": proceed.source.from } };
+  ui.agents.push(role);
+  ui.render();
+  ui.click(id);
+  assert.deepEqual(ui.runs, [["agent.focus", { terminal: "remote/tdev" }]]);
+  role.created_ms = proceed.created_ms + 1;
+  ui.click(id);
+  assert.equal(ui.runs.length, 1);
+  assert.ok(!ui.nodes.get(id).click);
+  assert.ok(!ui.inbox.view.draft && !ui.inbox.view.contactPicker);
+});
+
 for (const activate of ["button", "r"]) {
   test("direct reply " + activate + " focuses only the matching live chat with no send or submission", async () => {
     const recipient = { ...ade.recipient, machine: "remote" };
@@ -597,7 +633,7 @@ test("extra actions open at the pointer in a floating layer and leave the action
   const ui = await windowFor([ade]);
   const prefix = `full-${ade.key}`;
   const buttons = () => [...ui.nodes.keys()].filter(k => k.startsWith(prefix + "-") &&
-    /-(choose|reply|snooze|dismiss|explain|terminal|report)$/.test(k));
+    /-(choose|reply|snooze|dismiss|explain|terminal|report|jump)$/.test(k));
   const original = buttons();
   ui.agents.length = 0;
   const open = id => {
