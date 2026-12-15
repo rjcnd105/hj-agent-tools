@@ -15,7 +15,7 @@ import {
 } from './runtime.mjs';
 import { findRoleSpec } from './workflow.mjs';
 import {
-  CLAIM_MS, deliveryRecords, deliveryStatus, humanCard, recipientOf, recommendation, revision,
+  CLAIM_MS, deliveryRecords, deliveryStatus, humanCard, recipientOf, recommendation, revision, sameRecipient,
 } from './human-cards.mjs';
 import { listCards } from './human-index.mjs';
 
@@ -129,10 +129,22 @@ export async function humanAdd(summaryText, options) {
       : (from === 'parent' ? 'handling directly as PO' : 'escalating to PO via `hc-team send parent --kind ask`');
     process.stderr.write(`Warning: importance ${imp} is below the user threshold (${routing.userMin}–10 ${routing.hasAdvisor ? 'with advisor' : 'without advisor'}); consider ${ownerHint} and logging via \`hc-team decision log\`.\n`);
   }
+  if (options.nativeScope && (!recipientOf(ctx.self) || ctx.self.state !== 'live' || !ctx.recipient)) {
+    throw new CliError('No live sender or reply address for this question');
+  }
   const { item, merged, logPath } = await locked(ctx, async (events, items) => {
     const question = summaryText.trim().normalize('NFC').replace(/\s+/g, ' ').toLowerCase();
     if (!question) throw new CliError('Human action summary must not be empty');
-    const key = options.key?.trim() || 'question:' + sha256(JSON.stringify([ctx.session, link || question]));
+    const key = options.nativeScope
+      ? 'native:' + sha256(JSON.stringify([ctx.session, options.nativeScope, question, options.options]))
+      : options.key?.trim() || 'question:' + sha256(JSON.stringify([ctx.session, link || question]));
+    if (options.nativeScope) {
+      // Retrying after an answer (including a lost hook response) must not reopen the gate.
+      const prior = items.findLast(i => i.session === ctx.session && i.dedupeKey === key);
+      if (prior && !prior.dismissed && (!prior.resolved || !deliveryStatus(events, prior.deliveryId).applied)) {
+        return { item: prior, merged: true };
+      }
+    }
     const built = buildHumanNeedRecord(items, {
       summary: link ?? summaryText, category: effectiveCat, importance: imp, slice: options.slice, key, from,
       ...(!link ? {
@@ -141,6 +153,7 @@ export async function humanAdd(summaryText, options) {
       } : {}),
     });
     const { event, merged } = built;
+    if (options.nativeScope) event.nativeScope = options.nativeScope;
     const existing = merged && items.find(i => i.id === event.humanId);
     if (existing && (existing.session ? existing.session !== ctx.session : existing.from !== from)) {
       throw new CliError('Question already belongs to a different session');
@@ -211,7 +224,7 @@ async function resolveLocked(ctx, events, target, noteText, options) {
     ...(choice ? { choice: matched?.id ?? choice } : {}),
     ...(options.replace ? { replaces: options.replace } : {}),
     ...(options.via ? { viaAgent: true } : {}),
-    ...(!target.link ? { deliveryId: `${runId}.${humanId}-${n}` } : {}),
+    ...(!target.link ? { deliveryId: `${runId}.${humanId}-${n}`, trackApplication: true } : {}),
     summary,
   };
   const { item } = await append(ctx, events, event);
@@ -309,7 +322,8 @@ function agentMessage(resolvedItem, alternate = false) {
     ...(resolvedItem.resumeFile ? [`- Resume file: ${resolvedItem.resumeFile}`] : []),
     ...(resolvedItem.artifact ? [`- Artifact: ${resolvedItem.artifact}`] : []),
     ...(resolvedItem.url ? [`- URL: ${resolvedItem.url}`] : []),
-    `→ Act immediately on the user's decision using the saved context and resume packet (dispatch/update the unlocked work without re-asking settled questions).`,
+    `→ Check current work before acting; never repeat an action already performed.`,
+    ...(!alternate ? [`After implementing the decision, call team_human action=applied id=${deliveryId}.`] : []),
   ];
   return noteLines.join('\n');
 }
@@ -430,7 +444,7 @@ export async function humanMirror(pairs) {
   return { mirrored };
 }
 
-async function getLinkedDecision(link) {
+export async function adeDecision(...command) {
   const homePath = path => resolve(homedir(), expandHome(path.trim()));
   const dir = homePath(process.env.HERDR_MOD_HJ_ARTIFACTS_DIR?.trim() || '~/.herdr/hj-artifacts');
   const config = await readJson(join(dir, 'config.json'), true);
@@ -443,7 +457,7 @@ async function getLinkedDecision(link) {
   // ADE verifies the caller against the delivery recipient. Reading someone
   // else's answer must neither suppress their notification nor resolve a pin.
   const args = store ? ['--store', store] : [];
-  const { stdout } = await exec(cli, [...args, 'decision', 'get', link.slice(4), '--ack', '--json'], { timeout: 5000 });
+  const { stdout } = await exec(cli, [...args, 'decision', ...command, '--json'], { timeout: 5000 });
   return JSON.parse(stdout);
 }
 
@@ -473,14 +487,25 @@ export async function teamHuman(args) {
     const records = deliveryRecords(events);
     return { items: deriveHumanItems(events).filter(i => i.session === ctx.session).map(i => toolItem(ctx, i, records)) };
   }
-  if (!['get', 'withdraw'].includes(action)) throw new CliError('Invalid team_human action');
-  const parsed = parseId(id);
+  if (!['get', 'withdraw', 'applied'].includes(action)) throw new CliError('Invalid team_human action');
+  const parsed = parseId(id, action === 'applied');
   if (run != null && run !== parsed.run) throw new CliError('Mismatched runId');
   const ctx = await context(parsed);
   const response = await locked(ctx, async (events, items) => {
     let item = requireItem(items, parsed.humanId);
-    if (item.session !== ctx.session) throw new CliError('Not your question');
-    if (action === 'withdraw') {
+    // A role asks, but delivery is routed to the PO. Only the original PO
+    // terminal may record application on its behalf, never get or withdraw.
+    const po = action === 'applied' && ctx.selfIsParent && item.from !== 'parent' &&
+      sameRecipient(item.recipient, recipientOf(ctx.self));
+    if (item.session !== ctx.session && !po) throw new CliError('Not your question');
+    if (action === 'applied') {
+      if (item.dismissed || item.deliveryId !== id) throw new CliError('Not the current answer');
+      const receipt = deliveryStatus(events, id);
+      if (receipt.recipient && !sameRecipient(receipt.recipient, recipientOf(ctx.self))) {
+        throw new CliError('Answer routed to another terminal');
+      }
+      if (!receipt.applied) await append(ctx, events, deliveryEvent(item.id, id, 'applied'));
+    } else if (action === 'withdraw') {
       if (!note?.trim()) throw new CliError('note is required');
       item = (await resolveLocked(ctx, events, item, note, { dismiss: true, withdraw: true })).item;
     } else if (item.deliveryId && !item.dismissed && !deliveryStatus(events, item.deliveryId).comment.resolved) {
@@ -489,7 +514,7 @@ export async function teamHuman(args) {
     return toolItem(ctx, item, deliveryRecords(events));
   });
   if (action === 'get' && response.link && response.state !== 'dismissed') {
-    const card = await getLinkedDecision(response.link);
+    const card = await adeDecision('get', response.link.slice(4), '--ack');
     return { ...response, state: card.state, answer: card.answer };
   }
   return response;

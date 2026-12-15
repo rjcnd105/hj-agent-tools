@@ -226,6 +226,7 @@ const usage = `Usage: hc-team <schema|seed|preset|overlay|roles|routes|models|ma
   + `Close: close <S#> "<reason>" [--run <runId>] [--from <parent>]\n`
   + `Blackboard: board [runId] [--slice <S#>] [--all] [--json] | inbox [--role <id|parent>] [--pop] [--run <runId>] [--json] | flush-po [--run <runId>] [--force] [--json] | report ["<summary>" | --stdin | --file <path>] [--slice <S#>] [--run <runId>]\n`
   + `Facts & Waivers: fact add "<fact>" [--key <k>] [--scope <glob>] [--run <runId>] | fact list [--all] [--run <runId>] | fact clear <F#|key> [--run <runId>] | waive add "<pattern>" [--owner <S#>] [--reason "<why>"] [--run <runId>] | waive list [--all] [--run <runId>] | waive clear <W#|S#|pattern> [--run <runId>]\n`
+  + `Decision hooks: human hook --hook plain|claude|codex|agy|cursor\n`
   + `Human: human add "<summary>" [--reason preference|scope|authority|irreversible|access] [--while-pending hold|proceed] [--proceed-with ID] [--report id[#block]] [--standalone] [--category decision|auth|secret|permission|verify|other] [--importance <0-10>] [--context "<why it matters to user>"] [--options "A: ... — ... | B: ... — ..."] [--recommend "<id — why>"] [--resume "<PO resumption packet>"] [--resume-file <path>] [--action "<what user must do>"] [--impact "<what was skipped>"] [--slice <S#>] [--url <url>] [--artifact <path>] [--run <runId>] [--from <role|parent>] | human resolve <H#> ["<note>"] [--choice <id>] [--dismiss] [--notify-parent] [--run <runId>] [--rev R] [--replace ID] [--via agent] | human list [--all] [--run <runId>] [--cards --state all|active|open|answered|done|dismissed] | human deliver claim|status|refresh|release|sent|delivered <id> [--token T] [--expected-token T] [--route R] [--recipient JSON] | human show <id> --for-agent | human mirror <run.H#>=<id> ...\n`
   + `Decision: decision log "<topic>" --importance <3-10> --decision "<chosen>" [--by po|advisor|human|<role>] [--why "<rationale>"] [--options "<alternatives>"] [--slice <S#>] [--human <H#>] [--run <runId>] | decision list [--run <runId>] [--cwd <dir>] [--all-runs] [--min-importance <n>] [--by <who>] | decision export [--run <runId>] [--json]\n`
   + `Meta / RSI: meta-audit [runId] [--no-hindsight] [--json] | meta-retro [runId] [--write] [--no-hindsight] [--json] | meta-ledger add "<rootCause>" [--cwd <dir>] [--target "<path>"] [--edit "<change>"] [--predicted "<delta>"] [--before "<metrics>"] [--after "<metrics>"] [--model-route "<route>"] [--verdict keep|revert|pending] [--run <runId>] | meta-ledger resolve <SIM-id> --verdict keep|revert [--observed-after "<metrics>"] [--edit "<note>"] [--cwd <dir>] [--run <runId>] | meta-ledger list [--cwd <dir>] [--run <runId>] [--verdict keep|revert|pending] [--limit <n>] [--json]\n`
@@ -282,6 +283,7 @@ async function main(rawArgs) {
     'human show': { 'for-agent': 'flag', 'alternate-recipient': 'flag' },
     'human mirror': {},
     'human mcp': {},
+    'human hook': { hook: 'value' },
     'human resolve': { rev: 'value', replace: 'value', via: 'value', choice: 'value', dismiss: 'flag', 'notify-parent': 'flag', run: 'value', from: 'value' },
     'human list': { cards: 'flag', state: 'value', all: 'flag', 'all-runs': 'flag', cwd: 'value', run: 'value' },
     'decision log': { importance: 'value', decision: 'value', by: 'value', why: 'value', options: 'value', slice: 'value', human: 'value', force: 'flag', run: 'value', from: 'value' },
@@ -824,6 +826,11 @@ async function main(rawArgs) {
       case 'mcp': {
         const { runMcpServer } = await import('./hc-team-mcp.mjs');
         await runMcpServer();
+        return;
+      }
+      case 'human hook': {
+        const { humanHook } = await import('./lib/human-hook.mjs');
+        process.stdout.write(await humanHook(options.hook));
         return;
       }
       case 'human mcp':

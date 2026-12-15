@@ -119,7 +119,7 @@ export function foldHumanItem(existing, event) {
     const sliceVal = typeof event.slice === 'string' && sliceIdPattern.test(event.slice) ? event.slice : null;
     const opts = Array.isArray(event.options) ? parseHumanOptions(event.options) : [];
     const extra = {};
-    for (const key of ['reason', 'whilePending', 'proceedWith', 'why', 'report', 'link', 'session', 'projectRoot', 'recipient', 'parent']) {
+    for (const key of ['reason', 'whilePending', 'proceedWith', 'why', 'report', 'link', 'session', 'projectRoot', 'recipient', 'parent', 'nativeScope']) {
       if (Object.hasOwn(event, key)) extra[key] = event[key];
     }
     if (existing && !existing.resolved) {
@@ -182,6 +182,7 @@ export function foldHumanItem(existing, event) {
       item.deliveryId = event.deliveryId;
       item.replaces = event.replaces ?? null;
       item.viaAgent = Boolean(event.viaAgent);
+      if (event.trackApplication) item.trackApplication = true;
     }
     item.dismissed = Boolean(event.dismissed);
     item.resolvedAt = event.ts ?? null;

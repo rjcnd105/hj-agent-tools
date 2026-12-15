@@ -47,7 +47,9 @@ The user sees only the card, so name the things in it in plain words and state e
 
 ## Handle the answer
 
-- **Answer arrives**: it goes to the parent of a run, or to the terminal that asked in a standalone session, with a `Decision:` id. Do what it decides. The same id can arrive twice; ignore the second.
+- **A native question was denied with a Decision Inbox ID**: the question is queued, not approved. Do not retry or duplicate it. Continue independent work and hold the choice.
+- **Answer arrives or a hook reminds you**: check the current answer and work already done. Use `team_human get` for your own item, or `hc-team human show <delivery_id> --for-agent` for a role's answer sent to you as PO. Never repeat an action just because a reminder returned.
+- **After implementing a non-ADE answer**: call `team_human` with `{"action":"applied","id":"inbox.H1-1"}`, using the exact `answer.delivery_id` (also shown after `Decision:`). This stops reminders. A stale ID means the answer changed; check again.
 - **Before work that depends on a `hold`**: call `team_human` with `get` and the item `id` (`<run>.H<n>`, or `inbox.H<n>` outside a run). `state: "open"` means no answer yet.
 - **Question no longer needed**: `withdraw` with the `id` and a `note`.
 - **User answers in chat**: the run's parent, or the standalone session that asked, records it, so the card closes: `hc-team human resolve <H#> "<their words>" [--choice <id>] --via agent --run <run|inbox>`.

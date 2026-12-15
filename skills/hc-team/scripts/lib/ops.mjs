@@ -390,7 +390,7 @@ async function findOwnedRunIdsFast(parentAddr) {
   return owned.sort();
 }
 
-async function countTranscriptCompactions(transcriptPath) {
+export async function countTranscriptCompactions(transcriptPath) {
   if (typeof transcriptPath !== 'string' || !transcriptPath) return 0;
   try {
     const text = await readFile(transcriptPath, 'utf8');

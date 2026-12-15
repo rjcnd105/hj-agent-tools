@@ -51,13 +51,13 @@ const SUPPORTED_PROTOCOL_VERSION = '2025-03-26';
 export const MCP_TOOLS = [
   {
     name: 'team_human',
-    description: 'Ask a human about preference, scope, authority, irreversible actions or access. Continue independent work without waiting in chat. Hold sensitive actions; proceed only with a reversible recommendation. List your questions, get an answer (acknowledges it), or withdraw your own open question. Do not duplicate ADE decisions.',
+    description: 'Ask a human about preference, scope, authority, irreversible actions or access. Continue independent work without waiting in chat. Hold sensitive actions; proceed only with a reversible recommendation. List your questions, get an answer (acknowledges receipt), mark its delivery_id applied only after acting on it, or withdraw your own open question. Do not duplicate ADE decisions.',
     inputSchema: {
       type: 'object', required: ['action'], additionalProperties: false,
       properties: {
-        action: { type: 'string', enum: ['ask', 'list', 'get', 'withdraw'] },
+        action: { type: 'string', enum: ['ask', 'list', 'get', 'applied', 'withdraw'] },
         question: { type: 'string', description: 'Required for ask.' },
-        id: { type: 'string', description: 'Required for get/withdraw: <run|inbox>.H<n>.' },
+        id: { type: 'string', description: 'For get/withdraw: <run|inbox>.H<n>. For applied: the exact answer.delivery_id.' },
         note: { type: 'string', description: 'Required for withdraw.' },
         reason: { type: 'string', enum: ['preference', 'scope', 'authority', 'irreversible', 'access'] },
         category: { type: 'string', enum: ['decision', 'auth', 'secret', 'permission', 'verify', 'other'] },

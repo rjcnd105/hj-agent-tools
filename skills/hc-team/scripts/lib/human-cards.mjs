@@ -8,6 +8,11 @@ export function recipientOf(terminal) {
   return { address, machine, created_ms, name };
 }
 
+export function sameRecipient(a, b) {
+  return Boolean(a && b && a.address === b.address && a.created_ms === b.created_ms &&
+    (a.machine ?? null) === (b.machine ?? null));
+}
+
 export function revision(item) {
   return sha256(JSON.stringify([item.summary, item.options.map(o => [o.id, o.label])])).slice(0, 16);
 }
@@ -37,7 +42,9 @@ export function deliveryRecords(events) {
         case 'release': Object.assign(r, { state: 'unclaimed', recipient: null, token: null, route: null, claimed_ms: null }); break;
         case 'sent': r.state = 'sent'; break;
         case 'delivered': r.state = 'delivered'; break;
+        case 'applied':
         case 'ack':
+          if (e.op === 'applied') r.applied = true;
           r.comment.resolved = true;
           r.state = 'delivered';
           break;

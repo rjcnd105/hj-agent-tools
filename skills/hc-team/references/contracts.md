@@ -257,6 +257,9 @@ All three commands accept `--cwd <dir>` and `--json`. Errors use the normal nonz
   - Delivery receipts with the same output and error text as `ade deliver`. One claim succeeds at a time; a claim older than 60 seconds can be taken over. `claim --recipient '{"address":…,"machine":…,"created_ms":…}'` records the terminal being sent to, so delivery can be recovered without the screen's own journal; `ade deliver claim` takes the same option. In `status`, `comment.resolved` means "do not send": the answer was replaced, dismissed, recorded with `--via agent`, or already fetched with `team_human get`. It is `false` right after `human resolve`.
 - `hc-team human show <delivery_id> --for-agent` prints the message the agent receives.
 - `hc-team human mirror <run.H#>=<delivery_id> [...] --json` closes pointers whose ADE decision is answered or dismissed. Idempotent; sends nothing.
+- `hc-team human hook --hook plain|claude|codex|agy|cursor`: Herdr only. Pi reads plain text; the other adapters consume one native hook event on stdin. Only a persisted, single-choice `AskUserQuestion`, `request_user_input`, `ask_question` or `AskQuestion` gets a denial with the card ID. Unsupported input, missing terminal identity, ambiguous runs or storage errors leave the original prompt in charge. Permission dialogs and ordinary chat are not routed.
+  - Restore on Pi session/tree/compaction boundaries, Claude/Codex `SessionStart` (including compact), Cursor IDE `sessionStart`, and agy `PreInvocation` on changed IDs or a detected transcript compaction. Codex requires hook trust via `/hooks`. Cursor has no post-compaction injection event.
+  - Reminders contain IDs, not prose. Reads never acknowledge delivery. Active ADE cards follow the recipient stamp; ADE owns pin completion. For hc-team, `done` still means delivered. New answers remain eligible for reminders through receipt and `get` until the current delivery is marked applied. Already delivered legacy answers do not reappear.
 - MCP `team_human`: the same queue for agents.
 
   | `action` | Required | Result |
@@ -264,6 +267,7 @@ All three commands accept `--cwd <dir>` and `--json`. Errors use the normal nonz
   | `ask` | `question` | Queues the item and returns at once with its `id` (`<run\|inbox>.H<n>`) |
   | `list` | none | Items this session raised, with answers |
   | `get` | `id` | The answer, marked as delivered; `state: "open"` when there is none. For a pointer, reads the answer from ADE ([§5](#pointers)) |
+  | `applied` | `id` = exact `answer.delivery_id` | Records completion once for this answer only. A replaced or dismissed answer is rejected. The original session or the stamped PO receiving a role's answer may record it. |
   | `withdraw` | `id`, `note` | Dismisses a question that is no longer needed |
 
   Optional for `ask`: `context`, `options[]` (objects), `recommend` (option `id`), `why`, `reason`, `whilePending`, `proceedWith`, `category`, `slice`, `report`, `url`, `resume`, `key`, `runId`.

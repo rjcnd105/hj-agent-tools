@@ -221,6 +221,9 @@ describe('hc-team native Rust MCP stdio server', () => {
       assert.equal(answer.state, 'done');
       assert.equal(answer.answer.text, '해요체');
       assert.equal(answer.answer.delivery.comment.resolved, true);
+      const applied = { action: 'applied', id: answer.answer.delivery_id };
+      assert.equal((await call(other, applied)).isError, true);
+      assert.equal((await call(c, applied)).structuredContent.answer.delivery.applied, true);
       const second = (await call(c, { ...ask, question: 'Another question?' })).structuredContent;
       assert.equal((await call(c, { action: 'withdraw', id: second.id, note: 'obsolete' })).structuredContent.state, 'dismissed');
     } finally {

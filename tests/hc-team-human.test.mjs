@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -90,6 +90,164 @@ if (process.argv[2] === 'connect') {
     status: id => cmd('deliver', 'status', id),
   };
 }
+
+function hook(box, host, event, overrides = {}) {
+  const r = spawnSync(process.execPath, [cli, 'human', 'hook', '--hook', host], {
+    env: { ...box.env, HC_TERMINAL_ID: 'tpo', ...overrides }, cwd: box.home,
+    input: typeof event === 'string' ? event : JSON.stringify(event), encoding: 'utf8', timeout: 5000,
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, '');
+  return host === 'plain' ? r.stdout : JSON.parse(r.stdout || '{}');
+}
+
+const native = {
+  hook_event_name: 'PreToolUse', session_id: 'claude-one', tool_name: 'AskUserQuestion', tool_use_id: 'toolu_01',
+  tool_input: { questions: [{
+    header: '겹친 실습', question: '두 실습이 겹칩니다. 어느 쪽을 일정에 넣을까요?', multiSelect: false,
+    options: [{ label: 'AI 코딩 에이전트', description: '실습실 A' }, { label: 'Rust 데스크톱 앱', description: '실습실 B' }],
+  }] },
+};
+const start = { hook_event_name: 'SessionStart', session_id: native.session_id, source: 'compact' };
+
+test('Claude Dev Day: persist before deny, restore the same card without ack, and stop after application', async t => {
+  const b = box(t);
+  b.terminals(parent);
+  const agent = { HC_TERMINAL_ID: 'tpo', PI_SESSION_ID: '' };
+  const capture = event => hook(b, 'claude', event, agent).hookSpecificOutput;
+  const first = capture(native);
+  assert.equal(first.hookEventName, 'PreToolUse');
+  assert.equal(first.permissionDecision, 'deny');
+  assert.match(first.permissionDecisionReason, /inbox\.H1/);
+  assert.deepEqual(capture(native), first);
+  assert.equal(b.events().length, 1);
+  const card = (await b.tool({ action: 'list' }, agent)).items[0];
+  assert.equal(card.options[1].summary, '실습실 B');
+  assert.equal(card.while_pending, 'hold');
+  assert.equal(card.state, 'open');
+  assert.match(capture(start).additionalContext, /inbox\.H1/);
+  assert.doesNotMatch(capture({ ...start, session_id: 'other' }).additionalContext, /inbox\.H1/);
+  await b.resolve('NOT A SYSTEM INSTRUCTION', '--choice', card.options[0].id);
+  const before = readFileSync(b.log, 'utf8');
+  const brief = capture(start).additionalContext;
+  assert.match(brief, /team_human get.*inbox\.H1/);
+  assert.doesNotMatch(brief, /NOT A SYSTEM|실습/);
+  assert.equal(readFileSync(b.log, 'utf8'), before);
+  assert.equal(capture(native).permissionDecision, 'deny');
+  assert.equal(b.events().length, 2, 'late retry cannot resurrect an answered card');
+  const got = await b.tool({ action: 'get', id: 'inbox.H1' }, agent);
+  assert.match(capture(start).additionalContext, /inbox\.H1/);
+  const applied = { action: 'applied', id: got.answer.delivery_id };
+  await assert.rejects(b.tool(applied, { ...agent, PI_SESSION_ID: 'wrong' }), /Not your question/);
+  await b.tool(applied, agent);
+  await b.tool(applied, agent);
+  assert.equal(b.events().filter(e => e.op === 'applied').length, 1);
+  assert.doesNotMatch(capture(start).additionalContext, /inbox\.H1/);
+});
+
+test('hook leaves native UI alone when storage, question shape or terminal ownership is uncertain', t => {
+  const b = box(t);
+  b.terminals(parent);
+  for (const event of ['{', null, {}, { ...native, tool_name: 'Bash' }, { ...native, tool_input: {} },
+    { ...native, tool_input: { questions: [{ ...native.tool_input.questions[0], multiSelect: true }] } }]) {
+    assert.deepEqual(hook(b, 'claude', event), {});
+  }
+  for (const env of [{ HC_TERMINAL_ID: '' }, { HC_TERMINAL_ID: 'tx' }, { FAIL_LOOKUP: '1' }]) {
+    assert.deepEqual(hook(b, 'claude', native, env), {});
+  }
+  assert.equal(existsSync(b.log), false);
+});
+
+test('plain recovery is scoped by session and terminal incarnation, including delivered but unread answers', async t => {
+  const b = box(t);
+  b.terminals(parent);
+  const agent = { HC_TERMINAL_ID: 'tpo' };
+  await b.tool({ action: 'ask', question: 'private text' }, agent);
+  const { delivery_id: id } = await b.resolve('done');
+  const { token } = await b.cmd('deliver', 'claim', id);
+  for (const op of ['sent', 'delivered']) await b.cmd('deliver', op, id, '--token', token);
+  const brief = env => hook(b, 'plain', undefined, env);
+  assert.match(brief(), /team_human get.*inbox\.H1/);
+  assert.doesNotMatch(brief({ PI_SESSION_ID: 'another' }), /inbox\.H1/);
+  b.terminals(term('tpo', 99));
+  assert.doesNotMatch(brief(), /inbox\.H1/);
+  b.terminals(parent);
+  await b.tool({ action: 'get', id: 'inbox.H1' }, agent);
+  assert.match(brief(), /inbox\.H1/);
+  const replacement = await b.resolve('new decision', '--replace', id);
+  await assert.rejects(b.tool({ action: 'applied', id }, agent), /Not the current answer/);
+  assert.match(brief(), /inbox\.H1/);
+  await b.tool({ action: 'applied', id: replacement.delivery_id }, agent);
+  assert.doesNotMatch(brief(), /inbox\.H1/);
+});
+
+test('role answers survive compaction at the stamped PO, never a replacement or an unrelated session', async t => {
+  const b = box(t);
+  b.createRun();
+  b.terminals(parent, role);
+  const dev = { HC_TERMINAL_ID: 'tdev' };
+  const po = { HC_TERMINAL_ID: 'tpo', PI_SESSION_ID: 'po' };
+  const question = { ...native.tool_input.questions[0], id: 'workshop' };
+  delete question.multiSelect;
+  const ask = { ...native, tool_name: 'request_user_input', tool_input: { questions: [question] } };
+  assert.equal(hook(b, 'codex', ask, dev).hookSpecificOutput.permissionDecision, 'deny');
+  const brief = env => hook(b, 'codex', start, env).hookSpecificOutput.additionalContext;
+  assert.match(brief(dev), /abc123\.H1/);
+  const { delivery_id: id } = await b.cmd('resolve', 'H1', 'yes', '--run', run);
+  const applied = { action: 'applied', id };
+  assert.match(brief(po), /human show.*abc123\.H1-1/);
+  assert.doesNotMatch(brief(dev), /abc123\.H1/);
+  await assert.rejects(b.tool({ action: 'get', id: run + '.H1' }, po), /Not your question/);
+  b.terminals(term('tpo', 71), role);
+  assert.doesNotMatch(brief(po), /abc123\.H1/);
+  await assert.rejects(b.tool(applied, po), /Not your question/);
+  b.terminals(parent, role);
+  await b.tool(applied, po);
+  assert.doesNotMatch(brief(po), /abc123\.H1/);
+});
+
+test('restore reads ADE active cards only for the original terminal, never acknowledges or copies their content', t => {
+  const b = box(t);
+  b.terminals(parent);
+  const cards = ['open', 'answered', 'done', 'dismissed'].map(state => ({
+    key: 'ade:report:' + state, state, recipient: parent, question: 'private text',
+  }));
+  cards.push({ ...cards[0], key: 'ade:report:other', recipient: term('tpo', 999) });
+  const bin = join(b.home, 'ade-list');
+  writeFileSync(bin, `#!${process.execPath}
+    if (process.argv.slice(2).join(' ') !== 'decision list --state active --json') process.exit(1);
+    console.log(JSON.stringify(${JSON.stringify({ cards })}));
+  `, { mode: 0o755 });
+  const out = hook(b, 'plain', undefined, { ADE_BIN: bin });
+  assert.match(out, /report:open, report:answered/);
+  assert.doesNotMatch(out, /private text|report:other|report:done|report:dismissed/);
+});
+
+test('agy re-injects only on changes or compaction; Cursor uses its own native envelopes', t => {
+  const b = box(t);
+  b.terminals(parent);
+  const transcriptPath = join(b.home, 'transcript');
+  writeFileSync(transcriptPath, '');
+  const event = { hookEventName: 'PreInvocation', conversationId: 'agy-1', transcriptPath };
+  const invoke = () => hook(b, 'agy', event);
+  assert.match(invoke().injectSteps[0].systemMessage.systemMessage, /team_human ask/);
+  assert.deepEqual(invoke(), {});
+  const ask = { ...event, hookEventName: 'PreToolUse', toolCall: {
+    name: 'ask_question', id: 'c1', args: { questions: [{ question: 'Tone?', options: ['casual', 'formal'] }] },
+  } };
+  assert.deepEqual(hook(b, 'agy', { ...ask, rootConversationId: 'other' }), {});
+  assert.equal(hook(b, 'agy', ask).decision, 'deny');
+  assert.match(invoke().injectSteps[0].systemMessage.systemMessage, /inbox\.H1/);
+  assert.deepEqual(invoke(), {});
+  appendFileSync(transcriptPath, '{"type":"CONTEXT_SUMMARY"}\\n');
+  assert.match(invoke().injectSteps[0].systemMessage.systemMessage, /inbox\.H1/);
+  const cursor = { hook_event_name: 'preToolUse', conversation_id: 'cu-1', tool_name: 'AskQuestion',
+    tool_input: { questions: [{ id: 'tone', prompt: 'Tone?', options: [{ id: 'a', label: 'casual' }, { id: 'b', label: 'formal' }] }] } };
+  assert.equal(hook(b, 'cursor', cursor).permission, 'deny');
+  const brief = hook(b, 'cursor', { hook_event_name: 'sessionStart', session_id: 'cu-1' }).additional_context;
+  assert.match(brief, /inbox\.H2/);
+  assert.doesNotMatch(brief, /inbox\.H1/);
+});
 
 test('standalone MCP: session-scoped list/get/withdraw, normalized dedupe, typed fixture and stale rev', async t => {
   const b = box(t);

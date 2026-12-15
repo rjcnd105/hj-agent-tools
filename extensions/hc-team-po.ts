@@ -1,8 +1,5 @@
-// Herdr Teams PO compaction survival extension for Pi (earendil-works/pi).
-//
-// Keeps a Pi session's Herdr Teams PO role, workflow, sub-session context
-// hygiene rules, and live run state intact across multiple context compactions.
-// Fast no-op when this terminal does not own any live hc-team runs.
+// Restore decision context for every Herdr terminal, including standalone Pi.
+// Only a terminal that owns live hc-team runs also receives a PO brief.
 
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -87,12 +84,34 @@ export default function hcTeamPoAnchor(pi: ExtensionAPI): void {
     return cachedBrief;
   };
 
-  pi.on("session_compact", () => {
+  const readDecisions = async (cwd: string) => {
+    try {
+      const result = await pi.exec("hc-team", ["human", "hook", "--hook", "plain"], { cwd, timeout: 5000 });
+      if (result.code !== 0 || result.killed || result.truncated) return;
+      const content = result.stdout.trim();
+      if (content) return { content, timestamp: Date.now() };
+    } catch {
+      // No CLI or no readable store: leave this session boundary unmodified.
+    }
+  };
+  let snapshot: ReturnType<typeof readDecisions> | undefined;
+  const invalidate = () => {
     dirty = true;
-  });
+    snapshot = undefined;
+  };
+  // /new, /resume and /fork start a replacement runtime. /tree does not.
+  pi.on("session_start", invalidate);
+  pi.on("session_tree", invalidate);
+  pi.on("session_compact", invalidate);
 
-  pi.on("session_switch", () => {
-    dirty = true;
+  // Automatic compaction can continue straight to a model request without
+  // before_agent_start. Overlay one snapshot without writing it to history.
+  pi.on("context", async (event, ctx) => {
+    const pending = (snapshot ??= readDecisions(ctx.cwd));
+    const data = await pending;
+    if (!data || pending !== snapshot) return;
+    const message = { role: "custom" as const, customType: "hc-team-decisions", display: false, ...data };
+    return { messages: [message, ...event.messages] };
   });
 
   pi.on("before_agent_start", async (event: any, ctx: any) => {
