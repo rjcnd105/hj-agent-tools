@@ -6,13 +6,26 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { MCP_TOOLS } from '../skills/hc-team/scripts/hc-team-mcp.mjs';
+import { MCP_TOOLS, toolResult } from '../skills/hc-team/scripts/hc-team-mcp.mjs';
 import { createFrameDecoder, encodeBinaryFrame } from '../skills/hc-team/scripts/broker.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const FAST_RS = join(ROOT, 'skills/hc-team/scripts/hc-team-fast.rs');
 const TOOLS_JSON = join(ROOT, 'skills/hc-team/scripts/hc_team_mcp_tools.json');
 const HC_TEAM_MJS = join(ROOT, 'skills/hc-team/scripts/hc-team.mjs');
+
+// [tool data, structuredContent]: MCP clients reject a result whose structuredContent is not an object.
+const RESULT_SHAPES = [
+  [{ runId: 'abc123', items: [] }, { runId: 'abc123', items: [] }],
+  [{}, {}],
+  [[{ runId: 'abc123' }], { items: [{ runId: 'abc123' }] }],
+  [[], { items: [] }],
+  ['{"not":"an object"}', { value: '{"not":"an object"}' }],
+  [42, { value: 42 }],
+  [false, { value: false }],
+  [null, { value: null }],
+  [undefined, { value: null }],
+];
 
 function startMockBroker(socketPath, handler) {
   return new Promise((resolvePromise, rejectPromise) => {
@@ -137,6 +150,12 @@ describe('hc-team native Rust MCP stdio server', () => {
       const init = await c.next();
       assert.equal(init.id, 1);
       assert.equal(init.result.protocolVersion, '2025-03-26');
+
+      // Claude Code negotiates the revision that defines `structuredContent`.
+      c.send({ jsonrpc: '2.0', id: 'init-claude', method: 'initialize', params: { protocolVersion: '2025-11-25' } });
+      const initClaude = await c.next();
+      assert.equal(initClaude.id, 'init-claude');
+      assert.equal(initClaude.result.protocolVersion, '2025-11-25');
       assert.equal(init.result.serverInfo.name, 'hc-team');
 
       // Unsupported future version negotiates back to default 2025-03-26.
@@ -238,8 +257,8 @@ describe('hc-team native Rust MCP stdio server', () => {
       seen.push(msg);
       if (msg.op === 'board.get') return { id: msg.id, ok: true, data: { runId: msg.params.runId, openSliceCount: 1, slices: [] } };
       if (msg.op === 'board.report') return { id: msg.id, ok: true, data: { recorded: true, interrupts: 0, requestId: msg.params.requestId } };
-      if (msg.op === 'work.list') return { id: msg.id, ok: true, data: [{ sliceId: 'S1', status: 'pending' }] };
-      if (msg.op === 'lease.list') return { id: msg.id, ok: true, data: [] };
+      if (msg.op === 'work.list') return { id: msg.id, ok: true, data: { runId: msg.params.runId, items: [{ sliceId: 'S1', status: 'pending' }] } };
+      if (msg.op === 'lease.list') return { id: msg.id, ok: true, data: { runId: msg.params.runId, items: [] } };
       return { id: msg.id, ok: false, error: `unexpected ${msg.op}` };
     });
 
@@ -262,12 +281,12 @@ describe('hc-team native Rust MCP stdio server', () => {
       c.send({ jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'team_work_queue', arguments: { action: 'list', runId: 'abc123' } } });
       const w = await c.next();
       assert.equal(w.result.isError, false);
-      assert.equal(w.result.structuredContent[0].sliceId, 'S1');
+      assert.equal(w.result.structuredContent.items[0].sliceId, 'S1');
 
       c.send({ jsonrpc: '2.0', id: 13, method: 'tools/call', params: { name: 'team_lease', arguments: { action: 'list', runId: 'abc123' } } });
       const l = await c.next();
       assert.equal(l.result.isError, false);
-      assert.deepStrictEqual(l.result.structuredContent, []);
+      assert.deepStrictEqual(l.result.structuredContent, { runId: 'abc123', items: [] });
 
       assert.deepStrictEqual(seen.map(m => m.op), ['board.get', 'board.report', 'work.list', 'lease.list']);
     } finally {
@@ -322,6 +341,32 @@ process.stdout.write(JSON.stringify({ ok: true, data: { flags: process.argv.slic
       assert.equal(resp.id, 24);
       assert.equal(resp.result.isError, false);
       assert.deepStrictEqual(resp.result.structuredContent, { flags: ['--call-once'], request: params });
+    } finally {
+      await c.close();
+    }
+  });
+
+  it('always returns structuredContent as an object equal to the text content', async () => {
+    const dir = mkdtempSync(join(tmp, 'shapes-'));
+    writeFileSync(join(dir, 'hc-team-mcp.mjs'), `
+import { readFileSync } from 'node:fs';
+const { arguments: args } = JSON.parse(readFileSync(0, 'utf8'));
+process.stdout.write(JSON.stringify('data' in args ? { ok: true, data: args.data } : { ok: true }));
+`);
+    const c = spawnMcpClient(binPath, {
+      HC_TEAM_FALLBACK_SCRIPT: join(dir, 'hc-team.mjs'),
+      HC_TEAM_NODE_BIN: process.execPath,
+      HC_TEAM_BROKER_SOCKET: join(tmp, 'missing.sock'),
+    });
+    try {
+      for (const [data, expected] of RESULT_SHAPES) {
+        c.send({ jsonrpc: '2.0', id: 40, method: 'tools/call', params: { name: 'team_status', arguments: data === undefined ? {} : { data } } });
+        const { result } = await c.next();
+        assert.equal(result.isError, false);
+        assert.deepStrictEqual(result.structuredContent, expected);
+        assert.deepStrictEqual(JSON.parse(result.content[0].text), expected);
+        assert.deepStrictEqual(toolResult(data), result, 'Node and Rust builders agree');
+      }
     } finally {
       await c.close();
     }

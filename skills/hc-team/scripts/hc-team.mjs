@@ -230,7 +230,7 @@ const usage = `Usage: hc-team <schema|seed|preset|overlay|roles|routes|models|ma
   + `Human: human add "<summary>" [--reason preference|scope|authority|irreversible|access] [--while-pending hold|proceed] [--proceed-with ID] [--report id[#block]] [--standalone] [--category decision|auth|secret|permission|verify|other] [--importance <0-10>] [--context "<why it matters to user>"] [--options "A: ... — ... | B: ... — ..."] [--recommend "<id — why>"] [--resume "<PO resumption packet>"] [--resume-file <path>] [--action "<what user must do>"] [--impact "<what was skipped>"] [--slice <S#>] [--url <url>] [--artifact <path>] [--run <runId>] [--from <role|parent>] | human resolve <H#> ["<note>"] [--choice <id>] [--dismiss] [--notify-parent] [--run <runId>] [--rev R] [--replace ID] [--via agent] | human list [--all] [--run <runId>] [--cards --state all|active|open|answered|done|dismissed] | human deliver claim|status|refresh|release|sent|delivered <id> [--token T] [--expected-token T] [--route R] [--recipient JSON] | human show <id> --for-agent | human mirror <run.H#>=<id> ...\n`
   + `Decision: decision log "<topic>" --importance <3-10> --decision "<chosen>" [--by po|advisor|human|<role>] [--why "<rationale>"] [--options "<alternatives>"] [--slice <S#>] [--human <H#>] [--run <runId>] | decision list [--run <runId>] [--cwd <dir>] [--all-runs] [--min-importance <n>] [--by <who>] | decision export [--run <runId>] [--json]\n`
   + `Meta / RSI: meta-audit [runId] [--no-hindsight] [--json] | meta-retro [runId] [--write] [--no-hindsight] [--json] | meta-ledger add "<rootCause>" [--cwd <dir>] [--target "<path>"] [--edit "<change>"] [--predicted "<delta>"] [--before "<metrics>"] [--after "<metrics>"] [--model-route "<route>"] [--verdict keep|revert|pending] [--run <runId>] | meta-ledger resolve <SIM-id> --verdict keep|revert [--observed-after "<metrics>"] [--edit "<note>"] [--cwd <dir>] [--run <runId>] | meta-ledger list [--cwd <dir>] [--run <runId>] [--verdict keep|revert|pending] [--limit <n>] [--json]\n`
-  + `Status / MCP: status [runId] [--all-slices] [--json] | mcp\n`;
+  + `Status / MCP: status [runId] [--all-slices] [--open] [--light] [--json] | mcp\n`;
 
 async function main(rawArgs) {
   const leadingJson = rawArgs[0] === '--json';
@@ -308,7 +308,7 @@ async function main(rawArgs) {
     broker: { socket: 'value', db: 'value', 'no-hc': 'flag', js: 'flag' },
     'broker-stats': {},
     terminals: { run: 'value' },
-    status: { 'all-slices': 'flag', open: 'flag' }, stop: { force: 'flag' }, servers: { run: 'value', spaces: 'value' }, mcp: {},
+    status: { 'all-slices': 'flag', open: 'flag', light: 'flag' }, stop: { force: 'flag' }, servers: { run: 'value', spaces: 'value' }, mcp: {},
   };
   try {
     if (!Object.hasOwn(specs, action)) throw new CliError(`Unknown command: ${action}`);
@@ -878,7 +878,7 @@ async function main(rawArgs) {
           : 'No logged decisions (importance >= 3)';
         break;
       case 'status': {
-        result = await status(id, { openOnly: Boolean(options.open) });
+        result = await status(id, { light: Boolean(options.light), openOnly: Boolean(options.open) });
         const caller = process.env.HC_TERMINAL_ID;
         const lines = [];
         for (const run of result) {

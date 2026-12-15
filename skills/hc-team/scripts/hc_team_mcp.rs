@@ -6,6 +6,7 @@
 // - Delegates remaining tools and fallbacks to one-shot `node hc-team-mcp.mjs --call-once`
 //   on bounded worker threads (preserving caller cwd/env/HC_TERMINAL_ID, 70s timeout, 16 MiB cap).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::env;
 use std::io::{self, Read, Write};
@@ -21,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::{json_escape, resolve_node_bin, SendErr};
 
 const MCP_TOOLS_JSON: &str = include_str!("hc_team_mcp_tools.json");
-const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 8192;
@@ -564,10 +565,21 @@ fn call_node_once(script_path: &str, tool_name: &str, args_raw: &str) -> Result<
 // MCP response builders & tool dispatcher
 // ============================================================================
 
+/// MCP defines `structuredContent` as an object, and clients reject the whole result otherwise.
+/// Same rule as `toolResult` in hc-team-mcp.mjs.
+fn as_structured(data_raw: &str) -> Cow<'_, str> {
+    match data_raw.trim_start().as_bytes().first() {
+        Some(b'{') => Cow::Borrowed(data_raw),
+        Some(b'[') => Cow::Owned(format!("{{\"items\":{data_raw}}}")),
+        _ => Cow::Owned(format!("{{\"value\":{data_raw}}}")),
+    }
+}
+
 fn build_tool_ok(id_raw: &str, data_raw: &str) -> String {
+    let data_raw = as_structured(data_raw);
     format!(
         "{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"structuredContent\":{data_raw},\"isError\":false}}}}",
-        json_escape(data_raw)
+        json_escape(&data_raw)
     )
 }
 

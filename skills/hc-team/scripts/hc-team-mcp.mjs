@@ -240,7 +240,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'team_status',
-    description: 'Get live run status including role context%/turn meters, open slices, facts, waivers, and PO inbox count.',
+    description: 'Get live run status as { count, runs }: role context%/turn meters, open slices, facts, waivers, and PO inbox count. Without runId, returns your runs, or every live run. Use team_board for finished slices and full slice detail.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -302,6 +302,70 @@ export const MCP_TOOLS = [
     },
   },
 ];
+
+// MCP defines `structuredContent` as an object, and clients reject the whole result otherwise.
+// hc_team_mcp.rs `build_tool_ok` applies the same rule to delegated and broker results.
+export function toolResult(data) {
+  const isObject = data !== null && typeof data === 'object' && !Array.isArray(data);
+  const structuredContent = isObject ? data : Array.isArray(data) ? { items: data } : { value: data ?? null };
+  return {
+    content: [{ type: 'text', text: JSON.stringify(structuredContent) }],
+    structuredContent,
+    isError: false,
+  };
+}
+
+const STATUS_RUN_FIELDS = [
+  'runId', 'presetId', 'projectRoot', 'parent', 'live', 'openSliceCount', 'doneSliceCount', 'closedSliceCount',
+  'poInboxCount', 'decisionCount', 'decisionsLog', 'exitedQuotaRoles',
+];
+const STATUS_ROLE_FIELDS = [
+  'id', 'address', 'state', 'status', 'turn', 'contextPct', 'contextHeavy', 'worktree', 'readOnly', 'verify', 'last',
+  'quotaExhausted', 'quotaDetail', 'fallbackCommand',
+];
+const STATUS_SLICE_FIELDS = [
+  'id', 'owner', 'phase', 'round', 'summary', 'accept', 'dependsOn', 'blocked', 'blockedReason', 'needsOperator',
+  'missingReviewers', 'url', 'updatedAt',
+];
+const STATUS_FACT_FIELDS = ['id', 'key', 'scope', 'summary', 'from'];
+const STATUS_WAIVER_FIELDS = ['id', 'pattern', 'ownerSlice', 'reason'];
+const STATUS_HUMAN_FIELDS = ['id', 'category', 'importance', 'summary', 'from', 'slice', 'url', 'artifact', 'createdAt'];
+// Only prose is shortened: a cut URL, path, command, or waiver pattern would still look usable.
+const STATUS_PROSE_FIELDS = new Set(['summary', 'accept', 'blockedReason', 'reason']);
+const STATUS_PROSE_LIMIT = 300;
+
+function shortenProse(text, fullTextIn) {
+  const chars = [...text]; // whole code points: the Rust server rejects a split surrogate pair
+  return chars.length > STATUS_PROSE_LIMIT
+    ? `${chars.slice(0, STATUS_PROSE_LIMIT).join('')}… [cut; full text in ${fullTextIn}]`
+    : text;
+}
+
+function pickStatus(source, fields, fullTextIn = 'team_board') {
+  const out = {};
+  for (const field of fields) {
+    const value = source[field];
+    if (value === undefined || value === null || (Array.isArray(value) && !value.length)) continue;
+    out[field] = typeof value === 'string' && STATUS_PROSE_FIELDS.has(field) ? shortenProse(value, fullTextIn) : value;
+  }
+  return out;
+}
+
+// `hc-team status --json` also carries editor data and event history (about 290k characters for five runs).
+export function statusView(runs) {
+  const pickAll = (items, fields, fullTextIn) => (items ?? []).map(item => pickStatus(item, fields, fullTextIn));
+  return {
+    count: runs.length,
+    runs: runs.map(run => ({
+      ...pickStatus(run, STATUS_RUN_FIELDS),
+      roles: pickAll(run.roles, STATUS_ROLE_FIELDS),
+      slices: pickAll(run.slices, STATUS_SLICE_FIELDS),
+      facts: pickAll(run.facts, STATUS_FACT_FIELDS),
+      waivers: pickAll(run.waivers, STATUS_WAIVER_FIELDS),
+      humanItems: pickAll(run.humanItems, STATUS_HUMAN_FIELDS, `hc-team human list --run ${run.runId}`),
+    })),
+  };
+}
 
 async function runCli(args, { stdin = null, env = process.env } = {}) {
   return new Promise((resolvePromise, rejectPromise) => {
@@ -525,9 +589,9 @@ export async function dispatchToolCall(name, args = {}, { env = process.env } = 
       return runCli(cliArgs, { env });
     }
     case 'team_status': {
-      const cliArgs = ['status'];
+      const cliArgs = ['status', '--light', '--open'];
       if (args.runId) cliArgs.push(args.runId);
-      return runCli(cliArgs, { env });
+      return statusView(await runCli(cliArgs, { env }));
     }
     case 'team_meta_audit': {
       const cliArgs = [args.retro ? 'meta-retro' : 'meta-audit'];
@@ -587,11 +651,7 @@ export async function handleJsonRpcMessage(msg, { env = process.env } = {}) {
           return {
             jsonrpc: '2.0',
             id,
-            result: {
-              content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
-              structuredContent: data,
-              isError: false,
-            },
+            result: toolResult(data),
           };
         } catch (toolErr) {
           return {

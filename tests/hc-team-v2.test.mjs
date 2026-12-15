@@ -36,7 +36,7 @@ import {
   worktreeCargoEnv,
   projectHasCargo,
 } from '../skills/hc-team/scripts/hc-team.mjs';
-import { handleJsonRpcMessage } from '../skills/hc-team/scripts/hc-team-mcp.mjs';
+import { handleJsonRpcMessage, statusView } from '../skills/hc-team/scripts/hc-team-mcp.mjs';
 import { BrokerStore, TeamBrokerServer, TeamBrokerClient, createFrameDecoder } from '../skills/hc-team/scripts/broker.mjs';
 import { auditRunMeta, formatMetaAlertBanner, renderMetaRetroMarkdown } from '../skills/hc-team/scripts/meta-audit.mjs';
 
@@ -370,6 +370,32 @@ test('sparse verifyWhen routing, vendor diff exclusion, Stage-0 Write-Set & read
   assert.equal(waiversAfter.count, 0, 'waiver owned by S1 auto-cleared when S1 passed');
 });
 
+test('team_status shortens only prose, on character boundaries, and names where the full text is', () => {
+  const url = `https://example.test/preview?item=${'a'.repeat(400)}&view=diff`;
+  const pattern = `src/${'b'.repeat(400)}.snap`;
+  const long = `${'x'.repeat(299)}📎tail`;
+  const { runs: [run] } = statusView([{
+    runId: 'abc123', projectRoot: `/${'c'.repeat(400)}`, roles: [],
+    slices: [{ id: 'S1', url, summary: long, accept: 'x'.repeat(300) }],
+    facts: [{ id: 'F1', summary: 'y'.repeat(300_000) }],
+    waivers: [{ id: 'W1', pattern, reason: long }],
+    humanItems: [{ id: 'H1', summary: long, context: 'z'.repeat(300_000) }],
+  }]);
+  assert.equal(run.projectRoot.length, 401);
+  assert.equal(run.slices[0].url, url);
+  assert.equal(run.waivers[0].pattern, pattern);
+  assert.equal(run.slices[0].accept, 'x'.repeat(300));
+  // The Node broker's board.get has no human items, so their text must point at `human list`.
+  for (const [text, source] of [
+    [run.slices[0].summary, /team_board/], [run.waivers[0].reason, /team_board/],
+    [run.humanItems[0].summary, /hc-team human list --run abc123/],
+  ]) {
+    assert.ok(text.startsWith(`${'x'.repeat(299)}📎`) && !text.includes('tail'));
+    assert.match(text, source);
+  }
+  assert.ok(JSON.stringify(run).length < 5000);
+});
+
 test('status detects low-turn pi context >= 65% (turn=0 bugfix), Hindsight isolation, prefix-cache brief, and MCP server', async t => {
   const box = sandbox(t);
   mockHc(box, {
@@ -450,6 +476,25 @@ test('status detects low-turn pi context >= 65% (turn=0 bugfix), Hindsight isola
   assert.equal(boardResp.result.structuredContent.runId, runId);
   assert.equal(boardResp.result.structuredContent.facts.length, 1);
   assert.equal(boardResp.result.structuredContent.decisionCount, 1);
+
+  // team_status keeps what its description promises and leaves finished slices, events, and editor data to the CLI.
+  for (const args of [{ runId }, {}]) {
+    const statusResp = await handleJsonRpcMessage({
+      jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'team_status', arguments: args },
+    }, { env: mcpEnv });
+    assert.equal(statusResp.result.isError, false, statusResp.result.content[0].text);
+    const { count, runs: [st2, ...others] } = statusResp.result.structuredContent;
+    assert.deepEqual([count, others], [1, []]);
+    assert.equal(st2.runId, runId);
+    assert.equal(st2.facts.length, 1);
+    assert.equal(st2.decisionCount, 1);
+    const dev = st2.roles.find(r => r.id === devRole.id);
+    assert.equal(dev.address, devRole.address);
+    assert.equal(dev.contextPct, 78);
+    assert.equal(dev.contextHeavy, true);
+    for (const key of ['events', 'otherPresetRoles', 'availableRoles', 'workflow', 'poProtocol']) assert.ok(!(key in st2), key);
+    assert.ok(!('latestEvent' in dev));
+  }
 
   // Also test real stdio framing via `hc-team mcp` subprocess (NDJSON).
   const mcpStdout = await new Promise((resolvePromise, rejectPromise) => {
@@ -1170,6 +1215,13 @@ test('Astra audit regressions: ID-scoped inbox ACK, bounded digest with artifact
   assert.equal(stOpen.openSliceCount, 1);
   assert.equal(stOpen.doneSliceCount, 1);
   assert.deepEqual(stOpen.slices.map(s => s.id), [s2Obj.slice]);
+  const { result: stMcp } = await handleJsonRpcMessage({
+    jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'team_status', arguments: { runId: s2RunId } },
+  }, { env: { ...boxS2.env, ...poS2 } });
+  const [runMcp] = stMcp.structuredContent.runs;
+  assert.deepEqual([runMcp.openSliceCount, runMcp.doneSliceCount], [1, 1]);
+  assert.deepEqual(runMcp.slices.map(s => [s.id, s.phase, s.owner]), stOpen.slices.map(s => [s.id, s.phase, s.owner]));
+  assert.ok(!('verdicts' in runMcp.slices[0]), 'team_board owns slice detail');
 
   // 8. Rust hc-teamd + hc-team-fast regressions (P1 #4, #5, #10, #11, #12, #17 + UTF-8 inbox fast-path)
   const rustcCheck = spawnSync('rustc', ['--version'], { encoding: 'utf8' });
@@ -1183,6 +1235,17 @@ test('Astra audit regressions: ID-scoped inbox ACK, bounded digest with artifact
     encoding: 'utf8',
     env: { ...process.env, HC_TEAM_BUILD_FALLBACK_SCRIPT: cli, HC_TEAM_BUILD_NODE_BIN: process.execPath },
   }).status, 0);
+
+  // An emoji at the cut point must not break the Rust server's parse of the delegated status.
+  boxS2.json(['fact', 'add', `${'x'.repeat(299)}📎${'y'.repeat(5000)}`, '--run', s2RunId], { env: poS2 });
+  const rustStatus = spawnSync(frontBin, ['mcp'], {
+    encoding: 'utf8',
+    env: { ...boxS2.env, ...poS2, HC_TEAM_FALLBACK_SCRIPT: cli, HC_TEAM_NODE_BIN: process.execPath },
+    input: `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'team_status', arguments: { runId: s2RunId } } })}\n`,
+  });
+  const { result: rustMcp } = JSON.parse(rustStatus.stdout);
+  assert.equal(rustMcp.isError, false, rustMcp.content[0].text.slice(0, 300));
+  assert.ok(rustMcp.structuredContent.runs[0].facts[0].summary.startsWith(`${'x'.repeat(299)}📎…`));
 
   const privDir = join(box.cwd, 'priv-state');
   const rSock = join(privDir, 'broker.sock');
