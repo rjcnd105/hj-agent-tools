@@ -125,10 +125,18 @@ hc-team:
       mv -f "{{bin_dir}}/hc-team.tmp" "{{bin_dir}}/hc-team"
     fi
 
+# Build the inbox dependencies and require actual test and staging evidence
+verify-inbox:
+    JUST_BIN="{{just_executable()}}" node scripts/verify-inbox.mjs
+
 # Copy the Herdr mods (and the shared helpers in herdr/lib) into the app's home, which loads them live
 herdr-mods:
     #!/usr/bin/env bash
     set -euo pipefail
+    if [[ ${HERDR_APP_HOME+x} && ! -d "$HERDR_APP_HOME" ]]; then
+      echo "HERDR_APP_HOME must be an existing directory: $HERDR_APP_HOME" >&2
+      exit 1
+    fi
     home="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
     if [ ! -d "$home" ]; then echo "no Herdr app home at $home: mods skipped"; exit 0; fi
     # Stage the registry before copying. Only the currently generated names are protected from --delete.

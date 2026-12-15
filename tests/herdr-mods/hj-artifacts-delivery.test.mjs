@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -335,6 +335,7 @@ function matrixStore(t, d, binary) {
     comment: { exists: !d.state.deleted.has(id), resolved: d.state.resolved.has(id) } });
   let closeComment = (action) => { (action === "delete" ? d.state.deleted : d.state.resolved).add(id); };
   let expire = (at) => { d.state.ledger.get(id).claimed_ms = +at; };
+  let expireNotice;
   let noticePending = () => d.state.notices.has(id) || d.state.taken.has(id);
   if (binary) {
     const store = mkdtempSync(join(tmpdir(), "ade-delivery-matrix-"));
@@ -365,6 +366,11 @@ function matrixStore(t, d, binary) {
     const address = d.address.address;
     noticePending = () => existsSync(join(noticeRoot, address + ".jsonl")) ||
       existsSync(join(noticeRoot, ".taken." + address + "." + id));
+    expireNotice = () => {
+      const file = join(noticeRoot, `.lease.${address}.${id}`);
+      const lease = JSON.parse(readFileSync(file, "utf8"));
+      writeFileSync(file, JSON.stringify({ ...lease, at: Date.now() - 61_000 }));
+    };
     d.state.noticeExec = (args) => exec("python3", args);
     d.state.drainFile = () => {
       const hook = fileURLToPath(new URL("../../hooks/agent-notices.sh", import.meta.url));
@@ -373,7 +379,7 @@ function matrixStore(t, d, binary) {
       return JSON.parse(output.stdout).hookSpecificOutput.additionalContext;
     };
   }
-  return { location, id, record, status: () => record().state, expire, noticePending, closeComment };
+  return { location, id, record, status: () => record().state, expire, expireNotice, noticePending, closeComment };
 }
 
 test("M13 × M14: every persisted cut resumes from the ADE ledger", async (t) => {
@@ -393,7 +399,7 @@ test("M13 × M14: every persisted cut resumes from the ADE ledger", async (t) =>
       const name = [route, cut, action ?? "open", running ? "running (mod closes)" : "stopped", recipient].join(" / ");
       await t.test(name, async (t) => {
         const d = await harness(name);
-        const { location, id, status, expire, noticePending, closeComment, record } = matrixStore(t, d, binary);
+        const { location, id, status, expire, expireNotice, noticePending, closeComment, record } = matrixStore(t, d, binary);
         const term = { ...d.address, state: "live", status: route === "notice-file" ? "working" : "idle" };
         const read = () => d.delivery.read(location.store)[id];
         d.state.terminals = [term];
@@ -459,6 +465,12 @@ test("M13 × M14: every persisted cut resumes from the ADE ledger", async (t) =>
           assert.equal(status(), before, "do not change its ADE receipt");
           assert.deepEqual(copy.read(location.store), {}, "remove the closed journal entry");
           return;
+        }
+        if (expireNotice && route === "notice-file" && ["notice-take", "hc-send"].includes(cut)) {
+          assert.equal(status(), "sent");
+          assert.equal(d.sends.length, sendsBefore, "another window still owns the notice");
+          assert.equal(noticePending(), true);
+          expireNotice();
         }
         if (before === "claimed") {
           assert.equal(d.sends.length, sendsBefore, "did not take over a live lease");

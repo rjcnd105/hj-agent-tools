@@ -1,0 +1,24 @@
+name: Verify
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  inbox:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: extractions/setup-just@v3
+      - run: brew install ripgrep
+      - run: node scripts/check-structure.mjs
+      - run: node --test tests/verify-inbox.test.mjs
+      - run: mkdir -p "$RUNNER_TEMP/evidence" && VERIFY_OUT="$RUNNER_TEMP/evidence" just verify-inbox
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: inbox
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: error
