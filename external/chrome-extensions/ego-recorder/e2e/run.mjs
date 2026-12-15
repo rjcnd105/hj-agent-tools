@@ -10,13 +10,19 @@ if (typeof taskSpace === "undefined") {
   const { fileURLToPath } = await import("node:url");
   const self = fileURLToPath(import.meta.url);
   const manifest = path.join(os.homedir(), "Library/Application Support/Google/Chrome/NativeMessagingHosts/com.hj.ego_recorder.json");
-  if (!fs.existsSync(manifest)) {
-    console.error(`PREFLIGHT the native host is not installed. Run \`just build\` first.\n  missing ${manifest}`);
+  let bin;
+  try {
+    bin = JSON.parse(fs.readFileSync(manifest, "utf8")).path;
+    if (!path.isAbsolute(bin) || !fs.statSync(bin).isFile()) throw new Error("expected an absolute executable path");
+    fs.accessSync(bin, fs.constants.X_OK);
+  } catch (error) {
+    console.error(`PREFLIGHT install the native host before testing.\n  ${manifest}: ${error.message}`);
     process.exit(2);
   }
+  console.log("Testing installed native host:", bin);
   const config = {
     root: path.resolve(path.dirname(self), ".."),
-    bin: JSON.parse(fs.readFileSync(manifest, "utf8")).path,
+    bin,
     idleMs: Number(process.env.E2E_IDLE_MS ?? 65_000),
     env: { HOME: os.homedir(), PATH: process.env.PATH, TMPDIR: os.tmpdir() },
   };

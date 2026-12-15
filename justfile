@@ -61,7 +61,7 @@ hj-desk-perf:
     crates/hj-desk/scripts/perf-budget.sh
 
 # Exercise ego-recorder in the running ego lite against a local mock shop
-e2e-ego-recorder: build
+e2e-ego-recorder:
     node external/chrome-extensions/ego-recorder/e2e/run.mjs
 
 # Install the hc-team CLI (direct Rust Mach-O frontdoor + ultra-compact hc-teamd daemon + Node fallback)

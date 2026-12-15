@@ -20,7 +20,7 @@ Requires `just`, `jj`, `cargo`, `bun`, and `node` (22+).
 - `just install` builds the tools into `~/.local/bin` and registers the plugin with every agent.
 - `just update` pulls the published plugin into every agent and rebuilds the tools.
 - `just tool-pull simple-pr` pulls the tool's upstream changes. Then push and run `just update`.
-- `just e2e-ego-recorder` exercises ego-recorder in the running ego lite against a local mock shop.
+- `just e2e-ego-recorder` tests the installed recorder in the running ego lite against a local mock shop. It does not build or install tools.
 - `just herdr-mods` copies `herdr/hj-*/` (and every `herdr/lib/*.js`) into the Herdr app's home. `just install` runs it too.
 - `just herdr-icons` rebuilds `herdr/hj-icons/icons/` from the Lucide and Simple Icons versions that `herdr/icons/build.mjs` pins.
 - `just hc-team` installs `~/.local/bin/hc-team` pointing to `skills/hc-team/scripts/hc-team.mjs`. Each user owns their own `~/.herdr/hj-team/` presets, `_routes.json`, `_models.md`, and optional `_tools.md` playbook (use the empty-state onboarding button in `hj-team` or run `hc-team seed` explicitly to copy starter examples from `presets/`). `just install` runs it too.

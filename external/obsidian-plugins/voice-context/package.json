@@ -7,7 +7,7 @@
 	"license": "MIT",
 	"scripts": {
 		"bundle": "bun build src/main.ts --outfile main.js --format cjs --target node --minify --external obsidian --external electron",
-		"build": "bun run deploy",
+		"build": "bun run bundle",
 		"dev": "bun run bundle --watch",
 		"typecheck": "tsc --noEmit",
 		"test": "bun test",

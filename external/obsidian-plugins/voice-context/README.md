@@ -101,7 +101,7 @@ Recordings/2026-10-29 1410 프로젝트 노트/001.webm
 ```sh
 bun install
 echo 'VAULT="/path/to/vault"' > .env   # Bun이 자동으로 읽습니다(.gitignore 대상)
-bun run deploy                         # 번들한 뒤 $VAULT/.obsidian/plugins/voice-context/에 복사(build도 같습니다)
+bun run deploy                         # 번들한 뒤 $VAULT/.obsidian/plugins/voice-context/에 복사
 ```
 
 `VAULT`가 없으면 번들만 하고 복사는 건너뜁니다. 그다음 Obsidian 설정 → 커뮤니티 플러그인에서 Voice Context를 켭니다. Obsidian 1.13.2 이상이 필요합니다.
@@ -109,7 +109,7 @@ bun run deploy                         # 번들한 뒤 $VAULT/.obsidian/plugins/
 ## 개발
 
 ```sh
-bun run check   # tsc + bun test + deploy(번들 후 $VAULT로 복사)
+bun run check   # tsc + bun test + 로컬 번들(배포 안 함)
 bun run dev     # watch build(로컬 main.js만, 배포 안 함)
 ```
 
