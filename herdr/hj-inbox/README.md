@@ -35,7 +35,7 @@ Add this block after `teams` in the `panel-body` stack inside `panel`:
 }
 ```
 
-The button toggles the panel. The command palette, notification and team flow open that same panel. Click a question or press Enter to read the full card. Use **‹ 목록** or Esc to return to the list without changing the filters. In layouts without the panel, the command opens a separate window.
+The button toggles the panel. The command palette, notification and team flow open that same panel. Click a question or press Enter to read the full card. Use **‹ 목록**, the mouse back button or Esc to return to the list without changing filters. Back closes a picker or editor first. Esc also cancels a preview first. To use ⌘[ in this panel, add `"mod:hj-inbox": { "cmd-[": "hj-inbox.leave" }` to `keys.json`. From the list, ⌘[ keeps Herdr’s previous-agent action. In layouts without the panel, the command opens a separate window.
 
 For a shortcut, add `"<chord>": "mod.open:hj-inbox"` with a free chord to `keys.json` under `global`.
 
@@ -57,7 +57,11 @@ The inbox has three tabs:
 
 **프로젝트** and **런** narrow all three tabs; a report linked from a run appears under that run too. **초기화** clears both.
 
-The right side shows the question, its background, what each option gains, costs, leads to and how to undo it, the recommendation and the source.
+Open a card to see the question, its background, the recommendation, the source and what each option gains, costs and changes. In the side panel, **‹ 목록** returns to the filtered list.
+
+Follow-up actions (including snooze, dismiss, reply and recipient selection) and scope filters open above the card at the pointer, or next to their button when using the keyboard. Click outside to close without submitting. Reopening a reply on the same question restores text put aside this way during the session.
+
+**추가 설명** asks the agent to explain the tradeoffs and its recommendation in the terminal. **터미널에서 대화** sends the question and options first so you can ask a follow-up without repeating them. Both open the conversation after sending, without recording a decision or submitting your preview. If the original agent is unavailable, pick a live agent or press Esc to cancel.
 
 | Key | Action |
 | --- | --- |
@@ -69,7 +73,7 @@ The right side shows the question, its background, what each option gains, costs
 | `S`, then `1` or `2` | Snooze for an hour, or until 9:00 tomorrow |
 | `X`, then `Enter` | Dismiss |
 | `O` | Open the report at the block |
-| `T` | Go to the terminal that receives the answer |
+| `T` | Send the card context and open the agent conversation |
 | `Esc` | Close the filter list, or cancel the preview or input; press again to close the inbox |
 
 To change an answer, open it in **전달 대기** or **처리됨** and choose an option or press `R`. The new answer is delivered as a new message. Text you are writing there stays when the old answer finishes delivery, and is dropped only if the question or the answer itself changes.

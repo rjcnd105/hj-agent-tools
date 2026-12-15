@@ -1131,7 +1131,7 @@ async function mockTeamView() {
   const mocks = {
     kit: { View: class {}, div: () => node(), image: () => node(), svg: () => node() },
     base: { h_flex: () => node(), v_flex: () => node(), Button: { new: id => node(id) },
-      HoverCard: { new: id => node(id) }, InputState: inputState, EditorState: inputState,
+      HoverCard: { new: id => node(id) }, Popup: { new: id => node(id) }, InputState: inputState, EditorState: inputState,
       Input: { new: () => node() }, Editor: { new: () => node() }, Scrollbar: { vertical: () => node() } },
     herdr: { checking: () => false, closeOverlay: id => closed.push(id),
       exec: async (bin, args) => {

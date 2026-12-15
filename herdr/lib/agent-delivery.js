@@ -13,7 +13,7 @@ export function deliveryRoute({ status, hooked, live }) {
   return "queue";
 }
 
-function addressOf(terminal) {
+export function addressOf(terminal) {
   const { address, machine } = terminal ?? {};
   if (!address) return null;
   return machine && !address.includes("/") ? `${machine}/${address}` : address;

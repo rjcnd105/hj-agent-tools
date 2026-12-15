@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import { Button, h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { checking, closeOverlay, layout, openOverlay, props, run, terminals, theme } from "herdr";
+import { checking, closeOverlay, layout, nextCommand, openOverlay, props, run, terminals, theme } from "herdr";
 import { deliveryActionState } from "./agent-delivery.js";
 import { isUnread } from "./decision-card.js";
 import { InboxView } from "./view.js";
@@ -73,6 +73,17 @@ export default class Inbox extends View {
     if (this.role !== "button") {
       this.scroll = ScrollHandle.new();
       this.handle = cx.focus_handle();
+      if (this.panel && !checking()) cx.spawn(async cx => {
+        for (;;) {
+          const command = await nextCommand();
+          if (!this.shown || !inboxPanel(layout())) continue;
+          if (command === "focus") this.handle.focus();
+          else if (command === "leave") {
+            if (this.detail || this.filter || this.view.contactPicker || this.view.draft) this.back(cx);
+            else run("agent.prev");
+          }
+        }
+      });
       if (!this.panel && !checking()) {
         this.handle.focus();
         this.focusTimer = cx.timer.after(60, () => { if (!this.view.draft) this.handle.focus(); });
@@ -119,8 +130,9 @@ export default class Inbox extends View {
       .bg(this[field] === value ? t.selected : t.chrome).cursor_pointer().hover(s => s.bg(t.hover))
       .on_mouse_down("left", stop).on_click((_e, cx) => this.changeScope(field, value, cx))
       .child(div().flex_1().min_w(0).truncate().child(label));
-    return v_flex().id("scope-options").flex_none().max_h(156).overflow_y_scrollbar().bg(t.chrome)
-      .border_b(1).border_color(t.border)
+    return v_flex().id("scope-options").w(264).max_h(264).overflow_y_scrollbar().bg(t.popover)
+      .p(5).rounded(8).border_1().border_color(t.border).shadow_lg().text_size(12).text_color(t.foreground)
+      .on_mouse_down_out((e, cx) => { if (e.button !== "back" && this.filter === field) { this.filter = null; cx.notify(); } })
       .child(option(null, field === "project" ? "모든 프로젝트" : "모든 런"))
       .children(choices.map(value => option(value, value)));
   }
@@ -147,7 +159,7 @@ export default class Inbox extends View {
         else if (this.panel) run("layout.hide", { id: "panel" });
         else if (props()?.overlay) closeOverlay(props().overlay);
       }
-    } else if (this.filter || this.view.busy || this.view.draft?.input) return;
+    } else if (this.filter || this.view.busy || this.view.draft?.input || this.view.contactPicker) return;
     else {
       const { card, cards, index } = selection(this.rows(), this.cursor, this.index);
       const delta = ({ j: 1, down: 1, k: -1, up: -1 })[key];
@@ -158,12 +170,16 @@ export default class Inbox extends View {
         this.detail = true;
         this.select(card.key, cx);
       } else if (e.is_held || !this.view.key(card, key, cx)) return;
-      else if (this.panel && this.view.draft) this.detail = true;
+      else if (this.panel && (this.view.draft || this.view.contactPicker)) this.detail = true;
     }
     cx.stop_propagation();
   }
 
   back(cx) {
+    if (this.view.busy) return;
+    if (this.filter) { this.filter = null; cx.notify(); return; }
+    if ((this.view.contactPicker || this.view.draft?.type !== "choice") && this.view.cancel(cx)) return;
+    this.view.clear();
     this.detail = false;
     this.handle.focus();
     cx.notify();
@@ -218,7 +234,7 @@ export default class Inbox extends View {
       return h_flex().size_full().items_center().bg(t.chrome).border_b(1).border_color(t.border)
         .child(Button.new("hj-inbox-open").flex().w(30).h(26).relative().items_center().justify_center().rounded(6)
           .bg(showing ? t.selected : t.chrome).text_color(showing ? t.foreground : t.muted)
-          .accessibility_label("결정함").tooltip(this.view.error || (count ? `결정함 · 대기 ${count}건` : "결정함"))
+          .accessibility_label("결정함").tooltip(this.view.error ? `결정함 · ${this.view.error}` : (count ? `결정함 · 대기 ${count}건` : "결정함"))
           .cursor_pointer().hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
           .on_click(() => {
             if (showing === null) run("mod.open", { name: "hj-inbox" });
@@ -234,7 +250,7 @@ export default class Inbox extends View {
     if (!editing || editing.key === card?.key) this.cursor = card?.key;
     const chip = (id, label, selected, click) => Button.new(id).flex().min_w(0).h(26).px(this.panel ? 6 : 9).rounded(5).items_center()
       .bg(selected ? t.selected : t.chrome).cursor_pointer().hover(s => s.bg(t.hover))
-      .on_mouse_down("left", stop)
+      .on_mouse_down("left", (e, cx) => this.view.press(id, e, cx))
       .on_click((_e, cx) => { if (!this.view.busy && this.view.client) click(cx); })
       .child(label);
     const tab = (id, label) => chip(id, label, this.tab === id, cx => {
@@ -242,14 +258,23 @@ export default class Inbox extends View {
       this.setTab(id, cx);
       this.select(null, cx);
     });
-    const filter = (id, label) => chip(`filter-${id}`, div().min_w(0).max_w(140).truncate().child(this[id] || label), Boolean(this[id] || this.filter === id), cx => {
-      this.filter = this.filter === id ? null : id;
-      cx.notify();
-    }).tooltip(this[id] || label);
+    const filter = (id, label) => {
+      const name = `filter-${id}`;
+      const trigger = chip(name, div().min_w(0).max_w(140).truncate().child(this[id] || label), Boolean(this[id] || this.filter === id), cx => {
+        this.filter = this.filter === id ? null : id;
+        cx.notify();
+      }).tooltip(this[id] || label);
+      return this.filter === id ? this.view.popup(name, trigger, this.filters(t, snapshot?.cards ?? [])) : trigger;
+    };
     const error = this.view.error;
     const empty = !snapshot ? "불러오는 중…" : this.tab === "answered" ? "처리한 항목이 없습니다."
       : this.tab === "outbox" ? "전달을 기다리는 답변이 없습니다." : "지금 답할 항목이 없습니다.";
+    const detail = !this.panel || (this.detail && card);
     const root = v_flex().id("inbox").size_full().min_h(0).min_w(0).track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
+      .when(this.panel && Boolean(detail || this.filter), el => el.on_mouse_down("back", (e, cx) => {
+        stop(e, cx);
+        this.back(cx);
+      }))
       .bg(t.background).text_color(t.foreground).text_size(12);
     const tabs = h_flex().flex_none().items_center().gap(3)
       .child(tab("open", `대기 ${groups?.open ?? 0}`))
@@ -258,7 +283,6 @@ export default class Inbox extends View {
     const filters = h_flex().min_w(0).items_center().gap(3)
       .child(filter("project", "프로젝트 ▾")).child(filter("run", "런 ▾"))
       .when(Boolean(this.project || this.run), el => el.child(chip("filter-reset", "초기화", false, cx => this.changeScope(null, null, cx))));
-    const detail = !this.panel || (this.detail && card);
     if (this.panel) {
       root.child(h_flex().id("inbox-panel-header").h(36).px(10).flex_none().items_center().bg(t.chrome)
         .child(detail ? chip("inbox-back", "‹ 목록", false, cx => this.back(cx)) : tabs)
@@ -269,7 +293,6 @@ export default class Inbox extends View {
         .child(div().font_semibold().text_size(15).child("결정함")).child(tabs).child(div().flex_1()).child(filters)
         .when(Boolean(props()?.overlay), el => el.child(chip("close", "닫기", false, () => closeOverlay(props().overlay)))));
     }
-    if (this.filter) root.child(this.filters(t, snapshot?.cards ?? []));
     if (error || this.view.notice) root.child(div().flex_none().px(14).py(6).text_color(error ? t.ansi1 : t.muted)
       .whitespace_normal().child(error || this.view.notice));
     const body = h_flex().flex_1().min_h(0).min_w(0).on_mouse_down("left", stop);
@@ -281,7 +304,7 @@ export default class Inbox extends View {
     if (detail) body.child(v_flex().id(`detail-${card?.key ?? "empty"}`).flex_1().min_w(0).min_h(0).overflow_y_scrollbar().p(this.panel ? 10 : 18)
       .child(card ? this.view.render(card, "full") : div().text_color(t.muted).child(empty)));
     const hint = this.panel ? (detail ? "A 추천안   1–9 선택   R 답변   Esc 목록" : "↑↓ 이동   Enter 열기   Esc 닫기")
-      : "↑↓ 이동    A 추천안    1–9 미리보기    Enter 확정·폼 열기    R 직접 답변    S 미루기    X 제외    O 보고서    T 터미널    Esc 취소·닫기";
+      : "↑↓ 이동    A 추천안    1–9 미리보기    Enter 확정·폼 열기    R 직접 답변    S 미루기    X 제외    O 보고서    T 질문 보내고 대화    Esc 취소·닫기";
     return root.child(body).child(div().flex_none().px(12).py(7).text_size(11).text_color(t.muted)
       .border_t(1).border_color(t.border).child(hint));
   }

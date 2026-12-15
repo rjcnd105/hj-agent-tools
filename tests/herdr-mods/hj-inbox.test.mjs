@@ -21,15 +21,22 @@ const mod = JSON.parse(await read("../../herdr/hj-inbox/mod.json"));
 async function windowFor(initial = cards, props = { role: "inbox", overlay: "win" }, tree = {}) {
   const nodes = new Map(), store = new Map(), pending = new Set(), timers = [], watchers = [];
   const opened = [], closed = [], runs = [], calls = [], outputs = [], adopters = [];
-  let focus = 0, data = initial.slice(), failure = null;
+  let focus = 0, data = initial.slice(), failure = null, dispatch;
   const element = id => {
     const node = { children: [] };
     if (id) nodes.set(id, node);
     const proxy = new Proxy({}, { get(_target, key) {
       return (...args) => {
         if (key === "id") nodes.set(args[0], node);
+        if (key === "border_1") node.border = true;
+        if (key === "w") node.width = args[0];
+        if (key === "child" && typeof args[0] === "string") nodes.set("text:" + args[0], node);
         if (key === "when" && args[0]) args[1](proxy);
         if (key === "on_click") node.click = args[0];
+        if (key === "on_mouse_down" && args[0] === "back") node.back = args[1];
+        if (key === "on_mouse_down" && args[0] === "left") node.press = args[1];
+        if (key === "on_mouse_down_out") node.outside = args[0];
+        if (["content", "left", "top", "anchor"].includes(key)) node[key] = args[0];
         if (key === "tooltip" || key === "accessibility_label") node[key] = args[0];
         if (key === "child") node.children.push(args[0]);
         if (key === "children") node.children.push(...args[0]);
@@ -44,7 +51,12 @@ async function windowFor(initial = cards, props = { role: "inbox", overlay: "win
     notify() {}, stop_propagation() {}, focus_handle: () => ({ focus() { focus++; } }),
     timer: { after(ms, fn) { const timer = { ms, fn, cancel() { this.canceled = true; } }; timers.push(timer); return timer; } },
     spawn(fn) {
-      const job = Promise.resolve().then(() => fn(cx));
+      const job = Promise.resolve().then(() => {
+        const before = dispatch;
+        const result = fn(cx);
+        // A command subscription lasts as long as its view, not one flush.
+        if (dispatch === before) return result;
+      });
       pending.add(job);
       job.then(() => pending.delete(job));
     },
@@ -52,6 +64,7 @@ async function windowFor(initial = cards, props = { role: "inbox", overlay: "win
   class InputState {
     static new() { return new InputState(); }
     on(event, callback) { this[event] = callback; }
+    set_value(text) { this.text = text; }
     value() { return this.text ?? ""; }
     release() { this.released = true; }
     focus() { this.focused = true; }
@@ -60,11 +73,16 @@ async function windowFor(initial = cards, props = { role: "inbox", overlay: "win
   const agents = [agent];
   const deps = {
     ...model, ...decisions, ...deliveryModel, ...artifactLinks, createDecisionInbox, createModConfig, normalizeDir, SETTINGS_REV, declaration,
-    View: class {}, Button: { new: element }, div: element, v_flex: element, h_flex: element, InputState,
+    View: class {}, Button: { new: element }, Popup: { new: element }, div: element, v_flex: element, h_flex: element, InputState,
     Input: { new: () => element() }, ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
+    nextCommand: () => new Promise(resolve => { dispatch = resolve; }),
     layout: () => tree, svg: path => element(path), props: () => props, checking: () => false, theme: () => ({}), home: () => "/test",
     machines: () => [{ name: "off", layout: "unavailable" }], window: () => ({ platform: "macos" }),
     terminals: () => agents, panes: () => [{ terminal: agent.address }],
+    async hc(argv) {
+      calls.push(["hc", ...argv]);
+      return failure ? { code: 1, stderr: failure } : { code: 0, stdout: '{"started":true}' };
+    },
     readTextFile: async () => JSON.stringify({ store: "/reports", cli: "/ade" }),
     setShared: (key, value) => store.set(key, value), shared: key => store.get(key),
     openOverlay: p => opened.push(structuredClone(p)), closeOverlay: id => closed.push(id),
@@ -117,6 +135,7 @@ async function windowFor(initial = cards, props = { role: "inbox", overlay: "win
   return {
     inbox, nodes, calls, closed, opened, runs, store, urls, agents, outputs, adopters, timers, watchers, flush, render, cx,
     focus: () => focus, fail: error => { failure = error; },
+    async command(name) { dispatch(name); await new Promise(resolve => setImmediate(resolve)); render(); },
     click(id) { assert.ok(nodes.has(id), id); nodes.get(id).click({}, cx); render(); },
     key(keystroke, is_held = false) { inbox.key({ keystroke, is_held }, cx); render(); },
     async refresh(next) { data = next; await inbox.view.client.load(cx); render(); },
@@ -225,6 +244,97 @@ test("opening the initially displayed report marks its revision read even withou
   }
 });
 
+test("detail leaves the outer surface plain and aligns the four ADE impact labels inside options", async () => {
+  const ui = await windowFor([ade]);
+  for (const key of [null, "1", "2"]) {
+    if (key) ui.key(key);
+    assert.ok(!ui.nodes.get(`full-${ade.key}-card`).border);
+    for (const opt of ade.options) assert.ok(ui.nodes.get(`full-${ade.key}-option-${opt.id}`).border);
+    for (const [field, title] of [["gain", "좋아짐"], ["cost", "비용·위험"], ["next", "선택 후"], ["revert", "되돌림"]]) {
+      assert.equal(ui.nodes.get("text:" + title)?.width, 58);
+      assert.ok(ui.nodes.has("text:" + ade.options[0][field]));
+    }
+  }
+});
+
+for (const mode of ["explain", "terminal"]) {
+  test(mode + " sends one card context, never an answer, and keeps the pending choice", async () => {
+    const ui = await windowFor([ade]);
+    ui.key("1");
+    const before = ui.calls.length;
+    ui.click(`full-${ade.key}-${mode}`);
+    ui.key("t");
+    await ui.flush();
+    const calls = ui.calls.slice(before);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].slice(0, -1), ["hc", "send", "--json", "--if", "idle", "--", ade.recipient.address]);
+    const text = calls[0].at(-1);
+    for (const fact of [ade.key, ade.question, ade.options[0].label, ade.options[1].label]) assert.ok(text.includes(fact));
+    assert.match(text, mode === "explain" ? /추가 설명/ : /후속 질문/);
+    assert.match(text, /승인.*아닙니다/);
+    assert.equal(ui.inbox.view.draft.choice, "0");
+    assert.deepEqual(ui.runs.at(-1), ["pane.focus", { terminal: ade.recipient.address }]);
+    assert.equal(ui.inbox.view.snapshot.counts.open, 1);
+  });
+}
+
+test("an explanation never goes to a reused terminal, a shell, or a blocked agent", async () => {
+  const ui = await windowFor([ade]);
+  const agent = ui.agents[0];
+  for (const patch of [{ created_ms: agent.created_ms + 1 }, { program: { shell: true } }, { status: "blocked" }]) {
+    ui.agents[0] = { ...agent, ...patch };
+    ui.key("t");
+    await ui.flush();
+    ui.key("escape");
+  }
+  assert.ok(!ui.calls.some(c => c[0] === "hc"));
+  assert.equal(ui.runs.length, 0);
+  ui.agents[0] = agent;
+  ui.fail("offline");
+  ui.key("t");
+  await ui.flush();
+  assert.ok(ui.inbox.view.error);
+  assert.equal(ui.runs.length, 0);
+});
+
+test("a question picker never confirms the pending answer, even on Enter", async () => {
+  const ui = await windowFor([ade]);
+  const [agent] = ui.agents;
+  ui.agents[0] = { ...agent, address: "t42", machine: "remote", status: "working" };
+  ui.key("1");
+  ui.click(`full-${ade.key}-explain`);
+  ui.key("enter");
+  await ui.flush();
+  assert.equal(ui.outputs.length, 0);
+  assert.ok(!ui.nodes.get(`full-${ade.key}-choose`)?.click);
+  ui.key("escape");
+  assert.equal(ui.inbox.view.notice, null);
+  assert.equal(ui.inbox.view.draft.choice, "0");
+  ui.click(`full-${ade.key}-explain`);
+  ui.click(`full-${ade.key}-remote/t42`);
+  await ui.flush();
+  const sent = ui.calls.filter(c => c[0] === "hc");
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0].slice(-4, -1), ["working", "--", "remote/t42"]);
+  assert.ok(sent[0].at(-1).includes(ade.options[0].cost));
+  assert.deepEqual(ui.runs, [["terminal.peek", { terminal: "remote/t42" }]]);
+  assert.equal(ui.inbox.view.draft.choice, "0");
+  assert.equal(ui.outputs.length, 0);
+});
+
+test("discussion checks terminal birth and card revision again before sending", async () => {
+  for (const change of ["agent", "card"]) {
+    const ui = await windowFor([ade]);
+    ui.key("t");
+    if (change === "agent") ui.agents.length = 0;
+    else ui.inbox.view.current = { ...ui.inbox.view.snapshot, cards: [{ ...ade, rev: "later" }] };
+    await ui.flush();
+    assert.equal(ui.runs.length, 0);
+    assert.ok(ui.inbox.view.error);
+    assert.ok(!ui.calls.some(c => c[0] === "hc"));
+  }
+});
+
 test("form deep link, source terminal, processed tab and explicit dismissal", async () => {
   const ui = await windowFor();
   ui.click(`item-${form.key}`);
@@ -232,7 +342,9 @@ test("form deep link, source terminal, processed tab and explicit dismissal", as
   assert.equal(ui.store.get("hj-artifacts.open").block, form.report.block);
   assert.deepEqual(ui.runs.at(-1), ["mod.open", { name: "hj-artifacts" }]);
   ui.key("t");
+  await ui.flush();
   assert.deepEqual(ui.runs.at(-1), ["pane.focus", { terminal: form.recipient.address }]);
+  assert.ok(ui.calls.find(c => c[0] === "hc").at(-1).includes(form.key));
   ui.key("x");
   assert.equal(ui.inbox.view.draft, null);
   ui.click("outbox");
@@ -426,7 +538,7 @@ test("recipient picker excludes disconnected machines, disables blocked agents a
   assert.ok(ui.nodes.has(`${prefix}-t2`));
   assert.ok(!ui.nodes.get(`${prefix}-t2`).click);
   const live = ui.nodes.get(`${prefix}-${ade.recipient.address}`);
-  assert.match(live.children.join(""), /대기 중/);
+  assert.match(live.tooltip, /대기 중/);
   ui.agents[0] = { ...ui.agents[0], created_ms: 1 };
   live.click(null, ui.cx);
   await ui.flush();
@@ -437,6 +549,88 @@ test("recipient picker excludes disconnected machines, disables blocked agents a
   await ui.flush();
   assert.equal(ui.inbox.view.error, "claim refused");
   assert.equal(ui.inbox.view.draft.type, "retry");
+});
+
+test("extra actions open at the pointer in a floating layer and leave the action row in place", async () => {
+  const ui = await windowFor([ade]);
+  const prefix = `full-${ade.key}`;
+  const buttons = () => [...ui.nodes.keys()].filter(k => k.startsWith(prefix + "-") &&
+    /-(choose|reply|snooze|dismiss|explain|terminal|report)$/.test(k));
+  const original = buttons();
+  const open = id => {
+    ui.nodes.get(id).press({ local_position: { x: 23, y: 9 } }, ui.cx);
+    ui.click(id);
+    const popup = ui.nodes.get(id + "-popup");
+    assert.ok(popup?.content, id);
+    assert.deepEqual([popup.left, popup.top], [23, 9]);
+  };
+  ui.key("1");
+  assert.deepEqual(buttons(), original);
+  for (const name of ["dismiss", "snooze", "reply"]) {
+    open(prefix + "-" + name);
+    assert.deepEqual(buttons(), original);
+    ui.nodes.get(prefix + "-menu").outside({ button: "left" }, ui.cx);
+    ui.render();
+    assert.equal(ui.inbox.view.draft, null);
+  }
+  open(prefix + "-reply");
+  ui.inbox.view.draft.input.text = "임시 답변";
+  ui.nodes.get(prefix + "-menu").outside({ button: "left" }, ui.cx);
+  ui.render();
+  open(prefix + "-reply");
+  assert.equal(ui.inbox.view.draft.input.value(), "임시 답변");
+  ui.key("escape");
+  open("filter-project");
+  ui.nodes.get("scope-options").outside({ button: "left" }, ui.cx);
+  ui.render();
+  assert.equal(ui.inbox.filter, null);
+  ui.key("x");
+  assert.ok(ui.nodes.get(prefix + "-dismiss-popup").content);
+  assert.equal(ui.nodes.get(prefix + "-dismiss-popup").left, undefined, "keyboard uses the button");
+  assert.equal(ui.outputs.length, 0);
+  assert.equal(ui.calls.filter(c => c.includes("--dismiss")).length, 0);
+});
+
+test("panel mouse back and ⌘[ unwind the picker or editor, then restore the same list without submitting", async () => {
+  const tree = { id: "panel-body", active: "inbox", children: [{ id: "inbox", content: { mod: "hj-inbox" } }] };
+  const ui = await windowFor([ade, proceed], { role: "panel" }, tree);
+  const back = () => {
+    let stopped = false;
+    ui.nodes.get("inbox").back({}, { ...ui.cx, stop_propagation() { stopped = true; } });
+    assert.equal(stopped, true);
+    ui.render();
+  };
+  const scroll = ui.inbox.scroll;
+  ui.inbox.project = ade.source.project_root;
+  ui.click(`item-${ade.key}`);
+  ui.key("r");
+  back();
+  assert.equal(ui.inbox.view.draft, null);
+  assert.ok(ui.nodes.has("inbox-back"));
+  ui.key("1");
+  ui.agents.length = 0;
+  ui.key("t");
+  assert.ok(ui.inbox.view.contactPicker);
+  await ui.command("leave");
+  assert.ok(!ui.inbox.view.contactPicker);
+  assert.ok(ui.nodes.has("inbox-back"));
+  back();
+  assert.equal(ui.inbox.view.draft, null);
+  assert.ok(ui.nodes.has("inbox-rows"));
+  assert.equal(ui.inbox.scroll, scroll);
+  assert.equal(ui.inbox.cursor, ade.key);
+  assert.equal(ui.inbox.project, ade.source.project_root);
+  ui.key("enter");
+  await ui.command("leave");
+  assert.ok(ui.nodes.has("inbox-rows"));
+  assert.equal(ui.outputs.length, 0);
+  assert.equal(ui.runs.length, 0);
+  await ui.command("leave");
+  assert.deepEqual(ui.runs, [["agent.prev", undefined]]);
+  tree.active = "teams";
+  ui.render();
+  await ui.command("leave");
+  assert.equal(ui.runs.length, 1);
 });
 
 test("the button toggles the inbox in the shared panel and palette requests always show it", async () => {

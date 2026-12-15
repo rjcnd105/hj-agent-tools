@@ -1993,7 +1993,7 @@ export default class Team extends View {
 
   decisionCard(card, runs, graph) {
     const run = runs.find(r => r.runId === card.source.run);
-    const owner = run?.roles.find(r => r.id === card.source.from);
+    const owner = card.owner === "hc-team" && run?.roles.find(r => r.id === card.source.from);
     // A run role is identified by labels; the report author by the terminal's birth stamp.
     const target = () => owner ? terminals().find(term => term.state === "live" && term.address === owner.address &&
       term.labels?.["hc.team.run"] === run.runId && term.labels?.["hc.team.role"] === owner.id)
@@ -2002,7 +2002,7 @@ export default class Team extends View {
     const roleNodeId = owner ? `${run.runId}/${owner.id}`
       : graph?.nodes.find(n => address && n.data?.address === address)?.id;
     return this.inbox.render(card, "compact", {
-      onTerminal: owner && address ? () => { if (target()) focusTerminal(address); } : undefined,
+      sourceAgent: owner && address ? target() : undefined,
       onNode: graph && address && roleNodeId && this.flow?.layout?.node?.(roleNodeId) ? cx => {
         if (target()?.address !== address) return;
         this.flow.select(roleNodeId);
