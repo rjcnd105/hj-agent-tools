@@ -12,11 +12,14 @@ import {
   atomicWrite,
   cwdLabel,
   effAfter,
+  exec,
+  getPresetsDir,
   isQaRole,
   isReportRole,
   messageOf,
   oneLine,
   overlayPath,
+  readJson,
   parentLabel,
   presetLabel,
   roleLabel,
@@ -290,6 +293,47 @@ export function planTerminal(row, label, { runId, id, projectRoot, parent, usedN
   return plan;
 }
 
+// Only opt-in brief entries probe the checkout. Never run a project's scripts at launch.
+async function briefTools(tools, cwd) {
+  if (!tools.includes('@review-tools') && !tools.includes('@project-checks')) return tools;
+  const available = name => {
+    try { return resolveExecutable(name, cwd, { skipShellProbe: true }); }
+    catch { return null; }
+  };
+  const file = path => stat(path).then(s => s.isFile(), () => false);
+  const review = [], checks = [];
+  if (tools.includes('@review-tools')) {
+    const rg = available('rg');
+    if (rg) review.push('텍스트는 rg -n, 원문은 해당 범위만 읽는다.');
+    if (rg && available('ast-grep')) {
+      // Respect ignore files, limit traversal and skip the hint on timeout or scan failure.
+      const sources = await exec(rg, ['--files', '--max-depth', '4', '-g',
+        '*.{js,jsx,mjs,cjs,ts,tsx,mts,cts,rs,go,py,rb,java,kt,cs,c,cpp,h,swift,php}'],
+        { cwd, timeout: 1000 }).catch(() => null);
+      if (sources?.stdout) {
+        const compact = available('jq') ? ` --json=stream | jq -r '"\\(.file):\\(.range.start.line+1)"'` : '';
+        review.push(`구조 검색: ast-grep run -p 'fn($A, $B)' <dir>${compact} (직접 호출 예시, 이름·인자 수 조정).`);
+      }
+    }
+    if (await file(join(cwd, '.codegraph/codegraph.db')) && available('codegraph')) {
+      review.push('호출 관계: codegraph context --no-code -n 8 <symbol>.');
+    }
+  }
+  if (tools.includes('@project-checks')) {
+    const helper = join(getPresetsDir(), '_check.mjs');
+    if (await file(helper) && available('node')) {
+      checks.push(`긴 검사는 node ${JSON.stringify(helper)} <exe> [args…]로 한 번만 실행. 종료 코드와 로그 경로를 넘기고 실패 구간만 읽는다.`);
+    }
+    const manifest = join(cwd, 'package.json');
+    if (await file(manifest)) {
+      const scripts = (await readJson(manifest).catch(() => null))?.scripts;
+      const names = ['lint', 'typecheck', 'type-check', 'knip', 'oxlint', 'test'].filter(k => typeof scripts?.[k] === 'string');
+      if (names.length) checks.push(`package.json: ${names.join(', ')} 중 변경에 필요한 검사만 선택.`);
+    }
+  }
+  return tools.flatMap(t => t === '@review-tools' ? review : t === '@project-checks' ? checks : [t]);
+}
+
 export async function writeBrief(role, plan, snapshot, overlayDir, task, parent = null, { projectRoot = plan.cwd, roleServers = [], preset = null, dynamicModels = false, continuation = null, facts = [], waivers = [] } = {}) {
   const runId = plan.labels[runLabel];
   const list = (label, values) => values.length ? `\n## ${label}\n${values.map(value => `- ${value}`).join('\n')}\n` : '';
@@ -427,7 +471,7 @@ export async function writeBrief(role, plan, snapshot, overlayDir, task, parent 
     + pairSection
     + sliceWorkflow
     + list('Servers', serverLines)
-    + list('Tools', role.tools ?? [])
+    + list('Tools', await briefTools(role.tools ?? [], plan.cwd))
     + list('Skills', resolvedSkills)
     + list('Ownership', role.owns)
     + list('Talks to', role.talksTo) + list('Checkpoints', role.checkpoints)

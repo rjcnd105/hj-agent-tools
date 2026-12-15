@@ -79,7 +79,7 @@ Design principle:
   - `worktree`: boolean (default `false`). When `true`, launch creates an isolated `jj workspace` or `git worktree` per launched role instance under `~/.local/state/hc-team/runs/<runId>/worktrees/<instanceId>`.
   - `ownServer`: boolean (default `false`). When `true` and `--with-servers` is active, launch starts `preset.servers` inside each role instance's `cwd` with a distinct allocated free port (`PORT`, `HC_TEAM_PORT`, and `{port}` substitution).
   - `skills`: optional array of non-empty strings (default `[]`). (Launch resolves installed `SKILL.md` paths when found.)
-  - `tools`: optional array of non-empty strings (default `[]`). (Preferred CLIs, scripts, or playbooks injected into the brief to prevent trial-and-error.)
+  - `tools`: optional array of non-empty strings (default `[]`). Exact entries `@review-tools` and `@project-checks` expand only in the role brief, against its working directory. The former selects `rg`, `ast-grep` for detected sources and `codegraph` for an indexed checkout; the latter selects the installed `_check.mjs` helper and known root package check names. Missing hints are omitted. Other strings remain literal. No package scripts run during discovery.
   - `owns`: optional array of non-empty strings (default `[]`). (Brief scope hints.)
   - `talksTo`: optional array of role IDs; each entry must match a `role.id` in the same preset and not itself (default `[]`).
   - `checkpoints`: optional array of non-empty strings (default `[]`).

@@ -43,6 +43,7 @@ The root must be an object. Unknown top-level keys are rejected. Built-in seeds 
 | `worktree` | No | Boolean; creates an isolated `jj workspace` or `git worktree` per role instance. | `false` |
 | `ownServer` | No | Boolean; runs dedicated `preset.servers` per role instance with distinct ports. | `false` |
 | `skills` | No | Array of non-empty strings. Skill existence is not checked. | `[]` |
+| `tools` | No | Brief hints. `@review-tools` selects available search commands for the checkout; `@project-checks` lists installed `_check.mjs` and existing package checks. Other strings are literal. | `[]` |
 | `owns` | No | Array of non-empty strings specifying the role's scope. | `[]` |
 | `talksTo` | No | Array of role IDs in the same preset, excluding the sender's own ID. | `[]` |
 | `checkpoints` | No | Array of non-empty strings specifying observable checks. | `[]` |

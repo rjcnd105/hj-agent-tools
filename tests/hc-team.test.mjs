@@ -1516,6 +1516,10 @@ test('brief injects role tools, resolved SKILL.md paths, global _tools.md, and o
   mkdirSync(skillDir, { recursive: true });
   const skillFile = join(skillDir, 'SKILL.md');
   writeFileSync(skillFile, '# My Tool\n');
+  box.executable('rg', "console.log('src/app.js')");
+  box.executable('ast-grep', "process.exit(1)");
+  box.executable('codegraph', "process.exit(1)");
+  writeFileSync(join(box.cwd, 'package.json'), JSON.stringify({ scripts: { lint: 'oxlint', start: 'never' } }));
   const globalTools = join(box.presets, '_tools.md');
   mkdirSync(box.presets, { recursive: true });
   writeFileSync(globalTools, '# Global Tools\n');
@@ -1527,7 +1531,7 @@ test('brief injects role tools, resolved SKILL.md paths, global _tools.md, and o
   box.save(preset({
     roles: [role('qa', {
       skills: ['my-tool', 'missing-skill'],
-      tools: ['ego-browser nodejs (never Playwright)', 'hc-team servers --run <runId>'],
+      tools: ['ego-browser nodejs (never Playwright)', 'hc-team servers --run <runId>', '@review-tools', '@project-checks'],
     })],
   }));
   mockHc(box);
@@ -1540,6 +1544,18 @@ test('brief injects role tools, resolved SKILL.md paths, global _tools.md, and o
   assert.ok(brief.includes('- missing-skill'));
   assert.ok(brief.includes(`${globalTools} (global CLI playbook)`));
   assert.ok(brief.includes(`${helperScript} (helper script)`));
+  assert.match(brief, /ast-grep run -p/);
+  assert.match(brief, /package\.json: lint 중/);
+  assert.doesNotMatch(brief, /@review-tools|@project-checks|codegraph context|_check\.mjs|never'/);
+  box.executable('rg', 'process.exit(1)');
+  mkdirSync(join(box.cwd, '.codegraph'));
+  writeFileSync(join(box.cwd, '.codegraph/codegraph.db'), '');
+  writeFileSync(join(box.presets, '_check.mjs'), '');
+  const next = box.json(['launch', 'example', '--task', 'Recheck']);
+  const updated = readFileSync(next.roles[0].briefPath, 'utf8');
+  assert.match(updated, /codegraph context --no-code/);
+  assert.match(updated, /_check\.mjs/);
+  assert.doesNotMatch(updated, /ast-grep/);
 });
 
 test('scalable roles fan out into isolated git worktrees with per-role distinct-port servers and send routing', t => {
