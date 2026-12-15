@@ -218,6 +218,7 @@ async function gridHarness() {
     export const setShared = (k, v) => state.shared.set(k, v), shared = k => state.shared.get(k);
     export const setBadge = (n) => state.badges.push(n), notify = n => state.alerts.push(n);
     export const spaces = () => [state.space], panes = () => state.panes;
+    export const settings = () => ({ zoom: state.zoom ?? 1 });
     export const focused = () => state.focus, machines = () => [];
     export const window = () => ({ visible: state.visible !== false }), checking = () => Boolean(state.checking), theme = () => ({});
     export const appHome = () => "/test/app";
@@ -249,12 +250,12 @@ async function gridHarness() {
       return node;
     }
     export const InputState = { new: () => ({ on() {}, blur() {}, release() {} }) };
-    export const Popup = { new: () => v_flex() };
+    export const Popup = { new: id => v_flex().id(id) };
     export const ScrollHandle = { new: () => ({ scroll_to_item() {}, release() {} }) };
     export const div = v_flex, h_flex = v_flex, svg = v_flex, image = null, Input = null;
   `);
   const paths = { herdr: hostModule, "gpui-kit": ui, "gpui-base": ui,
-    "./scroller.js": data("export class Scroller {} export const unzoom = x => x;"), "./viewer.js": data(`export class Viewer {
+    "./viewer.js": data(`export class Viewer {
       constructor(row) { this.row = row; }
       attach(_cx, content) { this.content = content; }
       release() { this.released = true; }
@@ -267,11 +268,12 @@ async function gridHarness() {
         return { start: () => state.starts++, stop: () => state.stops++, snapshot: () => state.snapshot };
       };`),
     "./comment-delivery.js": data("export class CommentDelivery {} export const createDecisionDeliveries = () => ({ade:{},'hc-team':{}});") };
-  const mod = readFileSync(source, "utf8").replace(/from "([^"]+)"/g, (_import, name) =>
+  const compile = url => data(readFileSync(url, "utf8").replace(/from "([^"]+)"/g, (_import, name) =>
     `from ${JSON.stringify(paths[name] ?? (name.startsWith("./")
       ? new URL(["./mod-config.js", "./shown.js"].includes(name) ? `../lib/${name.slice(2)}` : name, source).href
-      : name))}`);
-  const { default: Grid } = await import(data(mod));
+      : name))}`));
+  paths["./scroller.js"] = compile(new URL("../lib/scroller.js", source));
+  const { default: Grid } = await import(compile(source));
   const { state } = await import(hostModule);
   return { Grid, state };
 }
@@ -552,7 +554,8 @@ test("a separate QA tab starts its own list and does not wake the inactive norma
   assert.deepEqual(tabAction(state.space, state.panes), { command: "tab.select", args: { id: "normal" }, remember: "qa" });
 });
 
-test("every way back from a report shows the list, and the tab stays", async () => {
+test("every way back from a report shows the list, and the tab stays", async t => {
+  stubLocalStorage(t);
   const { Grid, state } = await gridHarness();
   state.space = { id: "space", active: true, tabs: [{ id: "normal", active: true }] };
   state.panes = [{ pane: "pn", tab: "normal", mod: MOD }];
@@ -664,13 +667,14 @@ test("a confirmed card follows older unconfirmed reports even while its author i
   });
 });
 
-async function cardActions(t) {
+async function cardActions(t, zoom = 1) {
   stubLocalStorage(t);
   const { Grid, state } = await gridHarness();
   const row = all[1];
   const calls = [], tasks = [];
-  const { space, exec } = state;
-  t.after(() => Object.assign(state, { space, exec }));
+  const { space, exec, zoom: previousZoom } = state;
+  t.after(() => Object.assign(state, { space, exec, zoom: previousZoom }));
+  state.zoom = zoom;
   state.space = { active: true, tabs: [] };
   state.exec = (cli, args) => { calls.push([cli, ...args]); return { code: 0 }; };
   const cx = { notify() {}, stop_propagation() {}, spawn(fn) { tasks.push(fn(cx)); } };
@@ -696,15 +700,29 @@ async function cardActions(t) {
     handler({}, cx);
     await Promise.all(tasks.splice(0));
   }
-  function choose(action) {
+  function rightClick(local_position) {
     const card = lookup(`artifact-card-${row.id}`);
     const right = card.find(([key, button]) => key === "on_mouse_down" && button === "right")?.[2];
     assert.ok(right, "card accepts a right click");
-    right({ local_position: { x: 20, y: 32 } }, cx);
+    right({ local_position, position: { x: 700, y: 450 } }, cx);
+  }
+  function choose(action) {
+    rightClick({ x: 20, y: 32 });
     return click(`artifact-menu-${action}`);
   }
-  return { calls, choose, click, lookup, row, rows: grid.pages.rows };
+  return { calls, rightClick, choose, click, lookup, row, rows: grid.pages.rows };
 }
+
+test("right-click anchors the report menu to the pointer inside the card at 80% zoom", async t => {
+  const { lookup, rightClick } = await cardActions(t, 0.8);
+  for (const [x, y] of [[20, 32], [112, 160]]) {
+    rightClick({ x, y });
+    const popup = lookup("artifact-card-popup");
+    assert.ok(popup, "expected a popup at the right click");
+    assert.deepEqual(popup.find(([key]) => key === "left"), ["left", x / 0.8]);
+    assert.deepEqual(popup.find(([key]) => key === "top"), ["top", y / 0.8]);
+  }
+});
 
 test("the card menu confirms the selected version and undoes a confirmed report", async t => {
   const { calls, choose, row, rows } = await cardActions(t);
