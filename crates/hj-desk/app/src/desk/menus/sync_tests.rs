@@ -177,36 +177,75 @@ fn blocked_pull(cx: &mut TestAppContext, stage: bool, expected: &str) {
 
 #[gpui_kit::test]
 fn divergent_pull_reveals_the_branch_without_merging(cx: &mut TestAppContext) {
+    use hj_desk_core::run::Runner;
+    use serde_json::json;
+
     let (handle, desk) = crate::tests::open_demo(cx);
     crate::tests::wait_for_first_snapshot(cx, &desk);
-    let head = cx.read(|cx| {
+    let (shop, runner) = cx.read(|cx| {
         let desk = desk.read(cx);
-        let shop = advance_origin(desk);
-        let runner = &desk.session.as_ref().unwrap().backend.runner;
-        let git = |args: &[&str]| runner.run(&git::git(&shop).args(args.iter().copied())).unwrap().ok().unwrap();
-        git(&["config", "--local", "pull.ff", "only"]);
-        git(&["commit", "--allow-empty", "-m", "local"]);
-        git(&["rev-parse", "HEAD"])
+        (advance_origin(desk), desk.session.as_ref().unwrap().backend.demo_runner.as_ref().unwrap().clone())
     });
-    cx.update_window(handle, |_, window, cx| {
-        cx.set_reduce_motion(true);
-        window.render_frame(cx);
-        window.click("toolbar-pull", cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        let toast = window.find("action-toast-message");
-        assert!(toast.label().unwrap().contains("diverged"), "{:?}", toast.label());
-        window.click("action-toast-branch", cx);
-        window.render_frame(cx);
-        assert_eq!(window.find("work-item-shop-main").selected(), Some(true));
-        let session = desk.read(cx).session.as_ref().unwrap();
-        let shop = &session.config.repo("shop").unwrap().path;
-        assert_eq!(session.backend.runner.run(&git::git(shop).args(["rev-parse", "HEAD"])).unwrap().ok().unwrap(), head);
-    })
-    .unwrap();
+    let git = |args: &[&str]| runner.run(&git::git(&shop).args(args.iter().copied())).unwrap().ok().unwrap();
+    git(&["commit", "--allow-empty", "-m", "local"]);
+    let snapshot = || {
+        json!({
+            "head": git(&["rev-parse", "HEAD"]).trim(),
+            "index": git(&["write-tree"]).trim(),
+            "worktree": git(&["diff", "--binary"]),
+            "status": git(&["status", "--porcelain"]),
+        })
+    };
+
+    let mut cases = Vec::new();
+    for config in ["unset", "pull.rebase=true", "pull.ff=only", "pull.ff=false"] {
+        let setting = config.split_once('=');
+        if let Some((key, value)) = setting {
+            git(&["config", "--local", key, value]);
+        }
+        if config == "pull.ff=false" {
+            let file = shop.join("README.md");
+            std::fs::write(&file, "staged").unwrap();
+            git(&["add", "README.md"]);
+            std::fs::write(&file, "in progress").unwrap();
+        }
+        let before = snapshot();
+        let start = runner.commands().len();
+        cx.update_window(handle, |_, window, cx| {
+            cx.set_reduce_motion(true);
+            window.render_frame(cx);
+            window.click("toolbar-pull", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let pulls: Vec<_> = runner
+            .commands()
+            .into_iter()
+            .skip(start)
+            .filter(|cmd| cmd.program == "git" && cmd.args.get(2).is_some_and(|arg| arg == "pull"))
+            .map(|cmd| cmd.args[2..].to_vec())
+            .collect();
+        assert_eq!(pulls, [["pull", "--ff-only"]], "{config}");
+        let after = snapshot();
+        assert_eq!(before, after, "{config}");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let toast = window.find("action-toast-message");
+            assert!(toast.label().unwrap().contains("diverged"), "{config}: {:?}", toast.label());
+            window.click("action-toast-branch", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("work-item-shop-main").selected(), Some(true));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cases.push(json!({ "config": config, "argv": pulls[0], "before": before, "after": after }));
+        if let Some((key, _)) = setting {
+            git(&["config", "--local", "--unset", key]);
+        }
+    }
+    if let Some(path) = std::env::var_os("HJ_DESK_PULL_EVIDENCE") {
+        std::fs::write(path, serde_json::to_vec_pretty(&cases).unwrap()).unwrap();
+    }
 }
 
 #[gpui_kit::test]

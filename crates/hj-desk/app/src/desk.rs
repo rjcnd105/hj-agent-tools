@@ -88,8 +88,7 @@ gpui_kit::assets::icon_assets!(ToolbarIcons, [Archive, ArchiveRestore, ArrowDown
 
 const FILTER_PLACEHOLDER: &str = "Filter Desk";
 const FILTER_LABEL: &str = "Filter Tickets, Work, Worktrees and Pull requests";
-const PRIMARY_PULL: &str = "repo.pull:ff-only";
-const PULL_MENU: [&str; 4] = ["repo.fetch", PRIMARY_PULL, "repo.pull:ff", "repo.pull:rebase"];
+const PRIMARY_PULL: &str = action::PRIMARY_PULL.id;
 const TOOLBAR_HISTORY: [ToolbarCommand; 2] = [
     ToolbarCommand::new("toolbar-undo", "repo.undo", AssetIcon::Undo2, "Undo", Some("⌘Z")),
     ToolbarCommand::new("toolbar-redo", "repo.redo", AssetIcon::Redo2, "Redo", Some("⇧⌘Z")),
@@ -2599,7 +2598,7 @@ impl HjDesk {
         .dropdown_menu_with_anchor(Anchor::TopLeft, {
             let owner = desk.clone();
             let target = target.clone();
-            let items: Vec<_> = PULL_MENU.iter().filter_map(|id| lookup(id).cloned()).collect();
+            let items: Vec<_> = std::iter::once("repo.fetch").chain(action::PULLS.iter().map(|mode| mode.id)).filter_map(|id| lookup(id).cloned()).collect();
             let desk_name = self.desk().filter(|desk| desk.repos.len() > 1).map(|desk| desk.name.clone());
             move |mut popup, _, _| {
                 let Some(target) = target.as_ref() else { return popup };

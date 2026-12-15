@@ -125,9 +125,7 @@ hc-team:
       mv -f "{{bin_dir}}/hc-team.tmp" "{{bin_dir}}/hc-team"
     fi
 
-# Build the inbox dependencies and require actual test and staging evidence
-verify-inbox:
-    JUST_BIN="{{just_executable()}}" node scripts/verify-inbox.mjs
+mod verify 'verify.just'
 
 # Copy the Herdr mods (and the shared helpers in herdr/lib) into the app's home, which loads them live
 herdr-mods:

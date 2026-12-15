@@ -1311,9 +1311,9 @@ pub fn menu(target: &Target, env: &Env) -> Vec<MenuItem> {
             let tracking = &repo_env.tracking;
             let pull = tracking.pull_problem();
             m.add("repo.fetch", "Fetch all remotes").disabled_if((*tracking == Tracking::NoRemote).then_some("no remote"));
-            m.add("repo.pull:ff", "Pull (merge if needed)").under("Pull").disabled_if(pull.as_deref());
-            m.add("repo.pull:ff-only", "Pull (fast-forward only)").under("Pull").disabled_if(pull.as_deref());
-            m.add("repo.pull:rebase", "Pull (rebase)").under("Pull").disabled_if(pull.as_deref());
+            for mode in PULLS {
+                m.add(mode.id, mode.label).under("Pull").disabled_if(pull.as_deref());
+            }
             let push = if matches!(tracking, Tracking::Untracked(_)) { "Push and set upstream" } else { "Push" };
             m.add("repo.push", push).disabled_if(tracking.push_problem());
             m.sep();
@@ -1626,6 +1626,19 @@ fn start_label(config: &Config, tickets: &[Ticket]) -> Option<String> {
     }
     Some(format!("Move the tickets: {}", projects.join(", ")))
 }
+
+pub struct Pull {
+    pub id: &'static str,
+    label: &'static str,
+    argv: &'static [&'static str],
+}
+
+pub const PRIMARY_PULL: Pull = Pull { id: "repo.pull:ff-only", label: "Pull (fast-forward only)", argv: &["pull", "--ff-only"] };
+pub const PULLS: &[Pull] = &[
+    PRIMARY_PULL,
+    Pull { id: "repo.pull:ff", label: "Pull (merge if needed)", argv: &["pull", "--ff", "--no-rebase"] },
+    Pull { id: "repo.pull:rebase", label: "Pull (rebase)", argv: &["pull", "--rebase"] },
+];
 
 pub const DIFF_HEAD: &str = "branch.diff-head";
 pub const START_WORK: &str = "work.start";
@@ -2126,12 +2139,10 @@ pub fn plan(id: &str, target: &Target, answers: &Answers, env: &Env) -> Result<V
                     undo::Offer::Not(why) => bail!("{why}"),
                 },
                 "repo.fetch" => Ok(vec![run(&["fetch", "--all", "--prune"])]),
-                "repo.pull" => Ok(vec![match param {
-                    "ff" => run(&["pull", "--ff", "--no-rebase"]),
-                    "ff-only" => run(&["pull", "--ff-only"]),
-                    "rebase" => run(&["pull", "--rebase"]),
-                    _ => return unknown(id),
-                }]),
+                "repo.pull" => match PULLS.iter().find(|mode| mode.id == id) {
+                    Some(mode) => Ok(vec![run(mode.argv)]),
+                    None => unknown(id),
+                },
                 "repo.push" => Ok(vec![run(&["push", "--set-upstream", "origin", "HEAD"])]),
                 "repo.branch" => create_branch(&repo_env.path, "HEAD", answers),
                 "repo.stash" => Ok(vec![match answer(answers, "message") {
