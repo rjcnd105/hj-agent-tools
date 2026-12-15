@@ -40,7 +40,7 @@ gaps:
 - `stats`: `label | a -> !b -> +c | note` (use `axis="평소, 사고 중, 롤백 뒤"` ONLY for multi-step `->` series) or `label | !val | note (기준 X)`.
 - `trace`: optional first line `path: A -> B -> C; C -x D`, optional phase `~ name`, rows `time @node | what | datum` (`time`, `@node`, `datum` each optional; bare `14:10`, never `[14:10]`). `@node` must match `path:` exactly. `!` at row start marks bottleneck.
 - `compare`: `pick="<exact row label>"` + Markdown table, options as rows, optional `결정` column (`바로`, `다음 분기`, `안 함` only for explicit rejection, otherwise `?`).
-- `::decision`은 결정함에 자동으로 올라간다. 같은 질문을 `team_human`으로 다시 올리지 않는다.
+- `::decision`은 요청함에 자동으로 올라간다. 같은 질문을 `team_human`으로 다시 올리지 않는다.
 - `decision`: optional `pick="..."` and `defer="<date>: <consequence>"` (only with a supplied date); line 1 = question, then `- option | short summary`, followed by optional indented impact lines so the reader can immediately gauge what happens when they choose it:
   `  + 효과: <what improves if chosen>`
   `  - 감수: <cost, risk, or trade-off>`

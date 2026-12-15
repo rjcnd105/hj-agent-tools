@@ -144,7 +144,7 @@ async function windowFor(initial = cards, props = { role: "inbox", overlay: "win
 
 test("palette launcher closes once, opens one focusable window and starts no client", async () => {
   assert.deepEqual(mod.overlay, { kind: "popup", width: 1, height: 1, frame: "none" });
-  assert.equal(mod.palette[0].title, "결정함");
+  assert.equal(mod.palette[0].title, "요청함");
   const ui = await windowFor([], { overlay: "popup" });
   ui.render();
   assert.deepEqual(ui.closed, ["popup"]);
@@ -730,6 +730,7 @@ test("the button toggles the inbox in the shared panel and palette requests alwa
   ui.render(); await ui.flush();
   assert.ok(ui.nodes.has("inbox-rows"));
   assert.ok(ui.nodes.has("inbox-panel-header"));
+  assert.ok(ui.nodes.get("open").children.includes("답변 대기 3"));
   assert.equal(ui.inbox.view.snapshot.counts.open, 3);
   ui.key("enter");
   assert.ok(ui.nodes.has("inbox-back"));
@@ -752,8 +753,8 @@ test("the button toggles the inbox in the shared panel and palette requests alwa
 test("optional button uses visible count and unread dot, not its own Dock badge", async () => {
   const ui = await windowFor(cards, { role: "button" });
   const button = ui.nodes.get("hj-inbox-open");
-  assert.match(button.tooltip, /결정함.*3/);
-  assert.equal(button.accessibility_label, "결정함");
+  assert.match(button.tooltip, /요청함 · 답변 대기 3건/);
+  assert.equal(button.accessibility_label, "요청함");
   assert.ok(button.children.every(child => typeof child !== "string"));
   assert.equal(button.children.length, 2);
   ui.click("hj-inbox-open");

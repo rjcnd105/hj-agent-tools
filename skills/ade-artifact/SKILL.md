@@ -24,7 +24,7 @@ A one-line answer stays in chat.
 5. Record the choices you made in the work, one command each, at most 3: `ade log choice <id> --what '<what had to be decided>' --pick '<what you took>' --over '<an option you left>: <why it lost>' --why '<why the pick won>' --under '<heading of the section it decided>'`. Record a choice only when the owner could reasonably have taken the other option and taking it would change the verdict, the ask, what was measured or left out, or how the work was done. Layout, wording and block kinds are never choices. A choice you leave to the owner is a `decision` block and is not recorded. Most reports have none or one.
 6. In chat, give the verdict line and the artifact id.
 
-A `decision` block also appears in the owner's Decision Inbox (결정함) once published, and the answer comes back to you as a comment. Do not ask the same question again in chat or with `team_human`.
+A `decision` block also appears in the owner's Decision Inbox (요청함) once published, and the answer comes back to you as a comment. Do not ask the same question again in chat or with `team_human`.
 
 An image, a video or a `figure` goes into the draft in step 3, by [`SPEC.md`](SPEC.md), with its file in the draft's folder; run `ade check <file>` before you publish.
 

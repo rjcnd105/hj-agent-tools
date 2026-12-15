@@ -1775,7 +1775,7 @@ test("deriveSliceBoard preserves parallel rework, handles awaiting-po & explicit
     flowWin.renderRunFlowWindow(ui.theme, flowProps, ui.cx);
     assert.ok(!ui.nodes.some(n => n.id === "run-flow-human-panel"), "starts closed even with pending decisions");
     const toggle = ui.nodes.find(n => n.id === "run-flow-human-toggle");
-    assert.ok(toggle.children.includes("결정함 2"));
+    assert.ok(toggle.children.includes("요청함 2"));
     toggle.click(null, ui.cx);
     ui.nodes.length = 0;
     flowWin.renderRunFlowWindow(ui.theme, flowProps, ui.cx);
@@ -1783,7 +1783,7 @@ test("deriveSliceBoard preserves parallel rework, handles awaiting-po & explicit
     assert.equal(ui.nodes.some(n => n.id === "run-flow-human-collapse"), false, "no inner dropdown-like collapse button inside sidebar");
     assert.equal(ui.nodes.filter(n => n.id?.startsWith("compact-") && n.id.endsWith("-row")).length, 2);
     assert.ok(ui.nodes.some(n => n.id === "compact-hc:old999:H9-card"));
-    assert.ok(ui.nodes.find(n => n.id === "run-flow-human-toggle").children.includes("결정함 2"));
+    assert.ok(ui.nodes.find(n => n.id === "run-flow-human-toggle").children.includes("요청함 2"));
     ui.nodes.find(n => n.id === "run-flow-inbox").click(null, ui.cx);
     assert.deepEqual(ui.calls.at(-1), { command: "mod.open", args: { name: "hj-inbox" } });
     ui.nodes.find(n => n.id === "compact-hc:run001:H1-node").click(null, ui.cx);
@@ -1820,10 +1820,20 @@ test("deriveSliceBoard preserves parallel rework, handles awaiting-po & explicit
     panel.renderRuns(ui.theme, runs, null, [], allTerms);
     assert.ok(ui.nodes.some(n => n.id === "compact-hc:run001:H1-card"));
     assert.ok(ui.nodes.some(n => n.id === "compact-hc:old999:H9-card"));
+    const flowLabel = () => ui.nodes.find(n => n.id === "run-parent-flow-tpo").children;
+    assert.deepEqual(flowLabel(), ["흐름도 2"]);
     ui.nodes.find(n => n.id === "compact-hc:run001:H1-dismiss").click(null, ui.cx);
     panel.inbox.confirm(ui.cx);
     await ui.flush();
     assert.deepEqual(ui.calls.at(-1), decisions.answerCommand(live, { dismiss: true }));
+    panel.expandedRunParents.clear();
+    ui.nodes.length = 0;
+    panel.renderRuns(ui.theme, runs, null, [], allTerms);
+    assert.deepEqual(flowLabel(), ["흐름도 1"]);
+    panel.sliceBoards.set("run001", noParentBoard);
+    ui.nodes.length = 0;
+    panel.renderRuns(ui.theme, [{ ...runs[0], parent: null }], null, [], allTerms);
+    assert.deepEqual(ui.nodes.find(n => n.id === "run-parent-flow-__none__").children, ["흐름도 1"]);
   } finally {
     delete globalThis.__teamTestMocks;
   }
@@ -1856,6 +1866,7 @@ test("renderRuns keeps run roles collapsed by default (with and without slices),
     // Default state: both runs start collapsed; only blocked roles are shown immediately.
     ui.nodes.length = 0;
     panel.renderRuns(ui.theme, runs, null, [], allTerms);
+    assert.deepEqual(ui.nodes.find(n => n.id === "run-parent-flow-tpo").children, ["흐름도"], "blocked roles alone are not requests");
     const toggle1 = ui.nodes.find(n => n.id === "run-roles-toggle-run001");
     const toggle2 = ui.nodes.find(n => n.id === "run-roles-toggle-run002");
     assert.deepEqual(toggle1.children, ["역할 2 ▸"]);

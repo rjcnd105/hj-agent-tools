@@ -421,6 +421,8 @@ export function groupRunsByParent(runs, liveByAddr = null, sliceBoards = null, a
         subs: [],
         servers: [],
         cards: [],
+        operatorSlices: [],
+        get flowRequestCount() { return this.cards.length + this.operatorSlices.length; },
         subCount: 0,
         serverCount: 0,
         roleCount: 0,
@@ -452,6 +454,14 @@ export function groupRunsByParent(runs, liveByAddr = null, sliceBoards = null, a
       }
     }
     const board = sliceBoards instanceof Map ? sliceBoards.get(run.runId) : sliceBoards?.[run.runId];
+    if (parent === null) {
+      for (const slice of board?.needsHuman ?? []) {
+        bucket.operatorSlices.push({
+          ...slice, runId: run.runId,
+          ownerAddress: run.roles?.find(role => role.id === slice.owner)?.address ?? null,
+        });
+      }
+    }
     if (board?.counts) {
       bucket.needsHumanCount += board.counts.needsHuman ?? 0;
       bucket.fixingCount += board.counts.fixing ?? 0;

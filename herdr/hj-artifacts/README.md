@@ -29,7 +29,7 @@ The report body uses the same width rules for video previews and images. A video
 
 ## Decisions and forms
 
-The viewer, the history panel, the Decision Inbox (결정함) and the team flow window show the same answer, because ADE stores one answer per `::decision` block.
+The viewer, the history panel, the Decision Inbox (요청함) and the team flow window show the same answer, because ADE stores one answer per `::decision` block.
 
 Click an option or **이 안 선택** to preview what follows from it, then **선택 확정 · 보내기** to confirm. **취소**, a click outside or `Esc` drops the preview. **직접 답변** takes an answer in your own words; `⌘↵` saves it. Confirming saves the answer first and then tries to deliver it, so the answer is kept even when no agent is there to receive it. To change an answer, confirm another option or write a new one: it replaces the old answer and is delivered as a new message. A decision dismissed in the inbox shows **제외됨** and can be answered the same way. If another screen answered first, the viewer keeps that answer and tells you.
 
@@ -41,7 +41,7 @@ Delivery status appears under the decision in **히스토리** or under the form
 
 A decision's answer is stored as a pin but shown only as a decision, not among the pins. It cannot be resolved, reopened or deleted there; change it on the decision itself.
 
-The **보고서** button in your layout also sets the Dock badge to the number of open Decision Inbox cards and shows a toast when new decisions block work, even while the window is hidden. Decisions that arrive together share one toast, and sensitive questions are not previewed in it ([details](../hj-inbox/README.md#dock-badge-and-toasts)). Turn them off with **결정함 배지** (`decisionBadge`) and **새 결정 알림** (`decisionToast`); both are on by default, and answers are delivered either way. Without the button in the layout there is no badge or toast.
+The **보고서** button in your layout also sets the Dock badge to the number of open Decision Inbox cards and shows a toast when new decisions block work, even while the window is hidden. Decisions that arrive together share one toast, and sensitive questions are not previewed in it ([details](../hj-inbox/README.md#dock-badge-and-toasts)). Turn them off with **요청함 배지** (`decisionBadge`) and **새 결정 알림** (`decisionToast`); both are on by default, and answers are delivered either way. Without the button in the layout there is no badge or toast.
 
 Decisions need an `ade` with `ade decision`. With an older one the options stay readable, and the block says **답변하려면 ade를 업데이트하세요**.
 

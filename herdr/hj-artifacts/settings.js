@@ -11,7 +11,7 @@ export default {
     { key: "readingFlow", type: "select", default: "scroll", label: "읽기 방식", options: [
       { value: "scroll", label: "이어 읽기" }, { value: "step", label: "한 절씩 읽기" },
     ] },
-    { key: "decisionBadge", type: "bool", default: true, label: "결정함 배지",
+    { key: "decisionBadge", type: "bool", default: true, label: "요청함 배지",
       description: "Dock에 미루지 않은 열린 항목 수를 표시합니다." },
     { key: "decisionToast", type: "bool", default: true, label: "새 결정 알림",
       description: "답을 기다리는 결정이 생기면 알립니다." },

@@ -60,5 +60,5 @@ export function stateLabel({ state, kind, category, answer, while_pending }, sec
   }
   if (kind === "form") return "폼";
   if (kind === "action") return ({ auth: "로그인", permission: "권한", verify: "검증", secret: "시크릿" })[category] ?? "조치";
-  return while_pending === "hold" ? "결정 대기" : "진행 중";
+  return while_pending === "hold" ? "답변 대기" : "진행 중";
 }

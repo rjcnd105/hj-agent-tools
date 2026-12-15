@@ -238,7 +238,7 @@ export default class Artifacts extends View {
     const sensitive = card.reason === "access" || ["auth", "permission", "secret"].includes(card.category) ||
       /비밀번호|암호|토큰|시크릿|인증\s*코드|api[ _-]?key|password|secret|bearer|token|https?:\/\/\S+[?@]|\S+@\S+\.\S+/i.test(card.question);
     notify({ title: batch ? `결정 필요 ${fresh.length}건` : "결정 필요",
-      body: batch || sensitive ? "눌러서 결정함 열기" : card.question,
+      body: batch || sensitive ? "눌러서 요청함 열기" : card.question,
       action: { name: "mod.open", args: { name: "hj-inbox" } } });
   }
 
@@ -696,7 +696,7 @@ export default class Artifacts extends View {
         .flex_none().child(this.myTurn ? `${this.sections.ended.length}${this.pages.next ? "+" : ""}`
           : String(this.sections.live.length + this.pages.total))));
     return controlRow
-      .child(control(t, "artifacts-inbox", "전체 결정함 열기", "결정함", openInbox, { outlined: true }))
+      .child(control(t, "artifacts-inbox", "전체 요청함 열기", "요청함", openInbox, { outlined: true }))
       .child(control(t, "artifacts-refresh", "새로 고침 (⌘R)", (this.viewer ? this.viewer.request : this.pages.active?.first) ? icon("spinner", 14).spin(900) : "↻",
         (cx) => { this.refreshCurrent(cx); cx.notify(); }))
       .child(control(t, "artifacts-settings", "보고서 설정", icon("settings"), (cx) => this.openSettings(cx)));

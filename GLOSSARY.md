@@ -47,7 +47,7 @@ _Avoid_: Project preset
 ### Decisions
 
 **Decision Inbox**:
-The **Mod** that gathers every **Decision Card** from all runs, standalone sessions and reports for one person to answer. Its screen name is 결정함.
+The **Mod** that gathers every **Decision Card** from all runs, standalone sessions and reports for one person to answer. Its screen name is 요청함.
 _Avoid_: Mailbox, notification center, 사람 확인 필요
 
 **Outbox**:

@@ -2052,7 +2052,8 @@ export default class Team extends View {
     }
     const fallbackPresets = shared(FLOW_PRESETS) ?? p.presets ?? {};
     this.probeModelFooters([parentTerm, ...subAgents].filter(Boolean), cx);
-    const cards = allParentGroups.find(pg => pg.parent === parent)?.cards ?? [];
+    const { cards = [], operatorSlices = [], flowRequestCount: totalHumanListCount = 0 } =
+      allParentGroups.find(pg => pg.parent === parent) ?? {};
     const graph = parentRunsToFlowGraph({
       parent, parentTerm, runs, subAgents,
       presetsById: fallbackPresets, presetsByRun: this.runPresets, metasByRun: this.runMetas,
@@ -2375,14 +2376,6 @@ export default class Team extends View {
           : [drawerLine("info", "기록된 events.jsonl 이벤트가 없습니다.", t.dim)];
       }
     }
-    const operatorSlices = parent === null
-      ? runs.flatMap(r => (this.sliceBoards.get(r.runId)?.needsHuman ?? []).map(sl => ({
-        ...sl,
-        runId: r.runId,
-        ownerAddress: r.roles.find(x => x.id === sl.owner)?.address ?? null,
-      })))
-      : [];
-    const totalHumanListCount = graph.cards.length + operatorSlices.length;
     const inboxMessage = this.inbox.error || this.inbox.notice;
     const extraBlockedCount = Math.max(0, summary.need - totalHumanListCount);
     const renderRightHumanPanel = () => v_flex().id("run-flow-human-panel")
@@ -2392,7 +2385,7 @@ export default class Team extends View {
       .child(h_flex().flex_none().h(32).px(12).gap(6).items_center().min_w(0)
         .border_b(1).border_color(t.border)
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_semibold()
-          .text_color(totalHumanListCount > 0 ? t.ansi3 : t.foreground).child("결정함"))
+          .text_color(totalHumanListCount > 0 ? t.ansi3 : t.foreground).child("요청함"))
         .when(totalHumanListCount > 0, el => el.child(badge(t, String(totalHumanListCount), t.ansi3))))
       .when(Boolean(inboxMessage), el => el.child(div().flex_none().mx(10).mt(8).px(8).py(6).rounded(6).bg(t.background)
         .border_1().border_color(t.ansi1).whitespace_normal().text_size(10.5).text_color(t.ansi1).child(inboxMessage)))
@@ -2458,20 +2451,20 @@ export default class Team extends View {
           }))
           .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().child(headerTitle))
           .when(canSwitchParent, el => el.child(div().flex_none().text_size(10).text_color(t.dim).child(this.parentMenuOpen ? "▴" : "▾"))))
-        .child(miniButton(t, "run-flow-inbox", "전체 결정함 열기", () => run("mod.open", { name: "hj-inbox" })))
+        .child(miniButton(t, "run-flow-inbox", "전체 요청함 열기", () => run("mod.open", { name: "hj-inbox" })))
         .child(Button.new("run-flow-human-toggle").flex().flex_none().h(22).px(7).gap(4).items_center().rounded(6)
           .border_1().border_color(totalHumanListCount > 0 ? t.ansi3 : humanPanelOpen ? t.input : t.border)
           .bg(humanPanelOpen ? t.selected : t.background)
           .text_size(11).text_color(totalHumanListCount > 0 ? t.ansi3 : t.muted)
           .when(totalHumanListCount > 0, el => el.font_semibold())
           .cursor_pointer().hover(s => s.bg(t.hover))
-          .tooltip("오른쪽 결정함 열기/닫기")
+          .tooltip("오른쪽 요청함 열기/닫기")
           .on_mouse_down("left", stop)
           .on_click((_e, cx) => {
             this.humanPanelOpen = !humanPanelOpen;
             cx.notify();
           })
-          .child(totalHumanListCount > 0 ? `결정함 ${totalHumanListCount}` : "결정함"))
+          .child(totalHumanListCount > 0 ? `요청함 ${totalHumanListCount}` : "요청함"))
         .when(extraBlockedCount > 0, el => el.child(badge(t, `차단 ${extraBlockedCount}`, t.ansi3)))
         .when(summary.working > 0, el => el.child(badge(t, `▶ ${summary.working}`, t.foreground)))
         .child(div().flex_none().text_size(11).text_color(t.dim).child(`${summary.runs} ${summary.runs === 1 ? "run" : "runs"}${summary.subAgents ? ` · +${summary.subAgents}` : ""}`))
@@ -3271,7 +3264,7 @@ export default class Team extends View {
           || pg.subs.some(s => s.address === focusedAddr)
         ));
         const countLabel = [
-          pg.runs.length ? `${pg.runs.length} ${pg.runs.length === 1 ? "run" : "runs"} · ${pg.roleCount}r` : (pg.cards.length ? "결정 대기" : null),
+          pg.runs.length ? `${pg.runs.length} ${pg.runs.length === 1 ? "run" : "runs"} · ${pg.roleCount}r` : (pg.cards.length ? "답변 대기" : null),
           pg.subCount ? `+${pg.subCount} sub` : null,
           pg.serverCount ? `${pg.serverCount} srv` : null,
         ].filter(Boolean).join(" · ");
@@ -3298,9 +3291,10 @@ export default class Team extends View {
             .child(Button.new(`run-parent-flow-${pg.key}`).flex().flex_none().h(22).px(6).items_center().rounded(5)
               .border_1().border_color(t.border).bg(t.background).text_size(10).text_color(t.muted)
               .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
-              .tooltip("이 PO 아래 팀·서브세션 흐름을 창으로 열기")
+              .when(pg.flowRequestCount > 0, el => el.border_color(t.ansi3).text_color(t.ansi3).font_semibold())
+              .tooltip(pg.flowRequestCount > 0 ? `흐름도 열기 · 요청함 ${pg.flowRequestCount}건` : "이 PO 아래 팀·서브세션 흐름을 창으로 열기")
               .on_click(() => this.openRunFlowWindow(pg.parent))
-              .child("흐름도")))
+              .child(pg.flowRequestCount > 0 ? `흐름도 ${pg.flowRequestCount}` : "흐름도")))
           .child(h_flex().pl(18).gap(4).items_center().flex_wrap()
             .when(Boolean(poModelLabel), el => el.child(div().max_w(120).truncate().text_size(10).text_color(t.dim).child(poModelLabel)))
             .when(Boolean(poWt), el => el.child(div().max_w(96).truncate().text_size(10).text_color(t.dim).child(`⎇ ${poWt}`)))

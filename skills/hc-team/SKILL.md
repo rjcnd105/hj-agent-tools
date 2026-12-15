@@ -1,6 +1,6 @@
 ---
 name: hc-team
-description: Create or edit multi-harness team presets ("프리셋 만들어줘"), override a preset or add its docs for one project ("이 프로젝트에서만 바꿔줘"), launch or coordinate a preset squad ("팀 프리셋 실행해줘", PO slice dispatch, async QA/review fan-out), refresh shared model routing ("새 모델 나왔어", "모델 라우팅 갱신해줘"), or queue a decision only the user can make, in or out of a run ("결정함에 올려줘", `team_human`) with hc-team.
+description: Create or edit multi-harness team presets ("프리셋 만들어줘"), override a preset or add its docs for one project ("이 프로젝트에서만 바꿔줘"), launch or coordinate a preset squad ("팀 프리셋 실행해줘", PO slice dispatch, async QA/review fan-out), refresh shared model routing ("새 모델 나왔어", "모델 라우팅 갱신해줘"), or queue a decision only the user can make, in or out of a run ("요청함에 올려줘", `team_human`) with hc-team.
 ---
 
 # hc-team
@@ -60,7 +60,7 @@ Keep at most one active `web-qa` role per machine across all runs because the sh
 
 ## Ask the user without stopping
 
-The user answers in the Decision Inbox (결정함), often hours later. Queue the question with the `team_human` MCP tool (CLI: `hc-team human add`), in a run or a standalone session, and keep working; never end a turn waiting for an answer in chat.
+The user answers in the Decision Inbox (요청함), often hours later. Queue the question with the `team_human` MCP tool (CLI: `hc-team human add`), in a run or a standalone session, and keep working; never end a turn waiting for an answer in chat.
 
 Queue a choice the user owns, whatever its importance. The `reason` is `preference` (taste, wording or design no evidence can settle), `scope` (what gets built or comes first), `authority` (money, outside commitments, deploys), `irreversible`, or `access` (their login, secret or permission). When a choice is reversible and the evidence already favors one option, take it and log it instead.
 

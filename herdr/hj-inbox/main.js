@@ -235,7 +235,7 @@ export default class Inbox extends View {
       return h_flex().size_full().items_center().bg(t.chrome).border_b(1).border_color(t.border)
         .child(Button.new("hj-inbox-open").flex().w(30).h(26).relative().items_center().justify_center().rounded(6)
           .bg(showing ? t.selected : t.chrome).text_color(showing ? t.foreground : t.muted)
-          .accessibility_label("결정함").tooltip(this.view.error ? `결정함 · ${this.view.error}` : (count ? `결정함 · 대기 ${count}건` : "결정함"))
+          .accessibility_label("요청함").tooltip(this.view.error ? `요청함 · ${this.view.error}` : (count ? `요청함 · 답변 대기 ${count}건` : "요청함"))
           .cursor_pointer().hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
           .on_click(() => {
             if (showing === null) run("mod.open", { name: "hj-inbox" });
@@ -278,7 +278,7 @@ export default class Inbox extends View {
       }))
       .bg(t.background).text_color(t.foreground).text_size(12);
     const tabs = h_flex().flex_none().items_center().gap(3)
-      .child(tab("open", `대기 ${groups?.open ?? 0}`))
+      .child(tab("open", `답변 대기 ${groups?.open ?? 0}`))
       .child(tab("outbox", `전달 대기 ${groups?.outbox.length ?? 0}`).when(Boolean(groups?.outbox.length), el => el.text_color(t.ansi3)))
       .child(tab("answered", this.tab === "answered" ? `처리됨 ${groups?.answered.length ?? 0}` : "처리됨"));
     const filters = h_flex().min_w(0).items_center().gap(3)
@@ -287,11 +287,11 @@ export default class Inbox extends View {
     if (this.panel) {
       root.child(h_flex().id("inbox-panel-header").h(36).px(10).flex_none().items_center().bg(t.chrome)
         .child(detail ? chip("inbox-back", "‹ 목록", false, cx => this.back(cx)) : tabs)
-        .child(div().flex_1()).child(chip("close", "×", false, () => run("layout.hide", { id: "panel" })).tooltip("결정함 닫기")));
+        .child(div().flex_1()).child(chip("close", "×", false, () => run("layout.hide", { id: "panel" })).tooltip("요청함 닫기")));
       if (!detail) root.child(filters.h(32).px(10).flex_none().bg(t.chrome).border_b(1).border_color(t.border));
     } else {
       root.child(h_flex().flex_none().h(44).px(14).gap(8).items_center().bg(t.chrome).border_b(1).border_color(t.border)
-        .child(div().font_semibold().text_size(15).child("결정함")).child(tabs).child(div().flex_1()).child(filters)
+        .child(div().font_semibold().text_size(15).child("요청함")).child(tabs).child(div().flex_1()).child(filters)
         .when(Boolean(props()?.overlay), el => el.child(chip("close", "닫기", false, () => closeOverlay(props().overlay)))));
     }
     if (error || this.view.notice) root.child(div().flex_none().px(14).py(6).text_color(error ? t.ansi1 : t.muted)

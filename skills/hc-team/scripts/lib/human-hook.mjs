@@ -81,7 +81,7 @@ async function capture(harness, event, scope) {
     : ' queued, NOT approved. Hold this choice; continue independent work.')
     + ' Do not retry this tool or duplicate the question.';
   if (harness === 'agy') return JSON.stringify({ decision: 'deny', reason });
-  if (harness === 'cursor') return JSON.stringify({ permission: 'deny', user_message: '결정함 · ' + id, agent_message: reason });
+  if (harness === 'cursor') return JSON.stringify({ permission: 'deny', user_message: '요청함 · ' + id, agent_message: reason });
   return JSON.stringify({ hookSpecificOutput: {
     hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason,
   } });

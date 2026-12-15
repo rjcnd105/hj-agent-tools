@@ -1,6 +1,6 @@
 # Decision Inbox for Herdr
 
-**결정함** collects every decision that waits for you: questions agents queued with `team_human`, in a run or not, and `::decision` and `::form` blocks in ADE reports. Answer in the inbox, the report viewer or the team flow window; all three show the same answer, and the agent gets it once.
+**요청함** collects every decision that waits for you: questions agents queued with `team_human`, in a run or not, and `::decision` and `::form` blocks in ADE reports. Answer in the inbox, the report viewer or the team flow window; all three show the same answer, and the agent gets it once.
 
 The inbox needs current `ade` and `hc-team` commands as well as the mod. From the repository root:
 
@@ -10,7 +10,7 @@ just hc-team     # the hc-team CLI and daemon
 just herdr-mods  # all hj-* mods; a running Herdr loads them at once
 ```
 
-Open **결정함** from the command palette, or run `herdr-app do mod.open --name hj-inbox`.
+Open **요청함** from the command palette, or run `herdr-app do mod.open --name hj-inbox`.
 
 ## Put the inbox in the right panel
 
@@ -43,15 +43,15 @@ For a shortcut, add `"<chord>": "mod.open:hj-inbox"` with a free chord to `keys.
 
 The **보고서** button (`hj-artifacts` with `role: "button"`) sets the Dock badge to the number of open cards: decisions, forms and actions such as a login. Snoozed cards are not counted.
 
-It also shows a toast when unread decisions arrive under **막힌 결정**. Decisions that arrive together share one toast with their count (**결정 필요 3건**), and each question is announced once unless it changes. Forms, actions and decisions that go on with the recommendation raise the badge only. A toast for a single decision shows its question, except when the decision asks for access or the question looks like it holds a password, token, email address or signed link; then, as for several decisions, it says only **눌러서 결정함 열기**. Clicking a toast opens the inbox.
+It also shows a toast when unread decisions arrive under **막힌 결정**. Decisions that arrive together share one toast with their count (**결정 필요 3건**), and each question is announced once unless it changes. Forms, actions and decisions that go on with the recommendation raise the badge only. A toast for a single decision shows its question, except when the decision asks for access or the question looks like it holds a password, token, email address or signed link; then, as for several decisions, it says only **눌러서 요청함 열기**. Clicking a toast opens the inbox.
 
-Without that button in the layout there is no badge and no toast; the inbox still works. Turn either off with **결정함 배지** and **새 결정 알림** in the 보고서 settings.
+Without that button in the layout there is no badge and no toast; the inbox still works. Turn either off with **요청함 배지** and **새 결정 알림** in the 보고서 settings.
 
 ## Answer a card
 
 The inbox has three tabs:
 
-- **대기**: cards to answer, grouped as **막힌 결정** (work is waiting), **권고안으로 진행 중** (work continues with the recommendation), **폼·조치**, and **미룬 항목** (collapsed and not counted).
+- **답변 대기**: cards to answer, grouped as **막힌 결정** (work is waiting), **권고안으로 진행 중** (work continues with the recommendation), **폼·조치**, and **미룬 항목** (collapsed and not counted).
 - **전달 대기**: answers the agent has not received yet, with the reason when it is known.
 - **처리됨**: everything else you answered or dismissed. The full history is read only while this tab is open.
 
@@ -93,7 +93,7 @@ An answer is saved even when its agent has ended. Open **전달 대기** and do 
 - **Reserved or sent, waiting for the receipt** (**전달 예약 중**, **전달 영수증 확인 중**): nothing to do.
 - **Sent by an older version** (**전달 확인 불가**): the inbox cannot tell which terminal got it. It says so and never resends on its own.
 
-One open screen at a time (the 결정함 button or window, the 보고서 button, or a team screen) watches the stores and finishes deliveries left over from earlier; the others reload when it signals a change. When it closes, another takes over within 30 seconds. If Herdr closes before delivery, the next of these screens finishes it from the saved answer. Several open screens still send once. The one exception is a message that was sent but whose receipt was never recorded, for example because Herdr stopped in between: the agent can then get the same message twice, with the same `Decision:` id.
+One open screen at a time (the 요청함 button or window, the 보고서 button, or a team screen) watches the stores and finishes deliveries left over from earlier; the others reload when it signals a change. When it closes, another takes over within 30 seconds. If Herdr closes before delivery, the next of these screens finishes it from the saved answer. Several open screens still send once. The one exception is a message that was sent but whose receipt was never recorded, for example because Herdr stopped in between: the agent can then get the same message twice, with the same `Decision:` id.
 
 The inbox reads the ADE store and the `ade` path from the 보고서 settings and finds `hc-team` on `PATH` or in `~/.local/bin`. If one of them fails, its last cards stay on screen with an error line, and the other keeps working.
 
