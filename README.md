@@ -17,6 +17,9 @@ External skills and agent settings stay in the dotfiles repository. This plugin 
 
 Requires `just`, `jj`, `cargo`, `bun`, and `node` (22+).
 
+- `just verify inbox` builds ADE, stages the Herdr mods in a temporary home, and records the required cases. macOS also tests the native hc-team entry point.
+- `just verify delivery-model` runs TLC with Java against the two-window delivery model. Set `TLA2TOOLS` to a local jar to skip the download.
+- `just verify pull-diverged` runs the Git configuration matrix and the macOS demo. It needs the cached Cargo dependencies and Accessibility access. Both this and the inbox check print their evidence directory.
 - `just install` builds the tools into `~/.local/bin` and registers the plugin with every agent.
 - `just update` pulls the published plugin into every agent and rebuilds the tools.
 - `just tool-pull simple-pr` pulls the tool's upstream changes. Then push and run `just update`.

@@ -23,6 +23,19 @@ jobs:
           name: inbox
           path: ${{ runner.temp }}/evidence
           if-no-files-found: error
+  pull-matrix:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: extractions/setup-just@v3
+      - run: cargo fetch --locked --manifest-path crates/hj-desk/Cargo.toml
+      - run: VERIFY_OUT="$RUNNER_TEMP" just verify pull-diverged matrix
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pull-matrix
+          path: ${{ runner.temp }}/pull-diverged.*/matrix.json
+          if-no-files-found: error
   check-boundaries:
     runs-on: ubuntu-latest
     steps:
@@ -35,3 +48,4 @@ jobs:
       - run: bun install --frozen-lockfile
         working-directory: external/obsidian-plugins/voice-context
       - run: node --test tests/check-boundaries.test.mjs
+      - run: just verify delivery-model

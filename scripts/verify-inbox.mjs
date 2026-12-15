@@ -14,6 +14,7 @@ const scratch = mkdtempSync(join(tmpdir(), 'inbox-build-'));
 const result = { ok: false, node: process.version, platform: process.platform, builds: {}, staged: {}, tests: {} };
 const hash = file => createHash('sha256').update(readFileSync(file)).digest('hex');
 const required = [
+  'ADE and hc-team fence superseded answers and expired claims across two windows',
   'one linked report, three windows, one durable answer and one notification',
   'MCP reads the report at the configured location, suppresses a later push, but does not finish the work',
   'two independent windows pick up a pending notice when the author becomes idle',

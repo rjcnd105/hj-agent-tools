@@ -217,6 +217,76 @@ test('two independent windows pick up a pending notice when the author becomes i
 });
 
 // Recreate durable crash boundaries without restarting the user's app or daemon.
+test('ADE and hc-team fence superseded answers and expired claims across two windows', { skip }, async t => {
+  const box = sandbox(t);
+  const report = await box.publish();
+  const [card] = (await box.json(ade, 'decision', 'list')).cards;
+  const key = `${report}:${card.report.block}`;
+  await box.json(box.team, 'human', 'add', 'Choose', '--standalone');
+  const log = join(box.dir, '.local/state/hc-team/inbox/events.jsonl');
+  const ledgers = [
+    {
+      answer: (choice, ...flags) => box.json(ade, 'decision', 'answer', key, '--rev', card.rev, '--choice', choice, ...flags),
+      deliver: (op, id, ...flags) => box.call(ade, ['deliver', op, id, ...flags]),
+      age(id, at) { utimesSync(join(box.store, '.local/claims', id), at, at); },
+    },
+    {
+      answer: (choice, ...flags) => box.json(box.team, 'human', 'resolve', 'H1', '--run', 'inbox', choice, ...flags),
+      deliver: (op, id, ...flags) => box.call(box.team, ['human', 'deliver', op, id, ...flags]),
+      age(id, at) {
+        const events = readFileSync(log, 'utf8').trimEnd().split('\n').map(JSON.parse);
+        const grant = events.findLast(e => e.deliveryId === id && e.op === 'claim');
+        grant.ts = at.toISOString();
+        writeFileSync(log, events.map(e => JSON.stringify(e)).join('\n') + '\n');
+      },
+    },
+  ];
+  await Promise.all(ledgers.map(async ({ answer, deliver, age }) => {
+    const prior = (await answer('0')).delivery_id;
+    await deliver('claim', prior, '--route', 'hc-send');
+    const oldAnswer = JSON.parse(await deliver('status', prior, '--json'));
+    const { delivery_id: id } = await answer('1', '--replace', prior);
+    assert.notEqual(id, prior);
+    await assert.rejects(answer('0', '--replace', prior), error => /stale decision/.test(error.stderr || error.stdout));
+    const status = async () => JSON.parse(await deliver('status', id, '--json'));
+    const claim = (...flags) => deliver('claim', id, '--route', 'hc-send', ...flags);
+    const race = await Promise.allSettled([claim(), claim()]);
+    assert.equal(race.filter(r => r.status === 'fulfilled').length, 1, JSON.stringify(race));
+    assert.match(race.find(r => r.status === 'rejected').reason.message, /already claimed/);
+    const first = (await status()).token;
+    await assert.rejects(deliver('sent', id, '--token', oldAnswer.token), /token no longer matches/);
+    const recover = token => claim('--expected-token', token);
+    age(id, new Date(Date.now() - 55_000));
+    await assert.rejects(recover(first), /already claimed/);
+    age(id, new Date(Date.now() - 61_000));
+    await recover(first);
+    const next = (await status()).token;
+    assert.ok(next && next !== first);
+    await assert.rejects(recover(first), /token no longer matches/);
+
+    const update = op => deliver(op, id, '--token', next);
+    let seed = 424242;
+    const stale = ['refresh', 'release', 'sent', 'delivered'];
+    while (stale.length) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      const [op] = stale.splice(seed % stale.length, 1);
+      const rejected = assert.rejects(deliver(op, id, '--token', first), /token no longer matches/);
+      if (seed & 0x80000000) await Promise.all([rejected, update('refresh')]);
+      else await rejected;
+      const receipt = await status();
+      assert.equal(receipt.token, next, op);
+      assert.equal(receipt.state, 'claimed', op);
+    }
+    await assert.rejects(update('delivered'), /not sent/);
+    await update('sent');
+    await assert.rejects(claim(), /already sent/);
+    await update('delivered');
+    await update('sent');
+    await update('delivered');
+    assert.equal((await status()).state, 'delivered');
+  }));
+});
+
 for (const phase of ['saved', 'claimed', 'expired', 'sent', 'reused address']) {
   test(`report recovery with no journal after ${phase}`, { skip }, async t => {
     const box = sandbox(t);
