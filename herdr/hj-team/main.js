@@ -13,7 +13,7 @@ import {
   defaultEditScope, nextScaledRoleId, normalizePresetFromEdit, overlayBadge, overlayDocChips, overlayOf, overlayRemoveArgs, overlaySummaryChips, overlayVersionChip, pairAnchorOf, pairBundleOf, parentRunsToFlowGraph, parseTerminalFooterModel, pickDefaultParent, pickFocusedParent, preparePresetForEdit, presetSaveArgs, presetToFlowGraph, presetToFormDraft, projectFormPreset, removedOverlayRoles, resolveSpaceCwd, roleActivity, roleCardinality, roleLaunchUnits, roleLiveInstances, roleOverlayMark, sortPresets, splitModelEffort, terminalDisplayName, updateProjectNoticeLines, wouldCreateAfterCycle,
 } from "./model.js";
 // Copied from skills/hc-team/scripts/model-pool.mjs by `just herdr-mods`.
-import { buildLaunchModalCatalog, previewLaunchModels } from "./model-pool.js";
+import { buildLaunchModalCatalog, extractCommandIdentity, modelKeyOf, previewLaunchModels } from "./model-pool.js";
 // Copied from herdr/lib/mod-config.js by `just herdr-mods`.
 import { createModConfig, SETTINGS_REV } from "./mod-config.js";
 import { projectLocation } from "./mod-project.js";
@@ -111,6 +111,13 @@ const meta = (t, label) => div().text_size(12).text_color(t.muted).child(label);
 const caption = (t, label) => div().text_size(11).font_semibold().text_color(t.muted).child(label);
 const chips = () => h_flex().gap(4).flex_wrap();
 const card = t => v_flex().gap(8).p(12).rounded(8).bg(t.chrome).border_1().border_color(t.border);
+// Keep rows at intrinsic height. The absolute viewport scrolls instead of compressing wrapped chips.
+function launchList(id, rows) {
+  return div().relative().flex_1().min_h(0)
+    .child(v_flex().id(id).absolute().inset_0().overflow_y_scroll().pr(8).pb(6).gap(5)
+      .children(rows.map(row => row.flex_none().w_full().min_w(0))))
+    .child(Scrollbar.vertical(id).absolute().inset_0());
+}
 const panelBody = id => v_flex().id(id).flex_1().min_h(0).overflow_y_scrollbar().p(12).gap(12);
 const textField = (t, state, h = 28) => Input.new(state).h(h).w_full().min_w(0).px(8).rounded(6).border_1().border_color(t.input).bg(t.background).text_color(t.foreground).text_size(12);
 
@@ -1286,9 +1293,9 @@ export default class Team extends View {
     });
   }
 
-  openLaunchModal(item, parent, space, allPanes, allTerminals) {
+  openLaunchModal(item, parent, space, allPanes, allTerminals, soloRoles = null) {
     const context = this.context;
-    const selectedRoles = [...this.roles];
+    const selectedRoles = soloRoles ?? [...this.roles];
     if (checking() || this.launching || !selectedRoles.length || !context?.cwd || overlayOf(item).state === "broken") return;
     if (parent && !availableParents(space ?? spaces().find(s => s.active), allPanes ?? panes(), allTerminals ?? terminals()).some(t => t.address === parent)) {
       this.notice = { error: "That parent is no longer available. Choose a parent and launch again." };
@@ -1296,8 +1303,8 @@ export default class Team extends View {
     }
     const presetRoles = item.preset?.roles ?? [];
     const pairedSet = new Set(presetRoles.filter(r => pairAnchorOf(r)).map(r => r.id));
-    const roleCounts = Object.fromEntries([...this.roleCounts.entries()].filter(([id, n]) => n > 1 && !pairedSet.has(id)));
-    const excludedDefaultPair = presetRoles.some(r => {
+    const roleCounts = soloRoles ? {} : Object.fromEntries([...this.roleCounts.entries()].filter(([id, n]) => n > 1 && !pairedSet.has(id)));
+    const excludedDefaultPair = !soloRoles && presetRoles.some(r => {
       const anchor = pairAnchorOf(r);
       return anchor && r.default !== false && this.roles.has(anchor) && !this.roles.has(r.id);
     });
@@ -1305,9 +1312,9 @@ export default class Team extends View {
     const parentTerm = parent ? (allTerminals ?? terminals()).find(t => t.address === parent) : null;
     const parentLabel = parent ? [terminalDisplayName(parentTerm, tabLookup), parent].filter(Boolean).join(" · ") : "None";
     openOverlay({
-      mod: "hj-team", kind: "dialog", modal: true, width: 580, height: 580,
+      mod: "hj-team", kind: "dialog", modal: true, width: 660, height: soloRoles ? 540 : 700,
       props: {
-        dialog: "launch",
+        dialog: "launch", solo: Boolean(soloRoles),
         presetId: item.id,
         presetName: item.preset?.name || item.name || item.id,
         preset: item.preset,
@@ -1316,7 +1323,7 @@ export default class Team extends View {
         parentLabel,
         selectedRoles,
         roleCounts,
-        withServers: Boolean(this.withServers),
+        withServers: !soloRoles && Boolean(this.withServers),
         noPair: excludedDefaultPair,
         routesDoc: this.routesDoc,
       },
@@ -1335,8 +1342,9 @@ export default class Team extends View {
       selectedRoles: p.selectedRoles, roleCounts: p.roleCounts,
       task: "", withServers: Boolean(p.withServers), notifyParent: Boolean(p.parent),
       noPair: Boolean(p.noPair),
-      allowHarnesses: preview.isRestricted ? preview.allowHarnesses : null,
-      allowModels: preview.isRestricted ? preview.allowModels : null,
+      initialModel: p.solo ? this.launchInitialModel : null,
+      allowHarnesses: !p.solo && preview.isRestricted ? preview.allowHarnesses : null,
+      allowModels: !p.solo && preview.isRestricted ? preview.allowModels : null,
       dynamicModels: this.launchDynamicModels,
     });
     this.busy = true;
@@ -2515,8 +2523,17 @@ export default class Team extends View {
     const roleCounts = p.roleCounts ?? {};
     const harnesses = this.launchHarnesses ?? [];
     const catalog = this.launchCatalog ?? {};
-    const enabledH = this.launchEnabledHarnesses ?? new Set();
-    const enabledM = this.launchEnabledModels ?? new Set();
+    const picked = p.solo && catalog[this.launchInitialModel];
+    const enabledH = picked ? new Set([picked.harness]) : this.launchEnabledHarnesses;
+    const enabledM = picked ? new Set([picked.key]) : this.launchEnabledModels;
+    const original = extractCommandIdentity(presetRoles[0]?.command);
+    const current = picked || (presetRoles.length === 1 && catalog[modelKeyOf(original.harness, original.model)]);
+    const runner = harnesses.find(h => h.id === (current?.harness ?? original.harness)) ?? harnesses[0];
+    const pick = (key, cx) => {
+      this.launchInitialModel = key;
+      this.error = null;
+      cx.notify();
+    };
     const preview = previewLaunchModels({
       roles: presetRoles, allRoles: p.preset?.roles ?? [], routesDoc: p.routesDoc, catalog,
       enabledHarnesses: enabledH, enabledModels: enabledM, describeCommand: describeRoleCommand,
@@ -2539,17 +2556,28 @@ export default class Team extends View {
       .size_full().min_h(0).p(16).gap(10).bg(t.popover).text_color(t.foreground).text_size(13)
       .child(h_flex().gap(8).items_center().flex_none()
         .child(v_flex().flex_1().min_w(0).gap(2)
-          .child(div().text_size(15).font_semibold().truncate().child(`Launch · ${p.presetName || p.presetId}`))
+          .child(div().text_size(15).font_semibold().truncate().child(p.solo ? `실행 · ${p.selectedRoles.join(" ↔ ")}` : `Launch · ${p.presetName || p.presetId}`))
           .child(div().text_size(11).text_color(t.dim).truncate().child(
             `${totalInstances} ${totalInstances === 1 ? "role" : "roles"}${p.parentLabel ? ` · Parent: ${p.parentLabel}` : ""}${p.withServers ? " · +Servers" : ""}`)))
-        .when(preview.isRestricted, el => el.child(action(t, "launch-reset-models", "전체 선택", (_e, cx) => {
+        .when(p.solo ? Boolean(picked) : preview.isRestricted, el => el.child(action(t, "launch-reset-models", p.solo ? "기본값 복원" : "전체 선택", (_e, cx) => {
+          if (p.solo) return pick(null, cx);
           this.launchEnabledHarnesses = new Set(harnesses.map(h => h.id));
           this.launchEnabledModels = new Set(Object.keys(catalog));
           this.error = null;
           cx.notify();
         }, { disabled: Boolean(this.busy) }))))
-      .when(harnesses.length > 0, box => box
-        .child(card(t).flex_none().p(10).gap(8)
+      .when(p.solo && Boolean(runner), box => box.child(card(t).flex_1().flex_basis(100).min_h(0).p(10)
+        .child(caption(t, "하네스 · 이번 실행에만 적용"))
+        .child(chips().gap(6).children(harnesses.map(h =>
+          action(t, `launch-harness-${h.id}`, h.label, (_e, cx) => {
+            if (h !== runner) pick(h.models[0].key, cx);
+          }, { selected: h === runner, disabled: Boolean(this.busy) }))))
+        .child(caption(t, "시작 모델"))
+        .child(launchList("launch-models-list", [chips().gap(6).children(runner.models.map(m =>
+          action(t, `launch-model-${runner.id}-${m.id}`, m.id, (_e, cx) => pick(m.key, cx),
+            { selected: m === current, disabled: Boolean(this.busy) }).flex_none()))]))))
+      .when(!p.solo && harnesses.length > 0, box => box
+        .child(card(t).flex_1().flex_basis(112).min_h(0).p(10).gap(8)
           .child(h_flex().gap(6).items_center()
             .child(caption(t, "Runners"))
             .child(div().text_size(10.5).text_color(t.dim).child("해제한 runner의 모델은 아래에서 비활성화됩니다")))
@@ -2571,7 +2599,7 @@ export default class Team extends View {
           })))
           .child(div().h(1).w_full().bg(t.border))
           .child(caption(t, "Models"))
-          .child(v_flex().id("launch-models-list").max_h(168).overflow_y_scrollbar().gap(5).children(harnesses.map(h => {
+          .child(launchList("launch-models-list", harnesses.map(h => {
             const hOn = enabledH.has(h.id);
             return h_flex().gap(6).items_center().flex_wrap()
               .child(div().w(68).flex_none().text_size(10.5).text_color(hOn ? t.muted : t.dim).truncate().child(h.label))
@@ -2598,12 +2626,11 @@ export default class Team extends View {
         }, "이번 실행에서 할당량이 소진되면 같은 역할을 허용된 대체 모델로 전환합니다.", Boolean(this.busy)))
         .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim)
           .child(this.launchDynamicModels ? "한도 초과 시 같은 역할의 대체 모델로 전환" : "이번 실행에서는 자동 전환 안 함")))
-      .child(v_flex().flex_1().min_h(0).gap(5)
+      .child(v_flex().id("launch-role-area").flex_1().min_h(p.solo ? 84 : 156).gap(5)
         .child(h_flex().gap(6).items_center().flex_none()
           .child(caption(t, `실행 예정 역할 (${preview.entries.length})`))
-          .when(preview.changedCount > 0, el => el.child(badge(t, `임시 대체 ${preview.changedCount}`, t.ansi4))))
-        .child(v_flex().id("launch-role-preview").flex_1().min_h(0).overflow_y_scrollbar().gap(4).pr(2)
-          .children(preview.entries.map(({ role, result, originalHarness, resolvedHarness }) => {
+          .when(!p.solo && preview.changedCount > 0, el => el.child(badge(t, `임시 대체 ${preview.changedCount}`, t.ansi4))))
+        .child(launchList("launch-role-preview", preview.entries.map(({ role, result, originalHarness, resolvedHarness }) => {
             const cnt = countOf(role);
             const origText = modelChipText(originalHarness);
             const nextText = modelChipText(resolvedHarness);
@@ -2630,6 +2657,7 @@ export default class Team extends View {
       .child(h_flex().gap(8).items_center().flex_none()
         .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(
           preview.errorCount > 0 ? "대체 불가 역할이 있습니다."
+            : picked ? `${runner.label} · ${picked.id}로 시작합니다.`
             : preview.changedCount > 0 ? `${preview.changedCount}개 역할이 임시 fallback 모델로 실행됩니다.`
               : "기본 모델 그대로 실행됩니다."))
         .child(action(t, "launch-cancel", "Cancel", () => closeOverlay(p.overlay), { disabled: Boolean(this.busy) }))
@@ -3369,7 +3397,7 @@ export default class Team extends View {
                   const canRun = canSummon && overlayOf(entry).state !== "broken";
                   const describe = ({ role, harness }) => [grouped ? `${role.id}: ${role.title}` : role.title,
                     harness.error || [harness.name, harness.model].filter(Boolean).join(" · ")].filter(Boolean).join(" · ");
-                  const tip = [entry.name, grouped && "1:1 그룹 — 함께 실행",
+                  const tip = [entry.name, grouped && "1:1 그룹 — 함께 실행", canRun && "우클릭: 하네스·모델 선택",
                     overlayOf(entry).state === "broken" ? "프로젝트 override 오류 — 수정하거나 제거 후 실행" : members.map(describe).join(" / ")].filter(Boolean).join(" · ");
                   const roleRow = ({ role, harness }) => h_flex().w_full().min_w(0).h(grouped ? 24 : 26).gap(6).items_center()
                     .child(div().flex_none().font_semibold().child(role.id))
@@ -3383,6 +3411,11 @@ export default class Team extends View {
                     .text_size(12).text_color(canRun ? t.foreground : t.dim).disabled(!canRun)
                     .tooltip(tip)
                     .when(canRun, btn => btn.cursor_pointer().hover(s => s.bg(t.hover)).active(s => s.bg(t.selected))
+                      .on_mouse_down("right", (_e, cx) => {
+                        cx.stop_propagation();
+                        this.soloParentMenu = false;
+                        this.openLaunchModal(entry, parent, space, allPanes, allTerminals, unit.ids);
+                      })
                       .on_click((_e, cx) => {
                         this.soloParentMenu = false;
                         this.launch(entry, parent, cx, { roles: unit.ids, withServers: false });

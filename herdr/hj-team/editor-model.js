@@ -104,7 +104,7 @@ export function sortPresets(presets, lastUsedMap = {}) {
     || a.name.localeCompare(b.name));
 }
 
-export function buildLaunchArgs({ presetId, cwd, parent, selectedRoles, roleCounts, task, withServers, runId, notifyParent, noPair = false, allowHarnesses = null, allowModels = null, dynamicModels = undefined }) {
+export function buildLaunchArgs({ presetId, cwd, parent, selectedRoles, roleCounts, task, withServers, runId, notifyParent, noPair = false, initialModel = null, allowHarnesses = null, allowModels = null, dynamicModels = undefined }) {
   const roleTokens = (selectedRoles ?? []).map(id => {
     const count = Number(roleCounts?.[id] ?? 1);
     return count > 1 ? `${id}=${count}` : id;
@@ -115,6 +115,7 @@ export function buildLaunchArgs({ presetId, cwd, parent, selectedRoles, roleCoun
     ...(roleTokens.length ? ["--roles", roleTokens.join(",")] : []),
     ...(task ? [`--task=${task}`] : []), ...(withServers ? ["--with-servers"] : []),
     ...(noPair ? ["--no-pair"] : []),
+    ...(initialModel ? ["--initial-model", initialModel] : []),
     ...(allowHarnesses?.length ? ["--allow-harnesses", allowHarnesses.join(",")] : []),
     ...(allowModels?.length ? ["--allow-models", allowModels.join(",")] : []),
     ...(dynamicModels == null ? [] : [dynamicModels ? "--dynamic-models" : "--no-dynamic-models"]),

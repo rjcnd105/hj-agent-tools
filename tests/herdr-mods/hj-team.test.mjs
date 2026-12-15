@@ -1111,6 +1111,9 @@ async function mockTeamView() {
       if (key === "child") return value => { state.children.push(value); return proxy; };
       if (key === "children") return values => { state.children.push(...values); return proxy; };
       if (key === "w") return value => { state.width = value; return proxy; };
+      if (key === "h" || key === "min_h") return value => { state[key] = value; return proxy; };
+      if (key === "overflow_y_scroll" || key === "flex_none") return () => { state[key] = true; return proxy; };
+      if (key === "on_mouse_down") return (button, fn) => { state[button] = fn; return proxy; };
       if (key === "border_1") return () => { state.border = true; return proxy; };
       if (key === "disabled") return value => { state.disabled = value; return proxy; };
       if (key === "on_click") return callback => { state.click = callback; return proxy; };
@@ -1466,6 +1469,49 @@ test("roleLaunchUnits launches each flow 1:1 group as one unit and leaves other 
   }
 });
 
+test("Runs right-click picks a start model only for the clicked role, without narrowing dynamic fallback", async () => {
+  const ui = await mockTeamView();
+  const panel = new ui.Team();
+  panel.init(null, ui.cx);
+  const preset = { id: "squad", name: "Squad", roles: [
+    { id: "dev", command: ["pi", "--model", "sol"] },
+    { id: "optimizer", command: ["pi", "--provider", "google", "--model", "neon", "--thinking", "xhigh"] },
+  ] };
+  const routesDoc = { models: { "agy:neon": { harness: "agy", command: ["agy", "--model", "neon-{effort}"] } } };
+  Object.assign(panel, { context: { cwd: "/p" }, routesDoc, lastUsed: {}, sliceBoards: new Map(),
+    roles: new Set(["dev"]), roleCounts: new Map([["optimizer", 3]]), withServers: true,
+    presets: [{ id: "squad", name: "Squad", preset, overlay: { state: "none" } }] });
+  const find = id => ui.nodes.find(n => n.id === id);
+  const click = id => find(id).click(null, ui.cx);
+  panel.renderRuns(ui.theme, [], null, [], []);
+  find("summon-role-squad-optimizer").right({}, ui.cx);
+  assert.equal(ui.calls.length, 0);
+  const p = { ...ui.opened[0].props, overlay: "pick" };
+  assert.deepEqual(p.selectedRoles, ["optimizer"]);
+  assert.equal(p.withServers, false);
+  ui.setProps(p);
+  const modal = new ui.Team();
+  modal.init(null, ui.cx);
+  const draw = () => { ui.nodes.length = 0; modal.dialog(ui.theme, p, ui.cx); };
+  draw();
+  click("launch-harness-agy");
+  draw();
+  click("launch-model-agy-neon");
+  draw();
+  assert.equal(find("launch-confirm").disabled, false);
+  assert.equal(ui.calls.length, 0);
+  ui.setResponder(() => ({ code: 0, stdout: JSON.stringify({ runId: "abc123", roles: [] }) }));
+  click("launch-confirm");
+  await ui.flush();
+  const args = ui.calls.at(-1).args;
+  assert.equal(args[args.indexOf("--roles") + 1], "optimizer");
+  assert.equal(args[args.indexOf("--initial-model") + 1], "agy:neon");
+  assert.ok(args.includes("--dynamic-models"));
+  assert.ok(!args.some(a => a.startsWith("--allow-") || a === "--with-servers"));
+  assert.deepEqual(ui.closed, ["pick"]);
+  delete globalThis.__teamTestMocks;
+});
+
 test("Team single-member launches (Runs list and Role preview Run) launch a flow 1:1 group together", async () => {
   const ui = await mockTeamView();
   ui.setProps({});
@@ -1620,7 +1666,7 @@ test("Launch modal filters models by checked providers, previews role fallbacks,
   assert.equal(ui.opened.length, 1);
   assert.equal(ui.opened[0].props.dialog, "launch");
 
-  // Dynamic models is disabled when no parent is selected.
+  assert.ok(ui.opened[0].height >= 660);
   const noParentProps = { ...ui.opened[0].props, parent: null, overlay: "no-parent-ov" };
   ui.setProps(noParentProps);
   const noParentModal = new ui.Team();
@@ -1628,6 +1674,12 @@ test("Launch modal filters models by checked providers, previews role fallbacks,
   ui.nodes.length = 0;
   noParentModal.dialog(ui.theme, noParentProps, ui.cx);
   assert.equal(noParentModal.launchDynamicModels, true);
+  for (const id of ["launch-models-list", "launch-role-preview"]) {
+    const list = ui.nodes.find(n => n.id === id);
+    assert.equal(list.overflow_y_scroll, true);
+    assert.ok(list.children.every(row => row.flex_none), "overflow rows must not shrink to fit the viewport");
+  }
+  assert.ok(ui.nodes.find(n => n.id === "launch-role-area").min_h >= 150);
   assert.equal(ui.nodes.find(n => n.id === "launch-dynamic-models").disabled, false);
 
   // Dynamic models defaults on and can be disabled for this launch.

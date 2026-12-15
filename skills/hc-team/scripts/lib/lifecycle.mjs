@@ -260,6 +260,10 @@ export async function launch(id, options) {
   const metaPath = join(runDir, 'meta.json');
   const allowHarnessesOpt = options['allow-harnesses'] !== undefined ? [...parseCsvSet(options['allow-harnesses'], normalizeHarness)] : null;
   const allowModelsOpt = options['allow-models'] !== undefined ? [...parseCsvSet(options['allow-models'])] : null;
+  const initialModel = options['initial-model'];
+  if (initialModel !== undefined && (!initialModel || existing || !options.roles || allowHarnessesOpt || allowModelsOpt)) {
+    throw new CliError('--initial-model requires --roles on a new run without --allow-harnesses or --allow-models');
+  }
   if (options['dynamic-models'] && options['no-dynamic-models']) throw new CliError('Conflicting dynamic model options');
   const dynamicModelsOpt = options['no-dynamic-models'] ? false : options['dynamic-models'] || !existing ? true : undefined;
   const poNotifyOpt = options['po-notify'] !== undefined ? String(options['po-notify']).trim() : undefined;
@@ -349,9 +353,10 @@ export async function launch(id, options) {
         },
       } : {}),
     };
-    if (allowHarnessesOpt !== null || allowModelsOpt !== null) {
+    if (initialModel || allowHarnessesOpt !== null || allowModelsOpt !== null) {
+      const initialRoles = initialModel && parseRoleSelection(options.roles, preset, id, { noPair: Boolean(options['no-pair']) });
       const applied = applyModelPoolToPreset(preset, {
-        routes, models, allowHarnesses: allowHarnessesOpt, allowModels: allowModelsOpt,
+        routes, models, allowHarnesses: allowHarnessesOpt, allowModels: allowModelsOpt, initialModel, initialRoles,
       });
       preset = applied.preset;
       modelSubstitutions = applied.substitutions;

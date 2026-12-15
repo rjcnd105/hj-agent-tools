@@ -216,7 +216,7 @@ const usage = `Usage: hc-team <schema|seed|preset|overlay|roles|routes|models|ma
   + `Routes: routes [--json] | routes save (--json <text> | --file <path> | --stdin) [--expected-sha <sha>]\n`
   + `Models: models save (--text <text> | --file <path> | --stdin) [--expected-sha <sha>]\n`
   + `Machine: machine show [--json] | machine detect [--write] [--json] | machine save (--json <text> | --file <path> | --stdin) [--expected-sha <sha>]\n`
-  + `Launch: launch <preset> [--cwd <dir>] [--roles <ids>] [--allow-harnesses <list>] [--allow-models <list>] [--dynamic-models | --no-dynamic-models] [--po-notify all|digest|exceptions] [--peer-delivery direct|mailbox] [--hindsight-workers off|read|full] [--with-servers] [--run <runId>] [--dry-run] [--json]\n`
+  + `Launch: launch <preset> [--cwd <dir>] [--roles <ids>] [--initial-model <harness:model>] [--allow-harnesses <list>] [--allow-models <list>] [--dynamic-models | --no-dynamic-models] [--po-notify all|digest|exceptions] [--peer-delivery direct|mailbox] [--hindsight-workers off|read|full] [--with-servers] [--run <runId>] [--dry-run] [--json]\n`
   + `Fallback: fallback <roleId> [--run <runId>] [--exhausted <model|harness>] [--exhausted-harness <harness>] [--to <model[:effort]>] [--reason "<summary>"] [--dry-run] [--json]\n`
   + `Refresh: refresh <roleId> [--run <runId>] [--context "<curated brief>"] [--context-file <path>] [--to <model[:effort]>] [--force] [--reason "<why>"] [--no-resume] [--keep-tail] [--dry-run] [--json]\n`
   + `PO Brief: po-brief [--run <runId>] [--parent <addr>] [--hook plain|claude|codex|agy] [--json]\n`
@@ -259,7 +259,7 @@ async function main(rawArgs) {
     routes: {}, 'routes save': { ...inputSpec, 'expected-sha': 'value' },
     'models save': { ...inputSpec, text: 'value', 'expected-sha': 'value' },
     'machine show': {}, 'machine detect': { write: 'flag' }, 'machine save': { ...inputSpec, 'expected-sha': 'value' },
-    launch: { cwd: 'value', parent: 'value', 'no-parent': 'flag', 'no-pair': 'flag', 'notify-parent': 'flag', roles: 'value', task: 'value', 'with-servers': 'flag', run: 'value', 'dry-run': 'flag', 'allow-harnesses': 'value', 'allow-models': 'value', 'dynamic-models': 'flag', 'no-dynamic-models': 'flag', 'po-notify': 'value', 'peer-delivery': 'value', 'hindsight-workers': 'value' },
+    launch: { cwd: 'value', parent: 'value', 'no-parent': 'flag', 'no-pair': 'flag', 'notify-parent': 'flag', roles: 'value', task: 'value', 'with-servers': 'flag', run: 'value', 'dry-run': 'flag', 'initial-model': 'value', 'allow-harnesses': 'value', 'allow-models': 'value', 'dynamic-models': 'flag', 'no-dynamic-models': 'flag', 'po-notify': 'value', 'peer-delivery': 'value', 'hindsight-workers': 'value' },
     fallback: { run: 'value', 'if-quota-at': 'value', exhausted: 'value', 'exhausted-harness': 'value', to: 'value', force: 'flag', reason: 'value', 'dry-run': 'flag' },
     refresh: { run: 'value', context: 'value', 'context-file': 'value', to: 'value', force: 'flag', reason: 'value', 'no-resume': 'flag', 'keep-tail': 'flag', 'dry-run': 'flag' },
     'po-brief': { run: 'value', parent: 'value', hook: 'value' },

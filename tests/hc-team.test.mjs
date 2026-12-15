@@ -2987,6 +2987,14 @@ test('launch --allow-harnesses/--allow-models resolves fallbacks per route & tie
     ],
   }));
 
+  // A solo pick sets only the starting model, not the run-wide fallback pool.
+  const solo = ['launch', 'squad', '--cwd', repo, '--no-parent', '--initial-model', 'agy:gemini-4-neon'];
+  const start = box.json([...solo, '--roles', 'advisor', '--dry-run']);
+  assert.deepEqual(start.roles.map(r => r.command.map(x => basename(x))), [['agy', '--model', 'gemini-4-neon-xhigh']]);
+  assert.equal(start.dynamicModels, true);
+  assert.deepEqual(start.modelSubstitutions.map(s => s.roleId), ['advisor']);
+  assert.match(box.command([...solo, '--roles', 'reviewer', '--dry-run']).stderr, /읽기 전용/);
+  assert.match(box.command([...solo, '--dry-run']).stderr, /--roles/);
   // Dry-run with only Pi + Astra/Sol maps advisor -> astra xhigh, literal designer -> astra high, keeps dev & reviewer intact.
   const dry = box.json(['launch', 'squad', '--cwd', repo, '--no-parent', '--allow-harnesses', 'pi', '--allow-models', 'gpt-6.2-astra,gpt-6.2-sol', '--dynamic-models', '--dry-run']);
   assert.equal(dry.dynamicModels, true);
@@ -3060,6 +3068,13 @@ test('launch --allow-harnesses/--allow-models resolves fallbacks per route & tie
   const promoteIdx = fbLog.findIndex((x, i) => i > killIdx && x.args[0] === 'label' && x.args[1] === 'tadvisor-fb' && x.args.includes('hc.team.role=advisor'));
   assert.ok(runIdx >= 0 && waitIdx > runIdx && killIdx > waitIdx && promoteIdx > killIdx, 'replacement stages and becomes ready BEFORE old terminal is killed');
   assert.ok(!fbLog.some(x => x.args[0] === 'kill' && x.args[1] === devAddr), 'other roles stay untouched');
+
+  const picked = box.json([...solo, '--roles', 'advisor']);
+  const pool = readJson(join(picked.runDir, 'meta.json')).modelPool;
+  assert.equal(pool.allowHarnesses, null);
+  assert.equal(pool.allowModels, null);
+  assert.deepEqual(readJson(join(picked.runDir, 'preset.json')).roles.find(r => r.id === 'dev').command, fullRoutes.routes.implement.command);
+  box.json(['stop', picked.runId]);
 });
 
 test('fallback preserves old terminal on failure, isolates scaled instances, enforces read-only & pool rules, and restores pending reviews', t => {

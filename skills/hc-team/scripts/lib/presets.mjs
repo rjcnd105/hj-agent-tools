@@ -15,7 +15,7 @@ import {
 import { homedir, userInfo } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { bindPiRoutes, buildModelCatalog, catalogModelsOf, findCatalogEntries, resolveRoleModel, syncedModelsFrom } from '../model-pool.mjs';
+import { bindPiRoutes, buildModelCatalog, catalogModelsOf, findCatalogEntries, modelKeyOf, resolveRoleModel, syncedModelsFrom } from '../model-pool.mjs';
 import {
   CliError,
   assertPresetId,
@@ -454,17 +454,32 @@ export function parseCsvSet(value, normalize = v => v) {
   return new Set(items);
 }
 
-export function applyModelPoolToPreset(preset, { routes = {}, models = {}, allowHarnesses = null, allowModels = null, excludeHarnesses = null, excludeModels = null } = {}) {
+export function applyModelPoolToPreset(preset, {
+  routes = {}, models = {}, allowHarnesses = null, allowModels = null, excludeHarnesses = null, excludeModels = null,
+  initialModel = null, initialRoles = null,
+} = {}) {
   const substitutions = [];
   const errors = new Map();
   const extraCommands = (preset.roles ?? []).map(r => r?.command).filter(c => Array.isArray(c) && c.length);
+  // Only the selected templates change in the snapshot; the quota fallback pool stays open.
+  const selected = initialRoles && new Set(initialRoles.map(r => r.templateId ?? r.id));
+  if (initialModel) {
+    if (!Object.hasOwn(buildModelCatalog(routes, models, extraCommands), initialModel)) {
+      throw new CliError(`Unknown --initial-model: ${initialModel}`);
+    }
+    allowModels = [initialModel];
+  }
   const roles = (preset.roles ?? []).map(role => {
+    if (selected && !selected.has(role.id)) return role;
     const res = resolveRoleModel(role, {
       routes, models, extraCommands, allowHarnesses, allowModels, excludeHarnesses, excludeModels,
     });
     if (res.error) {
       errors.set(role.id, res.error);
       return role;
+    }
+    if (initialModel && modelKeyOf(res.to.harness, res.to.model) !== initialModel) {
+      throw new CliError(`Cannot launch ${role.id} with --initial-model ${initialModel}`);
     }
     if (res.replaced) {
       substitutions.push({ roleId: role.id, from: res.from, to: res.to, reason: res.reason, ...(res.note ? { note: res.note } : {}) });
