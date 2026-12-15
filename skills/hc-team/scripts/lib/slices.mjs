@@ -857,7 +857,8 @@ export async function ready(sliceId, summaryArg, pathspecs, options) {
   let pendingStage2Verifiers = [];
   let skippedVerifiers = [];
   let changedFiles = [];
-  let waivedBy = [];
+  let gateFailure;
+  const gateEvidence = {};
   let inboxMessages = [];
   let unblockedSlices = [];
   let round, accept, diffPath = null, artifactSnapshot = null, stat = null, headTree = null, nextSlice = null;
@@ -865,20 +866,18 @@ export async function ready(sliceId, summaryArg, pathspecs, options) {
   let reportChildren = [];
   let capBlockedLine = null;
   let deliveredToParent = false;
-  // Run optional slow Stage-0 `readyGate` command OUTSIDE events.lock so concurrent writers never stall!
-  if (!roleSpec.readOnly && !options['no-gate'] && preset.readyGate) {
-    const preBb = await readRunBlackboard(runId, { hasParent: runParent !== null, persist: false }).catch(() => null);
-    const preWaivers = preBb ? blackboardViews(preBb.state).waivers : [];
-    try {
-      await exec('/bin/sh', ['-lc', preset.readyGate], { cwd: ownerCwd, timeout: 60000, maxBuffer: 4 * 1024 * 1024 });
-    } catch (gateErr) {
-      const combined = `${gateErr.stdout ?? ''}\n${gateErr.stderr ?? ''}`;
-      const waiverRes = matchWaivers(combined, preWaivers);
-      if (waiverRes.allKnown && waiverRes.matched.length) {
-        waivedBy = waiverRes.matched.map(w => `${w.id}${w.ownerSlice ? ` (${w.ownerSlice})` : ''}: ${w.pattern}`);
-      } else {
-        const tail = oneLine(combined).slice(-280) || messageOf(gateErr);
-        throw new CliError(`Stage-0 readyGate failed for ${sliceId} (0 verifier tokens spent): ${tail}`);
+  if (!roleSpec.readOnly && preset.readyGate) {
+    if (options['no-gate']) {
+      if (selfRole) throw new CliError('Only parent (PO) or operator can skip readyGate');
+      gateEvidence.gateSkipped = { by: self?.address ?? 'operator', reason: summary };
+    } else {
+      try {
+        await exec('/bin/sh', ['-lc', preset.readyGate], { cwd: ownerCwd, timeout: 60000, maxBuffer: 4 * 1024 * 1024 });
+      } catch (error) {
+        if (error.killed || error.signal || ![1, 101].includes(error.code)) {
+          throw new CliError(`Stage-0 readyGate failed for ${sliceId}: ${messageOf(error)}`);
+        }
+        gateFailure = `${error.stdout ?? ''}\n${error.stderr ?? ''}`;
       }
     }
   }
@@ -918,6 +917,14 @@ export async function ready(sliceId, summaryArg, pathspecs, options) {
       capBlockedLine = `[${sliceId} blocked: round-cap] ${blockedEvent.summary}`;
       return;
     }
+    if (gateFailure !== undefined) {
+      const { allKnown, matched } = matchWaivers(gateFailure, activeWaivers);
+      if (!allKnown) {
+        const tail = oneLine(gateFailure).slice(-280) || 'no test records';
+        throw new CliError(`Stage-0 readyGate failed for ${sliceId} (0 verifier tokens spent): ${tail}`);
+      }
+      gateEvidence.waivedBy = matched.map(w => `${w.id}${w.ownerSlice ? ` (${w.ownerSlice})` : ''}: ${w.pattern} — ${w.reason}`);
+    }
     round = (sliceObj?.round ?? 0) + 1;
     accept = sliceObj?.accept ?? '';
     const sliceDir = join(runDir, 'slices', sliceId);
@@ -937,10 +944,10 @@ export async function ready(sliceId, summaryArg, pathspecs, options) {
       changedFiles = computed.changedFiles ?? [];
 
       // Stage-0 Deterministic Pre-Gate (0 LLM tokens): Write-Set boundary enforcement
-      if (!options['no-gate'] && sliceObj?.owns?.length && changedFiles.length) {
+      if (sliceObj?.owns?.length && changedFiles.length) {
         const outOfScope = findOutOfScopeFiles(changedFiles, sliceObj.owns);
         if (outOfScope.length) {
-          throw new CliError(`Stage-0 Write-Set gate rejected ${sliceId}: edited file(s) outside declared --owns (${sliceObj.owns.join(', ')}): ${outOfScope.slice(0, 8).join(', ')}${outOfScope.length > 8 ? ` (+${outOfScope.length - 8} more)` : ''}. Pass -- <pathspec>... to scope diff or --no-gate to bypass.`);
+          throw new CliError(`Stage-0 Write-Set gate rejected ${sliceId}: edited file(s) outside declared --owns (${sliceObj.owns.join(', ')}): ${outOfScope.slice(0, 8).join(', ')}${outOfScope.length > 8 ? ` (+${outOfScope.length - 8} more)` : ''}. Pass -- <pathspec>... to scope diff or ask the PO to update --owns.`);
         }
       }
 
@@ -1043,7 +1050,7 @@ export async function ready(sliceId, summaryArg, pathspecs, options) {
       ...(changedFiles.length ? { changedFiles } : {}),
       ...(skippedVerifiers.length ? { skippedVerifiers: skippedVerifiers.map(s => s.id) } : {}),
       ...(pendingStage2Verifiers.length ? { pendingStage2Verifiers } : {}),
-      ...(waivedBy.length ? { waivedBy } : {}),
+      ...gateEvidence,
       ...(headTree ? { tree: headTree } : {}),
       ...(immediateHandoff ? { handedOff: true } : {}),
       ...(parentIsAgent && missingReviewersList.length > 0 ? { missingReviewers: missingReviewersList } : {}),
@@ -1061,7 +1068,7 @@ export async function ready(sliceId, summaryArg, pathspecs, options) {
           ...(stat?.large ? { large: true } : {}),
           ...(changedFiles.length ? { changedFiles } : {}),
           ...(skippedVerifiers.length ? { skippedVerifiers: skippedVerifiers.map(s => s.id) } : {}),
-          ...(waivedBy.length ? { waivedBy } : {}),
+          ...gateEvidence,
           ...(headTree ? { tree: headTree } : {}),
           verifiers: verifierEntries.map(v => v.id),
         },
@@ -1241,7 +1248,7 @@ export async function ready(sliceId, summaryArg, pathspecs, options) {
     verifiers: verifierResults,
     ...(pendingStage2Verifiers.length ? { pendingStage2Verifiers } : {}),
     ...(skippedVerifiers.length ? { skippedVerifiers } : {}),
-    ...(waivedBy.length ? { waivedBy } : {}),
+    ...gateEvidence,
     ...(createdChildren.length ? { spawnedSlices: createdChildren.map(c => ({ slice: c.slice, owner: c.owner, upstream: sliceId, queued: c.queued })) } : {}),
     ...(reportChildren.length ? { reportSlices: reportChildren.map(c => ({ slice: c.slice, owner: c.owner, upstream: sliceId, queued: c.queued })) } : {}),
     ...(unblockedSlices.length ? { unblockedSlices: unblockedSlices.map(u => ({ slice: u.slice, owner: u.owner, queued: u.queued })) } : {}),

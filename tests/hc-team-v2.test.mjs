@@ -137,6 +137,22 @@ if (verb === 'connect') {
 `);
 }
 
+test('a waiver covers an exact test, never a build error or incomplete failure report', () => {
+  const active = [{ id: 'W1', pattern: 'known', active: true }, { id: 'W2', pattern: 'other', active: false }];
+  const known = 'test known ... FAILED';
+  for (const line of ['error[E0502]: cannot borrow', '\x1b[31merror: could not compile\x1b[0m',
+    'SyntaxError: missing bracket', 'unclassified failure', 'test known_extended ... FAILED',
+    'test other ... FAILED', 'test result: FAILED. 1 passed; 2 failed; 0 ignored']) {
+    for (const text of [known + '\n' + line, line + '\n' + known]) {
+      assert.equal(matchWaivers(text, active).allKnown, false, text);
+    }
+  }
+  for (const text of [known, '✖ known (12.4ms)', 'FAIL: known', '\x1b[31m' + known + '\x1b[0m']) {
+    assert.deepEqual(matchWaivers(text, active).matched.map(w => w.id), ['W1']);
+    assert.equal(matchWaivers(text, active).allKnown, true);
+  }
+});
+
 test('pure helpers: globMatch, verifyWhen, write-set conflicts, waiver matching, coalesced PO inbox', () => {
   assert.equal(globMatch('src/ui/**', 'src/ui/button.tsx'), true);
   assert.equal(globMatch('src/ui/**', 'crates/core/src/lib.rs'), false);
@@ -285,7 +301,7 @@ test('sparse verifyWhen routing, vendor diff exclusion, Stage-0 Write-Set & read
   // Stage-0 readyGate fails if fail.flag exists (simulating external known-red test `demo_snapshot_schema_is_versioned`).
   const failFlag = join(box.cwd, 'fail.flag');
   box.save(preset({
-    readyGate: `if [ -f "${failFlag}" ]; then echo "test demo_snapshot_schema_is_versioned ... FAILED"; exit 1; fi`,
+    readyGate: `if [ -f "${failFlag}" ]; then echo "test demo_snapshot_schema_is_versioned ... FAILED"; cat "${failFlag}" >&2; exit 1; fi`,
     roles: [
       role('dev', { scalable: true }),
       role('reviewer', { readOnly: true, verify: true }),
@@ -330,10 +346,13 @@ test('sparse verifyWhen routing, vendor diff exclusion, Stage-0 Write-Set & read
   const oosFail = box.command(['ready', s1.slice, 'Edited rogue', '--no-preview', '--run', runId], { env: devEnv });
   assert.equal(oosFail.status, 1);
   assert.match(oosFail.stderr, /Stage-0 Write-Set gate rejected/);
+  const bypass = box.command(['ready', s1.slice, 'Skip build', '--from', 'dev', '--no-gate', '--no-preview', '--run', runId], { env: poEnv });
+  assert.equal(bypass.status, 1);
+  assert.match(bypass.stderr, /Write-Set gate rejected/);
   rmSync(join(box.repo, 'rogue.rs'));
 
   // 4. Stage-0 readyGate rejects unwaived failure (0 verifier tokens!), then PASSES automatically once waived!
-  writeFileSync(failFlag, '1');
+  writeFileSync(failFlag, '');
   const gateFail = box.command(['ready', s1.slice, 'With red gate', '--no-preview', '--run', runId], { env: devEnv });
   assert.equal(gateFail.status, 1);
   assert.match(gateFail.stderr, /Stage-0 readyGate failed/);
@@ -341,6 +360,14 @@ test('sparse verifyWhen routing, vendor diff exclusion, Stage-0 Write-Set & read
   // Add declarative waiver on Blackboard.
   const waiver = box.json(['waive', 'add', 'demo_snapshot_schema_is_versioned', '--owner', s1.slice, '--reason', 'Schema regen in S1', '--run', runId], { env: poEnv });
   assert.equal(waiver.waiverId, 'W1');
+
+  writeFileSync(failFlag, 'error[E0502]: cannot borrow');
+  const mixed = box.command(['ready', s1.slice, 'Also a build error', '--no-preview', '--run', runId], { env: devEnv });
+  assert.equal(mixed.status, 1);
+  assert.match(mixed.stderr, /E0502/);
+  const events = () => readLog(join(box.home, '.local/state/hc-team/runs', runId, 'events.jsonl'));
+  assert.ok(!events().some(event => event.kind === 'ready'));
+  writeFileSync(failFlag, '');
 
   // Now S1 ready succeeds:
   // - vendor/pkg/huge.rs is EXCLUDED from diff (only core/schema.rs!)
@@ -351,6 +378,8 @@ test('sparse verifyWhen routing, vendor diff exclusion, Stage-0 Write-Set & read
   assert.deepEqual(r1.verifiers.map(v => v.id), ['reviewer']);
   assert.deepEqual(r1.skippedVerifiers.map(v => v.id), ['web-qa']);
   assert.equal(r1.waivedBy.length, 1);
+  assert.deepEqual(events().find(event => event.kind === 'ready').waivedBy, r1.waivedBy);
+  assert.match(r1.waivedBy[0], /Schema regen in S1/);
 
   // 5. Reviewer passes S1 -> S1 settles -> Wave DAG AUTOMATICALLY unblocks & delivers S2 to dev-2 AND auto-clears W1!
   const proof = 'Schema verified. ' + '📎 '.repeat(350) + 'last assertion';
@@ -368,6 +397,18 @@ test('sparse verifyWhen routing, vendor diff exclusion, Stage-0 Write-Set & read
 
   const waiversAfter = box.json(['waive', 'list', '--run', runId], { env: poEnv });
   assert.equal(waiversAfter.count, 0, 'waiver owned by S1 auto-cleared when S1 passed');
+
+  mkdirSync(join(box.repo, 'app'));
+  writeFileSync(join(box.repo, 'app/consumer.rs'), 'use core;');
+  const skip = ['ready', s2.slice, 'PO verified separately', '--from', 'dev-2', '--no-gate', '--no-preview', '--run', runId, '--json', '--', 'app'];
+  const denied = box.command(skip, { env: { HC_TERMINAL_ID: 'tdev-2' } });
+  assert.equal(denied.status, 1);
+  assert.match(denied.stdout, /Only parent/);
+  const skipped = JSON.parse(box.command(skip, { env: poEnv }).stdout);
+  assert.deepEqual(skipped.gateSkipped, { by: 'tpo', reason: 'PO verified separately' });
+  for (const kind of ['ready', 'result']) {
+    assert.deepEqual(events().find(e => e.slice === s2.slice && e.kind === kind).gateSkipped, skipped.gateSkipped);
+  }
 });
 
 test('team_status shortens only prose, on character boundaries, and names where the full text is', () => {

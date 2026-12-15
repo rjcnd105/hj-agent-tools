@@ -1,6 +1,7 @@
 import { open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 
 import { foldHumanItem, isLoggedHuman } from './lib/projections.mjs';
 
@@ -205,33 +206,24 @@ export function findOutOfScopeFiles(changedFiles = [], sliceOwns = []) {
     .filter(file => !matchAnyGlob(owns, file));
 }
 
-// Match gate failure output against active Blackboard waivers.
+// Only compact test records can be waived. Free-form diagnostics are not evidence of a test failure.
 export function matchWaivers(failureText, activeWaivers = []) {
-  const text = String(failureText ?? '');
-  if (!text.trim() || !activeWaivers.length) return { matched: [], allKnown: false };
-  const matched = [];
-  for (const w of activeWaivers) {
-    if (!w?.active || !w.pattern) continue;
-    if (text.includes(w.pattern)) matched.push(w);
+  const failingTests = new Set();
+  let incomplete = false;
+  for (const raw of stripVTControlCharacters(String(failureText ?? '')).split('\n')) {
+    const line = raw.trim();
+    if (!line || /^test \S+ \.\.\. (ok|ignored)$/.test(line)) continue;
+    const record = /^test (\S+) \.\.\. FAILED$/.exec(line)
+      ?? /^✖ (.+?)(?: \(\d+(?:\.\d+)?ms\))?$/.exec(line)
+      ?? /^FAIL(?:ED)?[:\s]+(.+)$/.exec(line);
+    if (record) failingTests.add(record[1].trim());
+    else incomplete = true;
   }
-  if (!matched.length) return { matched: [], allKnown: false };
-
-  // Extract explicit Rust/Node test failure lines when present; if every failing test name is waived, allKnown=true.
-  const failingTests = [];
-  for (const line of text.split(/\r?\n/)) {
-    const rustFail = /^test\s+([^\s]+)\s+\.\.\.\s+FAILED\b/.exec(line.trim());
-    if (rustFail) { failingTests.push(rustFail[1]); continue; }
-    const nodeFail = /^✖\s+(.+?)(?:\s+\(\d+(?:\.\d+)?ms\))?$/.exec(line.trim());
-    if (nodeFail) { failingTests.push(nodeFail[1].trim()); continue; }
-    const failPrefix = /^FAIL(?:ED)?[:\s]+(.+)$/.exec(line.trim());
-    if (failPrefix && !/test result:/i.test(line)) failingTests.push(failPrefix[1].trim());
-  }
-  if (!failingTests.length) {
-    // Fail closed: never approve unparsed/compilation failures just because a waived string appeared in output.
-    return { matched, allKnown: false, failingTests: [], unwaived: ['unparsed-failure'] };
-  }
-  const unwaived = failingTests.filter(name => !matched.some(w => name.includes(w.pattern)));
-  return { matched, allKnown: unwaived.length === 0, failingTests, unwaived };
+  const matched = activeWaivers.filter(w => w.active && failingTests.has(w.pattern));
+  const covered = new Set(matched.map(w => w.pattern));
+  const unwaived = [...failingTests].filter(name => !covered.has(name));
+  if (incomplete || !failingTests.size) unwaived.push('unparsed-failure');
+  return { matched, allKnown: !unwaived.length, failingTests: [...failingTests], unwaived };
 }
 
 // Wave DAG helper: find slices in blocked-dep state whose dependencies are now all satisfied.
