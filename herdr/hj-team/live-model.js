@@ -293,8 +293,8 @@ export function collectSubDescendants(rootAddrs, allTerminals = []) {
  * own child agents, servers and scripts. Reads only what it is given; `now` dates the "정체?" check.
  */
 
-export function parentRunsToFlowGraph({ parent, parentTerm = null, runs = [], subAgents = [], presetsById = {}, presetsByRun = null, metasByRun = null, liveByAddr = null, probedModels = null, serversByTerminal = null, worktreesByCwd = null, paneByTerm = null, tabById = null, sliceBoards = null, endedHumanItems = [], now = Date.now() } = {}) {
-  const nodes = [], edges = [], groups = [], lanes = [], dock = [], humanItems = [];
+export function parentRunsToFlowGraph({ parent, parentTerm = null, runs = [], subAgents = [], presetsById = {}, presetsByRun = null, metasByRun = null, liveByAddr = null, probedModels = null, serversByTerminal = null, worktreesByCwd = null, paneByTerm = null, tabById = null, sliceBoards = null, cards = [], now = Date.now() } = {}) {
+  const nodes = [], edges = [], groups = [], lanes = [], dock = [];
   const summary = { working: 0, need: 0, humanItems: 0, fixing: 0, idle: 0, done: 0, runs: runs.length, subAgents: subAgents.length, roles: 0 };
   const poHarness = mergeProbedHarness(describeTerminalHarness(parentTerm), parent ? lookup(probedModels, parent) : null);
   const poCwd = parentTerm?.foreground?.cwd || parentTerm?.cwd || null;
@@ -309,9 +309,10 @@ export function parentRunsToFlowGraph({ parent, parentTerm = null, runs = [], su
     },
   };
   nodes.push(po);
+  const cardRuns = new Set(cards.flatMap(card => [card.source.run, ...card.linked.map(id => id.split(".")[0])]));
   const attention = run => {
     const board = lookup(sliceBoards, run.runId);
-    if ((board?.counts?.needsHuman ?? 0) > 0 || (board?.humanItems?.length ?? 0) > 0 || run.roles.some(r => r.status === "blocked")) return 0;
+    if ((board?.counts?.needsHuman ?? 0) > 0 || cardRuns.has(run.runId) || run.roles.some(r => r.status === "blocked")) return 0;
     if (run.roles.some(r => r.status === "working")) return 1;
     return 2;
   };
@@ -335,18 +336,6 @@ export function parentRunsToFlowGraph({ parent, parentTerm = null, runs = [], su
     const board = lookup(sliceBoards, runId);
     const slices = board?.slices ?? [];
     const sliceById = new Map(slices.map(sl => [sl.id, sl]));
-    const roleAddrById = new Map((run.roles ?? []).map(r => [r.id, r.address]));
-    for (const item of board?.humanItems ?? []) {
-      humanItems.push({
-        ...item,
-        runId,
-        presetId: run.presetId ?? null,
-        ownerAddress: (item.from && roleAddrById.get(item.from)) || parent || null,
-      });
-      summary.humanItems++;
-      summary.need++;
-      po.data.needs++;
-    }
     const instances = run.roles.map((entry, index) => {
       const { template, ord } = inferred ? { template: null, ord: 1 } : templateFor(templates, entry.id);
       const tIndex = template ? templates.indexOf(template) : templates.length;
@@ -842,20 +831,12 @@ export function parentRunsToFlowGraph({ parent, parentTerm = null, runs = [], su
     });
     summary.subAgents = subAgents.length + directServers.length;
   }
-  const liveRunIdSet = new Set(ordered.map(r => r.runId));
-  for (const item of endedHumanItems ?? []) {
-    if (!item || item.resolved || liveRunIdSet.has(item.runId)) continue;
-    humanItems.push({
-      ...item,
-      ended: true,
-      ownerAddress: parent || null,
-    });
-    summary.humanItems++;
-    summary.need++;
-    po.data.needs++;
-  }
+  // Runs and flow both use the same scoped, non-snoozed cards, never a second copy from events.jsonl.
+  summary.humanItems = cards.length;
+  summary.need += cards.length;
+  po.data.needs += cards.length;
   dock.sort((a, b) => a.rank - b.rank);
-  return { nodes, edges, groups, lanes, dock: dock.map(({ rank: _rank, ...row }) => row), humanItems, summary, errors: [] };
+  return { nodes, edges, groups, lanes, dock: dock.map(({ rank: _rank, ...row }) => row), cards, summary, errors: [] };
 }
 
 export const HUMAN_CATEGORY_META = {

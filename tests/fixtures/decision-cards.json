@@ -1,0 +1,234 @@
+{
+  "v": 1,
+  "cards": [
+    {
+      "v": 1,
+      "key": "ade:d3716a1ff5eda300a6297479f90b3ca9:b-00000000000000000000000000000001",
+      "owner": "ade",
+      "kind": "decision",
+      "category": "decision",
+      "state": "open",
+      "rev": "1f0c9a7be2d44c10",
+      "question": "주문 조회 지연을 어떤 방식으로 줄일까요?",
+      "context": null,
+      "options": [
+        {
+          "id": "0",
+          "label": "캐시",
+          "summary": "조회 결과를 60초 보관",
+          "gain": "p95가 90ms에서 30ms로 감소",
+          "cost": "최대 60초 지난 값이 보임",
+          "next": "Redis 키 설계 후 배포",
+          "revert": "플래그를 끄면 바로 복구"
+        },
+        {
+          "id": "1",
+          "label": "복합 인덱스",
+          "summary": "DB 인덱스 추가",
+          "gain": null,
+          "cost": null,
+          "next": null,
+          "revert": null
+        }
+      ],
+      "recommend": {
+        "id": "0",
+        "why": null
+      },
+      "while_pending": "hold",
+      "proceed_with": null,
+      "defer": {
+        "when": "12월 20일",
+        "what": "배포가 다음 주로 밀림"
+      },
+      "reason": null,
+      "importance": null,
+      "source": {
+        "run": null,
+        "slice": null,
+        "project_root": "/repo/shop",
+        "parent": null,
+        "from": "planner"
+      },
+      "recipient": {
+        "address": "t5mf",
+        "machine": null,
+        "created_ms": 1796711237885,
+        "name": "planner"
+      },
+      "report": {
+        "id": "d3716a1ff5eda300a6297479f90b3ca9",
+        "block": "b-00000000000000000000000000000001",
+        "title": "주문 조회 개선안",
+        "version": 6
+      },
+      "url": null,
+      "artifact": null,
+      "created_ms": 1797301642206,
+      "updated_ms": 1797301642206,
+      "answer": null,
+      "linked": [
+        "08c7b6.H2"
+      ]
+    },
+    {
+      "v": 1,
+      "key": "hc:08c7b6:H1",
+      "owner": "hc-team",
+      "kind": "decision",
+      "category": "decision",
+      "state": "answered",
+      "rev": "77aa01c3d2e4f590",
+      "question": "첫 화면 문구의 말투를 무엇으로 할까요?",
+      "context": "마케팅 페이지 첫 줄에 쓰입니다.",
+      "options": [
+        {
+          "id": "A",
+          "label": "해요체",
+          "summary": "기존 앱과 같음",
+          "gain": null,
+          "cost": null,
+          "next": null,
+          "revert": null
+        },
+        {
+          "id": "B",
+          "label": "합니다체",
+          "summary": "공지와 같음",
+          "gain": null,
+          "cost": null,
+          "next": null,
+          "revert": null
+        }
+      ],
+      "recommend": {
+        "id": "A",
+        "why": "앱 화면과 이어짐"
+      },
+      "while_pending": "proceed",
+      "proceed_with": "A",
+      "defer": null,
+      "reason": "preference",
+      "importance": 5,
+      "source": {
+        "run": "08c7b6",
+        "slice": "S4",
+        "project_root": "/repo/shop",
+        "parent": "t6fr",
+        "from": "coder"
+      },
+      "recipient": {
+        "address": "t6fr",
+        "machine": null,
+        "created_ms": 1797300000000,
+        "name": null
+      },
+      "report": null,
+      "url": null,
+      "artifact": null,
+      "created_ms": 1797301000000,
+      "updated_ms": 1797301900000,
+      "answer": {
+        "choice": "B",
+        "text": "공지와 맞춰 주세요",
+        "at_ms": 1797301900000,
+        "by": "human",
+        "delivery_id": "08c7b6.H1-1",
+        "delivery": {
+          "state": "sent",
+          "route": "notice-file",
+          "token": "5f0e6c1d2b3a49788899aabbccddeeff",
+          "claimed_ms": 1797301900500,
+          "age_ms": 1500,
+          "recipient": {
+            "address": "t6fr",
+            "machine": null,
+            "created_ms": 1797300000000
+          },
+          "comment": {
+            "exists": true,
+            "resolved": false,
+            "outdated": false
+          }
+        }
+      },
+      "linked": []
+    },
+    {
+      "v": 1,
+      "key": "hc:inbox:H7",
+      "owner": "hc-team",
+      "kind": "action",
+      "category": "auth",
+      "state": "open",
+      "rev": "90bb12ac34de5f61",
+      "question": "관리자 세션에 다시 로그인해 주세요.",
+      "context": null,
+      "options": [],
+      "recommend": null,
+      "while_pending": "proceed",
+      "proceed_with": null,
+      "defer": null,
+      "reason": "access",
+      "importance": null,
+      "source": {
+        "run": null,
+        "slice": null,
+        "project_root": "/repo/admin",
+        "parent": null,
+        "from": "claude"
+      },
+      "recipient": null,
+      "report": null,
+      "url": "https://example.com/login",
+      "artifact": null,
+      "created_ms": 1797301100000,
+      "updated_ms": 1797301100000,
+      "answer": null,
+      "linked": []
+    },
+    {
+      "v": 1,
+      "key": "ade:d3716a1ff5eda300a6297479f90b3ca9:form",
+      "owner": "ade",
+      "kind": "form",
+      "category": "decision",
+      "state": "open",
+      "rev": "ab54cd98ef761032",
+      "question": "응답할 항목 3개",
+      "context": null,
+      "options": [],
+      "recommend": null,
+      "while_pending": "hold",
+      "proceed_with": null,
+      "defer": null,
+      "reason": null,
+      "importance": null,
+      "source": {
+        "run": null,
+        "slice": null,
+        "project_root": "/repo/shop",
+        "parent": null,
+        "from": "planner"
+      },
+      "recipient": {
+        "address": "t5mf",
+        "machine": null,
+        "created_ms": 1796711237885,
+        "name": "planner"
+      },
+      "report": {
+        "id": "d3716a1ff5eda300a6297479f90b3ca9",
+        "block": "b-00000000000000000000000000000002",
+        "title": "주문 조회 개선안",
+        "version": 6
+      },
+      "url": null,
+      "artifact": null,
+      "created_ms": 1797301642206,
+      "updated_ms": 1797301642206,
+      "answer": null,
+      "linked": []
+    }
+  ]
+}

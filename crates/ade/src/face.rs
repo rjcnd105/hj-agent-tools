@@ -9,7 +9,7 @@ pub const VERSION: u32 = 2;
 pub const FILE: &str = "face.json";
 // The cache lifecycle is independent of the public face wire schema. Bump this
 // for interpretation changes before regenerating the locked face goldens.
-const PROJECTION: u32 = 2;
+const PROJECTION: u32 = 3;
 
 #[derive(Deserialize, Serialize)]
 pub struct CachedFace {

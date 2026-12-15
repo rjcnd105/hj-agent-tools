@@ -72,9 +72,6 @@ import {
   factList,
   flushInboxCommand,
   flushPoCommand,
-  humanAdd,
-  humanList,
-  humanResolve,
   inboxCommand,
   leaseCommand,
   metaAuditCommand,
@@ -87,6 +84,7 @@ import {
   waiveList,
   workCommand,
 } from './lib/ops.mjs';
+import { humanAdd, humanDeliver, humanList, humanMirror, humanResolve, humanShow, teamHuman } from './lib/human.mjs';
 
 export {
   EFFORT_ORDER,
@@ -228,7 +226,7 @@ const usage = `Usage: hc-team <schema|seed|preset|overlay|roles|routes|models|ma
   + `Close: close <S#> "<reason>" [--run <runId>] [--from <parent>]\n`
   + `Blackboard: board [runId] [--slice <S#>] [--all] [--json] | inbox [--role <id|parent>] [--pop] [--run <runId>] [--json] | flush-po [--run <runId>] [--force] [--json] | report ["<summary>" | --stdin | --file <path>] [--slice <S#>] [--run <runId>]\n`
   + `Facts & Waivers: fact add "<fact>" [--key <k>] [--scope <glob>] [--run <runId>] | fact list [--all] [--run <runId>] | fact clear <F#|key> [--run <runId>] | waive add "<pattern>" [--owner <S#>] [--reason "<why>"] [--run <runId>] | waive list [--all] [--run <runId>] | waive clear <W#|S#|pattern> [--run <runId>]\n`
-  + `Human: human add "<summary>" [--category decision|auth|secret|permission|verify|other] [--importance <0-10>] [--context "<why it matters to user>"] [--options "A: ... — ... | B: ... — ..."] [--recommend "<id — why>"] [--resume "<PO resumption packet>"] [--resume-file <path>] [--action "<what user must do>"] [--impact "<what was skipped>"] [--slice <S#>] [--url <url>] [--artifact <path>] [--run <runId>] [--from <role|parent>] | human resolve <H#> ["<note>"] [--choice <id>] [--dismiss] [--notify-parent] [--run <runId>] | human list [--all] [--run <runId>]\n`
+  + `Human: human add "<summary>" [--reason preference|scope|authority|irreversible|access] [--while-pending hold|proceed] [--proceed-with ID] [--report id[#block]] [--standalone] [--category decision|auth|secret|permission|verify|other] [--importance <0-10>] [--context "<why it matters to user>"] [--options "A: ... — ... | B: ... — ..."] [--recommend "<id — why>"] [--resume "<PO resumption packet>"] [--resume-file <path>] [--action "<what user must do>"] [--impact "<what was skipped>"] [--slice <S#>] [--url <url>] [--artifact <path>] [--run <runId>] [--from <role|parent>] | human resolve <H#> ["<note>"] [--choice <id>] [--dismiss] [--notify-parent] [--run <runId>] [--rev R] [--replace ID] [--via agent] | human list [--all] [--run <runId>] [--cards --state all|active|open|answered|done|dismissed] | human deliver claim|status|refresh|release|sent|delivered <id> [--token T] [--expected-token T] [--route R] [--recipient JSON] | human show <id> --for-agent | human mirror <run.H#>=<id> ...\n`
   + `Decision: decision log "<topic>" --importance <3-10> --decision "<chosen>" [--by po|advisor|human|<role>] [--why "<rationale>"] [--options "<alternatives>"] [--slice <S#>] [--human <H#>] [--run <runId>] | decision list [--run <runId>] [--cwd <dir>] [--all-runs] [--min-importance <n>] [--by <who>] | decision export [--run <runId>] [--json]\n`
   + `Meta / RSI: meta-audit [runId] [--no-hindsight] [--json] | meta-retro [runId] [--write] [--no-hindsight] [--json] | meta-ledger add "<rootCause>" [--cwd <dir>] [--target "<path>"] [--edit "<change>"] [--predicted "<delta>"] [--before "<metrics>"] [--after "<metrics>"] [--model-route "<route>"] [--verdict keep|revert|pending] [--run <runId>] | meta-ledger resolve <SIM-id> --verdict keep|revert [--observed-after "<metrics>"] [--edit "<note>"] [--cwd <dir>] [--run <runId>] | meta-ledger list [--cwd <dir>] [--run <runId>] [--verdict keep|revert|pending] [--limit <n>] [--json]\n`
   + `Status / MCP: status [runId] [--all-slices] [--json] | mcp\n`;
@@ -279,9 +277,13 @@ async function main(rawArgs) {
     'waive add': { owner: 'value', slice: 'value', reason: 'value', run: 'value', from: 'value' },
     'waive list': { run: 'value', all: 'flag' },
     'waive clear': { reason: 'value', run: 'value', from: 'value' },
-    'human add': { category: 'value', importance: 'value', context: 'value', options: 'value', recommend: 'value', resume: 'value', 'resume-file': 'value', action: 'value', impact: 'value', slice: 'value', url: 'value', artifact: 'value', key: 'value', run: 'value', from: 'value' },
-    'human resolve': { choice: 'value', dismiss: 'flag', 'notify-parent': 'flag', run: 'value', from: 'value' },
-    'human list': { all: 'flag', 'all-runs': 'flag', cwd: 'value', run: 'value' },
+    'human add': { standalone: 'flag', reason: 'value', why: 'value', 'while-pending': 'value', 'proceed-with': 'value', report: 'value', category: 'value', importance: 'value', context: 'value', options: 'value', recommend: 'value', resume: 'value', 'resume-file': 'value', action: 'value', impact: 'value', slice: 'value', url: 'value', artifact: 'value', key: 'value', run: 'value', from: 'value' },
+    'human deliver': { token: 'value', 'expected-token': 'value', route: 'value', recipient: 'value' },
+    'human show': { 'for-agent': 'flag', 'alternate-recipient': 'flag' },
+    'human mirror': {},
+    'human mcp': {},
+    'human resolve': { rev: 'value', replace: 'value', via: 'value', choice: 'value', dismiss: 'flag', 'notify-parent': 'flag', run: 'value', from: 'value' },
+    'human list': { cards: 'flag', state: 'value', all: 'flag', 'all-runs': 'flag', cwd: 'value', run: 'value' },
     'decision log': { importance: 'value', decision: 'value', by: 'value', why: 'value', options: 'value', slice: 'value', human: 'value', force: 'flag', run: 'value', from: 'value' },
     'decision list': { run: 'value', cwd: 'value', 'all-runs': 'flag', 'min-importance': 'value', by: 'value' },
     'decision export': { run: 'value' },
@@ -312,12 +314,12 @@ async function main(rawArgs) {
     const positional = parseOptions(args, specs[action], options, jsonInput);
     if (options.help) { process.stdout.write(usage); return; }
     const hasExternalText = Boolean(options.stdin || options.file !== undefined);
-    const min = ['send', 'ready'].includes(action)
+    const min = action === 'human deliver' ? 2 : ['send', 'ready'].includes(action)
       ? (hasExternalText ? 1 : 2)
       : ['report', 'fact add'].includes(action)
         ? (hasExternalText ? 0 : 1)
-        : ['overlay show', 'overlay remove', 'overlay save', 'preset get', 'preset delete', 'update-project', 'launch', 'fallback', 'refresh', 'close', 'human add', 'human resolve', 'decision log', 'fact clear', 'waive add', 'waive clear', 'meta-ledger add', 'meta-ledger resolve', 'stop'].includes(action) ? 1 : 0;
-    const max = ['ready', 'lease check'].includes(action) ? Infinity : ['status', 'board', 'report', 'fact add', 'meta-audit', 'meta-retro', 'tune', 'broker', 'terminals', 'lease acquire', 'lease renew', 'lease release', 'work renew', 'work complete'].includes(action) ? 1 : ['send', 'close', 'human resolve', 'work enqueue'].includes(action) ? 2 : min;
+        : ['overlay show', 'overlay remove', 'overlay save', 'preset get', 'preset delete', 'update-project', 'launch', 'fallback', 'refresh', 'close', 'human add', 'human show', 'human mirror', 'human resolve', 'decision log', 'fact clear', 'waive add', 'waive clear', 'meta-ledger add', 'meta-ledger resolve', 'stop'].includes(action) ? 1 : 0;
+    const max = ['ready', 'lease check', 'human mirror'].includes(action) ? Infinity : ['status', 'board', 'report', 'fact add', 'meta-audit', 'meta-retro', 'tune', 'broker', 'terminals', 'lease acquire', 'lease renew', 'lease release', 'work renew', 'work complete'].includes(action) ? 1 : ['send', 'close', 'human resolve', 'work enqueue'].includes(action) ? 2 : min;
     if (positional.length < min || positional.length > max) throw new CliError(`Usage: hc-team ${action}${min >= 1 ? ' <id>' : ''}${min === 2 ? ' "<summary>"' : ''} [options]`);
     const [id, summary] = positional;
     let result, output;
@@ -824,6 +826,19 @@ async function main(rawArgs) {
         await runMcpServer();
         return;
       }
+      case 'human mcp':
+        result = await teamHuman(await presetInput(options, true));
+        break;
+      case 'human deliver':
+        result = await humanDeliver(id, summary, options);
+        if (id !== 'status') output = id === 'claim' ? result.token : '';
+        break;
+      case 'human show':
+        result = output = await humanShow(id, options);
+        break;
+      case 'human mirror':
+        result = await humanMirror(positional);
+        break;
       case 'human add':
         result = await humanAdd(id, options);
         output = `Queued ${result.id} [${result.category}] (${result.runId}): ${result.summary}`;
@@ -834,6 +849,7 @@ async function main(rawArgs) {
         break;
       case 'human list':
         result = await humanList(options);
+        if (options.cards) break;
         output = result.items.length
           ? result.items.map(i => `${i.id}\t[${i.category}${i.importance != null ? ` ${i.importance}/10` : ''}]\t${i.resolved ? (i.dismissed ? 'dismissed' : 'resolved') : 'open'}\t${i.from ?? '-'}\t${i.summary}`).join('\n')
           : 'No human action items';

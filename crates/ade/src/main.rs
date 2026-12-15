@@ -1,3 +1,4 @@
+mod decision_cli;
 mod face;
 mod media;
 mod model;
@@ -142,6 +143,8 @@ enum Action {
     /// Add and manage pins or whole-report feedback.
     #[command(subcommand)]
     Comment(CommentAction),
+    /// List and answer published decisions, or deliver submitted forms.
+    Decision(decision_cli::Command),
     /// Record and read decisions, questions, and publication history.
     #[command(subcommand)]
     Log(LogAction),
@@ -370,6 +373,12 @@ enum DeliveryAction {
         id: String,
         #[arg(long, value_enum)]
         route: Option<comments::DeliveryRoute>,
+        /// JSON identity of the actual target: address, machine, created_ms.
+        #[arg(long)]
+        recipient: Option<String>,
+        /// Take over only this exact expired claim, never a released or replaced one.
+        #[arg(long)]
+        expected_token: Option<String>,
     },
     /// Read a message's delivery and comment state without updating the store.
     Status {
@@ -406,8 +415,21 @@ struct DeliveryClaim {
 fn deliver(root: &Path, action: DeliveryAction) -> Result<()> {
     use comments::DeliveryUpdate;
     let (claim, update) = match action {
-        DeliveryAction::Claim { id, route } => {
-            println!("{}", comments::claim(root, &id, route)?);
+        DeliveryAction::Claim {
+            id,
+            route,
+            recipient,
+            expected_token,
+        } => {
+            let recipient = recipient
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .context("invalid --recipient")?;
+            println!(
+                "{}",
+                comments::claim(root, &id, route, recipient, expected_token.as_deref())?
+            );
             return Ok(());
         }
         DeliveryAction::Status { id, json: _ } => {
@@ -712,6 +734,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 print!("{list}");
             }
         }
+        Action::Decision(cmd) => cmd.run(&store_path(cli.store)?)?,
         Action::View { id, cache, json } => {
             let view = store::view(&store_path(cli.store)?, &id, cache.as_deref())?;
             output(&view, json)?;

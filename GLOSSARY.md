@@ -43,3 +43,13 @@ _Avoid_: Setup, onboarding, scaffold
 **Overlay**:
 hj-team's **Project Data**: the part of a team preset that differs in one **Project**.
 _Avoid_: Project preset
+
+### Decisions
+
+**Decision Inbox**:
+The **Mod** that gathers every **Decision Card** from all runs, standalone sessions and reports for one person to answer. Its screen name is 결정함.
+_Avoid_: Mailbox, notification center, 사람 확인 필요
+
+**Outbox**:
+The answered **Decision Cards** whose agent has not yet confirmed receipt. Its screen name is 전달 대기.
+_Avoid_: Queue, pending decisions

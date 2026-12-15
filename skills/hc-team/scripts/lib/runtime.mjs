@@ -36,6 +36,7 @@ import {
   atomicWrite,
   effectivePoNotify,
   exec,
+  humanPath,
   messageOf,
   oneLine,
   parentLabel,
@@ -49,8 +50,10 @@ import {
   runsDir,
   serverLabel,
   statFile,
+  withFileLock,
   worktreePath,
 } from './core.mjs';
+export { withFileLock };
 import {
   loadMachineConfigSync,
   readSnapshot,
@@ -59,6 +62,10 @@ import {
 } from './presets.mjs';
 import { parseDiffNumstat, parseGitPatchStat } from './projections.mjs';
 
+// As in Herdr's agent-delivery.js, only a documented hc send exit code
+// paired with its JSON error kind proves that no input was submitted.
+const sendRefusals = new Map([[3, 'not_found'], [9, 'blocked'], [10, 'status_mismatch'], [11, 'finished']]);
+
 export function hc(args, { timeout = 65000 } = {}) {
   const child = exec(resolveExecutable('hc', process.cwd(), { skipShellProbe: true }), args, { timeout, maxBuffer: 8 * 1024 * 1024 });
   child.child.stdin?.on('error', () => {});
@@ -66,6 +73,10 @@ export function hc(args, { timeout = 65000 } = {}) {
   return child.then(({ stdout }) => stdout, error => {
     const detail = error.stderr?.trim() || error.stdout?.trim() || (error.killed ? 'timed out' : error.code);
     const failure = new CliError(`hc ${args[0]}: ${detail || 'failed'}`);
+    if (args[0] === 'send' && sendRefusals.has(error.code)) {
+      try { failure.refusedBeforeSend = JSON.parse(error.stderr)?.error?.kind === sendRefusals.get(error.code); }
+      catch { /* An unrecognized response leaves submission uncertain. */ }
+    }
     try { failure.response = JSON.parse(error.stdout); } catch { /* Not a JSON response. */ }
     throw failure;
   });
@@ -463,12 +474,17 @@ function looksUnsubmitted(screen, text) {
   return tail.some(line => /^\s*[❯›>]\s/.test(line) && line.includes(needle));
 }
 
-export async function deliver(address, text) {
-  const result = await hcJson(['send', '--json', '--', address, text]).catch(error => {
+export async function deliver(address, text, { idleOnly = false } = {}) {
+  const condition = idleOnly ? ['--if', 'idle'] : [];
+  const options = idleOnly ? { timeout: 5000 } : undefined;
+  const result = await hcJson(['send', '--json', ...condition, '--', address, text], options).catch(error => {
     if (error.response?.started === false) return error.response;
     throw error;
   });
   if (result.started === false) {
+    // A submitted prompt is not a refusal. Never send an unconditional key
+    // after a conditional paste: the terminal may already be busy.
+    if (idleOnly) return { sent: true, started: false, reason: 'submitted; did not enter working state' };
     // Some interactive TUIs (notably Claude Code) occasionally swallow Enter after bracketed paste.
     // Check the terminal screen before retrying Enter so we never double-submit an accepted prompt.
     const screen = await hc(['read', address], { timeout: 2000 }).catch(() => '');
@@ -536,7 +552,7 @@ export async function listOverlayTools(overlayDir) {
 }
 
 export async function readAllEvents(runId) {
-  const path = join(runPath(runId), 'events.jsonl');
+  const path = join(humanPath(runId), 'events.jsonl');
   const text = await readFile(path, 'utf8').catch(error => {
     if (error.code === 'ENOENT') return '';
     throw error;
@@ -553,8 +569,14 @@ export async function readRunBlackboard(runId, { hasParent = true, persist = tru
 export async function appendRunEvents(runId, records, { hasParent = true } = {}) {
   const list = Array.isArray(records) ? records : [records];
   if (!list.length) return;
-  const runDir = runPath(runId);
+  const runDir = humanPath(runId);
   await appendFile(join(runDir, 'events.jsonl'), list.map(r => `${JSON.stringify(r)}\n`).join(''), { mode: 0o600 });
+  if (list.some(r => r.kind?.startsWith('human-'))) {
+    // The append is durable. Cache failures must not invite a duplicate mutation.
+    const { refreshHumanIndex } = await import('./human-index.mjs');
+    await refreshHumanIndex(runId).catch(err => process.stderr.write(`Warning: human index: ${messageOf(err)}\n`));
+  }
+  if (runId === 'inbox') return;
   const loaded = await loadBlackboard(runDir, { runId, hasParent, persist: true }).catch(() => null);
   const poTrigger = list.some(r => r.kind === 'po-inbox')
     || (list.some(r => ['tune', 'close', 'result'].includes(r.kind)) && (loaded?.state?.poInbox?.length ?? 0) > 0);
@@ -747,74 +769,6 @@ export async function resolvePreviewUrl({ urlOption, noPreview, preset, runId, f
   throw new CliError(`No preview URL found for run ${runId} (checked overlay preview.url, run servers, and listeners under ${projectRoot}); start a dev server, pass --url <url>, or pass --no-preview for non-UI slices`);
 }
 
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === 'EPERM';
-  }
-}
-
-export async function withFileLock(lockPath, fn, busyMessage = 'Operation is already in progress', { waitMs = 0, staleMs = 15000 } = {}) {
-  let lock;
-  let ownedIno = null;
-  const deadline = waitMs > 0 ? Date.now() + waitMs : 0;
-  const token = `${process.pid}:${Date.now()}:${randomBytes(6).toString('hex')}`;
-  try {
-    while (true) {
-      try {
-        lock = await open(lockPath, 'wx', 0o600);
-        await lock.writeFile(`${process.pid}\n${Date.now()}\n${token}\n`, 'utf8').catch(() => {});
-        ownedIno = (await lock.stat().catch(() => null))?.ino ?? null;
-        break;
-      } catch (error) {
-        if (error.code !== 'EEXIST') throw error;
-        // Stale-PID recovery serialized via reclaim side-lock + inode re-check so two waiters NEVER unlink a freshly acquired lock!
-        const st = await stat(lockPath).catch(() => null);
-        if (st && (Date.now() - st.mtimeMs) > staleMs) {
-          const reclaimPath = `${lockPath}.reclaim`;
-          const reclaimHandle = await open(reclaimPath, 'wx', 0o600).catch(() => null);
-          if (reclaimHandle) {
-            try {
-              const st2 = await stat(lockPath).catch(() => null);
-              if (st2 && st2.ino === st.ino && (Date.now() - st2.mtimeMs) > staleMs) {
-                const raw = await readFile(lockPath, 'utf8').catch(() => '');
-                const holderPid = Number.parseInt(raw.split('\n')[0] ?? '', 10);
-                if (!Number.isInteger(holderPid) || !isPidAlive(holderPid)) {
-                  await unlink(lockPath).catch(() => {});
-                }
-              }
-            } finally {
-              await reclaimHandle.close().catch(() => {});
-              await unlink(reclaimPath).catch(() => {});
-            }
-            continue;
-          }
-          // Clean up abandoned reclaim side-lock if older than staleMs
-          const rst = await stat(reclaimPath).catch(() => null);
-          if (rst && (Date.now() - rst.mtimeMs) > staleMs) {
-            await unlink(reclaimPath).catch(() => {});
-          }
-        }
-        if (!deadline || Date.now() >= deadline) throw new CliError(busyMessage);
-        await delay(25);
-      }
-    }
-    return await fn();
-  } finally {
-    if (lock) {
-      try { await lock.close(); } finally {
-        const curStat = await stat(lockPath).catch(() => null);
-        if (curStat && (ownedIno == null || curStat.ino === ownedIno)) {
-          await unlink(lockPath).catch(error => { if (error.code !== 'ENOENT') throw error; });
-        }
-      }
-    }
-  }
-}
-
 export function formatIdentityLabel(idn) {
   if (!idn) return 'unknown';
   return [idn.model || idn.harness, idn.effort].filter(Boolean).join(' ') || idn.harness || 'unknown';
@@ -900,14 +854,24 @@ async function tailEvents(runId, count = 20) {
   }
 }
 
-export async function resolveRunContextForEvent(options, { allowHumanFrom = false } = {}) {
-  const terminals = await listTerminals().catch(() => []);
-  const self = terminals.find(t => t.address === process.env.HC_TERMINAL_ID);
+export async function resolveRunContextForEvent(options, { allowHumanFrom = false, allowInbox = false } = {}) {
+  // A failed lookup must never turn a team caller into a standalone agent.
+  const caller = process.env.HC_TERMINAL_ID;
+  const terminals = await listTerminals(undefined, { preferBroker: !allowInbox }).catch(error => {
+    if (allowInbox && caller) throw error;
+    return [];
+  });
+  const self = terminals.find(t => t.address === caller);
+  if (allowInbox && caller && !self) throw new CliError('Cannot identify the calling terminal: ' + caller);
   let runId = options.run ?? self?.labels?.[runLabel];
   if (!runId && self) {
     const ownedRuns = parentLiveRuns(terminals, self.address);
     if (ownedRuns.length === 1) runId = ownedRuns[0];
     else if (ownedRuns.length > 1) throw new CliError(`Multiple live runs for parent (${ownedRuns.join(', ')}); pass --run <runId>`);
+  }
+  if (allowInbox && (runId === 'inbox' || !runId)) {
+    return { runId: 'inbox', runDir: humanPath('inbox'), meta: null, terminals, self, runParent: null,
+      from: self?.name || self?.address || 'agent' };
   }
   if (!runId) throw new CliError('Cannot infer run; pass --run <runId>');
   assertRunId(runId);

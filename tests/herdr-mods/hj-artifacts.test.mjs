@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { MOD, Pages, authorKey, gridMetrics, gridRows, listArgs, liveAuthors, nearEnd, splitRows, tabAction }
   from "../../herdr/hj-artifacts/model.js";
@@ -214,10 +214,12 @@ async function gridHarness() {
   const source = new URL("../../herdr/hj-artifacts/main.js", import.meta.url);
   const data = (js) => `data:text/javascript;base64,${Buffer.from(js).toString("base64")}`;
   const hostModule = data(`
-    export const state = {};
+    export const state = { shared: new Map(), badges: [], alerts: [], starts: 0, stops: 0 };
+    export const setShared = (k, v) => state.shared.set(k, v), shared = k => state.shared.get(k);
+    export const setBadge = (n) => state.badges.push(n), notify = n => state.alerts.push(n);
     export const spaces = () => [state.space], panes = () => state.panes;
     export const focused = () => state.focus, machines = () => [];
-    export const window = () => ({ visible: true }), checking = () => false, theme = () => ({});
+    export const window = () => ({ visible: state.visible !== false }), checking = () => Boolean(state.checking), theme = () => ({});
     export const appHome = () => "/test/app";
     export const watchFolder = (store) => {
       let resolve;
@@ -227,10 +229,10 @@ async function gridHarness() {
       if (state.missing) throw Error("missing");
       return pending;
     };
-    export const props = () => state.props, home = () => "/test/home", shared = () => 0;
-    export const agents = null, closeOverlay = null, exec = null,
-      layout = null, nextCommand = () => state.commands.shift() ?? new Promise(() => {}), pickFolder = null, readTextFile = null,
-      run = (...args) => state.runs.push(args), setShared = null, terminals = null, writeTextFile = null;
+    export const props = () => state.props, home = () => "/test/home";
+    export const agents = null, closeOverlay = () => {}, exec = null,
+      layout = () => state.layout, nextCommand = () => state.commands.shift() ?? new Promise(() => {}), pickFolder = null, readTextFile = null,
+      run = (...args) => state.runs.push(args), terminals = null, writeTextFile = null;
   `);
   const ui = data(`
     export class View {}
@@ -248,7 +250,7 @@ async function gridHarness() {
     }
     export const InputState = { new: () => ({ on() {}, blur() {}, release() {} }) };
     export const ScrollHandle = { new: () => ({ scroll_to_item() {}, release() {} }) };
-    export const div = v_flex, h_flex = v_flex, svg = null, image = null, Input = null;
+    export const div = v_flex, h_flex = v_flex, svg = v_flex, image = null, Input = null;
   `);
   const paths = { herdr: hostModule, "gpui-kit": ui, "gpui-base": ui,
     "./scroller.js": data("export class Scroller {}"), "./viewer.js": data(`export class Viewer {
@@ -257,7 +259,13 @@ async function gridHarness() {
       release() { this.released = true; }
     }`),
     "./card-face.js": data("export function renderFace() {}"),
-    "./comment-delivery.js": data("export class CommentDelivery {}") };
+    "./decision-card.js": new URL("../lib/decision-card.js", source).href,
+    "./decision-inbox.js": data(`import {state} from "${hostModule}";
+      export const createDecisionInbox = (options) => {
+        state.options = options;
+        return { start: () => state.starts++, stop: () => state.stops++, snapshot: () => state.snapshot };
+      };`),
+    "./comment-delivery.js": data("export class CommentDelivery {} export const createDecisionDeliveries = () => ({ade:{},'hc-team':{}});") };
   const mod = readFileSync(source, "utf8").replace(/from "([^"]+)"/g, (_import, name) =>
     `from ${JSON.stringify(paths[name] ?? (name.startsWith("./")
       ? new URL(["./mod-config.js", "./shown.js"].includes(name) ? `../lib/${name.slice(2)}` : name, source).href
@@ -266,6 +274,173 @@ async function gridHarness() {
   const { state } = await import(hostModule);
   return { Grid, state };
 }
+
+test("a deep link selects the current report tab and exactly one visible grid consumes the block", async () => {
+  const { Grid, state } = await gridHarness();
+  const key = "hj-artifacts.open";
+  const request = { id: "report", block: "b-1", nonce: 1 };
+  state.shared.set(key, request);
+  state.shared.set("hj-artifacts.previous.s", "other");
+  Object.assign(state, { runs: [], props: { overlay: "popup" }, focus: { tab: "reports" },
+    space: { id: "s", active: true, tabs: [{ id: "other" }, { id: "reports", active: true }] },
+    panes: [{ pane: "p", tab: "reports", mod: MOD }] });
+  const tasks = [], opens = [];
+  const cx = { timer: { after: (_ms, cb) => tasks.push(cb) } };
+  const grid = (tabId) => Object.assign(new Grid(), { p: {}, tabId, location: { store: "/s" },
+    open: (row, _cx, { block }) => opens.push([tabId, row.id, block]) });
+  const a = grid("reports"), b = grid("reports"), hidden = grid("other");
+  a.consumeLink(cx);
+  assert.equal(tasks.length, 0, "the grid must not steal the signal before the launcher");
+  new Grid().init(null, cx);
+  assert.deepEqual(state.runs, [["tab.select", { id: "reports" }]]);
+  for (const pane of [hidden, a, b, a]) pane.consumeLink(cx);
+  for (const task of tasks.splice(0)) task(cx);
+  assert.equal(state.shared.get(key), null);
+  assert.deepEqual(opens, [["reports", request.id, request.block]]);
+  const memo = new Map([["memo", "편집 중"]]);
+  a.viewer = { row: { id: request.id }, formInputs: memo, release() { memo.clear(); }, comments: {} };
+  a.focusGrid = a.refreshCurrent = () => {};
+  a.open = () => a.releaseViewer();
+  for (const block of [null, "b-2"]) {
+    state.shared.set(key, { ...request, block, nonce: block ? 3 : 2 });
+    new Grid().init(null, cx);
+    a.consumeLink(cx);
+    for (const task of tasks.splice(0)) task(cx);
+    assert.equal(state.shared.get(key), null);
+    assert.equal(memo.get("memo"), "편집 중", "report-only and block links both preserve unsaved form edits");
+    assert.equal(a.viewer.targetBlock ?? null, block);
+  }
+  state.shared.clear();
+  state.props = null;
+});
+
+test("only the report button owns the Dock badge", () => {
+  const root = new URL("../../herdr/", import.meta.url);
+  const owners = readdirSync(root, { recursive: true }).filter((path) =>
+    path.endsWith(".js") && /\bsetBadge\s*\(/.test(readFileSync(new URL(path, root), "utf8")));
+  assert.deepEqual(owners, ["hj-artifacts/main.js"]);
+});
+
+test("only the report button joins background coordination; the grid retains history for manual delivery", async () => {
+  const { Grid, state } = await gridHarness();
+  for (const role of ["grid", "button"]) {
+    const pane = Object.assign(new Grid(), { role, location: { store: "/reports", cli: "ade" } });
+    pane.createInbox();
+    assert.equal(state.options.coordinated, role === "button");
+    assert.equal(state.options.history, role === "grid");
+    pane.stopInbox();
+  }
+});
+
+test("alert settings survive editing and saving the report settings without restarting the grid client", async () => {
+  const { Grid, state } = await gridHarness();
+  const values = { store: "/reports", cli: "/tools/ade", readingFlow: "step", readingRuler: true,
+    decisionBadge: false, decisionToast: true };
+  const input = () => ({ set_value(text) { this.text = text; }, value() { return this.text; }, blur() {} });
+  let saved;
+  const pane = Object.assign(new Grid(), {
+    role: "grid", p: {}, values, location: { store: values.store, cli: values.cli },
+    settingsInputs: { store: input(), cli: input() }, filter: input(), handle: { focus() {} },
+    config: { async save(data) { saved = data; } },
+  });
+  pane.createInbox();
+  const inbox = pane.inbox;
+  let task;
+  const cx = { notify() {}, spawn(fn) { task = fn(cx); } };
+  pane.openSettings(cx);
+  assert.equal(pane.settingsReading.decisionBadge, false);
+  pane.settingsReading.decisionToast = false;
+  pane.saveSettings(cx);
+  await task;
+  assert.deepEqual(saved, { ...values, decisionToast: false });
+  assert.equal(pane.inbox, inbox);
+  state.shared.clear();
+});
+
+test("toast receipts keep snoozed revisions and survive failed reads but drop closed and replaced revisions", async t => {
+  const { Grid, state } = await gridHarness();
+  t.after(() => state.shared.clear());
+  const { groupCards, countCards, triageKey } = await import("../../herdr/lib/decision-card.js");
+  const [first] = JSON.parse(readFileSync(new URL("../fixtures/decision-cards.json", import.meta.url))).cards;
+  const second = { ...first, key: "ade:r:b" };
+  const pane = Object.assign(new Grid(), { role: "button", values: {}, location: { store: "/reports" } });
+  state.shared.clear();
+  state.alerts = [];
+  pane.createInbox();
+  const change = (cards, triage = {}, errors = []) => state.options.onChange({
+    cards, errors, groups: groupCards(cards, triage), counts: countCards(cards, triage), triage,
+  });
+  const seen = () => Object.keys(state.shared.get("hj-artifacts.decision-toasts")).sort();
+  change([first, second]);
+  pane.updateAlerts({ counts: { open: 0 }, groups: groupCards([]), triage: {} }); // empty before first read
+  change([], {}, ["ade: unavailable"]);
+  assert.deepEqual(seen(), [first, second].map(triageKey).sort());
+  change([first], { [triageKey(first)]: { until: Date.now() + 60000 } });
+  assert.deepEqual(seen(), [triageKey(first)]);
+  change([first]);
+  assert.equal(state.alerts.length, 1);
+  const updated = { ...first, rev: "updated" };
+  change([updated]);
+  assert.deepEqual(seen(), [triageKey(updated)]);
+  assert.equal(state.alerts.length, 2);
+  change([]);
+  assert.deepEqual(seen(), []);
+});
+
+test("the report button updates Dock and toasts while hidden and keeps decision delivery alive with both alerts disabled", async () => {
+  const { Grid, state } = await gridHarness();
+  const { groupCards, countCards, triageKey } = await import("../../herdr/lib/decision-card.js");
+  const [first] = JSON.parse(readFileSync(new URL("../fixtures/decision-cards.json", import.meta.url))).cards;
+  const snoozed = { ...first, key: "ade:report:later" };
+  const triage = { [triageKey(snoozed)]: { until: Date.now() + 60000 } };
+  const tree = { children: [{ content: { mod: MOD, props: { role: "button" } } }] };
+  const snap = cards => ({ groups: groupCards(cards, triage), counts: countCards(cards, triage), triage });
+  const snapshot = snap([first, snoozed, { ...first, key: "ade:r:p", while_pending: "proceed" }]);
+  Object.assign(state, { visible: false, layout: tree, snapshot, starts: 0, stops: 0, alerts: [], badges: [],
+    space: { id: "s", active: true, tabs: [] }, panes: [] });
+  const make = () => Object.assign(new Grid(), { role: "button", values: {}, location: { store: "/s" }, syncConfig() {} });
+  const button = make(), cx = { notify() { assert.fail("no hidden repaint"); } };
+  button.render(cx);
+  assert.equal(state.starts, 1);
+  assert.notEqual(state.options.delivery.ade, state.options.delivery["hc-team"]);
+  state.options.onChange(snapshot, cx);
+  state.options.onChange(snapshot, cx);
+  assert.deepEqual(state.badges, ["2"]);
+  assert.equal(state.alerts.length, 1);
+  assert.deepEqual(state.alerts[0].action, { name: "mod.open", args: { name: "hj-inbox" } });
+  button.close();
+  const restart = make();
+  restart.render(cx);
+  state.options.onChange(snapshot, cx);
+  assert.equal(state.alerts.length, 1, "same revision was already notified");
+  state.options.onChange(snap([{ ...first, rev: "new" }]), cx);
+  assert.equal(state.alerts.length, 2);
+  assert.equal(state.alerts[1].body, first.question);
+  const batch = snap(Array.from({ length: 5 }, (_, i) => ({ ...first, key: `ade:r:${i}`, question: "private" })));
+  state.options.onChange(batch, cx);
+  state.options.onChange(batch, cx);
+  assert.equal(state.alerts.length, 3);
+  assert.equal(state.alerts[2].title, "결정 필요 5건");
+  assert.ok(!JSON.stringify(state.alerts[2]).includes("private"));
+  state.options.onChange(snap([{ ...first, rev: "access", reason: "access", question: "private" }]), cx);
+  assert.ok(!JSON.stringify(state.alerts).includes("private"));
+  state.options.onChange(snap([{ ...first, rev: "key", question: "API key: private" }]), cx);
+  assert.ok(!JSON.stringify(state.alerts).includes("private"));
+  const alerted = state.alerts.length;
+  state.options.onChange(snap([]), cx);
+  assert.equal(state.badges.at(-1), null);
+  restart.values = { decisionBadge: false, decisionToast: false };
+  restart.render(cx);
+  state.options.onChange(snap([{ ...first, rev: "silent" }]), cx);
+  assert.equal(state.badges.at(-1), null);
+  assert.equal(state.alerts.length, alerted);
+  assert.equal(state.stops, 1);
+  state.layout = { children: [] };
+  restart.render(cx);
+  assert.equal(state.stops, 2);
+  state.visible = true;
+  state.shared.clear();
+});
 
 test("a direct open uses the grid's init-owned document even when config finishes before the first layout", async (t) => {
   const { Grid, state } = await gridHarness();

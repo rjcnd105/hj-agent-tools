@@ -8,6 +8,71 @@
     "model": "qa",
     "name": null
   },
+  "decisions": [
+    {
+      "answer": null,
+      "artifact": null,
+      "category": "decision",
+      "context": null,
+      "created_ms": 1796712345000,
+      "defer": {
+        "what": "변경 없이 유지",
+        "when": "12/12"
+      },
+      "importance": null,
+      "key": "ade:all-kinds-v2:b8",
+      "kind": "decision",
+      "linked": [],
+      "options": [
+        {
+          "cost": null,
+          "gain": null,
+          "id": "0",
+          "label": "점진 배포",
+          "next": null,
+          "revert": null,
+          "summary": "읽기 요청부터 반영하고 쓰기 요청은 보류"
+        },
+        {
+          "cost": null,
+          "gain": null,
+          "id": "1",
+          "label": "보류",
+          "next": null,
+          "revert": null,
+          "summary": "지연이 개선되지 않는다"
+        }
+      ],
+      "owner": "ade",
+      "proceed_with": null,
+      "question": "어떤 방식으로 적용할까",
+      "reason": null,
+      "recipient": null,
+      "recommend": {
+        "id": "0",
+        "why": null
+      },
+      "report": {
+        "block": "b8",
+        "id": "all-kinds-v2",
+        "title": "재시도를 한 번만 허용하면 정상 요청을 살릴 수 있다",
+        "version": 1
+      },
+      "rev": "5779d8126bda6e1d",
+      "source": {
+        "from": null,
+        "parent": null,
+        "project_root": "/fixture",
+        "run": null,
+        "slice": null
+      },
+      "state": "open",
+      "updated_ms": 1796712345000,
+      "url": null,
+      "v": 1,
+      "while_pending": "hold"
+    }
+  ],
   "feedback": [],
   "head": {
     "ask": {

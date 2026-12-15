@@ -233,7 +233,7 @@ fn form_schema_hash(fields: &BTreeMap<&str, &FormField>) -> String {
     super::hex_lower(&h.finalize())[..16].to_owned()
 }
 
-fn collect_fields(doc: &Document) -> BTreeMap<&str, &FormField> {
+pub(super) fn collect_fields(doc: &Document) -> BTreeMap<&str, &FormField> {
     let mut out = BTreeMap::new();
     for block in doc.blocks() {
         if let BlockData::Form { fields } = &block.data {

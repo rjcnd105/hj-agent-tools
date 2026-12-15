@@ -197,11 +197,12 @@ export function artifactsTab(space, panes) {
   return space?.tabs.find((tab) => panes.some((pane) => pane.tab === tab.id && pane.mod === MOD)) ?? null;
 }
 
-export function tabAction(space, panes, previous) {
+export function tabAction(space, panes, previous, { selectOnly = false } = {}) {
   const tab = artifactsTab(space, panes);
   const current = space?.tabs.find((item) => item.active);
   if (!tab) return { command: "tab.new", args: { name: "보고서", mod: MOD, props: {}, ...(space ? { space: space.id } : {}) }, remember: current?.id };
   if (tab.id !== current?.id) return { command: "tab.select", args: { id: tab.id }, remember: current?.id };
+  if (selectOnly) return { command: "tab.select", args: { id: tab.id } };
   if (previous !== tab.id && space.tabs.some((item) => item.id === previous)) {
     return { command: "tab.select", args: { id: previous } };
   }

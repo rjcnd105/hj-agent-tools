@@ -1,0 +1,488 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import { runInNewContext } from "node:vm";
+import * as model from "../../herdr/hj-inbox/model.js";
+import * as decisions from "../../herdr/lib/decision-card.js";
+import { createDecisionInbox } from "../../herdr/lib/decision-inbox.js";
+import * as deliveryModel from "../../herdr/lib/agent-delivery.js";
+import * as artifactLinks from "../../herdr/hj-artifacts/links.js";
+import { createModConfig, normalizeDir, SETTINGS_REV } from "../../herdr/lib/mod-config.js";
+import declaration from "../../herdr/hj-artifacts/settings.js";
+
+const read = file => readFile(new URL(file, import.meta.url), "utf8");
+const { cards } = JSON.parse(await read("../fixtures/decision-cards.json"));
+const [ade, answered, action, form] = cards;
+const proceed = { ...answered, answer: null, state: "open" };
+const mod = JSON.parse(await read("../../herdr/hj-inbox/mod.json"));
+
+// Use the actual view, renderer, card selectors and watched client. Only the host,
+// delivery service and two CLI stores are fakes. No app settings or data are read.
+async function windowFor(initial = cards, props = { role: "inbox", overlay: "win" }, tree = {}) {
+  const nodes = new Map(), store = new Map(), pending = new Set(), timers = [], watchers = [];
+  const opened = [], closed = [], runs = [], calls = [], outputs = [], adopters = [];
+  let focus = 0, data = initial.slice(), failure = null;
+  const element = id => {
+    const node = { children: [] };
+    if (id) nodes.set(id, node);
+    const proxy = new Proxy({}, { get(_target, key) {
+      return (...args) => {
+        if (key === "id") nodes.set(args[0], node);
+        if (key === "when" && args[0]) args[1](proxy);
+        if (key === "on_click") node.click = args[0];
+        if (key === "tooltip" || key === "accessibility_label") node[key] = args[0];
+        if (key === "child") node.children.push(args[0]);
+        if (key === "children") node.children.push(...args[0]);
+        return proxy;
+      };
+    } });
+    return proxy;
+  };
+  const urls = [];
+  const cx = {
+    open_url: url => urls.push(url),
+    notify() {}, stop_propagation() {}, focus_handle: () => ({ focus() { focus++; } }),
+    timer: { after(ms, fn) { const timer = { ms, fn, cancel() { this.canceled = true; } }; timers.push(timer); return timer; } },
+    spawn(fn) {
+      const job = Promise.resolve().then(() => fn(cx));
+      pending.add(job);
+      job.then(() => pending.delete(job));
+    },
+  };
+  class InputState {
+    static new() { return new InputState(); }
+    on(event, callback) { this[event] = callback; }
+    value() { return this.text ?? ""; }
+    release() { this.released = true; }
+    focus() { this.focused = true; }
+  }
+  const agent = { ...ade.recipient, state: "live", status: "idle", program: { agent: true } };
+  const agents = [agent];
+  const deps = {
+    ...model, ...decisions, ...deliveryModel, ...artifactLinks, createDecisionInbox, createModConfig, normalizeDir, SETTINGS_REV, declaration,
+    View: class {}, Button: { new: element }, div: element, v_flex: element, h_flex: element, InputState,
+    Input: { new: () => element() }, ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
+    layout: () => tree, svg: path => element(path), props: () => props, checking: () => false, theme: () => ({}), home: () => "/test",
+    machines: () => [{ name: "off", layout: "unavailable" }], window: () => ({ platform: "macos" }),
+    terminals: () => agents, panes: () => [{ terminal: agent.address }],
+    readTextFile: async () => JSON.stringify({ store: "/reports", cli: "/ade" }),
+    setShared: (key, value) => store.set(key, value), shared: key => store.get(key),
+    openOverlay: p => opened.push(structuredClone(p)), closeOverlay: id => closed.push(id),
+    run: (command, args) => runs.push([command, structuredClone(args)]),
+    watchFolder(dir) {
+      const watch = Promise.resolve([]);
+      watch.cancel = () => { watch.canceled = true; };
+      watchers.push({ dir, watch });
+      return watch;
+    },
+    createDecisionDeliveries() {
+      const make = () => ({
+        service: { noticeFolder: () => "/notices" }, adopt(location) { adopters.push(location.store); },
+        sync() {}, read: () => ({}), stop() {}, send(...args) { outputs.push(args); },
+        async sendAndWait(...args) { outputs.push(args); },
+      });
+      return { ade: make(), "hc-team": make() };
+    },
+    async exec(bin, argv) {
+      calls.push([bin, ...argv]);
+      if (bin === "/bin/realpath") return { code: 0, stdout: argv.at(-1).endsWith("/escape.md") ? "/tmp/escape.md" : argv.at(-1) };
+      if (bin === "/usr/bin/stat") {
+        const file = argv.at(-1);
+        if (file.endsWith("/broken.md")) return { code: 1 };
+        return { code: 0, stdout: file.endsWith("/folder.md") ? "Directory|40755" :
+          file.endsWith("/executable.md") ? "Regular File|100755" : "Regular File|100644" };
+      }
+      if (bin === "/usr/bin/open") return { code: 0 };
+      if (bin === "which") return { code: 0, stdout: "/hc-team" };
+      const owner = bin === "/ade" ? "ade" : "hc-team";
+      const args = bin === "/ade" ? argv.slice(2) : argv;
+      if (args[1] === "list") return { code: 0, stdout: JSON.stringify({ v: 1, cards: data.filter(c => c.owner === owner) }) };
+      if (failure) return { code: 1, stderr: failure };
+      const id = "report.answer";
+      const key = owner === "ade" ? `ade:${args[2]}` : `hc:${args[4]}:${args[2]}`;
+      data = data.filter(c => c.key !== key);
+      return { code: 0, stdout: JSON.stringify({ delivery_id: id, already: false }) };
+    },
+  };
+  for (const [file, name] of [["lib/decision-view", "renderDecisionCard"], ["hj-inbox/view", "InboxView"], ["hj-inbox/main", "Inbox"]]) {
+    const src = await read(`../../herdr/${file}.js`);
+    deps[name] = runInNewContext(src.replace(/^import [^;]*;\n/gm, "").replace(/^export (default )?/gm, "") + `\n${name}`, { ...deps }, { filename: file });
+  }
+  const inbox = new deps.Inbox();
+  const render = () => { nodes.clear(); inbox.render(cx); };
+  const flush = async () => { while (pending.size) await Promise.all([...pending]); render(); };
+  inbox.init(null, cx);
+  render();
+  await flush();
+  return {
+    inbox, nodes, calls, closed, opened, runs, store, urls, agents, outputs, adopters, timers, watchers, flush, render, cx,
+    focus: () => focus, fail: error => { failure = error; },
+    click(id) { assert.ok(nodes.has(id), id); nodes.get(id).click({}, cx); render(); },
+    key(keystroke, is_held = false) { inbox.key({ keystroke, is_held }, cx); render(); },
+    async refresh(next) { data = next; await inbox.view.client.load(cx); render(); },
+  };
+}
+
+test("palette launcher closes once, opens one focusable window and starts no client", async () => {
+  assert.deepEqual(mod.overlay, { kind: "popup", width: 1, height: 1, frame: "none" });
+  assert.equal(mod.palette[0].title, "결정함");
+  const ui = await windowFor([], { overlay: "popup" });
+  ui.render();
+  assert.deepEqual(ui.closed, ["popup"]);
+  assert.deepEqual(ui.opened, [{ mod: "hj-inbox", kind: "window", key: "hj-inbox", width: 900, height: 640, props: { role: "inbox" } }]);
+  assert.deepEqual(ui.calls, []);
+});
+
+test("group order, newest first, folded snoozes and revised questions use the common triage keys", () => {
+  const older = { ...ade, key: "ade:old:block", created_ms: ade.created_ms - 1 };
+  const triage = { [decisions.triageKey(ade)]: { until: 500, seen: true } };
+  const data = [older, form, action, proceed, ade];
+  const before = decisions.groupCards(data, triage, 499);
+  const rows = model.inboxRows(before, false, false);
+  assert.deepEqual(rows.filter(r => r.label).map(r => r.label), ["막힌 결정", "권고안으로 진행 중", "폼·조치", "미룬 항목"]);
+  assert.deepEqual(model.selection(rows).cards, [older, proceed, form, action]);
+  assert.equal(model.inboxRows(before, false, true).at(-1).card, ade);
+  assert.deepEqual(decisions.groupCards(data, triage, 500).hold, [ade, older]);
+  assert.equal(decisions.isUnread(ade, triage), false);
+  assert.equal(decisions.isUnread({ ...ade, rev: "new" }, triage), true);
+  assert.equal(model.sourceLabel(ade), "shop · planner");
+  assert.equal(model.stateLabel(answered, "outbox"), "전달 대기");
+});
+
+test("keyboard and pointer share a preview; Enter answers once and advances without resubmitting", async () => {
+  const ui = await windowFor([ade, proceed, action]);
+  assert.ok(ui.focus() > 0);
+  assert.equal(ui.inbox.cursor, ade.key);
+  assert.deepEqual(ui.adopters, ["/reports", "hc-team", "/reports", "hc-team"]);
+  assert.equal(ui.calls.length, 5);
+  for (let i = 0; i < 10; i++) ui.render();
+  ui.key("j");
+  assert.equal(ui.inbox.cursor, proceed.key);
+  ui.key("up");
+  ui.key("2");
+  assert.equal(ui.inbox.view.draft.choice, "1");
+  assert.equal(ui.calls.length, 5, "idle redraws and previews start zero processes");
+  ui.key("escape");
+  assert.equal(ui.inbox.view.draft, null);
+  assert.deepEqual(ui.closed, []);
+  ui.click(`full-${ade.key}-option-0`);
+  ui.key("enter");
+  ui.key("enter");
+  await ui.flush();
+  assert.equal(ui.calls.filter(args => args.includes("answer")).length, 1);
+  assert.deepEqual(ui.calls[5].slice(-5), ["--rev", ade.rev, "--json", "--choice", "0"]);
+  assert.equal(ui.outputs.length, 1);
+  assert.equal(ui.inbox.cursor, proceed.key);
+  ui.key("r");
+  const input = ui.inbox.view.draft.input;
+  ui.key("j");
+  assert.equal(ui.inbox.cursor, proceed.key, "typing does not select a new card");
+  ui.key("escape");
+  assert.ok(input.released);
+  ui.key("escape", true);
+  assert.deepEqual(ui.closed, []);
+  ui.key("escape");
+  assert.deepEqual(ui.closed, ["win"]);
+});
+
+test("failed save preserves input, revised question cancels stale preview; snooze never writes an answer", async () => {
+  const ui = await windowFor([ade, proceed, action]);
+  ui.key("r");
+  const input = ui.inbox.view.draft.input;
+  input.text = "직접 입력";
+  ui.fail("stale decision");
+  input.submit(null, ui.cx);
+  await ui.flush();
+  assert.equal(ui.inbox.view.error, "stale decision");
+  assert.equal(ui.inbox.view.draft.input.value(), "직접 입력");
+  ui.key("escape");
+  ui.key("1");
+  const changed = { ...ade, rev: "new", question: "변경된 질문" };
+  await ui.refresh([changed, proceed]);
+  assert.equal(ui.inbox.view.draft, null);
+  const before = ui.calls.length;
+  ui.key("enter");
+  ui.key("s");
+  ui.key("1");
+  assert.equal(ui.inbox.cursor, proceed.key);
+  assert.equal(ui.calls.length, before);
+  assert.equal(ui.inbox.view.snapshot.counts.open, 1);
+  assert.ok(ui.timers.some(timer => timer.ms > 3500000 && timer.ms <= 3600000));
+  ui.click("section-snoozed");
+  assert.ok(ui.nodes.has(`item-${ade.key}`));
+});
+
+test("opening the initially displayed report marks its revision read even without selecting the row", async () => {
+  for (const open of [ui => ui.key("o"), ui => ui.click(`full-${ade.key}-report`)]) {
+    const ui = await windowFor([ade]);
+    assert.equal(ui.inbox.view.snapshot.counts.unread, 1);
+    open(ui);
+    assert.equal(ui.inbox.view.snapshot.counts.unread, 0);
+    assert.equal(ui.inbox.view.snapshot.counts.open, 1);
+    assert.equal(ui.calls.length, 5);
+    await ui.refresh([{ ...ade, rev: "changed" }]);
+    assert.equal(ui.inbox.view.snapshot.counts.unread, 1);
+  }
+});
+
+test("form deep link, source terminal, processed tab and explicit dismissal", async () => {
+  const ui = await windowFor();
+  ui.click(`item-${form.key}`);
+  ui.key("o");
+  assert.equal(ui.store.get("hj-artifacts.open").block, form.report.block);
+  assert.deepEqual(ui.runs.at(-1), ["mod.open", { name: "hj-artifacts" }]);
+  ui.key("t");
+  assert.deepEqual(ui.runs.at(-1), ["pane.focus", { terminal: form.recipient.address }]);
+  ui.key("x");
+  assert.equal(ui.inbox.view.draft, null);
+  ui.click("outbox");
+  assert.equal(ui.inbox.cursor, answered.key);
+  ui.key("1");
+  ui.key("enter");
+  await ui.flush();
+  assert.ok(ui.calls.some(argv => argv.includes("--replace") && argv.includes(answered.answer.delivery_id)));
+  ui.click("open");
+  ui.click(`item-${action.key}`);
+  ui.key("x");
+  assert.equal(ui.calls.some(argv => argv.includes("--dismiss")), false);
+  ui.key("enter");
+  await ui.flush();
+  assert.ok(ui.calls.some(argv => argv.includes("--dismiss")));
+});
+
+test("A previews only a valid recommendation; Enter previews a bare action and opens forms", async () => {
+  const ui = await windowFor([ade, action, form]);
+  const before = ui.calls.length;
+  ui.key("a");
+  assert.equal(ui.inbox.view.draft?.choice, ade.recommend.id);
+  assert.equal(ui.calls.length, before);
+  ui.key("enter");
+  await ui.flush();
+  assert.ok(ui.calls.some(argv => argv.includes("--choice") && argv.at(-1) === ade.recommend.id));
+  ui.click(`item-${form.key}`);
+  ui.key("enter");
+  assert.equal(ui.store.get("hj-artifacts.open").block, form.report.block);
+  ui.click(`item-${action.key}`);
+  ui.key("a");
+  assert.equal(ui.inbox.view.draft, null);
+  ui.key("enter");
+  assert.equal(ui.inbox.view.draft?.type, "action");
+  assert.equal(ui.calls.some(argv => argv.includes("resolve")), false);
+  ui.key("enter");
+  await ui.flush();
+  assert.equal(ui.calls.filter(argv => argv.includes("resolve")).length, 1);
+});
+
+const received = { ...answered, key: "hc:08c7b6:H3", answer: { ...answered.answer,
+  delivery_id: "08c7b6.H3-1", delivery: { ...answered.answer.delivery, state: "delivered" } } };
+const done = { ...answered, state: "done", answer: { ...answered.answer, delivery: received.answer.delivery } };
+
+test("outbox isolates pending deliveries from receipts and submitted forms, and history edits keep the cursor", async () => {
+  const submitted = { ...form, state: "answered", answer: { delivery_id: null, delivery: null } };
+  const ui = await windowFor([answered, received, submitted]);
+  ui.click("outbox");
+  assert.ok(ui.nodes.has(`item-${answered.key}`));
+  assert.ok(!ui.nodes.has(`item-${received.key}`));
+  assert.ok(!ui.nodes.has(`item-${form.key}`));
+  ui.inbox.view.client.deliveryItem = card => card.key === answered.key ? { state: "delivered" } : null;
+  ui.render();
+  assert.ok(!ui.nodes.has(`item-${answered.key}`), "a new journal receipt beats the previous list");
+  ui.inbox.view.client.deliveryItem = () => null;
+  ui.click("answered");
+  await ui.flush();
+  assert.ok(ui.nodes.has(`item-${received.key}`));
+  assert.ok(ui.nodes.has(`item-${form.key}`));
+  assert.ok(!ui.nodes.has(`item-${answered.key}`));
+  ui.click(`item-${received.key}`);
+  ui.inbox.view.client.answer = async () => ({ already: false });
+  ui.key("1");
+  ui.key("enter");
+  await ui.flush();
+  assert.equal(ui.inbox.cursor, received.key);
+});
+
+test("replacing a delivered answer follows that card into the outbox instead of selecting an unrelated one", async () => {
+  const ui = await windowFor([done, received]);
+  assert.ok(ui.calls.filter(args => args.includes("list")).every(args => args.includes("active")));
+  ui.click("answered");
+  await ui.flush();
+  assert.ok(ui.calls.at(-1).includes("all"));
+  ui.click(`item-${done.key}`);
+  ui.inbox.view.client.answer = async () => {
+    await ui.refresh([answered, received]);
+    return { already: false, delivery_id: answered.answer.delivery_id };
+  };
+  ui.key("1");
+  ui.key("enter");
+  await ui.flush();
+  assert.equal(ui.inbox.cursor, answered.key);
+  assert.equal(ui.inbox.tab, "outbox");
+  assert.ok(ui.calls.at(-1).includes("active"));
+});
+
+test("settings refresh keeps the history view on the full projection", async () => {
+  const ui = await windowFor([done]);
+  ui.click("answered");
+  await ui.flush();
+  ui.store.set(SETTINGS_REV, 1);
+  ui.render();
+  await ui.flush();
+  assert.equal(ui.inbox.cursor, done.key);
+  assert.ok(ui.calls.at(-1).includes("all"));
+});
+
+test("answered to done with identical delivery ID preserves the current edit", async () => {
+  const ui = await windowFor([received]);
+  ui.click("answered");
+  await ui.flush();
+  ui.key("r");
+  const input = ui.inbox.view.draft.input;
+  await ui.refresh([{ ...received, state: "done" }]);
+  assert.equal(ui.inbox.view.draft?.input, input);
+});
+
+test("a triage change during the switch to history cannot discard an edit based on the active projection", async () => {
+  const ui = await windowFor([answered]);
+  ui.click("outbox");
+  ui.key("r");
+  const input = ui.inbox.view.draft.input;
+  input.text = "수정 중";
+  await ui.refresh([done, ade]);
+  assert.equal(ui.inbox.tab, "answered");
+  ui.inbox.view.client.markSeen(ade, ui.cx);
+  assert.equal(ui.inbox.view.draft?.input, input);
+  await ui.flush();
+  assert.equal(ui.inbox.view.draft?.input, input);
+  await ui.refresh([]);
+  assert.ok(input.released, "a complete history projection can retire a removed answer");
+});
+
+test("a receipt for the same answer keeps the draft visible; a replacement invalidates it", async () => {
+  const ui = await windowFor([answered]);
+  ui.click("outbox");
+  ui.key("r");
+  const input = ui.inbox.view.draft.input;
+  input.text = "수정 중";
+  await ui.refresh([done]);
+  await ui.flush();
+  assert.equal(ui.inbox.view.draft?.input, input);
+  assert.equal(ui.inbox.cursor, done.key);
+  assert.ok(ui.nodes.has(`full-${done.key}-submit`));
+  await ui.refresh([{ ...done, answer: { ...done.answer, delivery_id: "08c7b6.H1-2" } }]);
+  assert.ok(input.released);
+});
+
+test("scope filters match exact project roots and linked run IDs, with a reset to all", async () => {
+  const other = { ...action, source: { ...action.source, project_root: "/else/shop" } };
+  const ui = await windowFor([ade, proceed, form, other]);
+  ui.click("filter-project");
+  ui.click("project-/repo/shop");
+  assert.ok(!ui.nodes.has(`item-${other.key}`));
+  assert.ok(ui.nodes.has(`item-${form.key}`));
+  ui.click("filter-run");
+  ui.click("run-08c7b6");
+  assert.ok(ui.nodes.has(`item-${ade.key}`));
+  assert.ok(ui.nodes.has(`item-${proceed.key}`));
+  assert.ok(!ui.nodes.has(`item-${form.key}`));
+  ui.click("filter-reset");
+  assert.ok(ui.nodes.has(`item-${other.key}`));
+});
+
+test("URL and file actions never dispatch untrusted schemes, executables or unverified paths", async () => {
+  const ui = await windowFor([action]);
+  const click = async (url, artifact) => {
+    await ui.refresh([{ ...action, url, artifact }]);
+    ui.click(`full-${action.key}-${url ? "url" : "file"}`);
+    await ui.flush();
+  };
+  for (const url of ["file:///a.md", "ssh://foo", "javascript:bad()", "/tmp/a.command", "https://x\ny"]) {
+    await click(url);
+    assert.ok(ui.inbox.view.error, url);
+  }
+  for (const file of ["x.sh", "a.command", "b.app", "file:///repo/admin/evil.md", "../a.md", "/tmp/x.txt",
+    "escape.md", "executable.md", "broken.md", "folder.md", "a.desktop"]) {
+    await click(null, file);
+    assert.ok(ui.inbox.view.error, file);
+  }
+  const opened = () => ui.calls.filter(([bin]) => ["open", "xdg-open", "/usr/bin/open"].includes(bin));
+  assert.deepEqual(opened(), []);
+  assert.deepEqual(ui.urls, []);
+  await click(action.url);
+  assert.deepEqual(ui.urls, [action.url]);
+  await click(null, "docs/report.md");
+  assert.deepEqual(opened(), [["/usr/bin/open", "--", "/repo/admin/docs/report.md"]]);
+});
+
+test("recipient picker excludes disconnected machines, disables blocked agents and rechecks changed terminals", async () => {
+  const pending = { ...answered, answer: { ...answered.answer, delivery: {
+    ...answered.answer.delivery, state: "unclaimed", recipient: null, route: null, token: null, claimed_ms: null, age_ms: null } } };
+  const ui = await windowFor([pending]);
+  ui.agents.push({ ...ui.agents[0], address: "off/t1", machine: "off" },
+    { ...ui.agents[0], address: "t2", status: { state: "blocked" } });
+  ui.click("outbox");
+  const prefix = `full-${pending.key}`;
+  ui.click(`${prefix}-retry`);
+  assert.ok(!ui.nodes.has(`${prefix}-off/t1`));
+  assert.ok(ui.nodes.has(`${prefix}-t2`));
+  assert.ok(!ui.nodes.get(`${prefix}-t2`).click);
+  const live = ui.nodes.get(`${prefix}-${ade.recipient.address}`);
+  assert.match(live.children.join(""), /대기 중/);
+  ui.agents[0] = { ...ui.agents[0], created_ms: 1 };
+  live.click(null, ui.cx);
+  await ui.flush();
+  assert.ok(ui.inbox.view.error);
+  assert.equal(ui.outputs.length, 0);
+  ui.inbox.view.client.retry = async () => { throw new Error("claim refused"); };
+  ui.click(`${prefix}-${ade.recipient.address}`);
+  await ui.flush();
+  assert.equal(ui.inbox.view.error, "claim refused");
+  assert.equal(ui.inbox.view.draft.type, "retry");
+});
+
+test("the button toggles the inbox in the shared panel and palette requests always show it", async () => {
+  const panel = { id: "panel", hidden: true, children: [{ id: "panel-body", type: "stack", active: "teams", children: [
+    { id: "inbox", content: { mod: "hj-inbox", props: { role: "panel" } } },
+  ] }] };
+  const tree = { children: [panel] };
+  const show = [["layout.select", { stack: "panel-body", child: "inbox" }], ["layout.show", { id: "panel" }]];
+  const button = await windowFor(cards, { role: "button" }, tree);
+  button.click("hj-inbox-open");
+  assert.deepEqual(button.runs, show);
+  const ui = await windowFor(cards, { role: "panel" }, tree);
+  assert.equal(ui.focus(), 0);
+  assert.deepEqual(ui.calls, []);
+  panel.hidden = false;
+  panel.children[0].active = "inbox";
+  ui.render(); await ui.flush();
+  assert.ok(ui.nodes.has("inbox-rows"));
+  assert.ok(ui.nodes.has("inbox-panel-header"));
+  assert.equal(ui.inbox.view.snapshot.counts.open, 3);
+  ui.key("enter");
+  assert.ok(ui.nodes.has("inbox-back"));
+  assert.ok(!ui.nodes.has("inbox-rows"));
+  assert.equal(ui.outputs.length, 0);
+  const selected = ui.inbox.cursor;
+  ui.key("escape");
+  assert.equal(ui.inbox.cursor, selected);
+  assert.ok(ui.nodes.has("inbox-rows"));
+  button.render(); button.click("hj-inbox-open");
+  assert.deepEqual(button.runs.at(-1), ["layout.hide", { id: "panel" }]);
+  const launcher = await windowFor([], { overlay: "popup" }, tree);
+  assert.deepEqual(launcher.opened, []);
+  assert.deepEqual(launcher.closed, ["popup"]);
+  assert.deepEqual(launcher.runs, show);
+  ui.key("escape");
+  assert.deepEqual(ui.runs.at(-1), ["layout.hide", { id: "panel" }]);
+});
+
+test("optional button uses visible count and unread dot, not its own Dock badge", async () => {
+  const ui = await windowFor(cards, { role: "button" });
+  const button = ui.nodes.get("hj-inbox-open");
+  assert.match(button.tooltip, /결정함.*3/);
+  assert.equal(button.accessibility_label, "결정함");
+  assert.ok(button.children.every(child => typeof child !== "string"));
+  assert.equal(button.children.length, 2);
+  ui.click("hj-inbox-open");
+  assert.deepEqual(ui.runs.at(-1), ["mod.open", { name: "hj-inbox" }]);
+  ui.inbox.close();
+});

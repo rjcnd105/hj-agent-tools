@@ -19,7 +19,7 @@ function addressOf(terminal) {
   return machine && !address.includes("/") ? `${machine}/${address}` : address;
 }
 
-function recipientKey(recipient) {
+export function recipientKey(recipient) {
   const address = addressOf(recipient);
   return address && Number.isSafeInteger(recipient?.created_ms) ? `${address}@${recipient.created_ms}` : null;
 }
@@ -54,6 +54,49 @@ export function deliveryRecoveryAt(item) {
 export function canRetryDelivery(item) {
   // Manual retry cannot override a lease or a recorded receipt.
   return item?.state === "failed" && !item.claimed && !needsDeliveryStatus(item) && deliveryRecoveryAt(item) == null;
+}
+
+function expiredClaim(record) {
+  return record?.state === "claimed" && (record.age_ms > CLAIM_TAKEOVER_MS ||
+    (Number.isSafeInteger(record.claimed_ms) && Date.now() > record.claimed_ms + CLAIM_TAKEOVER_MS));
+}
+
+// The list is authoritative, but a local attempt can be ahead of the last
+// refresh. Neither a stale list nor an old failure should reopen a receipt.
+export function deliveryActionState(card, liveTerminals, item) {
+  const record = card?.answer?.delivery;
+  const inactive = { pending: false, retry: null, reason: null };
+  if (item?.id && item.id !== card?.answer?.delivery_id) item = null;
+  if (card?.state !== "answered" || !card.answer?.delivery_id || !record ||
+      record.comment?.exists === false || record.comment?.resolved ||
+      record.state === "delivered" || item?.state === "delivered") return inactive;
+
+  const pending = (retry, reason) => ({ pending: true, retry, reason });
+  const live = recipient => {
+    const key = recipientKey(recipient);
+    return key && liveTerminals.some(term => term.state === "live" && recipientKey(term) === key);
+  };
+  const sent = record.state === "sent" ? record : item?.state === "sent" ? item : null;
+  if (sent) {
+    if (!recipientKey(sent.recipient)) return pending(null, "전달 확인 불가");
+    if (sent.route === "notice-file" && !live(sent.recipient)) {
+      return pending(card.kind === "form" ? null : "resend", "받을 에이전트가 종료됐습니다.");
+    }
+    return pending(null, sent.route === "hc-send" ? "전달 영수증 확인 중" : null);
+  }
+  if (needsDeliveryStatus(item)) return pending(null, "전달 기록 확인 중");
+  const due = deliveryRecoveryAt(item);
+  if ((due != null && Date.now() <= due) ||
+      (record.state === "claimed" && !expiredClaim(record) && item?.code !== "recipient-ended")) {
+    return pending(null, "전달 예약 중");
+  }
+  if (item?.state === "failed" && item.code !== "recipient-ended" && item.reason) {
+    return pending("select", "전달 실패: " + String(item.reason).split("\n")[0]);
+  }
+  const recipient = item?.recipient ?? record.recipient ?? card.recipient;
+  if (!recipientKey(recipient)) return pending("select", "받을 에이전트가 지정되지 않았습니다.");
+  if (!live(recipient) || item?.code === "recipient-ended") return pending("select", "받을 에이전트가 종료됐습니다.");
+  return pending("select", expiredClaim(record) ? "전달 예약이 만료됐습니다." : null);
 }
 
 export function reduceDelivery(item, event) {
@@ -101,8 +144,7 @@ export function queuedForIdle(items, before, after) {
   return items.filter((item) => item.state === "queued" && recipientKey(item.recipient) === key);
 }
 
-function readDeliveryStatus(raw) {
-  const value = JSON.parse(raw);
+export function validDeliveryStatus(value) {
   const { state, token, claimed_ms, age_ms, route, comment } = value ?? {};
   if (!["unclaimed", "claimed", "sent", "delivered"].includes(state) ||
       !(token === null || typeof token === "string") ||
@@ -110,27 +152,45 @@ function readDeliveryStatus(raw) {
       ![claimed_ms, age_ms].every((ms) => ms === null || (Number.isSafeInteger(ms) && ms >= 0)) ||
       !comment || !["exists", "resolved", "outdated"].every((key) => typeof comment[key] === "boolean") ||
       (state === "unclaimed" && [token, claimed_ms, age_ms, route].some((field) => field !== null))) {
-    throw new Error("Invalid ADE delivery status");
+    return false;
   }
-  return value;
+  return true;
 }
 
-function adoptStatus(item, record) {
+export function adoptStatus(item, record) {
   const expired = record.state === "claimed" && record.age_ms > CLAIM_TAKEOVER_MS;
   const queued = record.state === "unclaimed" || expired;
   const state = queued ? "queued" : record.state;
   // Older records lack a route. Only trust a cached route from this claim.
   const route = record.route ?? (record.token && record.token === item.claimToken ? item.route ?? null : null);
-  const fields = { state, route, claimed: !queued, claimToken: queued ? null : record.token,
+  // An expired claim names its old receiver. A user may already have
+  // redirected this queued attempt while waiting for the new agent to idle.
+  const keepQueued = expired && item.state === "queued" && recipientKey(item.recipient);
+  const recipient = !keepQueued && recipientKey(record.recipient) && recipientKey(record.recipient) !== recipientKey(item.recipient)
+    ? stamp(record.recipient) : item.recipient;
+  const fields = { state, route, recipient, claimed: !queued, claimToken: queued ? null : record.token,
     claimedAt: queued ? null : record.claimed_ms, code: null, reason: null,
     recovering: expired, recoverAfter: null };
+  if (expired && route === "notice-file") {
+    if (recipientKey(record.recipient)) {
+      if (record.token !== item.noticeClaim?.token || recipientKey(record.recipient) !== recipientKey(item.noticeClaim?.recipient)) {
+        fields.noticeClaim = { token: record.token, recipient: stamp(record.recipient) };
+      }
+    } else if (record.token !== item.noticeClaim?.token) {
+      fields.noticeClaim = { token: record.token, recipient: null };
+    }
+  }
   if (Object.entries(fields).every(([key, value]) => item[key] === value)) return item;
   return { ...item, ...fields, transitions: state === item.state ? item.transitions : [...(item.transitions ?? [item.state]), state] };
 }
 
 function checked(result, fallback) {
   if (result?.code === 0) return result;
-  throw new Error(result?.stderr?.trim().split("\n")[0] || fallback);
+  let message = result?.stderr?.trim().split("\n")[0];
+  if (!message && result?.stdout) {
+    try { message = JSON.parse(result.stdout)?.error?.message; } catch { /* Plain CLI response. */ }
+  }
+  throw new Error(message || fallback);
 }
 
 // hc --skill documents these exit codes and JSON error kinds for send refusals.
@@ -165,15 +225,22 @@ export function createAgentDelivery({ home, readTextFile, exec, hc, terminals })
     return { route: deliveryRoute({ status, hooked, live: Boolean(target) }), status, address };
   }
 
-  const ade = ({ cli, store }, ...args) => exec(cli, [...(store ? ["--store", store] : []), ...args], { timeout: 5000 });
+  function command({ cli, store, protocol }, group, ...args) {
+    const argv = protocol === "hc-team"
+      ? ["human", ...(group === "comment" ? [] : [group]), ...args]
+      : [...(store ? ["--store", store] : []), group, ...args];
+    return exec(cli, argv, { timeout: 5000 });
+  }
   const updateClaim = async (options, action, item) => checked(
-    await ade(options, "deliver", action, item.id, ...(item.claimToken ? ["--token", item.claimToken] : [])),
+    await command(options, "deliver", action, item.id, ...(item.claimToken ? ["--token", item.claimToken] : [])),
     `Could not record delivery ${action}`,
   );
 
   async function deliveryStatus(item, options) {
-    const result = await ade(options, "deliver", "status", item.id, "--json");
-    return readDeliveryStatus(checked(result, "Could not inspect delivery status").stdout);
+    const result = await command(options, "deliver", "status", item.id, "--json");
+    const record = JSON.parse(checked(result, "Could not inspect delivery status").stdout);
+    if (!validDeliveryStatus(record)) throw new Error("Invalid delivery status");
+    return record;
   }
 
   async function discardIfClosed(item, record) {
@@ -186,9 +253,31 @@ export function createAgentDelivery({ home, readTextFile, exec, hc, terminals })
   }
 
   async function reconcile(item, options = {}) {
-    const record = await deliveryStatus(item, options);
+    let record = await deliveryStatus(item, options);
     if (await discardIfClosed(item, record)) return { delivery: null, record };
-    const next = adoptStatus(item, record);
+    // Transport succeeded but the sent write failed. The same token permits
+    // repairing that receipt only; expiry must not cause another HC paste.
+    if (item.code === "receipt" && item.claimToken && record.state === "claimed" && item.claimToken === record.token) {
+      await updateClaim(options, "sent", item);
+      record = { ...record, state: "sent" };
+    }
+    // The viewer may retry before the first list. ADE status omits the
+    // recipient, so bind its token to the card's stamp, never to the new target.
+    const expired = record.state === "claimed" && record.age_ms > CLAIM_TAKEOVER_MS;
+    if (options.manual && item.state === "queued") {
+      if (record.state !== "unclaimed" && !expired) {
+        throw new Error("전달 상태가 변경됐습니다. 새로고침 후 다시 확인하세요.");
+      }
+      if (expired && record.route === "notice-file" &&
+          (!record.token || record.token !== item.noticeClaim?.token || !recipientKey(item.noticeClaim?.recipient))) {
+        throw new Error("이전 알림의 수신자를 확인할 수 없습니다. 새로고침 후 다시 시도하세요.");
+      }
+    }
+    // A refusal with no active lease must retain the attempted recipient
+    // and reason, even if the store still has a previous expired claim.
+    const next = item.state === "failed" && item.code === "claim" && (record.state === "unclaimed" || expired)
+      ? { ...item, claimed: false, claimToken: null, code: "claim-refused" }
+      : adoptStatus(item, record);
     if (next !== item) options.onChange?.(next);
     return { delivery: next, record };
   }
@@ -215,33 +304,69 @@ export function createAgentDelivery({ home, readTextFile, exec, hc, terminals })
       // A killed append (or a lost response) can leave a notice even without a
       // sent receipt. Adopt that notice under a fresh claim instead of adding
       // another copy or switching routes and leaving the first one behind.
-      let existingNotice = false;
-      if (item.recovering && item.route === "notice-file" && supportsNoticeAddress(target.address)) {
-        try { existingNotice = await noticePending(target.address, item.id); }
-        catch { return { delivery, route: "queue" }; }
+      let existingNotice = false, withdrawFrom = null, drained = false, observedToken = null;
+      if (item.recovering && item.route === "notice-file") {
+        const previous = item.noticeClaim?.recipient ?? item.recipient;
+        const address = addressOf(previous);
+        if (supportsNoticeAddress(address) && await noticePending(address, item.id)) {
+          observedToken = item.noticeClaim?.token;
+          if (!observedToken) throw new Error("Cannot recover a pending notice without its claim token");
+          if (recipientKey(previous) === recipientKey(item.recipient)) existingNotice = true;
+          else withdrawFrom = previous;
+        }
       }
       let text;
       if (existingNotice) route = "notice-file";
       else {
         if (!eligible(target)) return { delivery, route };
         const alternate = item.alternateRecipient ? ["--alternate-recipient"] : [];
-        text = checked(await ade(options, "comment", "show", item.id, "--for-agent", ...alternate), "Could not format comment").stdout;
+        text = checked(await command(options, "comment", "show", item.id, "--for-agent", ...alternate), "Could not format comment").stdout;
         if (!text.trim()) throw new Error("No comment text to deliver");
         // Formatting awaited the CLI; recheck liveness and readiness before claiming.
         if (!eligible(await plan(item.recipient))) return { delivery, route };
       }
-      phase = "claim";
-      const token = checked(await ade(options, "deliver", "claim", item.id, "--route", route), "Could not claim comment").stdout?.trim();
-      emit({ type: "claimed", route, token });
-      if (!token) throw new Error("Claim token missing from ADE");
-      phase = "refresh";
-      await updateClaim(options, "refresh", delivery);
-      options.onRenew?.();
-      phase = "status";
-      const record = await deliveryStatus(delivery, options);
-      if (await discardIfClosed(delivery, record)) return { delivery: null, route };
-      if (record.state !== "claimed" || record.token !== token) throw new Error("ADE delivery claim changed before transport");
-      if (!existingNotice) {
+      const claim = async (recipient, via, expectedToken) => {
+        phase = "claim";
+        const to = options.recordRecipient ? ["--recipient", JSON.stringify(stamp(recipient))] : [];
+        // A pending observation belongs to one expired lease. Another window
+        // may already have removed its notice and released that lease.
+        const guard = expectedToken ? ["--expected-token", expectedToken] : [];
+        const token = checked(await command(options, "deliver", "claim", item.id, "--route", via, ...guard, ...to),
+          "Could not claim comment").stdout?.trim();
+        if (!token) throw new Error("Claim token missing from ADE");
+        delivery = { ...delivery, recipient };
+        emit({ type: "claimed", route: via, token });
+        return token;
+      };
+      if (withdrawFrom) {
+        // The store must still identify the old queue if withdrawal fails,
+        // another runtime holds its lease, or the app exits during the move.
+        await claim(withdrawFrom, "notice-file", observedToken);
+        phase = "status";
+        const result = await notices.withdraw(addressOf(withdrawFrom), item.id);
+        const status = checked(result, "Could not withdraw previous notice").stdout.trim();
+        if (status === "drained") {
+          // The old hook won the rename. Record its receipt, not a redirect.
+          route = "notice-file";
+          drained = true;
+        } else if (status === "removed") {
+          phase = "release";
+          await updateClaim(options, "release", delivery);
+          delivery = { ...delivery, recipient: item.recipient, noticeClaim: null };
+          emit({ type: "requeue" });
+        } else throw new Error("Invalid notice withdrawal");
+      }
+      if (!drained) {
+        const token = await claim(item.recipient, route, existingNotice ? observedToken : null);
+        phase = "refresh";
+        await updateClaim(options, "refresh", delivery);
+        options.onRenew?.();
+        phase = "status";
+        const record = await deliveryStatus(delivery, options);
+        if (await discardIfClosed(delivery, record)) return { delivery: null, route };
+        if (record.state !== "claimed" || record.token !== token) throw new Error("ADE delivery claim changed before transport");
+      }
+      if (!existingNotice && !drained) {
         const current = await liveRecipient(item.recipient);
         const status = statusOf(current);
         if (!current || (route === "hc-send" ? !ready(status) : status !== "working")) {
@@ -262,7 +387,7 @@ export function createAgentDelivery({ home, readTextFile, exec, hc, terminals })
       phase = "receipt";
       await updateClaim(options, "sent", delivery);
       emit({ type: "sent" });
-      if (route === "hc-send") {
+      if (route === "hc-send" || drained) {
         await updateClaim(options, "delivered", delivery);
         emit({ type: "delivered" });
       }
@@ -316,10 +441,12 @@ export function createAgentDelivery({ home, readTextFile, exec, hc, terminals })
     if (activeAttempts.has(ticket)) return item;
     activeAttempts.add(ticket);
     let next = item;
+    const owner = Date.now() + "-" + Math.random();
     try {
       // Preparing a takeover only parks the notice in a durable sidecar. Look
       // up ADE afterwards so this single read gates both waiting and sending.
-      const notice = item.route === "hc-send" ? null : await inspectNotice(item).catch(() => null);
+      const notice = item.route === "hc-send" ? null : options.noticeDrained ? { drained: true }
+        : await inspectNotice(item, owner).catch(() => null);
       const record = options.record ?? await deliveryStatus(item, options);
       if (await discardIfClosed(item, record)) return null;
       const sameReceipt = record.state === "sent" && record.token === item.claimToken &&
@@ -331,9 +458,15 @@ export function createAgentDelivery({ home, readTextFile, exec, hc, terminals })
           if (!notice || (!notice.drained && !notice.text)) return next;
           if (notice.text) {
             const current = await liveRecipient(next.recipient);
-            if (!ready(statusOf(current))) return next;
-            checked(await sendTo(current, notice.text), "Delivery not confirmed by hc");
-            checked(await notices.finish(notice.address, item.id), "Could not finish notice takeover");
+            if (!ready(statusOf(current))) {
+              await notices.release(notice.address, item.id, owner);
+              return next;
+            }
+            checked(await notices.renew(notice.address, item.id, owner), "Notice lease lost");
+            const sent = await sendTo(current, notice.text);
+            if (hcRefusedBeforeSend(sent)) await notices.release(notice.address, item.id, owner);
+            checked(sent, "Delivery not confirmed by hc");
+            checked(await notices.finish(notice.address, item.id, owner), "Could not finish notice takeover");
           }
         }
         await updateClaim(options, "delivered", next);
@@ -349,7 +482,7 @@ export function createAgentDelivery({ home, readTextFile, exec, hc, terminals })
     return next;
   }
 
-  async function inspectNotice(item) {
+  async function inspectNotice(item, owner) {
     const target = await liveRecipient(item.recipient);
     if (!target) return null;
     const address = addressOf(target);
@@ -357,9 +490,9 @@ export function createAgentDelivery({ home, readTextFile, exec, hc, terminals })
     if (!supportsNoticeAddress(address)) return item.route === "notice-file" ? null : { drained: true };
     if (!await noticePending(address, item.id)) return { drained: true };
     if (!ready(statusOf(target))) return null;
-    const take = await notices.take(address, item.id);
-    // If the hook won the rename, check the queue again on the next poll.
-    if (take.code === 2) return null;
+    const take = await notices.take(address, item.id, owner);
+    // The hook won the rename (2), or another runtime owns the takeover (3).
+    if (take.code === 2 || take.code === 3) return null;
     return { address, text: checked(take, "Could not take back notice").stdout };
   }
 
@@ -369,5 +502,5 @@ export function createAgentDelivery({ home, readTextFile, exec, hc, terminals })
     return results;
   }
 
-  return { attempt, retry, observe, reconcile, flush, noticeFolder: notices.folder };
+  return { attempt, retry, observe, reconcile, flush, noticeFolder: notices.folder, pendingIds: notices.pendingIds };
 }

@@ -2,7 +2,9 @@ import { open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promise
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 
-export const BLACKBOARD_VERSION = 1;
+import { foldHumanItem, isLoggedHuman } from './lib/projections.mjs';
+
+export const BLACKBOARD_VERSION = 2;
 
 export const DEFAULT_DIFF_EXCLUDES = [
   'vendor/**',
@@ -27,7 +29,6 @@ export const DEFAULT_DIFF_EXCLUDES = [
 
 const PO_GUIDANCE_KINDS = new Set(['handoff', 'review', 'result', 'ask']);
 const VERDICT_VALUES = new Set(['pass', 'fail']);
-const DECISION_LOG_MIN_IMPORTANCE = 3;
 
 const oneLine = text => String(text ?? '').replace(/\s+/g, ' ').trim();
 const normPath = p => String(p ?? '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
@@ -671,104 +672,40 @@ export function foldEventIntoBlackboard(state, event) {
   }
 
   // 4. Human items
-  if (event.kind === 'human-need' && event.humanId) {
+  if (event.kind === 'human-delivery') return state;
+  if (event.kind === 'human-need' || event.kind === 'human-resolve') {
     const id = event.humanId;
-    const existing = state.humanItems[id];
-    if (existing) {
-      if (event.summary) existing.summary = event.summary;
-      if (event.slice && !existing.slices.includes(event.slice)) existing.slices.push(event.slice);
-      if (event.action) existing.action = event.action;
-      if (event.impact) existing.impact = event.impact;
-      if (event.url) existing.url = event.url;
-      if (event.importance != null) existing.importance = event.importance;
-      if (event.context) existing.context = event.context;
-      if (Array.isArray(event.options) && event.options.length) existing.options = event.options;
-      if (event.recommend) existing.recommend = event.recommend;
-      if (event.resume) existing.resume = event.resume;
-      if (event.resumeFile) existing.resumeFile = event.resumeFile;
-      if (event.artifact) existing.artifact = event.artifact;
-      existing.updatedAt = event.ts ?? existing.updatedAt;
-      existing.count = (existing.count ?? 1) + 1;
-    } else {
-      state.humanItems[id] = {
-        id,
-        category: event.category ?? 'other',
-        importance: Number.isInteger(event.importance) ? event.importance : null,
-        summary: event.summary ?? '',
-        context: event.context ?? null,
-        options: Array.isArray(event.options) ? event.options : [],
-        recommend: event.recommend ?? null,
-        resume: event.resume ?? null,
-        resumeFile: event.resumeFile ?? null,
-        action: event.action ?? null,
-        impact: event.impact ?? null,
-        url: event.url ?? null,
-        artifact: event.artifact ?? null,
-        key: event.dedupeKey ?? event.key ?? null,
-        dedupeKey: event.dedupeKey ?? event.key ?? null,
-        from: event.from ?? null,
-        slices: event.slice ? [event.slice] : [],
-        resolved: false,
-        dismissed: false,
-        choice: null,
-        resolution: null,
-        resolvedBy: null,
-        createdAt: event.ts ?? null,
-        updatedAt: event.ts ?? null,
-        resolvedAt: null,
-        count: 1,
-      };
+    const previous = state.humanItems[id];
+    const h = foldHumanItem(previous, event);
+    if (!h) return state;
+    if (event.kind === 'human-need') {
+      h.count = h === previous ? (h.count ?? 1) + 1 : 1;
+      h.key = h.dedupeKey ?? event.key ?? null;
+      h.dedupeKey = h.key;
+      state.humanItems[id] = h;
     }
-    // Mirror decision-category (imp >= 3 or unset) into decisions map (matching deriveDecisions).
-    const h = state.humanItems[id];
-    if (h.category === 'decision' && (h.importance == null || h.importance >= DECISION_LOG_MIN_IMPORTANCE)) {
-      state.decisions[id] = {
-        id,
-        source: 'human',
-        humanId: id,
-        summary: h.summary,
-        importance: h.importance,
-        decision: h.resolved ? (h.choice ? `${h.choice}${h.resolution ? ` — ${h.resolution}` : ''}` : h.resolution) : null,
-        decidedBy: h.resolved ? (h.resolvedBy === 'parent' ? 'human (via po)' : (h.resolvedBy || 'human')) : 'human',
-        why: h.context ?? null,
-        options: h.options?.length ? h.options.map(o => `${o.id}: ${o.label}${o.detail ? ` — ${o.detail}` : ''}`).join(' | ') : null,
-        slice: h.slices[0] ?? null,
-        status: h.resolved ? (h.dismissed ? 'dismissed' : 'decided') : 'pending',
-        createdAt: h.createdAt,
-        updatedAt: h.updatedAt,
-      };
+    const linked = h.dismissed && Object.values(state.decisions).some(d => d.source === 'log' && d.humanId === id);
+    if (!isLoggedHuman(h) || linked) {
+      delete state.decisions[id];
+      return state;
     }
-    return state;
-  }
-
-  if (event.kind === 'human-resolve' && event.humanId) {
-    const item = state.humanItems[event.humanId];
-    if (item) {
-      item.resolved = true;
-      item.dismissed = Boolean(event.dismissed);
-      item.choice = event.choice ?? item.choice ?? null;
-      item.resolution = event.summary ?? '';
-      item.resolvedBy = event.from ?? 'human';
-      item.resolvedAt = event.ts ?? null;
-      item.updatedAt = event.ts ?? item.updatedAt;
-      if (state.decisions[event.humanId]) {
-        const d = state.decisions[event.humanId];
-        const linked = Object.values(state.decisions).some(other => other.source === 'log' && other.humanId === event.humanId);
-        if (item.dismissed && linked) {
-          delete state.decisions[event.humanId];
-        } else if (item.dismissed) {
-          d.status = 'dismissed';
-          d.decision = item.resolution || null;
-          d.decidedBy = item.resolvedBy === 'parent' ? 'po' : (item.resolvedBy || 'po');
-          d.updatedAt = item.updatedAt;
-        } else {
-          d.status = 'decided';
-          d.decision = item.choice ? `${item.choice}${item.resolution ? ` — ${item.resolution}` : ''}` : (item.resolution || '(resolved)');
-          d.decidedBy = item.resolvedBy === 'parent' ? 'human (via po)' : (item.resolvedBy || 'human');
-          d.updatedAt = item.updatedAt;
-        }
-      }
-    }
+    const outcome = h.choice ? `${h.choice}${h.resolution ? ` — ${h.resolution}` : ''}` : (h.resolution || '(resolved)');
+    const by = h.resolvedBy === 'parent' ? (h.dismissed ? 'po' : 'human (via po)') : h.resolvedBy;
+    state.decisions[id] = {
+      id,
+      source: 'human',
+      humanId: id,
+      summary: h.summary,
+      importance: h.importance,
+      decision: !h.resolved ? null : h.dismissed ? (h.resolution || null) : outcome,
+      decidedBy: by || 'human',
+      why: h.context ?? null,
+      options: h.options?.length ? h.options.map(o => `${o.id}: ${o.label}${o.detail ? ` — ${o.detail}` : ''}`).join(' | ') : null,
+      slice: h.slices[0] ?? null,
+      status: h.resolved ? (h.dismissed ? 'dismissed' : 'decided') : 'pending',
+      createdAt: h.createdAt,
+      updatedAt: h.updatedAt,
+    };
     return state;
   }
 

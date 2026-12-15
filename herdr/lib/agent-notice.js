@@ -4,10 +4,10 @@
 // take-back against the hook. A private sidecar keeps the text until HC and the
 // ADE receipt both succeed, including across app restart.
 const NOTICE_QUEUE = String.raw`
-import fcntl, json, os, sys
+import fcntl, json, os, sys, time
 from pathlib import Path
 
-op, directory, address, value = sys.argv[1:]
+op, directory, address, value, owner = sys.argv[1:]
 root = Path(directory)
 if op == 'discard' and not root.exists():
     sys.exit(0)
@@ -46,36 +46,95 @@ def has_notice():
         return False
 
 def discard_staged():
-    append(b''.join(raw for raw in staged.read_bytes().splitlines(keepends=True) if text_for(raw) is None))
+    lines = staged.read_bytes().splitlines(keepends=True)
+    keep = [raw for raw in lines if text_for(raw) is None]
+    append(b''.join(keep))
     staged.unlink()
+    return len(keep) != len(lines)
 
 with (root / ('.handoff.' + address + '.lock')).open('ab') as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
     taken = root / ('.taken.' + address + '.' + value) if op != 'append' else None
-    if op == 'discard':
+    lease = root / ('.lease.' + address + '.' + value) if taken else None
+    def holder():
+        try:
+            data = json.loads(lease.read_text())
+            if time.time() * 1000 - data['at'] < 60000:
+                return data['owner']
+        except (FileNotFoundError, ValueError, TypeError, KeyError):
+            pass
+
+    def hold():
+        tmp = lease.with_suffix(lease.suffix + '.tmp')
+        tmp.write_text(json.dumps({'owner': owner, 'at': time.time() * 1000}))
+        tmp.replace(lease)
+
+    if op in ('renew', 'release'):
+        if holder() != owner:
+            sys.exit(3)
+        if op == 'renew':
+            hold()
+        else:
+            lease.unlink()
+        sys.exit(0)
+    if op in ('discard', 'withdraw'):
+        if op == 'withdraw' and holder() is not None:
+            sys.exit(3)
+        removed = taken.exists()
+        lease.unlink(missing_ok=True)
         if staged.exists():
-            discard_staged()
+            removed |= discard_staged()
         if has_notice():
             try:
                 queue.rename(staged)
             except FileNotFoundError:
                 pass # The hook already owns the queue.
             else:
-                discard_staged()
+                removed |= discard_staged()
         taken.unlink(missing_ok=True)
         taken.with_suffix(taken.suffix + '.tmp').unlink(missing_ok=True)
+        if op == 'withdraw':
+            print('removed' if removed else 'drained')
         sys.exit(0)
     if staged.exists():
         # A killed take-back may have partly restored the queue. Duplicate
         # notices are cheaper than losing the remaining entries.
         append(staged.read_bytes())
         staged.unlink()
+    if op == 'pending-ids':
+        # A take can move an entry from the queue to a private sidecar.
+        # Observe both under the same lock, without exporting notice text.
+        prefix = '.taken.' + address + '.'
+        ids = {p.name[len(prefix):] for p in root.iterdir() if p.name.startswith(prefix)}
+        try:
+            with queue.open('rb') as stream:
+                for raw in stream:
+                    try:
+                        item = json.loads(raw)
+                        if isinstance(item.get('comment_id'), str) and isinstance(item.get('text'), str):
+                            ids.add(item['comment_id'])
+                    except (ValueError, UnicodeError, AttributeError):
+                        pass
+        except FileNotFoundError:
+            pass
+        print(json.dumps(sorted(ids)))
+        sys.exit(0)
     if op == 'append':
         append(value.encode('utf-8') + b'\n')
         sys.exit(0)
+    # flock protects each edit, not the interval while a mod awaits hc send.
+    # A crashed owner leaves the text intact for the next lease holder.
     if op == 'finish':
+        if holder() != owner:
+            sys.exit(3)
         taken.unlink(missing_ok=True)
+        lease.unlink()
         sys.exit(0)
+    if op == 'take':
+        if holder() is not None:
+            sys.exit(3)
+        if taken.exists():
+            hold()
     if taken.exists():
         if op == 'take':
             sys.stdout.buffer.write(taken.read_bytes())
@@ -101,6 +160,7 @@ with (root / ('.handoff.' + address + '.lock')).open('ab') as lock:
             tmp = taken.with_suffix(taken.suffix + '.tmp')
             tmp.write_bytes(selected.encode('utf-8'))
             tmp.replace(taken)
+            hold()
         append(b''.join(keep))
         staged.unlink()
         if selected is not None:
@@ -112,10 +172,10 @@ export const supportsNoticeAddress = (address) => typeof address === "string"
 
 export function createAgentNotices({ home, readTextFile, exec }) {
   const folder = () => `${home()}/.local/state/herdr/agent-notices`;
-  function queue(op, address, value) {
+  function queue(op, address, value, owner = "") {
     if (!supportsNoticeAddress(address)) throw new Error("Unsupported local notice address");
-    if (op !== "append" && !/^[\w-]+\.[\w-]+$/.test(value)) throw new Error("Invalid comment ID");
-    return exec("python3", ["-c", NOTICE_QUEUE, op, folder(), address, value], { timeout: 3000 });
+    if (op !== "append" && op !== "pending-ids" && !/^[\w-]+\.[\w-]+$/.test(value)) throw new Error("Invalid comment ID");
+    return exec("python3", ["-c", NOTICE_QUEUE, op, folder(), address, value, owner], { timeout: 3000 });
   }
 
   return {
@@ -133,8 +193,18 @@ export function createAgentNotices({ home, readTextFile, exec }) {
     },
     append: async (address, notice) => queue("append", address, JSON.stringify(notice)),
     pending: async (address, commentId) => queue("pending", address, commentId),
-    take: async (address, commentId) => queue("take", address, commentId),
-    finish: async (address, commentId) => queue("finish", address, commentId),
+    async pendingIds(address) {
+      const result = await queue("pending-ids", address, "");
+      if (result.code !== 0) throw new Error("Could not inspect notice queue");
+      const ids = JSON.parse(result.stdout);
+      if (!Array.isArray(ids) || ids.some(id => typeof id !== "string")) throw new Error("Invalid notice queue");
+      return new Set(ids);
+    },
+    take: async (address, commentId, owner) => queue("take", address, commentId, owner),
+    renew: async (address, commentId, owner) => queue("renew", address, commentId, owner),
+    release: async (address, commentId, owner) => queue("release", address, commentId, owner),
+    finish: async (address, commentId, owner) => queue("finish", address, commentId, owner),
     discard: async (address, commentId) => queue("discard", address, commentId),
+    withdraw: async (address, commentId) => queue("withdraw", address, commentId),
   };
 }

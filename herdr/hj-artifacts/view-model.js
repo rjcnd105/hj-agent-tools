@@ -126,8 +126,9 @@ export function tocBadges(section, { decisionState = null, formSubmitted = false
   let unverified = 0, failed = 0, openTodos = 0;
   for (const b of blocks) {
     if (b.kind === "decision") {
-      if (decisionState?.(b.id) === "done") doneDecisions++;
-      else pendingDecisions++;
+      const state = decisionState?.(b.id);
+      if (state === "done" || state === "answered") doneDecisions++;
+      else if (state !== "dismissed") pendingDecisions++;
     } else if (b.kind === "form") {
       if (formSubmitted) doneForms++;
       else pendingForms++;

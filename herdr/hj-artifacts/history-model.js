@@ -1,12 +1,10 @@
-import { anchorSlot } from "./comments-model.js";
-
 export const historyKind = (kind) => kind === "choice" || kind === "qa" || kind === "version";
 
 const timeOrder = (a, b) => a.created_ms - b.created_ms || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
 // Use the CLI's current-version block links and the pin projection's placement,
 // never the old anchors. One projection serves the sidebar, gutter and header.
-export function historyModel(model, { placed, outdated, feedback, at }) {
+export function historyModel(model, { placed, outdated, feedback, decisionReplies }) {
   const entries = (model.history ?? []).filter((entry) => historyKind(entry.kind));
   const byId = new Map(entries.map((entry) => [entry.id, entry]));
   const byBlock = new Map(), nested = new Map();
@@ -14,16 +12,19 @@ export function historyModel(model, { placed, outdated, feedback, at }) {
     if (!byBlock.has(entry.block)) byBlock.set(entry.block, []);
     byBlock.get(entry.block).push(entry);
   }
-  // Surface ::decision blocks awaiting (or holding) the reader's choice directly in History.
+  // Only ADE can distinguish an answer from a question pinned to the same row.
+  const cards = new Map((model.decisions ?? []).filter((card) => card.kind === "decision")
+    .map((card) => [card.report.block, card]));
   const decisions = (model.sections ?? []).flatMap((section) =>
     (section.blocks ?? []).filter((b) => b.kind === "decision").map((block) => {
       const opts = (block.opts ?? []).map((o, index) => ({
         index, name: o.name?.t ?? "", cons: o.cons?.t ?? "", pick: Boolean(o.pick),
         gain: o.gain?.t ?? null, cost: o.cost?.t ?? null, next: o.next?.t ?? null, revert: o.revert?.t ?? null,
       }));
-      const pinsFor = (index) => at?.get(anchorSlot({ block: block.id, row: index })) ?? [];
-      const openIndex = opts.findIndex((o) => pinsFor(o.index).some((pin) => !pin.resolved));
-      const anyResolvedIndex = opts.findIndex((o) => pinsFor(o.index).some((pin) => pin.resolved));
+      const card = cards.get(block.id);
+      const state = card?.state ?? "open";
+      const answered = state === "answered" || state === "done";
+      const index = answered ? card.options.findIndex((opt) => opt.id === card.answer?.choice) : -1;
       return {
         id: `decision:${block.id}`,
         kind: "decision",
@@ -33,11 +34,14 @@ export function historyModel(model, { placed, outdated, feedback, at }) {
         question: block.q?.t ?? "",
         opts,
         defer: block.defer ? { when: block.defer.when, what: block.defer.what?.t ?? "" } : null,
-        pickedIndex: openIndex >= 0 ? openIndex : anyResolvedIndex >= 0 ? anyResolvedIndex : null,
-        resolved: openIndex < 0 && anyResolvedIndex >= 0,
+        card, state, pending: state === "open", resolved: state === "done" || state === "dismissed",
+        pickedIndex: index >= 0 ? index : null,
+        answerText: answered ? card.answer?.text : null,
+        // A replacement can keep the block and choice, but never the same answer ID.
+        replies: decisionReplies.get(card?.answer?.delivery_id) ?? [],
       };
     }));
-  const pendingDecisions = decisions.filter((d) => d.pickedIndex == null && !d.resolved).length;
+  const pendingDecisions = decisions.filter((d) => d.pending).length;
   const pin = (thread, outdated = false) => ({ id: thread.id, kind: "pin", created_ms: thread.created_ms,
     block: outdated ? null : thread.location.block, thread, outdated });
   const threads = [...placed.map((thread) => pin(thread)), ...outdated.map((thread) => pin(thread, true)),
@@ -54,7 +58,7 @@ export function historyModel(model, { placed, outdated, feedback, at }) {
     ["선택", entries.filter(({ kind }) => kind === "choice").length],
     ["질문", entries.filter(({ kind }) => kind === "qa").length],
   ];
-  return { entries, decisions, byId, byBlock, nested,
+  return { entries, decisions, decisionByBlock: new Map(decisions.map((d) => [d.block, d])), byId, byBlock, nested,
     stream: [...decisions, ...[...entries, ...threads].sort(timeOrder)],
     title: ["히스토리", ...counts.filter(([, n]) => n).map(([label, n]) => `${label} ${n}`)].join(" · ") };
 }

@@ -122,6 +122,10 @@ Runtime directory: `~/.local/state/hc-team/runs/<runId>/`
   - `events.jsonl`: append-only JSONL (`{ ts, from, to, kind, summary, artifact? }`).
   - `artifacts/`: optional directory where roles can place compact report files.
 
+Questions from sessions outside a run: `~/.local/state/hc-team/inbox/`
+- `events.jsonl`: same event format as a run. `inbox` is its scope name wherever a run ID is accepted for human items; it has five characters, so it never equals a run ID.
+- `index.json`: disposable cache of human items across `inbox/` and `runs/*`, validated against the file stats of each log. Delete it freely.
+
 Labels written by `hc-team launch` on every spawned child terminal:
 - `hc.team.run=<runId>`
 - `hc.team.preset=<presetId>`
@@ -219,6 +223,7 @@ All three commands accept `--cwd <dir>` and `--json`. Errors use the normal nonz
   - Infers `--run` and `--from` from `$HC_TERMINAL_ID` labels when omitted.
   - When `from === "parent"`, `kind === "handoff"`, target is writable (`!readOnly`), and `--slice` is omitted, allocates `S<n>` automatically (requires `--accept "<observable check>"`), snapshots the workspace tree, and queues behind any active slice on the same owner. If the owner still has unclosed `fixing`/`needs-human`/`awaiting-po` slices, preserves parallel rework (never auto-closing them) while returning `openUnclosedSlices`, warning on stderr, and naming `hc-team close` in `next`.
   - Plain PO messages referencing an open `--slice <S#>` remind the PO in `next` that plain messages do not close a slice and show `hc-team close <S#> "<reason>" --run <runId>`.
+  - A routine reviewer `pass` over 500 Unicode code points sends the author the first 240 plus the round and `hc-team board <run> --slice <S#>` for the full current verdict. The event keeps the original text. Failures, urgent messages and human escalations are never shortened.
   - When `--verdict pass|fail` is passed (requires `--slice <S#>`), rejects verdicts targeting already-closed slices inside `events.lock`, delivers directly to the author, optionally records a linked human action item atomically via `--human`, and atomically notifies `parent` once all live verifiers for `(slice, round)` have submitted verdicts (`settled`).
   - When the run's default workflow has an analysis head (see `ready`) and the parent opens a new slice on a writable role outside that stage without `--upstream`, the send still goes through, but it prints `Warning: …` on stderr and returns `workflowHint` naming the head command.
 - `hc-team ready <S#> "<route & how to verify>" [--url <url>] [--no-preview] [--human "<summary>" [--human-category <cat>] [--human-action "<step>"] [--human-impact "<impact>"] [--human-url <url>] [--human-key <key>]] [--run <id>] [--from <role>] [-- <pathspec>...] [--json]`
@@ -228,14 +233,42 @@ All three commands accept `--cwd <dir>` and `--json`. Errors use the normal nonz
   - A report role (non-verify, `route: "report"` or ID `reporter`) is never a downstream taker. While one is live, every slice that leaves the pipeline becomes a report child slice (`upstream: S<n>`) for it: a settle where all reviewers pass and no `after` role continues the author, or a writable author's ready that closes on delivery to the parent. The `settled` line or the ready return (`reportSlices`) names that child. Read-only authors and the reporter's own slices are not reported. With no reporter live, nothing is created or flagged as missing.
 - `hc-team close <S#> "<reason>" [--human "<summary>" [--human-category <cat>] [--human-action "<step>"] [--human-impact "<impact>"] [--human-url <url>] [--human-key <key>]] [--run <runId>] [--from <parent>] [--json]`
   - Parent/operator only (rejected from teammate role terminals). Appends a `kind: "close"` event for `<S#>` (`outcome: "closed"`, separate from passed/delivered `done` counts), rejects future late verdicts on `<S#>`, automatically promotes and delivers the owner's next `queued` slice when closing an `active` slice, and supports atomic `--human` recording.
-- `hc-team human add "<summary>" [--category decision|auth|secret|permission|verify|other] [--importance <0-10>] [--context "<why it matters to user>"] [--options "A: <label> — <detail> | B: <label> — <detail>"|<json>] [--recommend "<id — why>"] [--resume "<PO resumption packet>"] [--resume-file <path>] [--action "<step>"] [--impact "<deferred scope>"] [--slice <S#>] [--key <dedupeKey>] [--url <url>] [--artifact <path>] [--run <runId>] [--from <role|parent>] [--json]`
-  - Allocates sequential `H<n>` (`H1`, `H2`, …) or merges into an existing open item matching `--key` (collecting affected `slices: [...]`) and appends a `kind: "human-need"` event to `events.jsonl` (notifying parent when submitted by a teammate so PO can vet or prune items below the user threshold). When `category === "decision"` and `--importance` is below the live run's user threshold (`9` with live `advisor`, `8` without), warns on stderr without blocking. Automatically syncs `runs/<runId>/decisions.md` for `category === "decision"` or `importance >= 3`. Items persist across subsequent PO slices, slice closes, and ended runs until resolved or pruned by PO (`--dismiss`).
+- `hc-team human add "<summary>" [--category decision|auth|secret|permission|verify|other] [--reason preference|scope|authority|irreversible|access] [--while-pending hold|proceed] [--proceed-with <id>] [--importance <0-10>] [--context "<why it matters to user>"] [--options "A: <label> — <detail> | B: <label> — <detail>"|<json>] [--recommend "<id — why>"] [--report <artifact>[#<block>]] [--standalone] [--resume "<PO resumption packet>"] [--resume-file <path>] [--action "<step>"] [--impact "<deferred scope>"] [--slice <S#>] [--key <dedupeKey>] [--url <url>] [--artifact <path>] [--run <runId>] [--from <role|parent>] [--json]`
+  - Allocates sequential `H<n>` in the run, or in the `inbox` scope when no run can be inferred or `--standalone` is passed. Several live runs with no `--run` is still an error. So is a failed terminal lookup when `HC_TERMINAL_ID` is set: the question is never moved to `inbox` instead.
+  - A role can ask only in its own run, not in `inbox`. Any other agent can ask in a run only as its parent.
+  - `--url` must be an `http` or `https` address.
+  - An open item with the same `--key` is merged (collecting affected `slices: [...]`). Without `--key`, the scope and normalized question are the key, so a retried call adds nothing.
+  - JSON `--options` entries accept `id`, `label`, `summary`, `gain`, `cost`, `next`, `revert`. The text form's `<detail>` becomes `summary`.
+  - `--while-pending proceed` builds `--proceed-with`, or `--recommend` when it is omitted. Reasons `authority`, `irreversible`, `access` and categories `auth`, `secret`, `permission` are always `hold`. An explicit `proceed` on one of them is changed to `hold`, and the response shows `while_pending: "hold"`. Items already in a log keep the value they were written with.
+  - `--report <artifact>` attaches a report link. `--report <artifact>#<block>` on a `::decision` block creates a **pointer** ([§5](#pointers)).
+  - Notifies the parent when a teammate submits the item, so the PO can withdraw it. `--importance` is optional; below the user threshold (`9` with live `advisor`, `8` without) it warns on stderr only when `--reason` is absent.
+  - Syncs `runs/<runId>/decisions.md` for `category === "decision"`, except pointers: ADE owns those decisions. Items persist across slices, slice closes and ended runs until answered or dismissed.
 - `hc-team human list [--all] [--run <runId>] [--cwd <dir>] [--all-runs] [--json]`
   - Lists open (or `--all`) human decision/action items derived from `events.jsonl`. With `--cwd <dir>` or `--all-runs` (or when called outside a single run), scans across runs including ended runs (`live: false`).
-- `hc-team human resolve <H#> ["<note>"] [--choice <id>] [--dismiss] [--notify-parent] [--run <runId>] [--from <human|parent>] [--json]`
-  - Human operator or parent only (rejected from teammate role terminals). Idempotent under `events.lock` (returns `alreadyResolved: true` without duplicating events or pinging PO again). Appends a `kind: "human-resolve"` event marking `<H#>` resolved (recording `choice` when picked) or pruned (`--dismiss`), and re-syncs `runs/<runId>/decisions.md` when applicable. With `--notify-parent` (and without `--dismiss`), delivers a self-contained resumption dispatch (chosen option/note, original `context`, deferred `impact`, `resume` packet, `resumeFile`, `artifact`, `url`) to the live parent terminal so PO can act immediately even after compactions, and returns actual `parentNotified`.
+- `hc-team human list --cards [--state active|open|answered|done|dismissed|all] [--run <runId|inbox>] --json`
+  - Returns Decision Cards from every run and `inbox` plus `pointers` ([§5](#5-decision-card-v1)). `--state` defaults to `all`. `active` returns `open` and `answered` cards and every pointer, whatever its state; the other values filter cards and pointers alike. Use `active` for routine refreshes and `all` only to show history. Creates `inbox/` and `index.json` when missing and leaves a current index untouched.
+- `hc-team human resolve <H#> ["<note>"] [--choice <id>] [--rev <rev>] [--replace <delivery_id>] [--via agent] [--dismiss] [--notify-parent] [--run <runId|inbox>] [--from <human|parent>] [--json]`
+  - Allowed for the person (a terminal that is not an agent, or Herdr itself) and for the run's own parent. Roles, other runs' parents and standalone agents are rejected. The one exception is `--via agent` on an `inbox` question, which is accepted only from the session that asked it. `human deliver` (except `status`) and `human mirror` follow the same rule without the exception.
+  - Idempotent under `events.lock`: a second answer returns the first one with `alreadyResolved: true` and sends nothing.
+  - `--rev` rejects an answer to a question that has changed since it was shown. `--replace` changes an existing answer and must name its current `delivery_id`. `--via agent` records an answer the user gave in chat; it counts as delivered. Answering a pointer is rejected with the `ade decision answer` command to run instead.
+  - Appends a `kind: "human-resolve"` event and re-syncs `decisions.md` when applicable. With `--notify-parent` (and without `--dismiss`), takes the delivery claim and sends the resumption dispatch (chosen option/note, `context`, `impact`, `resume`, `resumeFile`, `artifact`, `url`) to the terminal recorded as `recipient`, only if it is live and idle. If a check before sending fails, or `hc` explicitly refuses (its exit code and JSON `error.kind` agree), the claim is released at once and the answer stays `unclaimed` for a screen to deliver. If the outcome is unknown (timeout, lost or malformed reply), the claim is kept, so nobody can send again until it expires after 60 seconds. `parentNotified` is `false` in both cases.
+- `hc-team human deliver <claim|status|refresh|release|sent|delivered> <delivery_id> [--token <token>] [--expected-token T] [--route <route>] [--recipient <json>] --json`
+  - ADE와 hc-team의 `claim --expected-token T`는 잠금 안에서 현재 예약이 T와 같고 만료됐을 때만 인계한다. 알림 확인 뒤 다른 창에서 이미 회수해 예약을 풀었거나 바꿨다면 거부한다.
+  - Delivery receipts with the same output and error text as `ade deliver`. One claim succeeds at a time; a claim older than 60 seconds can be taken over. `claim --recipient '{"address":…,"machine":…,"created_ms":…}'` records the terminal being sent to, so delivery can be recovered without the screen's own journal; `ade deliver claim` takes the same option. In `status`, `comment.resolved` means "do not send": the answer was replaced, dismissed, recorded with `--via agent`, or already fetched with `team_human get`. It is `false` right after `human resolve`.
+- `hc-team human show <delivery_id> --for-agent` prints the message the agent receives.
+- `hc-team human mirror <run.H#>=<delivery_id> [...] --json` closes pointers whose ADE decision is answered or dismissed. Idempotent; sends nothing.
+- MCP `team_human`: the same queue for agents.
+
+  | `action` | Required | Result |
+  | --- | --- | --- |
+  | `ask` | `question` | Queues the item and returns at once with its `id` (`<run\|inbox>.H<n>`) |
+  | `list` | none | Items this session raised, with answers |
+  | `get` | `id` | The answer, marked as delivered; `state: "open"` when there is none. For a pointer, reads the answer from ADE ([§5](#pointers)) |
+  | `withdraw` | `id`, `note` | Dismisses a question that is no longer needed |
+
+  Optional for `ask`: `context`, `options[]` (objects), `recommend` (option `id`), `why`, `reason`, `whilePending`, `proceedWith`, `category`, `slice`, `report`, `url`, `resume`, `key`, `runId`.
 - `hc-team decision log "<topic>" --importance <3-8> --decision "<chosen>" [--by po|advisor|human|<role>] [--why "<rationale>"] [--options "<alternatives>"] [--slice <S#>] [--human <H#>] [--force] [--run <runId>] [--from <role|parent>] [--json]`
-  - Importance routing contract: with live non-quota-exhausted `advisor`, `0–3` PO fast (`3` logged) · `4–8` `advisor` (logged) · `9–10` user (`human add`); without `advisor`, `0–7` PO fast (`3–7` logged) · `8–10` user (`human add`). Decisions with `importance < 3` return `{ logged: false, skipped: true }` without writing; PO/advisor logging `importance >= userMin` without `--force` is rejected with a `CliError` pointing to `hc-team human add`. Allocates `D<n>`, appends `kind: "decision"` to `events.jsonl` (ignored by `deriveSlices`), and regenerates `runs/<runId>/decisions.md` (with lazy sync on `decision list` / `status` for pre-existing runs). Non-dismissed linked `H#` entries stay visible alongside `D#`; PO-resolved `H#` entries record `human (via po)`.
+  - Importance routing contract, for choices that fit none of the `human add --reason` values: with live non-quota-exhausted `advisor`, `0–3` PO fast (`3` logged) · `4–8` `advisor` (logged) · `9–10` user (`human add`); without `advisor`, `0–7` PO fast (`3–7` logged) · `8–10` user (`human add`). Decisions with `importance < 3` return `{ logged: false, skipped: true }` without writing; PO/advisor logging `importance >= userMin` without `--force` is rejected with a `CliError` pointing to `hc-team human add`. Allocates `D<n>`, appends `kind: "decision"` to `events.jsonl` (ignored by `deriveSlices`), and regenerates `runs/<runId>/decisions.md` (with lazy sync on `decision list` / `status` for pre-existing runs). Non-dismissed linked `H#` entries stay visible alongside `D#`; PO-resolved `H#` entries record `human (via po)`.
 - `hc-team decision list [--run <runId>] [--cwd <dir>] [--all-runs] [--min-importance <n>] [--by <who>] [--json]`
   - Lists all derived `importance >= 3` decisions (defaulting to `--min-importance 3`), across the current run (live or ended) or all runs (`--cwd` / `--all-runs`, prefixing `runId` in multi-run output), lazily syncing `runs/<runId>/decisions.md` when missing.
 - `hc-team status [runId] [--all-slices] [--json]`
@@ -306,4 +339,129 @@ All three commands accept `--cwd <dir>` and `--json`. Errors use the normal nonz
   - Two tabs: `Presets` and `Runs`.
   - `Presets`: 2-line scrollable preset list (up to five visible rows, sorted by override state, then `lastUsed` and name), `Models` button in header (editing `_routes.json` with `--expected-sha` and `_models.md` with focused-agent sync), Launch Bar (explicit Parent picker defaulting to active space's `program.agent` or `none`, role toggles/counters, `with servers` toggle, `Launch` button opening the Launch modal with Runners/Models pool checkboxes, opt-in `Dynamic models` toggle when a parent is selected, fallback preview, and launch execution with `timeout: 240000`), Project override badge, versions as small labels on a line under the Project row (`global vN`, then `project v<baseVersion>.<version>` when an override exists, in a warning color when `outdated`; `↑` on the list badge when `outdated`), changed roles/servers and docs, an `Update` button that runs `update-project` when the override is outdated, scope-specific manual/agent edits, and a fingerprint-bound removal confirmation. Broken overrides disable launch.
   - Edit/New dialog (`openOverlay({ mod: "hj-team", kind: "dialog", modal: true, width: 640, height: 560, props: { dialog: "edit", preset, isNew, globalSha } })`): uses `EditorState.new({ language: "json", value })` + `Editor`, validates & saves via `exec("hc-team", ["preset", "save", "--json", text, ...(isNew ? [] : ["--update", "--expected-id", origId, "--expected-sha", origSha])])`, or saves project-scoped edits through `overlay save --merged` with both SHA guards. It displays JSON-path validation errors inline and sets `setShared("hj-team.select", savedId)` on success.
-  - `Runs` & Flow window (`dialog: "run-flow"`): groups local `terminals()` by `labels["hc.team.run"]`, merges `events.jsonl` slice boards plus unresolved human action items across ended runs (`hc-team human list`), displays each role's status + activity, click focuses (`pane.focus` or `terminal.peek`), `Stop` button opens confirm dialog (`dialog: "confirm-stop"`) before calling `exec("hc-team", ["stop", runId], { timeout: 60000 })`, and the Flow window displays a flush right-hand human action sidebar toggled from the top header.
+  - `Runs` & Flow window (`dialog: "run-flow"`): groups local `terminals()` by `labels["hc.team.run"]`, shows `events.jsonl` slice boards, displays each role's status + activity, click focuses (`pane.focus` or `terminal.peek`), `Stop` button opens confirm dialog (`dialog: "confirm-stop"`) before calling `exec("hc-team", ["stop", runId], { timeout: 60000 })`, and the Flow window displays a flush right-hand sidebar of Decision Cards ([§5](#5-decision-card-v1)) that belong to the current parent's runs and terminals, toggled from the top header.
+
+---
+
+## 5. Decision Card v1
+
+A Decision Card is how any store shows a human decision. `ade decision list --json` and `hc-team human list --cards --json` both return `{ "v": 1, "cards": [...] }`; hc-team adds `pointers`. The canonical example is `tests/fixtures/decision-cards.json` in this repository, and the Rust, hc-team and Herdr tests all check against it. Change the fixture, both producers and this section together.
+
+### Ownership
+
+The store that asked keeps the question, the answer and the delivery receipt. Readers keep no copy.
+
+| Item | `key` | Answer stored in |
+| --- | --- | --- |
+| Report `::decision` | `ade:<artifact>:<block>` | The decision pin in the artifact's comments |
+| Report `::form` (one per report) | `ade:<artifact>:form` | The artifact's `form.json` |
+| Question in a run | `hc:<run>:H<n>` | `runs/<run>/events.jsonl` |
+| Question outside a run | `hc:inbox:H<n>` | `inbox/events.jsonl` |
+
+Read and snoozed marks belong to the screen (Herdr shared state) and never affect an answer or its delivery.
+
+### Fields
+
+Every field is always present; an absent value is `null` or `[]`.
+
+| Field | Value |
+| --- | --- |
+| `v` | `1` |
+| `key` | Unique card ID, as in the table above |
+| `owner` | `ade` · `hc-team` |
+| `kind` | `decision` · `form` · `action` (login, secret, permission, verify, other) |
+| `category` | As in `human add`; `decision` for ADE cards |
+| `state` | `open` · `answered` · `done` · `dismissed` |
+| `rev` | First 16 hex characters of the SHA-256 of the question and option labels. Send it back with the answer. |
+| `question`, `context` | Text. An hc-team card without `--context` shows `--action` as `context`. |
+| `options[]` | `id`, `label`, `summary`, `gain`, `cost`, `next` (what follows the choice), `revert` (how to undo it) |
+| `recommend` | `{ id, why }` |
+| `while_pending` | `hold` (work waits) · `proceed` (work continues). ADE cards are always `hold`. |
+| `proceed_with` | The option `id` being built while `while_pending` is `proceed`, or `null` |
+| `defer` | `{ when, what }`: the deadline and what happens if nobody answers. hc-team puts `--impact` in `what`. |
+| `reason` | `preference` · `scope` · `authority` · `irreversible` · `access` · `null` |
+| `importance` | `0`–`10` or `null` |
+| `source` | `{ run, slice, project_root, parent, from }` |
+| `recipient` | `{ address, machine, created_ms, name }`: the terminal that gets the answer, captured when the question was asked. `null` means the answer is only fetched with `team_human get`. |
+| `report` | `{ id, block, title, version }` |
+| `url`, `artifact` | Links from `human add` |
+| `created_ms`, `updated_ms` | Epoch milliseconds |
+| `answer` | `{ choice, text, at_ms, by, delivery_id, delivery }`; `delivery` is an object or `null` ([below](#delivery)) |
+| `linked` | Pointers to this card, as `<run>.H<n>`. Producers emit `[]`; the reading client fills it. |
+
+### States
+
+```
+open ──answer──▶ answered ──finish──▶ done
+  │                 ▲                   │
+  │                 └──── replace ──────┘
+  └──dismiss──▶ dismissed ──replace──▶ answered
+```
+
+`answered` becomes `done` when the agent has the answer:
+
+| Item | Done when |
+| --- | --- |
+| `::decision` | The agent resolved the decision pin, or the answer was recorded with `--via agent` |
+| `::form` | The delivered feedback is resolved and still matches the current responses |
+| hc-team | `delivery.state` is `delivered`, `team_human get` fetched it, or it was recorded with `--via agent` |
+
+### Answer rules
+
+- One decision has one answer. A second answer is not an error: ADE returns `already: true`, hc-team `alreadyResolved: true`, each with the first answer. The caller that gets this sends nothing.
+- Replacing needs the current answer's `delivery_id`, and each replacement gets a new one. A replaced answer never comes back, even if the new one is deleted; the card returns to `open`.
+- An answer is saved before delivery starts and is kept when no agent is there to receive it.
+- Delivery IDs contain exactly one dot: `<artifact>.<suffix>` for ADE, `<run|inbox>.H<n>-<k>` for hc-team, where `k` counts that item's answers from 1. `<run|inbox>.H<n>` names the question and is not a delivery ID.
+- Submitting a form does not send it. `ade decision deliver-form` does, once per set of responses.
+
+### Delivery
+
+`answer.delivery` is `null` when nothing is to be sent: an older record, a dismissal or an unsent form. Otherwise it is an object, so test `delivery?.state` and never compare `delivery` itself with a string:
+
+| Field | Value |
+| --- | --- |
+| `state` | `unclaimed` → `claimed` → `sent` → `delivered` |
+| `route` | How it was sent: `hc-send` (typed into the terminal) or `notice-file` (picked up by the agent's hook); `null` before a claim |
+| `token` | The claim holder's token |
+| `claimed_ms`, `age_ms` | When the claim was taken, and its age when the list was read |
+| `recipient` | `{ address, machine, created_ms }` of the terminal it was actually sent to, recorded by `deliver claim --recipient`. It can differ from the card's `recipient`. `null` when the sender did not record one. |
+| `comment` | `{ exists, resolved, outdated }`; `resolved: true` means "do not send" |
+
+The other fields match `deliver status --json`; that output includes `recipient` from hc-team but not from ADE, so read it from the card. A card list therefore carries all that recovery needs; do not run `deliver status` per answer. `claim` and `refresh` are refused once an answer is replaced, dismissed or fetched. An answer recorded with `--via agent` is `delivered` with `route`, `token` and `recipient` `null`. `team_human get` also makes it `delivered` but keeps those three from an earlier claim, if there was one.
+
+An undelivered answer is recovered from the card list alone, by `delivery.state`:
+
+| State | Action |
+| --- | --- |
+| `unclaimed` | Claim and send when the recipient is live; otherwise ask the person to pick an agent |
+| `claimed`, under 60 seconds | Wait until `claimed_ms` + 60 seconds |
+| `claimed`, older | Claim again and send; if the recipient ended, ask the person to pick an agent |
+| `sent` by `hc-send` | Never send again; record the `delivered` receipt |
+| `sent` by `notice-file` | Never send again directly. Watch the notice of the recorded `recipient`, and take it back for `hc send` only when that agent is idle |
+| `sent` without `recipient` | Written by an older version. Show that delivery cannot be confirmed; do not send |
+| `sent` by `notice-file`, recipient ended | Keep the answer and stop checking. Sending it again is the person's choice and stores the same answer with `--replace`, under a new `delivery_id`. A form has no `--replace`, so it offers no resend; change and resubmit the responses instead |
+| `delivered` | Nothing |
+
+- **Claim**: a sender must hold it, so one screen sends however many are open.
+- **Screens**: `deliveryActionState` in `herdr/lib/agent-delivery.js` turns this table into what a card shows: `pending`, `reason`, and `retry` (`select` to pick an agent, `resend` to store the answer again, or `null`). Every screen uses it.
+- **Watching**: one screen holds a 30-second lease to watch both stores, recover deliveries and run `human mirror`. It shares only the lease and a change signal, never cards or answers; the others then reload.
+- **Notice lease**: taking back a notice file needs a lease on that `delivery_id`, held for up to 60 seconds. A screen that finds another holder's lease does not send.
+- **Remaining duplicate**: a sender that stops after sending and before writing the receipt, or never learns whether its send arrived, can cause the same message to arrive twice once the claim expires. Messages carry a `Decision:` id for the agent to recognize.
+
+### Pointers
+
+`--report <artifact>#<block>` on a `::decision` block makes `H<n>` a pointer: the run records that a slice waits, and ADE owns the question and answer. hc-team lists it under `pointers` as `{ id, link, state, run, slice, parent, recipient }` and never as a card, and leaves it out of `decisions.md` and decision counts. The answer is saved and delivered by ADE, then `human mirror` closes the pointer without a message.
+
+`team_human get` on a pointer runs `ade decision get --ack`. It uses `ADE_BIN` and `ADE_STORE` when set, then `cli` and `store` from the 보고서 settings (`~/.herdr/hj-artifacts/config.json`), then `~/.local/bin/ade` or `ade` on `PATH`. `--ack` marks the answer delivered only when the caller is the report's author terminal and the answer is not reserved for another agent. For anyone else it only reads. It never resolves the pin, so the card stays `answered` until the agent finishes the work.
+
+### ADE commands
+
+```
+ade decision list [--state open|answered|active|all] [--since-ms N] --json
+ade decision get <artifact>:<block> [--ack] --json
+ade decision answer <artifact>:<block> --rev R [--choice <id>] [--text T] [--replace <delivery_id>] [--via agent] --json
+ade decision dismiss <artifact>:<block> --rev R --json
+ade decision deliver-form <artifact> --json
+```
+
+`list` defaults to `open`; `active` is `open` and `answered`; `all` includes `done` and `dismissed`. `answer` needs `--choice` or `--text` and returns `{ state, already, delivery_id, answer }`, with exit code 0 when `already` is true. A changed question fails with `stale decision` and saves nothing.

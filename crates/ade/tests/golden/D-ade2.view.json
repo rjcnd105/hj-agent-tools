@@ -8,6 +8,65 @@
     "model": "qa",
     "name": null
   },
+  "decisions": [
+    {
+      "answer": null,
+      "artifact": null,
+      "category": "decision",
+      "context": null,
+      "created_ms": 1796712345000,
+      "defer": null,
+      "importance": null,
+      "key": "ade:D-ade2:b10",
+      "kind": "decision",
+      "linked": [],
+      "options": [
+        {
+          "cost": null,
+          "gain": null,
+          "id": "0",
+          "label": "여러 컴퓨터에서 연다",
+          "next": null,
+          "revert": null,
+          "summary": "중앙 사본(S3 호환 버킷)과 `changes/` 힌트 마커, 주기적 전체 reconcile 필요"
+        },
+        {
+          "cost": null,
+          "gain": null,
+          "id": "1",
+          "label": "에이전트만 다른 곳",
+          "next": null,
+          "revert": null,
+          "summary": "herdr-core(`hc exec --on`)로 당겨오면 충분, 새 인프라 없음"
+        }
+      ],
+      "owner": "ade",
+      "proceed_with": null,
+      "question": "대시보드를 여러 컴퓨터에서 여는가, 아니면 에이전트만 다른 곳에서 도는가",
+      "reason": null,
+      "recipient": null,
+      "recommend": null,
+      "report": {
+        "block": "b10",
+        "id": "D-ade2",
+        "title": "ADE 초안은 형식 핵심만 남기고 저장·뷰어·도구를 Herdr mod 호스트에 맞게 바꿔야 한다",
+        "version": 1
+      },
+      "rev": "4a07cee9248d5d88",
+      "source": {
+        "from": null,
+        "parent": null,
+        "project_root": "/fixture",
+        "run": null,
+        "slice": null
+      },
+      "state": "open",
+      "updated_ms": 1796712345000,
+      "url": null,
+      "v": 1,
+      "while_pending": "hold"
+    }
+  ],
   "feedback": [],
   "head": {
     "ask": {

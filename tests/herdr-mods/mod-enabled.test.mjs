@@ -8,6 +8,7 @@ import { defaultsOf, resolve } from "../../herdr/lib/mod-settings.js";
 import { shownIn } from "../../herdr/lib/shown.js";
 import * as changesModel from "../../herdr/hj-changes/model.js";
 import * as teamModel from "../../herdr/hj-team/model.js";
+import { resolveHcTeam } from "../../herdr/lib/decision-inbox.js";
 import * as usageModel from "../../herdr/hj-usage/model.js";
 
 async function panel(mod, { settings = { enabled: false }, rawSettings = JSON.stringify(settings), props = {},
@@ -54,7 +55,12 @@ async function panel(mod, { settings = { enabled: false }, rawSettings = JSON.st
     PROVIDERS: usageModel.PROVIDERS.filter(({ id }) => id === "opencode"),
     createModConfig, defaultsOf, expandHome, declaration, shownIn, projectLocation, SETTINGS_REV, resolve,
     Scroller, TextareaState: fields, Textarea: { new: element },
-    createFlowCanvas: () => ({ dispose() {} }),
+    createFlowCanvas: () => ({ dispose() {} }), resolveHcTeam,
+    InboxView: class {
+      sync() { this.active = true; }
+      stop() { this.active = false; }
+      scope() { return null; }
+    },
     View: class {}, div: element, svg: element, h_flex: element, v_flex: element, v_virtual_list: element,
     Button: { new: element }, Popover: { new: element }, Scrollbar: { vertical: element }, InputState: fields, Input: { new: element },
     Date: { now: () => now },
@@ -415,6 +421,7 @@ test("Team Run Flow cancels its periodic board reads while disabled and can resu
   assert.equal(m.commands.length, 0);
   await m.edit({ enabled: true });
   assert.ok((await m.render()).includes("Run Flow"));
+  assert.equal(m.view.inbox.active, true);
   const timer = m.activeTimers().find(timer => timer.repeat);
   assert.equal(timer.delay, 5_000);
   m.view.runFlowIds = ["r1"];
@@ -423,6 +430,7 @@ test("Team Run Flow cancels its periodic board reads while disabled and can resu
 
   await m.edit({ enabled: false });
   assert.equal(m.activeTimers().filter(timer => timer.repeat).length, 0);
+  assert.equal(m.view.inbox.active, false);
   const counts = [m.reads.length, m.commands.length];
   await m.tick(timer, { queued: true });
   assert.deepEqual([m.reads.length, m.commands.length], counts);

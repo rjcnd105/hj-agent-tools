@@ -8,6 +8,7 @@
     "model": "qa",
     "name": null
   },
+  "decisions": [],
   "feedback": [],
   "head": {
     "ask": null,
@@ -186,7 +187,7 @@
                 "unknown": null
               }
             ],
-            "note": "결과는 4개 모두 됨"
+            "note": "결과: 4건 확인 완료"
           },
           "head": [
             {
@@ -715,7 +716,7 @@
                 "unknown": null
               }
             ],
-            "note": "테스트는 5개 모두 됨"
+            "note": "테스트: 5건 확인 완료"
           },
           "head": [
             {

@@ -31,6 +31,7 @@ export function deriveHumanItems(events = []) {
         if (event.impact) existing.impact = event.impact;
         if (event.url) existing.url = event.url;
         if (event.artifact) existing.artifact = event.artifact;
+        if (event.link) existing.link = event.link;
         if (Number.isInteger(event.importance)) existing.importance = event.importance;
         if (event.dedupeKey) existing.dedupeKey = event.dedupeKey;
         existing.updatedAt = event.ts ?? existing.updatedAt;
@@ -53,6 +54,7 @@ export function deriveHumanItems(events = []) {
           dedupeKey: typeof event.dedupeKey === "string" && event.dedupeKey.trim() ? event.dedupeKey.trim() : null,
           url: event.url ?? null,
           artifact: event.artifact ?? null,
+          ...(event.link ? { link: event.link } : {}),
           createdAt: event.ts ?? null,
           updatedAt: event.ts ?? null,
           resolved: false,
@@ -96,6 +98,7 @@ export function deriveSliceBoard(jsonlText, maxVisibleOrOpts = 3, extraOpts = {}
     if (!line.trim()) continue;
     let event;
     try { event = JSON.parse(line); } catch { continue; }
+    if (event?.kind === "human-delivery") continue;
     parsedEvents.push(event);
     if (event && typeof event === "object" && event.kind) {
       const ev = {
@@ -312,7 +315,7 @@ export function deriveSliceBoard(jsonlText, maxVisibleOrOpts = 3, extraOpts = {}
   }
   const humanDecisionCount = allHumanItems.filter(item => {
     if (linkedDecisionHumans.has(item.id) && item.dismissed) return false;
-    if (item.category !== "decision") return false;
+    if (item.link || item.category !== "decision") return false;
     if (Number.isInteger(item.importance) && item.importance < 3) return false;
     return true;
   }).length;
@@ -406,7 +409,7 @@ export function deriveSliceBoard(jsonlText, maxVisibleOrOpts = 3, extraOpts = {}
   };
 }
 
-export function groupRunsByParent(runs, liveByAddr = null, sliceBoards = null, allTerminals = [], serversByTerminal = null, endedHumanItems = []) {
+export function groupRunsByParent(runs, liveByAddr = null, sliceBoards = null, allTerminals = [], serversByTerminal = null, decisions = null) {
   const groups = new Map();
   const ensure = parent => {
     const key = parent ?? "__none__";
@@ -417,7 +420,7 @@ export function groupRunsByParent(runs, liveByAddr = null, sliceBoards = null, a
         runs: [],
         subs: [],
         servers: [],
-        endedHumanItems: [],
+        cards: [],
         subCount: 0,
         serverCount: 0,
         roleCount: 0,
@@ -450,19 +453,10 @@ export function groupRunsByParent(runs, liveByAddr = null, sliceBoards = null, a
     }
     const board = sliceBoards instanceof Map ? sliceBoards.get(run.runId) : sliceBoards?.[run.runId];
     if (board?.counts) {
-      const hCount = board.humanItems?.length ?? board.counts.humanItems ?? 0;
-      bucket.humanItemsCount += hCount;
-      bucket.needsHumanCount += (board.counts.needsHuman ?? 0) + hCount;
+      bucket.needsHumanCount += board.counts.needsHuman ?? 0;
       bucket.fixingCount += board.counts.fixing ?? 0;
       bucket.activeSliceCount += board.counts.active ?? 0;
     }
-  }
-  for (const item of endedHumanItems ?? []) {
-    if (!item || item.resolved || liveRunIds.has(item.runId)) continue;
-    const bucket = ensure(item.parent ?? null);
-    bucket.endedHumanItems.push(item);
-    bucket.humanItemsCount++;
-    bucket.needsHumanCount++;
   }
   const rootOf = addr => {
     let cur = addr;
@@ -503,6 +497,39 @@ export function groupRunsByParent(runs, liveByAddr = null, sliceBoards = null, a
         bucket.servers.push({ ownerAddr: addr, url: srv.url, port: srv.port ?? null, process: srv.process ?? "", cwd: srv.cwd ?? null });
         bucket.serverCount++;
       }
+    }
+  }
+  if (decisions) {
+    const endedWithoutParent = new Set();
+    const includeSource = ({ run, parent }) => {
+      if (!run || liveRunIds.has(run)) return;
+      ensure(parent ?? null);
+      // Only --no-parent needs a run ID fallback. Supplying any other ended
+      // run as live would bypass the recipient stamp check in cardsForParent.
+      if (!parent) endedWithoutParent.add(run);
+    };
+    for (const card of decisions.cards) {
+      includeSource(card.source);
+      for (const pointer of card.linkedPointers ?? []) includeSource(pointer);
+      if (!card.source.run && card.recipient) {
+        const term = liveMap.get(card.recipient.address);
+        if (term && decisions.recipientKey(term) === decisions.recipientKey(card.recipient)) ensure(rootOf(term.address));
+      }
+    }
+    for (const bucket of groups.values()) {
+      const addresses = [bucket.parent, ...bucket.runs.flatMap(r => r.roles.map(role => role.address)),
+        ...bucket.subs.map(term => term.address)];
+      const terminalKeys = addresses.map(addr => liveMap.get(addr)).filter(Boolean).map(decisions.recipientKey).filter(Boolean);
+      const runIds = bucket.runs.map(run => run.runId);
+      if (!bucket.parent) runIds.push(...endedWithoutParent);
+      const parentTerm = liveMap.get(bucket.parent) ?? liveByAddr?.get(bucket.parent);
+      bucket.cards = decisions.cardsForParent(decisions.cards, {
+        parent: bucket.parent, parentKey: decisions.recipientKey(parentTerm), runIds, terminalKeys,
+      });
+      // An address can be reused after a PO exits. Don't leave an empty group for a stale recipient.
+      if (!bucket.cards.length && !bucket.runs.length && !bucket.subs.length && !bucket.servers.length) groups.delete(bucket.key);
+      bucket.humanItemsCount = bucket.cards.length;
+      bucket.needsHumanCount += bucket.cards.length;
     }
   }
   const hasLive = parent => Boolean(parent && (!liveByAddr || liveByAddr.has(parent)));

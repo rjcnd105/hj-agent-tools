@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -46,7 +46,7 @@ function scenario({ current = idle, hooked = true, show = ok(note), claim = ok("
           files.set(file, lines.filter((line) => line !== found).map(JSON.stringify).join("\n"));
           return ok(found?.text);
         }
-        if (op === "finish") return ok();
+        if (["finish", "renew", "release"].includes(op)) return ok();
       }
       const [group, action] = args.slice(args[0] === "--store" ? 2 : 0);
       if (group === "comment" && action === "show") return typeof show === "function" ? show() : show;
@@ -367,6 +367,62 @@ test("M11: a second local window cannot start transport while the first owns an 
   assert.equal(second.delivery.state, "queued");
 });
 
+for (const [id, count, setup] of [
+  ["inbox.H7-1", 2, "race"], ["report.comment", 2, "race"],
+  ["08c7b6.H9-1", 4, "race"], ["report.comment", 4, "race"],
+  ["inbox.H7-1", 2, "refusal"], ["report.comment", 2, "crash"],
+]) test(`${count} independent mod runtimes paste one sent notice once: ${id} / ${setup}`, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "notice-takeover-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const location = id.startsWith("report.") ? opts : { cli: "hc-team", protocol: "hc-team", store: "hc-team" };
+  const sent = { ...beginDelivery(id, idle), state: "sent", route: "notice-file", claimToken: "token" };
+  const record = { state: "sent", token: "token", route: "notice-file", claimed_ms: 1, age_ms: 1,
+    comment: { exists: true, resolved: false, outdated: false } };
+  const sends = [];
+  let refuse = setup === "refusal";
+  const io = {
+    home: () => root, terminals: () => [idle],
+    exec(bin, args) {
+      if (bin === "python3") {
+        const { status, stdout, stderr } = spawnSync(bin, args, { encoding: "utf8" });
+        return { code: status, stdout, stderr };
+      }
+      if (args.includes("status")) return ok(JSON.stringify(record));
+      if (args.includes("delivered")) { record.state = "delivered"; return ok(); }
+      throw new Error("Unexpected command: " + args);
+    },
+    async hc(args) {
+      if (refuse) { refuse = false; return hcRefusal("blocked", 9); }
+      sends.push(args.at(-1));
+      await new Promise(resolve => setTimeout(resolve, 350));
+      return ok();
+    },
+  };
+  const notices = createAgentNotices(io);
+  assert.equal((await notices.append(idle.address, { comment_id: id, text: note })).code, 0);
+  const copies = await Promise.all(Array.from({ length: count }, (_, index) => import("../../herdr/lib/agent-delivery.js?mod=" + index)));
+  const observe = () => Promise.all(copies.map(mod => mod.createAgentDelivery(io).observe(sent, location)));
+  if (setup === "crash") {
+    assert.equal((await notices.take(idle.address, id, "dead")).stdout, note);
+    await observe();
+    assert.deepEqual(sends, []);
+    assert.equal((await notices.finish(idle.address, id, "other")).code, 3);
+    const lease = join(notices.folder(), ".lease." + idle.address + "." + id);
+    writeFileSync(lease, JSON.stringify({ owner: "dead", at: Date.now() - 61000 }));
+    assert.equal((await notices.renew(idle.address, id, "dead")).code, 3);
+    assert.equal((await notices.finish(idle.address, id, "dead")).code, 3);
+  }
+  if (setup === "refusal") {
+    await copies[0].createAgentDelivery(io).observe(sent, location);
+    assert.equal(record.state, "sent");
+    assert.deepEqual(sends, []);
+  }
+  await observe();
+  assert.deepEqual(sends, [note]);
+  assert.equal(record.state, "delivered");
+  assert.equal((await notices.pending(idle.address, id)).stdout.trim(), "drained");
+});
+
 test("M14: the real targeted take-back preserves a concurrent append and yields to a hook that renames first", async () => {
   const root = mkdtempSync(join(tmpdir(), "ade-notice-race-"));
   try {
@@ -421,4 +477,24 @@ Path.rename = race
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("passive notice batch reads the queue and parked sidecars under the same address lock", async t => {
+  const root = mkdtempSync(join(tmpdir(), "notice-batch-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const notices = createAgentNotices({
+    home: () => root,
+    exec(bin, args) {
+      const { status, stdout, stderr } = spawnSync(bin, args, { encoding: "utf8" });
+      return { code: status, stdout, stderr };
+    },
+  });
+  for (const [address, comment_id] of [["t1", "report.one"], ["t1", "inbox.H7-1"], ["t2", "report.two"]]) {
+    assert.equal((await notices.append(address, { comment_id, text: note })).code, 0);
+  }
+  assert.equal((await notices.take("t1", "report.one", "owner")).stdout, note);
+  assert.deepEqual(await notices.pendingIds("t1"), new Set(["report.one", "inbox.H7-1"]));
+  assert.deepEqual(await notices.pendingIds("t2"), new Set(["report.two"]));
+  assert.equal((await notices.finish("t1", "report.one", "owner")).code, 0);
+  assert.deepEqual(await notices.pendingIds("t1"), new Set(["inbox.H7-1"]));
 });

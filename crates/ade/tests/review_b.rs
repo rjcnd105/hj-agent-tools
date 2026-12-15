@@ -287,7 +287,7 @@ fn b05_only_attached_marks_count_and_bare_state_mark_is_an_error() {
         ),
         (false, Some(1), true)
     );
-    assert!(has(&invalid, "!안 됨") && has(&invalid, "!됨"));
+    assert!(has(&invalid, "!실패") && has(&invalid, "!통과"));
 }
 
 #[test]

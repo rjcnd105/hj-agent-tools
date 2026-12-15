@@ -71,6 +71,7 @@ async function commentsHarness() {
   const host = data(`
     export const state = {};
     export const readTextFile = async () => JSON.stringify({version: state.metaVersion ?? state.report.version});
+    export const terminals = () => [];
     export const exec = async (_cli, args) => {
       if (args[2] === "comment") return state.comment;
       if (args[2] === "seen") return { code: 0 };
@@ -89,6 +90,7 @@ async function commentsHarness() {
     herdr: host, "gpui-kit": host, "gpui-base": host,
     "./blocks.js": data("export const chip = null, highlightFill = null, label = null, markdown = null, renderBlock = null, tone = null, typed = null;"),
     "./scroller.js": data("export class Scroller { setTop(top) { this.top = top; } }; export const unzoom = null;"),
+    "./agent-delivery.js": new URL("../lib/agent-delivery.js", base).href,
     "./comment-delivery.js": data("export const canRetryDelivery = () => false, deliveryRecoveryAt = () => null, needsDeliveryStatus = () => false;"),
   };
   const module = (file, transform = (source) => source) => data(transform(readFileSync(new URL(file, base), "utf8"))

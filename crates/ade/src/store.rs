@@ -1243,13 +1243,13 @@ pub fn view(root: &Path, id: &str, cache: Option<&Path>) -> Result<wire::View> {
     let _lock = lock(root, false)?;
     let m = read_meta(&dir, id)?;
     let (doc, diagnostics) = read_revision(&revision_path(&dir, &m), Some(&m.report_sha256))?;
-    let (pins, feedback) = comments::Threads::read(&dir, id)?.view(&dir, &doc, m.row.version);
+    let threads = comments::Threads::read(&dir, id)?;
     let history = log::history(&dir, &m.row, doc.blocks().map(|b| b.id.as_str()).collect());
-    let mut view = wire::view(m.row, &doc, &m.media, &dir, cache, diagnostics);
+    let mut view = wire::view(m.row.clone(), &doc, &m.media, &dir, cache, diagnostics);
     view.history = history;
-    view.pins = pins;
-    view.feedback = feedback;
     view.form = form::view_state(&dir, &doc);
+    view.decisions = comments::decision::view(root, &m.row, &doc, &threads, view.form.as_ref())?;
+    (view.pins, view.feedback) = threads.view(&dir, &doc, m.row.version);
     Ok(view)
 }
 

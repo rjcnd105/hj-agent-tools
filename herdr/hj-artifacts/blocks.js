@@ -240,25 +240,30 @@ function compare(b, ctx) {
 
 function decision(b, ctx) {
   const { t } = ctx;
-  const interactive = Boolean(ctx.decisionAction && !ctx.face);
+  const canChoose = Boolean(ctx.decisionAction && !ctx.face);
   const solidBg = t.solid ?? t.accent, solidFg = t.solid_foreground ?? t.surface;
   const surfaceBg = t.background ?? t.surface, hoverBg = t.hover ?? t.raised;
   const okColor = tone(t, "+") ?? t.accent;
   const warnColor = tone(t, "?") ?? t.muted;
   const stop = (_e, cx) => cx.stop_propagation();
-  const actions = interactive ? b.opts.map((r, i) => ctx.decisionAction(b.id, i, r.name.t)) : [];
+  const actions = canChoose ? b.opts.map((_, i) => ctx.decisionAction(b.id, i)) : [];
+  const current = actions[0]?.decision;
+  const interactive = Boolean(current);
+  const dismissed = current?.state === "dismissed";
   const anyArmed = actions.some((a) => a?.armed);
   const sentIndex = actions.findIndex((a) => a?.sent);
-  const decided = sentIndex >= 0;
+  const decided = interactive && !current.pending;
   const idPrefix = ctx.overview ? `overview-decision` : `decision`;
   const headerBadge = interactive
     ? decided
-      ? label("✓ 선택 완료", solidFg, 11).font_semibold().px(6).py(1).rounded(4).bg(okColor).flex_none()
+      ? label(dismissed ? "제외됨" : "✓ 선택 완료", solidFg, 11).font_semibold().px(6).py(1).rounded(4)
+        .bg(dismissed ? t.muted : okColor).flex_none()
       : label("직접 선택", solidFg, 11).font_semibold().px(6).py(1).rounded(4).bg(solidBg).flex_none()
     : null;
   const statusNote = interactive
     ? decided
-      ? label(`선택됨 · ${b.opts[sentIndex]?.name?.t ?? ""}`, okColor, 11).font_semibold().max_w(220).truncate().flex_none()
+      ? label(dismissed ? "다시 선택 가능" : sentIndex < 0 ? "직접 답변" : `선택됨 · ${b.opts[sentIndex].name.t}`,
+        dismissed ? t.muted : okColor, 11).font_semibold().max_w(220).truncate().flex_none()
       : label("안을 눌러 영향 확인 후 확정", t.accent, 11).font_semibold().flex_none()
     : null;
   const list = v_flex().gap(8)
@@ -268,7 +273,9 @@ function decision(b, ctx) {
     .child(h_flex().items_center().gap(6).flex_wrap().min_w(0)
       .when(Boolean(headerBadge), (e) => e.child(headerBadge))
       .child(grow(text(ctx, b.q, "question", { size: 14, weight: 600 })))
-      .when(Boolean(statusNote), (e) => e.child(statusNote)));
+      .when(Boolean(statusNote), (e) => e.child(statusNote)))
+    .when(Boolean(current?.answerText), (e) => e.child(label(current.answerText, t.foreground, 13)))
+    .when(canChoose && !interactive, (e) => e.child(label("답변하려면 ade를 업데이트하세요", t.muted, 11)));
   const impactLine = (tag, value, part, tagColor) => h_flex().gap(8).items_start().min_w(0)
     .child(label(tag, tagColor, 11).font_semibold().w(58).px(5).py(1).rounded(4).bg(t.raised).flex_none())
     .child(grow(text(ctx, value, part, { color: t.foreground, size: 12 })));
@@ -328,17 +335,20 @@ function decision(b, ctx) {
         .child(label(r.next?.t ? `진행 내용: ${r.next.t}` : `요약: ${r.cons.t}`, t.foreground, 12))
         .when(Boolean(r.cost?.t), (e) => e.child(label(`감수할 점: ${r.cost.t}`, warnColor, 11.5)))
         .when(Boolean(r.revert?.t), (e) => e.child(label(`되돌림: ${r.revert.t}`, t.muted, 11.5)))
-        .child(h_flex().pt(4).gap(6).items_center().justify_between().min_w(0)
-          .child(label("확정하면 작성 에이전트에게 선택 결과가 바로 전달됩니다", t.dim, 11).flex_1())
-          .child(h_flex().gap(6).items_center().flex_none()
-            .child(div().id(`${idPrefix}-cancel-${b.id}:${i}`).h(26).px(8).flex().items_center().justify_center()
-              .rounded(5).text_size(11).text_color(t.muted).cursor_pointer().hover((s) => s.bg(hoverBg))
-              .on_mouse_down("left", stop).on_click((_e, cx) => action.cancel(cx)).child("취소"))
-            .child(confirmBtn)));
+        .child(h_flex().pt(4).gap(6).items_center().justify_end().min_w(0)
+          .child(div().id(`${idPrefix}-cancel-${b.id}:${i}`).h(26).px(8).flex().items_center().justify_center()
+            .rounded(5).text_size(11).text_color(t.muted).cursor_pointer().hover((s) => s.bg(hoverBg))
+            .on_mouse_down("left", stop).on_click((_e, cx) => action.cancel(cx)).child("취소"))
+          .child(confirmBtn));
       row.child(preview);
     }
     list.child(pinRow(ctx, i, row));
   }
+  if (interactive) list.child(h_flex().justify_end()
+    .child(div().id(`${idPrefix}-direct-${b.id}`).h(26).px(8).flex().items_center().rounded(5).text_size(12)
+      .text_color(actions[0].busy ? t.dim : t.accent).role("button")
+      .when(!actions[0].busy, (e) => e.cursor_pointer().hover((s) => s.bg(hoverBg))
+        .on_mouse_down("left", stop).on_click((_e, cx) => actions[0].reply(cx))).child("직접 답변")));
   if (b.defer) list.child(h_flex().gap(8).items_start().px(10).py(6).bg(t.surface).rounded(5).border_l_2().border_color(warnColor)
     .child(chip("미루면", t, warnColor).flex_none())
     .child(label(b.defer.when, t.muted, 12).flex_none())

@@ -9,7 +9,7 @@ import {
 } from "herdr";
 import {
   MAX_ROLE_INSTANCES, MAX_TOTAL_ROLES, ROLE_CARDINALITIES,
-  FLOW_PO, HUMAN_CATEGORY_META, availableParents, buildLaunchArgs, buildLaunchNotice, buildMachineSetupPrompt, buildModelSyncPrompt, buildOnboardingPrompt, buildPresetEditPrompt, buildTabLookup, collectSubDescendants, deriveSliceBoard, describeFlow, describeRoleCommand, describeRoleFlowSentence, describeTerminalHarness, formatCommandInput, formatValidationError, formDraftToPreset, groupRuns, groupRunsByParent, newPresetSkeleton,
+  FLOW_PO, availableParents, buildLaunchArgs, buildLaunchNotice, buildMachineSetupPrompt, buildModelSyncPrompt, buildOnboardingPrompt, buildPresetEditPrompt, buildTabLookup, collectSubDescendants, deriveSliceBoard, describeFlow, describeRoleCommand, describeRoleFlowSentence, describeTerminalHarness, formatCommandInput, formatValidationError, formDraftToPreset, groupRuns, groupRunsByParent, newPresetSkeleton,
   defaultEditScope, nextScaledRoleId, normalizePresetFromEdit, overlayBadge, overlayDocChips, overlayOf, overlayRemoveArgs, overlaySummaryChips, overlayVersionChip, pairAnchorOf, pairBundleOf, parentRunsToFlowGraph, parseTerminalFooterModel, pickDefaultParent, pickFocusedParent, preparePresetForEdit, presetSaveArgs, presetToFlowGraph, presetToFormDraft, projectFormPreset, removedOverlayRoles, resolveSpaceCwd, roleActivity, roleCardinality, roleLaunchUnits, roleLiveInstances, roleOverlayMark, sortPresets, splitModelEffort, terminalDisplayName, updateProjectNoticeLines, wouldCreateAfterCycle,
 } from "./model.js";
 // Copied from skills/hc-team/scripts/model-pool.mjs by `just herdr-mods`.
@@ -22,6 +22,9 @@ import declaration from "./settings.js";
 import { shownIn } from "./shown.js";
 // Copied from herdr/lib/flow-canvas.js (and its flow-layout.js) by `just herdr-mods`.
 import { createFlowCanvas, flowGlyph, flowTheme } from "./flow-canvas.js";
+import { resolveHcTeam } from "./decision-inbox.js";
+import { recipientFor } from "./decision-card.js";
+import { InboxView } from "./inbox-view.js";
 
 const SELECT = "hj-team.select";
 const REVISION = "hj-team.presets-revision";
@@ -36,7 +39,6 @@ const modConfig = createModConfig({
   where: () => projectLocation(spaces(), focused()), revision: () => shared(SETTINGS_REV),
 });
 let teamConfig = defaultsOf(declaration), configDir, dialogViews = 0;
-let bin;
 const canPoll = () => teamConfig.enabled && modConfig.isCurrent();
 
 function applyTeamConfig({ dir, config }) {
@@ -55,7 +57,7 @@ const mountConfig = (view, cx) => modConfig.mount(view, cx, {
       view.watchDirectory("presetWatch", null, cx);
       view.watchDirectory("overlayWatch", null, cx);
       view.context = null;
-      view.lastSlicePoll = 0;
+      view.inbox?.stop();
     }
     cx.notify();
   },
@@ -70,10 +72,7 @@ async function team(args, timeout) {
   if (checking() || !canPoll()) return;
   const effectiveTimeout = timeout ?? PRESET_TIMEOUT_MS;
   // Resolve before running anything that mutates state; never retry a timed-out launch.
-  bin ??= exec("which", ["hc-team"], { timeout: PRESET_TIMEOUT_MS })
-    .then(result => result.code === 0 && result.stdout.trim() || `${home()}/.local/bin/hc-team`)
-    .catch(() => `${home()}/.local/bin/hc-team`);
-  const command = await bin;
+  const command = await resolveHcTeam({ exec, home });
   if (canPoll()) return exec(command, args, { timeout: effectiveTimeout });
 }
 
@@ -188,19 +187,6 @@ async function readRunMetaSnapshot(runId) {
   return null;
 }
 
-async function readEndedHumanItems(cwd = null) {
-  const args = ["human", "list", ...(cwd ? ["--cwd", cwd] : ["--all-runs"]), "--json"];
-  const res = await team(args).catch(() => null);
-  if (!res || res.code !== 0) return null;
-  try {
-    const parsed = JSON.parse(res.stdout);
-    const items = Array.isArray(parsed?.items) ? parsed.items : [];
-    return items.filter(it => it && !it.resolved && !it.live);
-  } catch {
-    return null;
-  }
-}
-
 function focusTerminal(address, allPanes = panes()) {
   if (checking() || !address) return;
   run(allPanes.some(pane => pane.terminal === address) ? "pane.focus" : "terminal.peek", { terminal: address });
@@ -250,6 +236,20 @@ export default class Team extends View {
   init(_props, cx) {
     this.error = null;
     const p = props();
+    if (!p?.dialog || p.dialog === "run-flow") {
+      this.inbox = new InboxView({ focus: () => this.focusHandle?.focus() });
+      this.sliceBoards = new Map();
+      this.runPresets = new Map();
+      this.runMetas = new Map();
+      this.sliceBoardsSignature = "";
+      this.runFlowIds = [];
+      this.runFlowKey = null;
+      this.boardsPending = new Set();
+      this.boardsPendingSnapshots = new Set();
+      this.lastFullBoardRead = 0;
+      this.lastStallBucket = Math.floor(Date.now() / 30000);
+      this.runFlowGen = 0;
+    }
     if (p?.dialog) {
       if (p.dialog === "edit" || p.dialog === "routes") {
         this.scope = p.scope ?? "global";
@@ -331,27 +331,9 @@ export default class Team extends View {
         this.parentMenuOpen = false;
         this.inspectorExpanded = false;
         this.humanPanelOpen = true;
-        this.humanError = null;
-        this.resolvingHuman = new Set();
-        this.humanReplyInputs = new Map();
-        this.sliceBoards = new Map();
-        this.runPresets = new Map();
-        this.runMetas = new Map();
-        this.endedHumanItems = [];
-        this.endedHumanSignature = "";
         this.probedModels = new Map();
         this.probingModels = new Set();
         this.probedModelKeys = new Map();
-        this.sliceBoardsSignature = "";
-        this.runFlowIds = [];
-        this.runFlowCwd = null;
-        this.runFlowKey = null;
-        this.boardsPending = new Set();
-        this.boardsPendingSnapshots = new Set();
-        this.lastBoardRead = 0;
-        this.lastFullBoardRead = 0;
-        this.lastStallBucket = Math.floor(Date.now() / 30000);
-        this.runFlowGen = 0;
       }
       if (!checking()) {
         this.watchesDialogConfig = true;
@@ -365,14 +347,6 @@ export default class Team extends View {
     this.presetsDir = null;
     this.projectRoot = null;
     this.presetErrors = [];
-    this.sliceBoards = new Map();
-    this.runMetas = new Map();
-    this.endedHumanItems = [];
-    this.endedHumanSignature = "";
-    this.sliceBoardsSignature = "";
-    this.lastSlicePoll = 0;
-    this.resolvingHuman = new Set();
-    this.humanReplyInputs = new Map();
     this.closingSlices = new Set();
     this.expandedRunParents = new Set();
     this.expandedRunRoles = new Set();
@@ -399,10 +373,7 @@ export default class Team extends View {
     this.stopRunFlowLive();
     this.watchDirectory("presetWatch", null);
     this.watchDirectory("overlayWatch", null);
-    if (this.humanReplyInputs) {
-      for (const input of this.humanReplyInputs.values()) input?.release?.();
-      this.humanReplyInputs.clear();
-    }
+    this.inbox?.stop();
     this.flow?.dispose();
   }
 
@@ -410,6 +381,7 @@ export default class Team extends View {
     const live = this.runFlowLive;
     if (!live) return;
     this.runFlowLive = null;
+    this.runFlowKey = null;
     this.runFlowGen++;
     live.pending?.cancel();
     live.timer?.cancel();
@@ -509,10 +481,9 @@ export default class Team extends View {
           this.boardsPendingSnapshots.clear();
           this.boardsPendingFull = false;
           const reloadIds = batch.filter(id => wasFull || snapSet.has(id) || !this.runPresets.has(id) || !this.runMetas.has(id));
-          const [loadedPresets, loadedMetas, freshEnded] = await Promise.all([
+          const [loadedPresets, loadedMetas] = await Promise.all([
             Promise.all(reloadIds.map(async id => [id, await readRunPresetSnapshot(id)])),
             Promise.all(reloadIds.map(async id => [id, await readRunMetaSnapshot(id)])),
-            wasFull ? readEndedHumanItems(this.runFlowCwd ?? null) : Promise.resolve(null),
           ]);
           if (!this.runFlowLive || gen !== this.runFlowGen) return;
           let snapChanged = false;
@@ -529,20 +500,11 @@ export default class Team extends View {
           const now = Date.now();
           this.lastBoardRead = now;
           if (wasFull) this.lastFullBoardRead = now;
-          let endedChanged = false;
-          if (freshEnded !== null) {
-            const endedSig = JSON.stringify(freshEnded);
-            if (endedSig !== this.endedHumanSignature) {
-              this.endedHumanItems = freshEnded;
-              this.endedHumanSignature = endedSig;
-              endedChanged = true;
-            }
-          }
           const current = new Set(this.runFlowIds);
           const next = new Map([...this.sliceBoards].filter(([id]) => current.has(id)));
           for (const [id, board] of fresh) if (current.has(id)) next.set(id, board);
           const sig = JSON.stringify([...next.entries()]);
-          if (sig !== this.sliceBoardsSignature || snapChanged || endedChanged) {
+          if (sig !== this.sliceBoardsSignature || snapChanged) {
             this.sliceBoards = next;
             this.sliceBoardsSignature = sig;
             cx.notify();
@@ -652,7 +614,7 @@ export default class Team extends View {
         this.notice = launchRes?.notice ?? null;
         if (launchRes?.success) {
           this.tab = "runs";
-          this.lastSlicePoll = 0;
+          this.runFlowKey = null;
         }
       }
     }
@@ -1456,7 +1418,7 @@ export default class Team extends View {
         if (context !== this.context) return;
         this.notice = buildLaunchNotice({ success, output, stderr: result.stderr, stdout: result.stdout });
         this.tab = success ? "runs" : "presets";
-        if (success) this.lastSlicePoll = 0;
+        if (success) this.runFlowKey = null;
       } catch (error) {
         if (context === this.context) this.notice = { error: message(error) };
       } finally {
@@ -1964,104 +1926,6 @@ export default class Team extends View {
     });
   }
 
-  releaseHumanReplyInput(key) {
-    const input = this.humanReplyInputs?.get(key);
-    if (input) {
-      input.release?.();
-      this.humanReplyInputs.delete(key);
-    }
-  }
-
-  toggleHumanReplyInput(runId, humanId, notifyParent, cx) {
-    this.humanReplyInputs ??= new Map();
-    const key = `${runId}:${humanId}`;
-    if (this.humanReplyInputs.has(key)) {
-      this.releaseHumanReplyInput(key);
-    } else {
-      const input = InputState.new({ placeholder: "결정 또는 추가 지시 입력 (Enter로 전송)…" });
-      input.on("submit", (_e, submitCx) => this.submitHumanReply(runId, humanId, notifyParent, submitCx));
-      this.humanReplyInputs.set(key, input);
-    }
-    cx?.notify?.();
-  }
-
-  submitHumanReply(runId, humanId, notifyParent, cx) {
-    const key = `${runId}:${humanId}`;
-    const note = String(this.humanReplyInputs?.get(key)?.value?.() ?? "").trim();
-    if (!note) return;
-    this.resolveHumanItem(runId, humanId, { dismiss: false, notifyParent, note }, cx);
-  }
-
-  resolveHumanItem(runId, humanId, { dismiss = false, notifyParent = false, choice = null, note = null } = {}, cx) {
-    if (checking() || !runId || !humanId) return;
-    this.resolvingHuman ??= new Set();
-    const key = `${runId}:${humanId}`;
-    if (this.resolvingHuman.has(key)) return;
-    this.resolvingHuman.add(key);
-    this.humanError = null;
-    cx?.notify?.();
-    const cleanNote = typeof note === "string" && note.trim() ? note.trim() : null;
-    const cleanChoice = typeof choice === "string" && choice.trim() ? choice.trim() : null;
-    const args = [
-      "human", "resolve", humanId,
-      ...(cleanNote ? [cleanNote] : []),
-      "--run", runId,
-      ...(cleanChoice ? ["--choice", cleanChoice] : []),
-      ...(dismiss ? ["--dismiss"] : []),
-      ...(notifyParent && !dismiss ? ["--notify-parent"] : []),
-      "--json",
-    ];
-    cx.spawn(async cx => {
-      try {
-        const res = parseResult(await team(args));
-        this.releaseHumanReplyInput(key);
-        const board = this.sliceBoards?.get(runId);
-        if (board && Array.isArray(board.humanItems)) {
-          const nextHumanItems = board.humanItems.filter(it => it.id !== humanId);
-          const nextAll = (board.allHumanItems ?? []).map(it => (it.id === humanId
-            ? { ...it, resolved: true, dismissed: dismiss, choice: cleanChoice ?? it.choice, resolution: cleanNote ?? it.resolution }
-            : it));
-          const nextBoard = {
-            ...board,
-            humanItems: nextHumanItems,
-            allHumanItems: nextAll,
-            resolvedHumanCount: nextAll.length - nextHumanItems.length,
-            counts: { ...(board.counts ?? {}), humanItems: nextHumanItems.length },
-          };
-          const nextMap = new Map(this.sliceBoards);
-          nextMap.set(runId, nextBoard);
-          this.sliceBoards = nextMap;
-          this.sliceBoardsSignature = JSON.stringify([...nextMap.entries()]);
-        }
-        if (Array.isArray(this.endedHumanItems) && this.endedHumanItems.some(it => it.runId === runId && it.id === humanId)) {
-          this.endedHumanItems = this.endedHumanItems.filter(it => !(it.runId === runId && it.id === humanId));
-          this.endedHumanSignature = JSON.stringify(this.endedHumanItems);
-        }
-        if (props()?.dialog === "run-flow") {
-          const tag = cleanChoice ? `${humanId} (${cleanChoice})` : humanId;
-          this.flowLastToast = dismiss
-            ? `${humanId} 제외됨`
-            : res?.alreadyResolved
-              ? `${humanId} 이미 해결됨`
-              : res?.parentNotified
-                ? `${tag} ${cleanChoice ? "결정됨" : "해결됨"} · PO 알림`
-                : notifyParent
-                  ? `${tag} ${cleanChoice ? "결정됨" : "해결됨"} (PO 알림 미전송)`
-                  : `${tag} ${cleanChoice ? "결정됨" : "해결됨"}`;
-          this.queueBoards(this.runFlowIds.includes(runId) ? [runId] : [], cx, { full: true });
-        } else {
-          this.lastSlicePoll = 0;
-        }
-      } catch (error) {
-        if (props()?.dialog === "run-flow") this.humanError = message(error);
-        else this.notice = { error: message(error) };
-      } finally {
-        this.resolvingHuman.delete(key);
-        cx.notify();
-      }
-    });
-  }
-
   closeSliceItem(runId, sliceId, cx) {
     if (checking() || !runId || !sliceId) return;
     this.closingSlices ??= new Set();
@@ -2117,7 +1981,7 @@ export default class Team extends View {
             this.sliceBoardsSignature = JSON.stringify([...nextMap.entries()]);
           }
         }
-        this.lastSlicePoll = 0;
+        this.runFlowKey = null;
       } catch (error) {
         this.notice = { error: message(error) };
       } finally {
@@ -2127,101 +1991,25 @@ export default class Team extends View {
     });
   }
 
-  renderHumanItemCard(t, ft, item, {
-    prefix = "human",
-    runId,
-    showRunTag = false,
-    focusAddr = null,
-    onFocus = null,
-    onSelectNode = null,
-    notifyParent = false,
-    stopMouse = false,
-  } = {}) {
-    const cat = HUMAN_CATEGORY_META[item.category] ?? HUMAN_CATEGORY_META.other;
-    const catColor = item.category === "permission" ? t.ansi1
-      : item.category === "decision" ? t.ansi4
-        : item.category === "verify" ? t.ansi6 : t.ansi3;
-    const itemKey = `${runId}:${item.id}`;
-    const busy = Boolean(this.resolvingHuman?.has(itemKey));
-    const replyState = this.humanReplyInputs?.get(itemKey) ?? null;
-    const options = Array.isArray(item.options) ? item.options : [];
-    const recText = typeof item.recommend === "string" ? item.recommend.trim() : "";
-    const isRecommended = opt => Boolean(recText && new RegExp(`^${opt.id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:$|[^A-Za-z0-9])`, "i").test(recText));
-    const stop = (_e, cx) => cx.stop_propagation();
-    const chipBtn = (id, label, color, onClick, { tip = null, disabled = false } = {}) => {
-      const btn = Button.new(id).flex().flex_none().h(20).px(5).items_center().rounded(5)
-        .bg(t.selected).border_1().border_color(t.border).text_size(10).text_color(disabled ? t.dim : color).disabled(disabled)
-        .when(stopMouse, el => el.on_mouse_down("left", stop))
-        .when(!disabled, el => el.cursor_pointer().hover(s => s.bg(t.hover)).on_click(onClick))
-        .child(label);
-      return tip ? hoverTip(t, id, btn, tip) : btn;
-    };
-    const sliceText = Array.isArray(item.slices) && item.slices.length > 1
-      ? item.slices.join(", ")
-      : item.slice;
-    const originText = [item.from && item.from !== "parent" ? item.from : null, sliceText].filter(Boolean).join(" · ");
-    return v_flex().id(`${prefix}-card-${runId}-${item.id}`).gap(5).p(8).rounded(6).bg(t.background)
-      .border_1().border_color(item.category === "decision" ? t.ansi4 : t.ansi3)
-      .child(h_flex().gap(4).items_center().min_w(0).flex_wrap()
-        .child(badge(t, `${cat.glyph} ${cat.label}`, catColor))
-        .child(div().flex_none().font_family(ft.mono).text_size(10).font_semibold().text_color(t.muted).child(item.id))
-        .when(Number.isInteger(item.importance), r => r.child(badge(t, `중요도 ${item.importance}/10`, item.importance >= 9 ? t.ansi1 : t.ansi3)))
-        .when(showRunTag, r => r.child(div().flex_none().font_family(ft.mono).text_size(9.5).text_color(t.dim).child(`#${runId}`)))
-        .when(Boolean(item.ended), r => r.child(badge(t, "종료됨", t.dim)))
-        .child(div().flex_1())
-        .when(Boolean(originText), r => r.child(
-          onSelectNode
-            ? Button.new(`${prefix}-origin-${runId}-${item.id}`).flex().flex_none().h(18).px(4).items_center().rounded(4)
-              .text_size(10).text_color(t.muted).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
-              .when(stopMouse, el => el.on_mouse_down("left", stop))
-              .on_click(onSelectNode)
-              .child(originText)
-            : div().flex_none().text_size(10).text_color(t.dim).child(originText))))
-      .child(div().w_full().min_w(0).whitespace_normal().text_size(12).font_semibold().line_height("16px").text_color(t.foreground)
-        .child(item.summary || "(내용 없음)"))
-      .when(Boolean(item.context), el => el.child(div().w_full().min_w(0).whitespace_normal().text_size(10.5).line_height("14px").text_color(t.muted)
-        .child(item.context)))
-      .when(Boolean(recText), el => el.child(div().w_full().min_w(0).whitespace_normal().text_size(10.5).line_height("14px").text_color(t.ansi2)
-        .child(`추천: ${recText}`)))
-      .when(Boolean(item.action), el => el.child(div().w_full().min_w(0).whitespace_normal().text_size(10.5).line_height("14px").text_color(t.ansi4)
-        .child(`조치: ${item.action}`)))
-      .when(Boolean(item.impact), el => el.child(div().w_full().min_w(0).whitespace_normal().text_size(10.5).line_height("14px").text_color(t.ansi3)
-        .child(`보류: ${item.impact}`)))
-      .when(options.length > 0, el => el.child(v_flex().gap(4).pt(1)
-        .children(options.map(opt => {
-          const rec = isRecommended(opt);
-          return Button.new(`${prefix}-opt-${runId}-${item.id}-${opt.id}`).flex().w_full().min_w(0).px(7).py(5).rounded(5)
-            .bg(rec ? t.selected : t.chrome).border_1().border_color(rec ? t.ansi2 : t.border).disabled(busy)
-            .when(stopMouse, b => b.on_mouse_down("left", stop))
-            .when(!busy, b => b.cursor_pointer().hover(s => s.bg(t.hover))
-              .on_click((_e, cx) => this.resolveHumanItem(runId, item.id, { dismiss: false, notifyParent, choice: opt.id, note: opt.label }, cx)))
-            .child(v_flex().w_full().min_w(0).gap(2)
-              .child(h_flex().w_full().min_w(0).gap(5).items_center()
-                .child(badge(t, opt.id, rec ? t.ansi2 : t.ansi4))
-                .child(div().flex_1().min_w(0).whitespace_normal().text_size(11).font_semibold().text_color(busy ? t.dim : t.foreground).child(opt.label))
-                .when(rec, r => r.child(badge(t, "추천", t.ansi2))))
-              .when(Boolean(opt.detail), b => b.child(div().w_full().min_w(0).whitespace_normal().text_size(10).line_height("13px").text_color(t.muted).child(opt.detail))));
-        }))))
-      .when(Boolean(replyState), el => el.child(h_flex().w_full().min_w(0).gap(4).items_center().pt(1)
-        .when(stopMouse, r => r.on_mouse_down("left", stop))
-        .child(div().flex_1().min_w(0).child(textField(t, replyState, 24)))
-        .child(chipBtn(`${prefix}-reply-send-${runId}-${item.id}`, busy ? "…" : "전송", t.ansi2,
-          (_e, cx) => this.submitHumanReply(runId, item.id, notifyParent, cx),
-          { disabled: busy, tip: notifyParent ? "입력한 결정/지시를 PO에게 즉시 전달" : "입력한 결정 기록" }))))
-      .child(h_flex().gap(4).items_center().flex_wrap().pt(1)
-        .when(Boolean(item.url), r => r.child(chipBtn(`${prefix}-url-${runId}-${item.id}`, "열기 ↗", t.ansi4, () => openTarget(item.url), { tip: item.url })))
-        .when(Boolean(item.artifact), r => r.child(chipBtn(`${prefix}-art-${runId}-${item.id}`, `📄 ${baseName(item.artifact) || "파일"}`, t.ansi6, () => openTarget(item.artifact), { tip: item.artifact })))
-        .when(Boolean(focusAddr && onFocus), r => r.child(chipBtn(`${prefix}-focus-${runId}-${item.id}`, "터미널 ↗", t.muted, () => onFocus(focusAddr), { tip: `${item.from || "PO"} (${focusAddr}) 터미널로 이동` })))
-        .child(div().flex_1())
-        .child(chipBtn(`${prefix}-reply-toggle-${runId}-${item.id}`, replyState ? "취소" : "직접 답변", t.muted,
-          (_e, cx) => this.toggleHumanReplyInput(runId, item.id, notifyParent, cx),
-          { disabled: busy, tip: "선택지 외에 직접 결정이나 조건을 입력해 PO에게 전달" }))
-        .when(!options.length, r => r.child(chipBtn(`${prefix}-resolve-${runId}-${item.id}`, busy ? "…" : "✓ 해결", t.ansi2,
-          (_e, cx) => this.resolveHumanItem(runId, item.id, { dismiss: false, notifyParent }, cx),
-          { disabled: busy, tip: notifyParent ? "해결 완료로 표시하고 PO에게 알림" : "해결 완료로 표시" })))
-        .child(chipBtn(`${prefix}-dismiss-${runId}-${item.id}`, "✕", t.dim,
-          (_e, cx) => this.resolveHumanItem(runId, item.id, { dismiss: true, notifyParent: false }, cx),
-          { disabled: busy, tip: "불필요한 항목 — 목록에서 제거" })));
+  decisionCard(card, runs, graph) {
+    const run = runs.find(r => r.runId === card.source.run);
+    const owner = run?.roles.find(r => r.id === card.source.from);
+    // A run role is identified by labels; the report author by the terminal's birth stamp.
+    const target = () => owner ? terminals().find(term => term.state === "live" && term.address === owner.address &&
+      term.labels?.["hc.team.run"] === run.runId && term.labels?.["hc.team.role"] === owner.id)
+      : recipientFor(card, terminals())?.recipient;
+    const address = target()?.address;
+    const roleNodeId = owner ? `${run.runId}/${owner.id}`
+      : graph?.nodes.find(n => address && n.data?.address === address)?.id;
+    return this.inbox.render(card, "compact", {
+      onTerminal: owner && address ? () => { if (target()) focusTerminal(address); } : undefined,
+      onNode: graph && address && roleNodeId && this.flow?.layout?.node?.(roleNodeId) ? cx => {
+        if (target()?.address !== address) return;
+        this.flow.select(roleNodeId);
+        this.flow.centerOn(roleNodeId);
+        cx.notify();
+      } : null,
+    });
   }
 
   renderRunFlowWindow(t, p, cx) {
@@ -2241,13 +2029,12 @@ export default class Team extends View {
     const serversByTerminal = shared("hj-agents.servers")?.byTerminal ?? {};
     const worktreesByCwd = shared("hj-agents.worktrees") ?? {};
     const allRuns = groupRuns(allTerminals);
-    const allParentGroups = groupRunsByParent(allRuns, liveByAddr, this.sliceBoards, allTerminals, serversByTerminal, this.endedHumanItems);
+    const allParentGroups = groupRunsByParent(allRuns, liveByAddr, this.sliceBoards, allTerminals, serversByTerminal, this.inbox.scope());
     const parentTerm = parent ? liveByAddr.get(parent) ?? null : null;
     const runs = allRuns.filter(r => (r.parent ?? null) === parent);
     const roleAddrs = runs.flatMap(r => r.roles.map(x => x.address));
     const subAgents = collectSubDescendants([...(parent ? [parent] : []), ...roleAddrs], live);
     const ids = runs.map(r => r.runId).sort();
-    this.runFlowCwd = parentTerm?.foreground?.cwd || parentTerm?.cwd || runs[0]?.cwd || null;
     const flowKey = `${parent ?? "__none__"}|${ids.join(",")}`;
     if (flowKey !== this.runFlowKey) {
       this.runFlowKey = flowKey;
@@ -2261,12 +2048,12 @@ export default class Team extends View {
     }
     const fallbackPresets = shared(FLOW_PRESETS) ?? p.presets ?? {};
     this.probeModelFooters([parentTerm, ...subAgents].filter(Boolean), cx);
-    const endedForParent = (this.endedHumanItems ?? []).filter(it => (it.parent ?? null) === parent);
+    const cards = allParentGroups.find(pg => pg.parent === parent)?.cards ?? [];
     const graph = parentRunsToFlowGraph({
       parent, parentTerm, runs, subAgents,
       presetsById: fallbackPresets, presetsByRun: this.runPresets, metasByRun: this.runMetas,
       liveByAddr, probedModels: this.probedModels, serversByTerminal, worktreesByCwd, paneByTerm, tabById,
-      sliceBoards: this.sliceBoards, endedHumanItems: endedForParent,
+      sliceBoards: this.sliceBoards, cards,
     });
     const { summary } = graph;
     const runById = new Map(runs.map(r => [r.runId, r]));
@@ -2558,7 +2345,7 @@ export default class Team extends View {
         drawer = [
           d.harness?.commandText && drawerLine("cmd", d.harness.commandText, t.foreground),
           parentTerm?.cwd && drawerLine("cwd", parentTerm.cwd, t.dim),
-          ...(graph.humanItems ?? []).map(item => drawerLine("human", `#${item.runId} ${item.id} [${item.category}] ${item.summary}${item.impact ? ` (보류: ${item.impact})` : ""}`, ft.blockedStroke)),
+          ...graph.cards.map(card => drawerLine("human", card.question, ft.blockedStroke)),
           ...(d.orphanedNeeds ?? []).map(o => drawerLine("orphan", `#${o.runId} ${o.slice.id} (${o.slice.owner} 종료됨) — ${o.slice.blockedReason || "확인 필요"}`, ft.blockedStroke)),
         ].filter(Boolean);
       }
@@ -2590,8 +2377,8 @@ export default class Team extends View {
         ownerAddress: r.roles.find(x => x.id === sl.owner)?.address ?? null,
       })))
       : [];
-    const humanListItems = graph.humanItems ?? [];
-    const totalHumanListCount = humanListItems.length + operatorSlices.length;
+    const totalHumanListCount = graph.cards.length + operatorSlices.length;
+    const inboxMessage = this.inbox.error || this.inbox.notice;
     const extraBlockedCount = Math.max(0, summary.need - totalHumanListCount);
     const showRightPanel = humanPanelOpen;
     const renderRightHumanPanel = () => v_flex().id("run-flow-human-panel")
@@ -2601,33 +2388,16 @@ export default class Team extends View {
       .child(h_flex().flex_none().h(32).px(12).gap(6).items_center().min_w(0)
         .border_b(1).border_color(t.border)
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_semibold()
-          .text_color(totalHumanListCount > 0 ? t.ansi3 : t.foreground).child("사람 확인 필요"))
+          .text_color(totalHumanListCount > 0 ? t.ansi3 : t.foreground).child("결정함"))
         .when(totalHumanListCount > 0, el => el.child(badge(t, String(totalHumanListCount), t.ansi3))))
-      .when(Boolean(this.humanError), el => el.child(div().flex_none().mx(10).mt(8).px(8).py(6).rounded(6).bg(t.background)
-        .border_1().border_color(t.ansi1).whitespace_normal().text_size(10.5).text_color(t.ansi1).child(this.humanError)))
+      .when(Boolean(inboxMessage), el => el.child(div().flex_none().mx(10).mt(8).px(8).py(6).rounded(6).bg(t.background)
+        .border_1().border_color(t.ansi1).whitespace_normal().text_size(10.5).text_color(t.ansi1).child(inboxMessage)))
       .child(v_flex().id("run-flow-human-list").flex_1().min_h(0).overflow_y_scrollbar().p(10).gap(8)
         .when(totalHumanListCount === 0, el => el.child(v_flex().gap(4).p(10).rounded(6).bg(t.background).border_1().border_color(t.border)
           .child(div().text_size(11).font_semibold().text_color(t.muted).child("대기 중인 항목 없음"))
           .child(div().whitespace_normal().text_size(10.5).line_height("15px").text_color(t.dim)
             .child("로그인·권한·시크릿·결정 등 직접 조치가 필요한 막힘이 생기면, PO가 다른 일을 진행해도 여기에 계속 쌓입니다."))))
-        .children(humanListItems.map(item => {
-          const roleNodeId = item.from && item.from !== "parent" ? `${item.runId}/${item.from}` : null;
-          const canJumpNode = Boolean(roleNodeId && this.flow?.layout?.node?.(roleNodeId));
-          return this.renderHumanItemCard(t, ft, item, {
-            prefix: "flow-human",
-            runId: item.runId,
-            showRunTag: runs.length > 1 || Boolean(item.ended),
-            focusAddr: item.ownerAddress,
-            onFocus: focus,
-            onSelectNode: canJumpNode ? (_e, cx) => {
-              this.flow?.select(roleNodeId);
-              this.flow?.centerOn(roleNodeId);
-              cx.notify();
-            } : null,
-            notifyParent: Boolean(parent && parentTerm),
-            stopMouse: true,
-          });
-        }))
+        .children(graph.cards.map(card => this.decisionCard(card, runs, graph)))
         .children(operatorSlices.map(sl => {
           const reason = sl.blockedReason === "round-cap"
             ? "라운드 상한 도달 — PO/사람 개입 필요"
@@ -2664,6 +2434,7 @@ export default class Team extends View {
       .on_key_down((e, cx) => {
         if (e.key === "escape") {
           cx.stop_propagation();
+          if (e.is_held || this.inbox.cancel(cx)) return;
           if (this.parentMenuOpen) {
             this.parentMenuOpen = false;
             cx.notify();
@@ -2682,19 +2453,20 @@ export default class Team extends View {
           }))
           .child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().child(headerTitle))
           .when(canSwitchParent, el => el.child(div().flex_none().text_size(10).text_color(t.dim).child(this.parentMenuOpen ? "▴" : "▾"))))
+        .child(miniButton(t, "run-flow-inbox", "전체 결정함 열기", () => run("mod.open", { name: "hj-inbox" })))
         .child(Button.new("run-flow-human-toggle").flex().flex_none().h(22).px(7).gap(4).items_center().rounded(6)
           .border_1().border_color(totalHumanListCount > 0 ? t.ansi3 : humanPanelOpen ? t.input : t.border)
           .bg(humanPanelOpen ? t.selected : t.background)
           .text_size(11).text_color(totalHumanListCount > 0 ? t.ansi3 : t.muted)
           .when(totalHumanListCount > 0, el => el.font_semibold())
           .cursor_pointer().hover(s => s.bg(t.hover))
-          .tooltip("우측 사람 확인 필요 사이드바 열기/닫기")
+          .tooltip("오른쪽 결정함 열기/닫기")
           .on_mouse_down("left", stop)
           .on_click((_e, cx) => {
             this.humanPanelOpen = !humanPanelOpen;
             cx.notify();
           })
-          .child(totalHumanListCount > 0 ? `사람 확인 ${totalHumanListCount}` : "사람 확인"))
+          .child(totalHumanListCount > 0 ? `결정함 ${totalHumanListCount}` : "결정함"))
         .when(extraBlockedCount > 0, el => el.child(badge(t, `차단 ${extraBlockedCount}`, t.ansi3)))
         .when(summary.working > 0, el => el.child(badge(t, `▶ ${summary.working}`, t.foreground)))
         .child(div().flex_none().text_size(11).text_color(t.dim).child(`${summary.runs} ${summary.runs === 1 ? "run" : "runs"}${summary.subAgents ? ` · +${summary.subAgents}` : ""}`))
@@ -2735,6 +2507,7 @@ export default class Team extends View {
                     .bg(active ? t.selected : ft.card).text_size(11.5).text_color(t.foreground).when(active, b => b.font_semibold())
                     .cursor_pointer().hover(s => s.bg(active ? t.selected : ft.hover))
                     .on_click((_e, cx) => {
+                      this.inbox.clear();
                       this.activeParent = pg.parent ?? null;
                       this.parentMenuOpen = false;
                       this.flow?.select(null);
@@ -3333,51 +3106,14 @@ export default class Team extends View {
 
   syncSliceBoards(runs, cx) {
     if (checking() || props()?.dialog) return;
-    if (!runs.length && this.sliceBoards.size) {
-      this.sliceBoards = new Map();
-      this.sliceBoardsSignature = "";
-    }
-    if (this.tab !== "runs") return;
-    const now = Date.now();
-    if (this.slicePollInFlight || now - this.lastSlicePoll < 2500) return;
-    this.slicePollInFlight = true;
-    this.lastSlicePoll = now;
-    const ids = runs.map(r => r.runId);
-    const cwd = this.context?.cwd ?? null;
-    cx.spawn(async cx => {
-      try {
-        if (!canPoll()) return;
-        this.runMetas ??= new Map();
-        const missingMetas = ids.filter(id => !this.runMetas.has(id));
-        const [loadedMetas, freshEnded] = await Promise.all([
-          Promise.all(missingMetas.map(async id => [id, await readRunMetaSnapshot(id)])),
-          readEndedHumanItems(cwd),
-        ]);
-        for (const [id, m] of loadedMetas) this.runMetas.set(id, m);
-        const fresh = ids.length ? await readSliceBoards(ids, this.runMetas) : new Map();
-        const keep = new Set(ids);
-        const next = new Map([...this.sliceBoards].filter(([id]) => keep.has(id)));
-        for (const [id, board] of fresh) if (keep.has(id)) next.set(id, board);
-        const sig = JSON.stringify([...next.entries()]);
-        let changed = false;
-        if (sig !== this.sliceBoardsSignature) {
-          this.sliceBoards = next;
-          this.sliceBoardsSignature = sig;
-          changed = true;
-        }
-        if (freshEnded !== null) {
-          const endedSig = JSON.stringify(freshEnded);
-          if (endedSig !== this.endedHumanSignature) {
-            this.endedHumanItems = freshEnded;
-            this.endedHumanSignature = endedSig;
-            changed = true;
-          }
-        }
-        if (changed) cx.notify();
-      } finally {
-        this.slicePollInFlight = false;
-      }
-    });
+    if (this.tab !== "runs") { this.stopRunFlowLive(); return; }
+    this.startRunFlowLive(cx);
+    const ids = runs.map(run => run.runId).sort();
+    const key = ids.join(",");
+    if (key === this.runFlowKey) return;
+    this.runFlowIds = ids;
+    this.runFlowKey = key;
+    this.queueBoards(ids, cx, { full: true });
   }
 
   renderRuns(t, runs, space, allPanes, allTerminals) {
@@ -3416,7 +3152,7 @@ export default class Team extends View {
     const chosen = candidates.find(terminal => terminal.address === parent);
     const parentLabel = parent ? [terminalDisplayName(chosen, tabLookup), parent].filter(Boolean).join(" · ") : "None";
     const canSummon = Boolean(this.context?.cwd) && !this.launching;
-    const parentGroups = groupRunsByParent(runs, liveByAddr, this.sliceBoards, allTerminals, serversByTerminal, this.endedHumanItems);
+    const parentGroups = groupRunsByParent(runs, liveByAddr, this.sliceBoards, allTerminals, serversByTerminal, this.inbox.scope());
     const smallChip = (id, label, color, onClick, tip = null) => {
       const btn = Button.new(id).flex().flex_none().h(20).px(5).items_center().rounded(5)
         .bg(t.selected).border_1().border_color(t.border).text_size(10).text_color(color)
@@ -3491,17 +3227,6 @@ export default class Team extends View {
             .on_click(() => openTarget(previewUrl))
             .child(div().max_w(160).truncate().child(previewUrl.replace(/^https?:\/\//, "")))))
           .child(action(t, `stop-${group.runId}`, "Stop", () => this.confirm("confirm-stop", group.runId), { danger: true })))
-        .when(Boolean(board?.humanItems?.length), el => el.child(v_flex().gap(4)
-          .child(caption(t, `내 결정·확인 필요 (${board.humanItems.length})`).text_color(t.ansi3))
-          .children(board.humanItems.map(item => this.renderHumanItemCard(t, ft, item, {
-            prefix: "runs-human",
-            runId: group.runId,
-            showRunTag: false,
-            focusAddr: (item.from && roleAddrById.get(item.from)) || group.parent || null,
-            onFocus: focusAddr,
-            notifyParent: Boolean(group.parent && liveByAddr.has(group.parent)),
-            stopMouse: false,
-          })))))
         .when(Boolean(board?.needsHuman?.length), el => el.child(v_flex().gap(4)
           .child(caption(t, `확인 필요 (${board.needsHuman.length})`).text_color(t.ansi3))
           .children(board.needsHuman.map(slice => renderSliceRow(slice, true)))))
@@ -3520,7 +3245,9 @@ export default class Team extends View {
         .when(rolesExpanded, el => el.children(group.roles.map(role => row(role, false)))
           .children(group.servers.map(server => row(server, true))));
     };
+    const inboxMessage = this.inbox.error || this.inbox.notice;
     return panelBody("teams-runs")
+      .when(Boolean(inboxMessage), el => el.child(meta(t, inboxMessage).whitespace_normal()))
       .when(!parentGroups.length, el => el.child(meta(t, "No live team runs or sub-sessions.")))
       .children(parentGroups.map(pg => {
         const expanded = this.expandedRunParents?.has(pg.key) ?? false;
@@ -3539,7 +3266,7 @@ export default class Team extends View {
           || pg.subs.some(s => s.address === focusedAddr)
         ));
         const countLabel = [
-          pg.runs.length ? `${pg.runs.length} ${pg.runs.length === 1 ? "run" : "runs"} · ${pg.roleCount}r` : (pg.endedHumanItems?.length ? "종료된 런" : null),
+          pg.runs.length ? `${pg.runs.length} ${pg.runs.length === 1 ? "run" : "runs"} · ${pg.roleCount}r` : (pg.cards.length ? "결정 대기" : null),
           pg.subCount ? `+${pg.subCount} sub` : null,
           pg.serverCount ? `${pg.serverCount} srv` : null,
         ].filter(Boolean).join(" · ");
@@ -3572,24 +3299,15 @@ export default class Team extends View {
           .child(h_flex().pl(18).gap(4).items_center().flex_wrap()
             .when(Boolean(poModelLabel), el => el.child(div().max_w(120).truncate().text_size(10).text_color(t.dim).child(poModelLabel)))
             .when(Boolean(poWt), el => el.child(div().max_w(96).truncate().text_size(10).text_color(t.dim).child(`⎇ ${poWt}`)))
-            .when(pg.needsHumanCount > 0, el => el.child(hoverTip(t, `pg-attn-${pg.key}`, badge(t, `확인 ${pg.needsHumanCount}`, t.ansi3),
-              "내 결정·확인이 필요한 항목 또는 blocked 역할 수")))
+            .when(pg.cards.length > 0, el => el.child(badge(t, `결정·조치 ${pg.cards.length}`, t.ansi3)))
+            .when(pg.needsHumanCount > pg.cards.length, el => el.child(hoverTip(t, `pg-attn-${pg.key}`,
+              badge(t, `확인 ${pg.needsHumanCount - pg.cards.length}`, t.ansi3), "확인이 필요한 슬라이스 또는 blocked 역할 수")))
             .when(pg.workingCount > 0, el => el.child(hoverTip(t, `pg-act-${pg.key}`, badge(t, `▶${pg.workingCount}`, t.working),
               "현재 작업 중인 역할·서브세션 수")))
             .when(Boolean(countLabel), el => el.child(badge(t, countLabel))))
           .when(expanded, box => box
+            .children(pg.cards.map(item => this.decisionCard(item, pg.runs)))
             .children(pg.runs.map(renderRunCard))
-            .when(Boolean(pg.endedHumanItems?.length), endBox => endBox.child(v_flex().gap(4).p(8).rounded(6).bg(t.background).border_1().border_color(t.ansi3)
-              .child(caption(t, `종료된 런 · 미해결 사람 확인 (${pg.endedHumanItems.length})`).text_color(t.ansi3))
-              .children(pg.endedHumanItems.map(item => this.renderHumanItemCard(t, ft, { ...item, ended: true }, {
-                prefix: "runs-ended-human",
-                runId: item.runId,
-                showRunTag: true,
-                focusAddr: pg.parent && liveByAddr.has(pg.parent) ? pg.parent : null,
-                onFocus: focusAddr,
-                notifyParent: Boolean(pg.parent && liveByAddr.has(pg.parent)),
-                stopMouse: false,
-              })))))
             .when(pg.subs.length > 0, subBox => subBox.child(v_flex().gap(4).p(8).rounded(6).bg(t.background).border_1().border_color(t.border)
               .child(caption(t, `직접 서브세션 · 프로세스 (${pg.subs.length})`))
               .children(pg.subs.map(term => {
@@ -3691,6 +3409,7 @@ export default class Team extends View {
   render(cx) {
     modConfig.wake(this, cx);
     if (!checking() && !modConfig.isCurrent()) {
+      this.inbox?.stop();
       const t = theme();
       return v_flex().id("teams").size_full().bg(t.background).p(14).gap(8).text_color(t.foreground).text_size(13)
         .child(div().font_semibold().child(props()?.dialog ? "Team" : "Teams"))
@@ -3698,6 +3417,7 @@ export default class Team extends View {
     }
     const t = theme(), p = props();
     if (!teamConfig.enabled) return div().p(8).text_color(t.muted).child("Team is disabled.");
+    this.inbox?.sync(cx);
     if (p?.dialog) {
       if (p.dialog === "run-flow") this.startRunFlowLive(cx);
       return this.dialog(t, p, cx);
@@ -3717,7 +3437,7 @@ export default class Team extends View {
       const active = this.tab === id;
       return action(t, `teams-tab-${id}`, label, (_e, cx) => {
         this.tab = id;
-        if (id === "runs") this.lastSlicePoll = 0;
+        if (id === "runs") this.runFlowKey = null;
         cx.notify();
       }, { selected: active }).when(active, el => el.border_color(t.working));
     };

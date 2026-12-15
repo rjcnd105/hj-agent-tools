@@ -50,6 +50,28 @@ const SUPPORTED_PROTOCOL_VERSION = '2025-03-26';
 
 export const MCP_TOOLS = [
   {
+    name: 'team_human',
+    description: 'Ask a human about preference, scope, authority, irreversible actions or access. Continue independent work without waiting in chat. Hold sensitive actions; proceed only with a reversible recommendation. List your questions, get an answer (acknowledges it), or withdraw your own open question. Do not duplicate ADE decisions.',
+    inputSchema: {
+      type: 'object', required: ['action'], additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['ask', 'list', 'get', 'withdraw'] },
+        question: { type: 'string', description: 'Required for ask.' },
+        id: { type: 'string', description: 'Required for get/withdraw: <run|inbox>.H<n>.' },
+        note: { type: 'string', description: 'Required for withdraw.' },
+        reason: { type: 'string', enum: ['preference', 'scope', 'authority', 'irreversible', 'access'] },
+        category: { type: 'string', enum: ['decision', 'auth', 'secret', 'permission', 'verify', 'other'] },
+        importance: { type: 'integer', minimum: 0, maximum: 10 },
+        whilePending: { type: 'string', enum: ['hold', 'proceed'] },
+        options: { type: 'array', items: {
+          type: 'object', required: ['label'], additionalProperties: false,
+          properties: Object.fromEntries(['id', 'label', 'summary', 'detail', 'gain', 'cost', 'next', 'revert'].map(k => [k, { type: 'string' }])),
+        } },
+        ...Object.fromEntries(['context', 'recommend', 'why', 'proceedWith', 'slice', 'report', 'url', 'resume', 'key', 'runId'].map(k => [k, { type: 'string' }])),
+      },
+    },
+  },
+  {
     name: 'team_board',
     description: 'Read materialized O(1) Blackboard state (open slices, full verdict findings, active facts, gate waivers, coalesced PO inbox, peer mailboxes) without parsing events.jsonl.',
     inputSchema: {
@@ -354,6 +376,10 @@ export async function dispatchToolCall(name, args = {}, { env = process.env } = 
   const pushFlag = (arr, flag, on) => { if (on) arr.push(flag); };
 
   switch (name) {
+    case 'team_human': {
+      const serverPid = process.argv.includes('--call-once') ? process.ppid : process.pid;
+      return runCli(['human', 'mcp'], { stdin: JSON.stringify(args), env: { ...env, HC_TEAM_MCP_PID: String(serverPid) } });
+    }
     case 'team_board': {
       if (args.runId) {
         const brokerData = await tryBrokerCall('board.get', { runId: args.runId, slice: args.slice, all: Boolean(args.all) }, env);

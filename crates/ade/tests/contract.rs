@@ -148,6 +148,15 @@ fn normalize(view: &mut Value) {
     replace_ids(view, &ids);
     view["published_ms"] = json!(1796712345000u64);
     view["author"]["cwd"] = json!("/fixture");
+    let id = view["id"].clone();
+    for card in view["decisions"].as_array_mut().unwrap() {
+        let block = card["report"]["block"].as_str().unwrap();
+        card["key"] = json!(format!("ade:{}:{block}", id.as_str().unwrap()));
+        card["report"]["id"] = id.clone();
+        card["created_ms"] = json!(1796712345000u64);
+        card["updated_ms"] = json!(1796712345000u64);
+        card["source"]["project_root"] = json!("/fixture");
+    }
 }
 
 fn publish_id(file: &Path, store: &Path, model: &str) -> String {
@@ -333,7 +342,7 @@ fn states_band_projects_plain_item_names_and_normalized_column_titles() {
     let s18 = publish_view(&fixtures().join("skill-s18.ade.md"), temp.path());
     let states = &s18["sections"][0]["blocks"][1];
     assert_eq!(states["head"][1]["t"], "r1 → r2");
-    assert_eq!(states["band"]["note"], "r1 → r2는 4개 모두 됨");
+    assert_eq!(states["band"]["note"], "r1 → r2: 4건 확인 완료");
 
     let source = temp.path().join("literal.ade.md");
     fs::write(
@@ -344,7 +353,7 @@ fn states_band_projects_plain_item_names_and_normalized_column_titles() {
     let v = publish_view(&source, temp.path());
     assert_eq!(
         v["sections"][0]["blocks"][0]["band"]["note"],
-        "a -> b는 1개 모두 됨"
+        "a -> b: 1건 확인 완료"
     );
 }
 

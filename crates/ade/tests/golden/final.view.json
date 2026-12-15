@@ -8,6 +8,68 @@
     "model": "qa",
     "name": null
   },
+  "decisions": [
+    {
+      "answer": null,
+      "artifact": null,
+      "category": "decision",
+      "context": null,
+      "created_ms": 1796712345000,
+      "defer": null,
+      "importance": null,
+      "key": "ade:final:b11",
+      "kind": "decision",
+      "linked": [],
+      "options": [
+        {
+          "cost": null,
+          "gain": null,
+          "id": "0",
+          "label": "연속 스크롤 + 절 건너뛰기 키",
+          "next": null,
+          "revert": null,
+          "summary": "떨어진 절을 오가며 대조하기 쉽다. 교차 검토가 권한 쪽이고 한 화면 지도가 안내 역할을 맡는다"
+        },
+        {
+          "cost": null,
+          "gain": null,
+          "id": "1",
+          "label": "절 단위로 한 화면씩",
+          "next": null,
+          "revert": null,
+          "summary": "성인 ADHD 연구가 지지하지만 전문가의 대조 읽기를 끊는다"
+        }
+      ],
+      "owner": "ade",
+      "proceed_with": null,
+      "question": "본문을 어떻게 넘길까",
+      "reason": null,
+      "recipient": null,
+      "recommend": {
+        "id": "0",
+        "why": null
+      },
+      "report": {
+        "block": "b11",
+        "id": "final",
+        "title": "의도만 적는 작은 원본과 한 화면 지도가 자유 HTML만큼 읽히고, 훨씬 작고 깨지지 않는다",
+        "version": 1
+      },
+      "rev": "51d2dee0a476d107",
+      "source": {
+        "from": null,
+        "parent": null,
+        "project_root": "/fixture",
+        "run": null,
+        "slice": null
+      },
+      "state": "open",
+      "updated_ms": 1796712345000,
+      "url": null,
+      "v": 1,
+      "while_pending": "hold"
+    }
+  ],
   "feedback": [],
   "head": {
     "ask": {

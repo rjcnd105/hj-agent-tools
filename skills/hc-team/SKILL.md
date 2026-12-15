@@ -1,6 +1,6 @@
 ---
 name: hc-team
-description: Create or edit multi-harness team presets ("프리셋 만들어줘"), override a preset or add its docs for one project ("이 프로젝트에서만 바꿔줘"), launch or coordinate a preset squad ("팀 프리셋 실행해줘", PO slice dispatch, async QA/review fan-out), or refresh shared model routing ("새 모델 나왔어", "모델 라우팅 갱신해줘") with hc-team.
+description: Create or edit multi-harness team presets ("프리셋 만들어줘"), override a preset or add its docs for one project ("이 프로젝트에서만 바꿔줘"), launch or coordinate a preset squad ("팀 프리셋 실행해줘", PO slice dispatch, async QA/review fan-out), refresh shared model routing ("새 모델 나왔어", "모델 라우팅 갱신해줘"), or queue a decision only the user can make, in or out of a run ("결정함에 올려줘", `team_human`) with hc-team.
 ---
 
 # hc-team
@@ -58,6 +58,16 @@ For QA roles (`qa` in ID or `ego-browser` / `ego-recorder` / `input-replay` skil
 
 Keep at most one active `web-qa` role per machine across all runs because the shared ego browser's CDP/tabs collide.
 
+## Ask the user without stopping
+
+The user answers in the Decision Inbox (결정함), often hours later. Queue the question with the `team_human` MCP tool (CLI: `hc-team human add`), in a run or a standalone session, and keep working; never end a turn waiting for an answer in chat.
+
+Queue a choice the user owns, whatever its importance. The `reason` is `preference` (taste, wording or design no evidence can settle), `scope` (what gets built or comes first), `authority` (money, outside commitments, deploys), `irreversible`, or `access` (their login, secret or permission). When a choice is reversible and the evidence already favors one option, take it and log it instead.
+
+`whilePending: "proceed"` builds the recommended option now; `"hold"` stops only the part that depends on the answer. `authority`, `irreversible` and `access` always hold.
+
+Read [Decisions](references/decisions.md) before your first `ask`, when an answer arrives, when the user answers in chat, or when an ADE report holds the question.
+
 ## Launch and coordinate a run
 
 1. **Preview & launch**: preview with `hc-team launch <preset> --cwd <repo> [--roles a,b] --dry-run --json`, then launch with `--task "<goal>" [--with-servers] [--allow-harnesses <list>] [--allow-models <list>] [--dynamic-models] --json`. Default `--parent` is `$HC_TERMINAL_ID` (use `--no-parent` for human-monitored runs). Launched roles stay resident until `hc-team stop <runId>` or parent exit — reuse them via `hc-team send` instead of killing between tasks or spawning duplicate ad-hoc subagents. Check each role's `sent`/`reason` (partial success is not rolled back).
@@ -73,11 +83,8 @@ Keep at most one active `web-qa` role per machine across all runs because the sh
    - When a role's context becomes heavy or polluted (stale assumptions, looping, degraded output), replace it cleanly on the same model with curated context via `hc-team refresh <role> --run <runId> --context "<curated brief>" [--context-file <path>] [--no-resume] [--keep-tail] --json` (stages before swap; preserves worktree, edits, and servers; drops old history by default).
    - With `--dynamic-models`, if a role hits quota/rate limits (`quotaExhausted`), immediately run `hc-team fallback <role> --run <runId> [--exhausted-harness <h>] --json` to swap to the next fallback model and resume active work.
 4. **Compaction resilience**: PO ownership persists across compactions. Run `hc-team po-brief` (or re-read `runs/<runId>/PO.md`) to re-hydrate live runs, roles, open slices, and human items. Automated hooks (`hc-team po-brief --hook claude|codex|agy`) ship in `hooks/hooks.json` and `extensions/hc-team-po.ts`.
-5. **Decision tiers, audit log (`hc-team decision`) & human queue (`hc-team human`)**:
-   - **Importance 0–10 routing**:
-     - With live `advisor`: **0–3** PO decides fast · **4–8** `advisor` decides · **9–10** user decides (`hc-team human add`).
-     - Without `advisor`: **0–7** PO decides fast · **8–10** user decides (`hc-team human add`).
-     - External human-only gates (auth/SSO/2FA, secrets, OS permissions, billing) always queue via `hc-team human add`.
-   - **Log every decision with importance ≥ 3 (settling owner logs once)**: PO logs PO decisions and `advisor` logs advisor decisions via `hc-team decision log "<topic>" --importance <3-8> --decision "<chosen>" --why "<rationale>" [--options "..."] [--slice S#] --run <runId>` (writes `runs/<runId>/decisions.md`; list via `hc-team decision list`; `--importance >= userMin` is rejected without `--force`). User decisions added/resolved via `hc-team human add --category decision --importance <n>` sync into `decisions.md` automatically.
-   - Package user choices with `--importance`, `--context`, `--options "A: ... — ... | B: ... — ..."`, `--recommend`, `--impact`, and a self-contained `--resume` packet so `--choice <id> --notify-parent` resumes PO work immediately. Dismiss obsolete items via `hc-team human resolve <H#> "<reason>" --dismiss --run <runId>`.
+5. **Decisions**: user-owned choices go to the queue ([above](#ask-the-user-without-stopping)); any role may queue one, and the PO can withdraw it. Route the rest by importance:
+   - With live `advisor`: **0–3** PO · **4–8** `advisor` · **9–10** user.
+   - Without `advisor`: **0–7** PO · **8–10** user.
+   - Whoever settles a choice of importance ≥ 3 logs it once with `hc-team decision log` ([how](references/decisions.md#log-a-decision)).
 6. **Disband**: `hc-team stop <runId>` stops and removes all live terminals and servers labeled for the run.

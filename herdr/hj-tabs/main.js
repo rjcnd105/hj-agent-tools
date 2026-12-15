@@ -308,17 +308,21 @@ export default class Tabs extends View {
     const enabled = shared("workspace.panels") ?? ["files", "changes"];
     const hasTeams = Boolean(find(root, "teams"));
     const hasTrailingBar = Boolean(find(root, "artifacts-entry") || find(root, "skillshare-toggle"));
-    const panelIds = hasTeams && !enabled.includes("teams") ? [...enabled, "teams"] : enabled;
+    const panelIds = [...enabled];
+    for (const id of ["teams", "inbox"]) {
+      if (find(body, id) && !panelIds.includes(id)) panelIds.push(id);
+    }
     this.syncPanel(space, panel, body, panelIds);
     const panelButton = (id, label, icon) => {
       const on = panel && !panel.hidden && body?.active === id;
-      return h_flex().id(`panel-${id}`).h(26).px(8).gap(5).flex_none().items_center().rounded(6)
+      return h_flex().id(`panel-${id}`).w(30).h(26).flex_none().items_center().justify_center().rounded(6)
+        .tooltip(label).accessibility_label(label).cursor_pointer()
         .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)
         .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
         .on_click(() => {
           if (on) run("layout.hide", { id: "panel" });
           else { run("layout.select", { stack: "panel-body", child: id }); run("layout.show", { id: "panel" }); }
-        }).child(svg(icon).size(14)).child(label);
+        }).child(svg(icon).size(14));
     };
     return h_flex().size_full().min_w(0).pl(lightsPadding).pr(hasTrailingBar ? 3 : 10).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
       .on_mouse_up("left", () => { this.pressed = null; })

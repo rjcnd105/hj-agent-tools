@@ -34,6 +34,8 @@ import {
   verdictValues,
 } from './core.mjs';
 import { readSnapshot } from './presets.mjs';
+import { humanSession } from './human.mjs';
+import { recipientOf } from './human-cards.mjs';
 import { buildHumanNeedRecord, nextSliceId } from './projections.mjs';
 import {
   appendRunEvents,
@@ -76,6 +78,25 @@ function parseOwnsOption(raw) {
     }
   }
   return owns;
+}
+
+async function queueSliceHuman(items, records, options, { slice, from, terminals, runParent }) {
+  const { event, humanId, merged } = buildHumanNeedRecord(items, {
+    summary: options.human,
+    category: options['human-category'] ?? 'other',
+    action: options['human-action'],
+    impact: options['human-impact'],
+    url: options['human-url'],
+    key: options['human-key'],
+    slice, from,
+  });
+  // Several slices can share one gate. Only the first author owns get/withdraw.
+  if (!merged) {
+    event.session = await humanSession(terminals.find(t => t.address === process.env.HC_TERMINAL_ID));
+    event.recipient = recipientOf(terminals.find(t => t.address === runParent));
+  }
+  records.push(event);
+  return { id: humanId, merged, summary: event.summary, category: event.category };
 }
 
 function reportSliceText(slice, round, verdicts) {
@@ -444,6 +465,7 @@ export async function send(to, summaryArg, options) {
   if (verdict !== undefined) {
     await mkdir(locksDir, { recursive: true });
     let event, settledLine = null, settledSummary = null;
+    let notice = summary;
     let round = 1;
     let createdChildren = [];
     let unblockedSlices = [];
@@ -476,20 +498,16 @@ export async function send(to, summaryArg, options) {
       };
       const toWrite = [event];
       if (options.human?.trim()) {
-        const builtH = buildHumanNeedRecord(humanItems, {
-          summary: options.human,
-          category: options['human-category'] ?? 'other',
-          action: options['human-action'],
-          impact: options['human-impact'],
-          slice: sliceOpt,
-          url: options['human-url'],
-          key: options['human-key'],
-          from,
+        queuedHuman = await queueSliceHuman(humanItems, toWrite, options, {
+          slice: sliceOpt, from, terminals, runParent,
         });
-        toWrite.push(builtH.event);
-        queuedHuman = { id: builtH.humanId, merged: builtH.merged, summary: builtH.event.summary, category: builtH.event.category };
       }
       const fanned = sliceObj?.verifiers ?? [];
+      // Keep the full verdict on the board. Only shorten routine PASS notifications, never fixes or escalations.
+      if (verdict === 'pass' && kind === 'review' && fanned.includes(from) && !queuedHuman && !options.urgent && summary.length > 500) {
+        const chars = [...summary];
+        if (chars.length > 500) notice = `${chars.slice(0, 240).join('')}… (r${round} full: hc-team board ${runId} --slice ${sliceOpt})`;
+      }
       const liveFanned = fanned.filter(id => inRun.some(t => t.labels?.[roleLabel] === id));
       const verdicts = { ...(sliceObj?.verdicts ?? {}), [from]: { verdict, summary, ts: event.ts, round } };
       // P1-4 safety invariant: NEVER drop recorded verdicts (especially FAIL!) when a verifier exits before settle.
@@ -627,7 +645,7 @@ export async function send(to, summaryArg, options) {
     const artifactPart = event.artifact === undefined ? '' : ` (artifact: ${event.artifact})`;
     const retryPart = verdict === 'fail' ? ` | Fix & re-ready: hc-team ready ${sliceOpt} "<what changed>" --run ${runId}` : '';
     const delivery = target
-      ? await deliver(target, `[${kind} ${sliceOpt} ${verdict} ← ${from}] ${summary}${artifactPart}${retryPart}`)
+      ? await deliver(target, `[${kind} ${sliceOpt} ${verdict} ← ${from}] ${notice}${artifactPart}${retryPart}`)
       : { sent: false };
     if (promotedStage2.length) {
       await Promise.all(promotedStage2.map(async v => {
@@ -1064,18 +1082,9 @@ export async function ready(sliceId, summaryArg, pathspecs, options) {
     }
 
     if (options.human?.trim()) {
-      const builtH = buildHumanNeedRecord(humanItems, {
-        summary: options.human,
-        category: options['human-category'] ?? 'other',
-        action: options['human-action'],
-        impact: options['human-impact'],
-        slice: sliceId,
-        url: options['human-url'],
-        key: options['human-key'],
-        from,
+      queuedHuman = await queueSliceHuman(humanItems, records, options, {
+        slice: sliceId, from, terminals, runParent,
       });
-      records.push(builtH.event);
-      queuedHuman = { id: builtH.humanId, merged: builtH.merged, summary: builtH.event.summary, category: builtH.event.category };
     }
 
     // Children are numbered after the slices on the board, so a slice readied without a handoff counts too.
@@ -1248,7 +1257,7 @@ export async function ready(sliceId, summaryArg, pathspecs, options) {
 export async function closeSlice(sliceId, reason, options) {
   if (!sliceIdPattern.test(sliceId)) throw new CliError(`Invalid slice ID: ${sliceId}; expected S1, S2, ...`);
   const summary = String(reason ?? '').trim() || 'closed by parent';
-  const { runId, runDir, meta, inRun, runParent, selfIsRole, selfIsParent } = await resolveRunContextForEvent(options);
+  const { runId, runDir, meta, terminals, inRun, runParent, selfIsRole, selfIsParent } = await resolveRunContextForEvent(options);
   if (selfIsRole) {
     throw new CliError('Only the parent (PO) or operator can close a slice');
   }
@@ -1283,18 +1292,9 @@ export async function closeSlice(sliceId, reason, options) {
       });
     }
     if (options.human?.trim()) {
-      const builtH = buildHumanNeedRecord(humanItems, {
-        summary: options.human,
-        category: options['human-category'] ?? 'other',
-        action: options['human-action'],
-        impact: options['human-impact'],
-        slice: sliceId,
-        url: options['human-url'],
-        key: options['human-key'],
-        from,
+      queuedHuman = await queueSliceHuman(humanItems, records, options, {
+        slice: sliceId, from, terminals, runParent,
       });
-      records.push(builtH.event);
-      queuedHuman = { id: builtH.humanId, merged: builtH.merged, summary: builtH.event.summary, category: builtH.event.category };
     }
     // If we just closed an active slice, promote the next queued slice on the same owner so it isn't orphaned.
     if (!slice.closed && slice.state === 'active' && slice.owner) {

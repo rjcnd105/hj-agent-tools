@@ -30,8 +30,9 @@ async function readReport(location, id, home) {
 }
 
 export class Viewer {
-  constructor(row, size, { qa = false, location, delivery, focus, reload, go, onSeen, timelineScroll, homeDir = null, platform = "macos", inspectPath = null }) {
+  constructor(row, size, { qa = false, location, delivery, decisionDelivery, inbox, block, focus, reload, go, onSeen, timelineScroll, homeDir = null, platform = "macos", inspectPath = null }) {
     this.row = row;
+    this.targetBlock = block;
     this.qa = qa;
     this.homeDir = homeDir;
     this.platform = platform;
@@ -62,7 +63,7 @@ export class Viewer {
     this.paneWidth = size.width || 960;
     this.step = 0;
     this.onSeen = onSeen;
-    this.comments = new Comments({ id: row.id, location, delivery, focus, reload, go, qa, timelineScroll,
+    this.comments = new Comments({ id: row.id, location, delivery, decisionDelivery, inbox, focus, reload, go, qa, timelineScroll,
       redraw: (cx) => this.notify(cx),
       jump: (block, cx) => this.jumpBlock(block, cx),
       onOpenLink: (url, cx) => this.openLink(url, cx) });
@@ -244,6 +245,37 @@ export class Viewer {
     else if (this.scroll.setTop(geometry[i].y)) this.notify(cx);
   }
 
+  // A newly opened document has no measured offsets yet. Reveal the right
+  // section first, then scroll once the layout callbacks have supplied them.
+  prepareTarget(stepped) {
+    const id = this.targetBlock;
+    if (!id || this.request) return;
+    const index = this.model.sections.findIndex((s) => s.blocks.some((b) => b.id === id));
+    if (index < 0) {
+      this.targetBlock = null;
+      this.linkError = "이 버전에는 연결된 블록이 없습니다.";
+      return;
+    }
+    const section = this.model.sections[index];
+    if (sectionRole(section) === "appendix") this.openAppendices.add(section.id);
+    if (stepped) this.step = index + 1;
+    this.comments.cursor = id;
+  }
+
+  revealTarget(stepped, cx) {
+    const id = this.targetBlock;
+    if (!id || this.request || (!stepped && !this.heights.has(OVERVIEW))) return;
+    for (const section of stepped ? [this.stepSection] : this.model.sections) {
+      if (!this.heights.has(section.id)) return;
+      const index = section.blocks.findIndex((b) => b.id === id);
+      if (index < 0) continue;
+      if (section.blocks.slice(0, index).some((b) => !this.blockHeights.has(b.id))) return;
+      this.targetBlock = null;
+      this.jumpBlock(id, cx);
+      return;
+    }
+  }
+
   jumpBlock(id, cx) {
     if (isHeadAnchor(id)) {
       if (this.flow === "step" && this.step !== 0) this.setStep(0, cx);
@@ -347,10 +379,11 @@ export class Viewer {
       this.notify(cx);
       return;
     }
-    const data = this.data;
     const docKey = this.formDocKey;
     const artifactId = this.row.id;
     const seq = ++this.formSeq;
+    // An answer on another screen replaces this.data without changing the form.
+    const current = () => !this.comments.closed && this.formDocKey === docKey && this.formSeq === seq;
     const sentSet = new Set(touched);
     const sentRevs = new Map(touched.map((k) => [k, this.formFieldRev.get(k) ?? 0]));
     this.formBusy = true;
@@ -364,7 +397,7 @@ export class Viewer {
         const out = await exec(location.cli, args, { timeout: 10000 });
         if (out.code !== 0) throw new Error(out.stderr.trim() || `ade fill exited ${out.code}`);
         const state = JSON.parse(out.stdout);
-        if (this.data !== data || this.formDocKey !== docKey) return;
+        if (!current()) return;
         const saved = { ...(state?.answers ?? {}) };
         this.persistedFormAnswers = saved;
         // Only clear dirty flags for fields that were NOT edited again while this request was in flight!
@@ -382,7 +415,7 @@ export class Viewer {
           ? (this.formDirtyFields.size === 0 ? "응답이 로컬에 저장됐습니다 ✓" : "저장 도중 수정된 내용이 있습니다. 다시 제출해 주세요.")
           : null;
       } catch (error) {
-        if (this.data !== data || this.formDocKey !== docKey) return;
+        if (!current()) return;
         // Revert optimistic choice/check clicks only; preserve unsaved textarea edits so retry matches what is on screen.
         const reverted = { ...this.formAnswers };
         for (const k of sentSet) {
@@ -394,7 +427,7 @@ export class Viewer {
         this.formError = true;
         this.formNotice = `응답을 저장하지 못했습니다 · ${String(error?.message ?? error).trim().split(/\r?\n/, 1)[0]}`;
       } finally {
-        if (this.data === data && this.formDocKey === docKey && this.formSeq === seq) {
+        if (current()) {
           this.formBusy = false;
           this.uiRevision++;
           this.notify(cx);
@@ -405,26 +438,50 @@ export class Viewer {
     this.notify(cx);
   }
 
-  deliverForm(block, cx) {
-    if (!this.comments.choice?.recipient) {
-      this.formError = true;
-      this.formNotice = "전달할 수신 에이전트가 없습니다";
-      this.uiRevision++;
-      this.notify(cx);
-      return;
-    }
-    const lines = (block.fields ?? []).map((f) => {
-      const v = this.persistedFormAnswers[f.name];
-      if (!v || (Array.isArray(v) && !v.length)) return null;
-      const text = Array.isArray(v) ? v.join(", ") : String(v);
-      return `- ${f.label?.t ?? f.name}: ${text}`;
-    }).filter(Boolean);
-    if (!lines.length) return;
-    this.comments.send({ kind: "feedback" }, `[투표/폼 응답]\n${lines.join("\n")}`, null, cx);
+  formCard() {
+    return this.model?.decisions?.find((card) => card.kind === "form");
+  }
+
+  deliverForm(cx) {
+    const card = this.formCard();
+    if (!card || this.formBusy || !this.formSubmitted) return;
+    const docKey = this.formDocKey, seq = ++this.formSeq;
+    this.formBusy = true;
     this.formError = false;
-    this.formNotice = "저장된 응답을 에이전트에게 전달했습니다";
     this.uiRevision++;
     this.notify(cx);
+    cx.spawn(async (cx) => {
+      try {
+        const { inbox, choice } = this.comments;
+        const previous = inbox.snapshot().cards.find((c) => c.key === card.key) ?? card;
+        const result = await inbox.deliverForm(card, cx, choice?.recipient);
+        if (this.formDocKey !== docKey || this.formSeq !== seq || !this.formSubmitted || this.comments.closed) return;
+        // 'already' identifies the saved feedback, not a successful delivery.
+        // Never reroute an answer saved by another viewer while this click was in flight.
+        const saved = inbox.snapshot().cards.find((c) => c.key === card.key && c.answer?.delivery_id === result.delivery_id);
+        const action = this.comments.answerAction(saved);
+        if (result.already && choice?.recipient && previous.answer?.delivery_id === result.delivery_id && action.retry === "select") {
+          await inbox.retry(saved, choice.recipient, cx);
+          this.formNotice = "응답 전달을 다시 요청했습니다";
+        } else {
+          this.formNotice = !choice?.recipient && action.retry ? "전달 대기 · 히스토리에서 수신자를 선택하세요" : action.reason ?? {
+            delivered: "이미 전달됨", claimed: "보내는 중…", sent: "전달 확인 중",
+            unclaimed: "전달 대기",
+          }[saved?.answer.delivery?.state] ?? "전달 상태 확인 중";
+        }
+      } catch (error) {
+        if (this.formDocKey === docKey && this.formSeq === seq) {
+          this.formError = true;
+          this.formNotice = `응답을 전달하지 못했습니다 · ${String(error?.message ?? error).split(/\r?\n/, 1)[0]}`;
+        }
+      } finally {
+        if (this.formDocKey === docKey && this.formSeq === seq && !this.comments.closed) {
+          this.formBusy = false;
+          this.uiRevision++;
+          this.notify(cx);
+        }
+      }
+    });
   }
 
   formController() {
@@ -435,7 +492,7 @@ export class Viewer {
       busy: this.formBusy,
       notice: this.formNotice,
       error: this.formError,
-      canDeliver: Boolean(this.comments.choice?.recipient),
+      canDeliver: Boolean(this.formCard()) && !this.formBusy,
       textInput: (name) => this.formInput(name),
       onFocusText: (name) => { const input = this.formInputs.get(name); if (input) this.formFocused = input; },
       onChoose: (name, value, cx) => {
@@ -470,7 +527,7 @@ export class Viewer {
         });
         this.persistForm(entries, cx, { submit: true, touched });
       },
-      onDeliver: (block, cx) => this.deliverForm(block, cx),
+      onDeliver: (_block, cx) => this.deliverForm(cx),
     };
   }
 
@@ -751,10 +808,7 @@ export class Viewer {
       }
     }
     const sectionMap = new Map((this.model.sections ?? []).map((s) => [s.id, s]));
-    const decisionState = (blockId) => {
-      const dec = comments.history?.decisions?.find((d) => d.block === blockId);
-      return dec && dec.pickedIndex != null ? "done" : "pending";
-    };
+    const decisionState = (blockId) => comments.history?.decisionByBlock?.get(blockId)?.state;
     const renderTocChip = (badge) => {
       if (badge.tone === "accent") {
         return label(badge.text, t.accent, 11).font_semibold().px(6).py(1).rounded(4)
@@ -796,7 +850,7 @@ export class Viewer {
       view.child(div().h(1).w_full().bg(t.border));
       const options = {
         prefix: OVERVIEW, t, width, overview: true, onOpenLink, form: this.formController(),
-        decisionAction: (block, row, name) => comments.decisionAction?.(block, row, name) ?? null,
+        decisionAction: (block, row) => comments.decisionAction?.(block, row) ?? null,
       };
       const leads = this.plan.variant === "leads";
       for (const [i, g] of this.plan.fit.groups.entries()) {
@@ -872,7 +926,7 @@ export class Viewer {
       onSelection: (block, selection, cx) => comments.onSelection(block, selection, cx),
       onOpenVideo: (file, cx) => this.openVideo(file, cx),
       onOpenLink,
-      decisionAction: (block, row, name) => comments.decisionAction(block, row, name),
+      decisionAction: (block, row) => comments.decisionAction(block, row),
       onToggleStateFilter: (blockId, group, cx) => this.toggleStateFilter(blockId, group, cx),
       form: this.formController(),
       ...extra,
@@ -988,7 +1042,7 @@ export class Viewer {
     const comments = this.comments;
     const recipient = comments.choice?.recipient;
     const key = [this.model, this.plan.fit, input.width, input.stepped, input.selected, section, this.ruler,
-      this.uiRevision, comments.renderRevision, comments.deliveryItems, recipient?.address, recipient?.created_ms,
+      this.uiRevision, comments.renderRevision, comments.deliveryItems, comments.decisionItems, recipient?.address, recipient?.created_ms,
       JSON.stringify([input.t, ...(comments.draftEntries ?? [])])];
     const redraw = !this.contentKey || key.some((value, i) => value !== this.contentKey[i]);
     this.contentKey = key;
@@ -1017,6 +1071,7 @@ export class Viewer {
     const height = this.scroll.height || OVERVIEW_MAX;
     this.syncPlan(width, Math.min(height, OVERVIEW_MAX));
     const stepped = this.flow === "step";
+    this.prepareTarget(stepped);
     const selected = stepped ? this.stepSection : null;
     const geometry = stepped ? [] : this.geometry();
     const last = geometry.at(-1);
@@ -1028,10 +1083,12 @@ export class Viewer {
       this.scroll.setTop(this.scrollRestore);
       this.scrollRestore = null;
     }
+    this.revealTarget(stepped, cx);
     const section = geometry.findLast(({ y }) => y <= this.scroll.top + 1)?.id;
     const report = this.document({ t, width, stepped, selected }, section, cx);
     const view = v_flex().min_w(0).min_h(0).flex_1()
       .when(Boolean(this.comments.error), (e) => e.child(label(this.comments.error, t.blocked, 11).px(8)))
+      .when(Boolean(this.comments.direct), (e) => e.child(this.comments.directView(t)))
       .when(Boolean(this.pendingLink), (e) => {
         const pending = this.pendingLink;
         const solidBg = t.solid ?? t.accent, solidFg = t.solid_foreground ?? t.surface;

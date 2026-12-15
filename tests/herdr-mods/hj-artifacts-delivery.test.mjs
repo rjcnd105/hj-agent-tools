@@ -8,7 +8,7 @@ import test from "node:test";
 import { createAgentNotices } from "../../herdr/lib/agent-notice.js";
 
 const data = (source) => `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
-const src = new URL("../../herdr/hj-artifacts/comment-delivery.js", import.meta.url);
+const src = new URL("../../herdr/lib/comment-delivery.js", import.meta.url);
 
 async function harness(scenario) {
   const mock = data(`
@@ -123,7 +123,7 @@ async function harness(scenario) {
     };
   `);
   const module = data(readFileSync(src, "utf8").replace(/from "([^"]+)"/g, (_m, name) =>
-    `from "${name === "herdr" ? mock : new URL(name.startsWith("./agent-") ? `../lib/${name.slice(2)}` : name, src).href}"`));
+    `from "${name === "herdr" ? mock : new URL(name, src).href}"`));
   const { CommentDelivery } = await import(module);
   const { calls, sends, received, state, home, readTextFile, exec } = await import(mock);
   const notices = createAgentNotices({ home, readTextFile, exec });

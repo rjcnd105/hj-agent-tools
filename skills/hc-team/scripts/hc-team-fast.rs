@@ -1118,6 +1118,19 @@ fn main() {
         {
             process::exit(hc_team_mcp::run_mcp_stdio(&sock_path, &script));
         }
+        // Keep validation, locking and cache repair in the projection owner.
+        // Custom fallback scripts and all other flag combinations use the full CLI.
+        if (raw_args == ["human", "list", "--cards", "--state", "all", "--json"]
+            || raw_args == ["human", "list", "--cards", "--state", "active", "--json"])
+            && COMPILED_FALLBACK_SCRIPT == Some(script.as_str())
+        {
+            let index = Path::new(&script).with_file_name("lib").join("human-index.mjs");
+            if index.is_file() {
+                if let Some(path) = index.to_str() {
+                    exec_node_fallback(path, &raw_args[4..5]);
+                }
+            }
+        }
         if let Some(code) = frontdoor_dispatch(&sock_path, &raw_args) {
             process::exit(code);
         }

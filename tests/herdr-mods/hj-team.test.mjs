@@ -8,6 +8,18 @@ import declaration from "../../herdr/hj-team/settings.js";
 import { SETTINGS_REV } from "../../herdr/lib/mod-config.js";
 import { projectLocation } from "../../herdr/lib/mod-project.js";
 import { defaultsOf } from "../../herdr/lib/mod-settings.js";
+import { runInNewContext } from "node:vm";
+import * as decisions from "../../herdr/lib/decision-card.js";
+import * as deliveryModel from "../../herdr/lib/agent-delivery.js";
+import * as artifactLinks from "../../herdr/hj-artifacts/links.js";
+const { recipientKey } = deliveryModel;
+import { resolveHcTeam } from "../../herdr/lib/decision-inbox.js";
+
+const { cards: [reportCard, question, action] } = JSON.parse(await readFile(new URL("../fixtures/decision-cards.json", import.meta.url)));
+function runCard(base, id, run = "run001", parent = "tpo") {
+  return { ...base, key: `hc:${run}:${id}`, state: "open", answer: null,
+    source: { run, parent, from: "web-qa" } };
+}
 
 import * as teamModel from "../../herdr/hj-team/model.js";
 const modelPool = await import("../../skills/hc-team/scripts/model-pool.mjs");
@@ -1110,10 +1122,11 @@ async function mockTeamView() {
     value() { return this.text; }
     set_value(value) { this.text = value; }
     on() {}
+    focus() {}
     release() {}
   };
   const themeValue = new Proxy({}, { get: () => "#aaa" });
-  const cx = { notify() {}, spawn(fn) { const job = Promise.resolve().then(() => fn(cx)); pending.push(job); return job; } };
+  const cx = { open_url: url => calls.push({ url }), notify() {}, stop_propagation() {}, timer: { after(_ms, fn) { fn(); } }, spawn(fn) { const job = Promise.resolve().then(() => fn(cx)); pending.push(job); return job; } };
   let currentTerminals = [];
   const mocks = {
     kit: { View: class {}, div: () => node(), image: () => node(), svg: () => node() },
@@ -1128,10 +1141,10 @@ async function mockTeamView() {
       },
       focused: () => null, hc: async () => ({ code: 0 }), home: () => "/Users/test", layout: () => ({}),
       openOverlay: value => opened.push(value), panes: () => [], props: () => currentProps,
-      readTextFile: async () => null, run() {}, setShared: (key, value) => store.set(key, value),
+      readTextFile: async () => null, run: (command, args) => calls.push({ command, args }), setShared: (key, value) => store.set(key, value),
       settings: () => ({ font_family: "mono" }), shared: key => store.get(key), spaces: () => [], terminals: () => currentTerminals,
       theme: () => themeValue, watchFolder: dir => watcher(dir), window: () => ({ visible: true }) },
-    model: teamModel,
+    decisions, model: teamModel,
     modelPool,
     config: { createModConfig: ({ settings }) => {
       const result = { dir: "/presets", config: defaultsOf(settings) };
@@ -1141,8 +1154,17 @@ async function mockTeamView() {
     shown: { shownIn: () => true },
     flow: { createFlowCanvas: () => ({ render: () => node("flow-canvas"), selected: () => null, select() {}, centerOn() {}, dispose() {} }), flowGlyph() {}, flowTheme: () => ({}) },
   };
+  const load = async (file, name, extra = {}) => {
+    const source = await readFile(new URL(`../../herdr/${file}.js`, import.meta.url), "utf8");
+    return runInNewContext(source.replace(/^import [^;]*;\n/gm, "").replace(/^export /gm, "") + "\n" + name,
+      { ...mocks.kit, ...mocks.base, ...mocks.herdr, ...decisions, ...deliveryModel, ...artifactLinks, ...extra });
+  };
+  const renderDecisionCard = await load("lib/decision-view", "renderDecisionCard");
+  mocks.inbox = { resolveHcTeam, InboxView: await load("hj-inbox/view", "InboxView", {
+    createModConfig: () => ({}), declaration: {}, renderDecisionCard,
+  }) };
   const modules = { "gpui-kit": "kit", "gpui-base": "base", herdr: "herdr", "./model.js": "model", "./model-pool.js": "modelPool",
-    "./mod-config.js": "config", "./mod-project.js": "project", "./mod-settings.js": "engine", "./shown.js": "shown", "./flow-canvas.js": "flow" };
+    "./decision-card.js": "decisions", "./inbox-view.js": "inbox", "./decision-inbox.js": "inbox", "./mod-config.js": "config", "./mod-project.js": "project", "./mod-settings.js": "engine", "./shown.js": "shown", "./flow-canvas.js": "flow" };
   const transformed = main.replace(/import\s*\{([^}]+)\}\s*from\s*"([^"]+)";/g, (_match, names, path) => {
     assert.ok(modules[path], `unknown import ${path}`);
     return `const {${names.replace(/\s+as\s+/g, ": ")}} = globalThis.__teamTestMocks.${modules[path]};`;
@@ -1152,6 +1174,15 @@ async function mockTeamView() {
   // Calls opened from the real Team panel already share its mounted settings snapshot.
   new Team().init(null, cx);
   return { Team, nodes, calls, opened, closed, store, cx, theme: themeValue,
+    setCards(view, cards) {
+      function save(card, input) {
+        calls.push(decisions.answerCommand(card, input));
+        cards = cards.filter(row => row.key !== card.key);
+        return { already: false };
+      }
+      view.inbox.client = { deliveryItem: () => null, snapshot: () => ({ cards, groups: decisions.groupCards(cards), errors: [] }),
+        markSeen() {}, answer: save, dismiss: card => save(card, { dismiss: true }) };
+    },
     setProps(value) { currentProps = value; }, setResponder(value) { responder = value; }, setWatcher(value) { watcher = value; },
     setTerminals(value) { currentTerminals = value; },
     async flushNext() { if (pending.length) await pending.shift(); },
@@ -1443,6 +1474,7 @@ test("Team single-member launches (Runs list and Role preview Run) launch a flow
     { id: "qa", title: "QA", command: ["pi"], readOnly: true, verify: true, after: ["fixer"] },
   ] };
   const panel = new ui.Team();
+  panel.init(null, ui.cx);
   Object.assign(panel, { context: { cwd: "/p" }, lastUsed: {}, sliceBoards: new Map(),
     presets: [{ id: "a", name: "A", roleCount: 3, preset, globalPreset: preset, overlay: { state: "none" } }] });
   panel.renderRuns(ui.theme, [], null, [], []);
@@ -1507,6 +1539,7 @@ test("terminalDisplayName matches Herdr tab task titles instead of bare claudeCo
   const ui = await mockTeamView();
   ui.setProps({});
   const panel = new ui.Team();
+  panel.init(null, ui.cx);
   const runTerms = [
     terms[0], terms[1],
     terminal("t10", { labels: teamLabels("run001", { "hc.team.parent": "t1", "hc.team.role": "dev" }) }),
@@ -1702,36 +1735,28 @@ test("deriveSliceBoard preserves parallel rework, handles awaiting-po & explicit
   const qaTerm = terminal("tqa", { status: "idle", labels: teamLabels("run001", { "hc.team.parent": "tpo", "hc.team.role": "web-qa" }) });
   const allTerms = [poTerm, devTerm, dev2Term, qaTerm];
   const runs = groupRuns(allTerms);
-  const endedItem = {
-    id: "H9", runId: "old999", parent: "tpo", category: "secret", from: "dev", slice: "S2", slices: ["S2"],
-    summary: "외부 API 토큰 필요", action: "토큰 발급", impact: "동기화 기능 보류", resolved: false, live: false,
-  };
-
-  const grouped = groupRunsByParent(runs, new Map(allTerms.map(x => [x.address, x])), new Map([["run001", board]]), allTerms, null, [endedItem]);
+  const live = runCard(action, "H1");
+  const ended = { ...runCard(action, "H9", "old999"), category: "secret" };
+  const cards = [live, ended, runCard(action, "H3", "foreign", "other")];
+  const grouped = groupRunsByParent(runs, new Map(allTerms.map(x => [x.address, x])), new Map([["run001", board]]),
+    allTerms, null, { cards, cardsForParent: decisions.cardsForParent, recipientKey });
   assert.equal(grouped[0].humanItemsCount, 2);
-  assert.equal(grouped[0].endedHumanItems.length, 1);
+  assert.deepEqual(grouped[0].cards, [live, ended]);
 
   // Per-instance command override in metasByRun updates only dev-2 node harness, leaving dev on template command.
   const graph = parentRunsToFlowGraph({
     parent: "tpo", parentTerm: poTerm, runs, sliceBoards: new Map([["run001", board]]),
     presetsById: { "web-squad": { roles: [{ id: "dev", scalable: true, command: ["pi", "--model", "gpt-6.2-sol"] }] } },
     metasByRun: new Map([["run001", { parent: "tpo", instanceCommands: { "dev-2": ["claude", "--model", "claude-fable-5-2"] } }]]),
-    endedHumanItems: [endedItem],
+    cards: grouped[0].cards,
   });
   assert.equal(graph.nodes.find(n => n.id === "run001/dev").data.harness.model, "gpt-6.2-sol");
   assert.equal(graph.nodes.find(n => n.id === "run001/dev-2").data.harness.model, "claude-fable-5-2");
-  assert.equal(graph.humanItems.length, 2);
-  assert.equal(graph.humanItems[1].ended, true);
+  assert.equal(graph.summary.humanItems, graph.cards.length);
+  assert.deepEqual(graph.cards, [live, ended]);
 
-  // Flow window renders flush right sidebar (toggled ONLY from top header — no inner dropdown collapse button) and shows accurate toast.
   const ui = await mockTeamView();
   ui.setTerminals(allTerms);
-  let resolveCount = 0;
-  ui.setResponder(args => {
-    if (args[0] === "human" && args[1] === "list") return { code: 0, stdout: JSON.stringify({ items: [] }) };
-    resolveCount++;
-    return { code: 0, stdout: JSON.stringify({ id: args[2], resolved: true, dismissed: args.includes("--dismiss"), parentNotified: resolveCount === 1 ? false : true }) };
-  });
   const flowProps = { dialog: "run-flow", parent: "tpo", presets: {}, overlay: "flow-ov" };
   ui.setProps(flowProps);
   const flowWin = new ui.Team();
@@ -1739,14 +1764,24 @@ test("deriveSliceBoard preserves parallel rework, handles awaiting-po & explicit
   flowWin.runFlowKey = "tpo|run001";
   flowWin.runFlowIds = ["run001"];
   flowWin.sliceBoards = new Map([["run001", board]]);
-  flowWin.endedHumanItems = [endedItem];
+  ui.setCards(flowWin, cards);
+  const moves = [];
+  Object.assign(flowWin.flow, { layout: { node: id => id === "run001/web-qa" },
+    select: id => moves.push(["select", id]), centerOn: id => moves.push(["center", id]) });
   try {
     ui.nodes.length = 0;
     flowWin.renderRunFlowWindow(ui.theme, flowProps, ui.cx);
     assert.ok(ui.nodes.some(n => n.id === "run-flow-human-panel"), "right sidebar mounts open by default");
     assert.equal(ui.nodes.some(n => n.id === "run-flow-human-collapse"), false, "no inner dropdown-like collapse button inside sidebar");
-    assert.ok(ui.nodes.some(n => n.id === "flow-human-card-run001-H1"));
-    assert.ok(ui.nodes.some(n => n.id === "flow-human-card-old999-H9"), "ended run human item also appears in right sidebar");
+    assert.equal(ui.nodes.filter(n => n.id?.startsWith("compact-") && n.id.endsWith("-row")).length, 2);
+    assert.ok(ui.nodes.some(n => n.id === "compact-hc:old999:H9-card"));
+    assert.ok(ui.nodes.find(n => n.id === "run-flow-human-toggle").children.includes("결정함 2"));
+    ui.nodes.find(n => n.id === "run-flow-inbox").click(null, ui.cx);
+    assert.deepEqual(ui.calls.at(-1), { command: "mod.open", args: { name: "hj-inbox" } });
+    ui.nodes.find(n => n.id === "compact-hc:run001:H1-node").click(null, ui.cx);
+    assert.deepEqual(moves, [["select", "run001/web-qa"], ["center", "run001/web-qa"]]);
+    ui.nodes.find(n => n.id === "compact-hc:run001:H1-url").click(null, ui.cx);
+    assert.equal(ui.calls.at(-1).url, action.url);
 
     // Top header button toggles right sidebar closed and open.
     ui.nodes.find(n => n.id === "run-flow-human-toggle").click(null, ui.cx);
@@ -1758,33 +1793,29 @@ test("deriveSliceBoard preserves parallel rework, handles awaiting-po & explicit
     flowWin.renderRunFlowWindow(ui.theme, flowProps, ui.cx);
     assert.equal(ui.nodes.some(n => n.id === "run-flow-human-panel"), true);
 
-    // Resolving H1 when parentNotified:false reports accurate toast instead of claiming PO was notified.
-    ui.nodes.find(n => n.id === "flow-human-resolve-run001-H1").click(null, ui.cx);
-    await ui.flush();
-    assert.equal(flowWin.flowLastToast, "H1 해결됨 (PO 알림 미전송)");
-    assert.equal(flowWin.sliceBoards.get("run001").humanItems.length, 0);
+    for (const card of [live, ended]) {
+      ui.nodes.find(n => n.id === `compact-${card.key}-done`).click(null, ui.cx);
+      await ui.flush();
+      assert.deepEqual(ui.calls.at(-1), decisions.answerCommand(card, {}));
+    }
+    ui.nodes.length = 0;
+    flowWin.renderRunFlowWindow(ui.theme, flowProps, ui.cx);
+    assert.ok(!ui.nodes.some(n => n.id?.startsWith("compact-")), "the old board cannot restore a resolved card");
 
-    // Resolving ended item H9 clears it optimistically from endedHumanItems.
-    ui.nodes.find(n => n.id === "flow-human-resolve-old999-H9").click(null, ui.cx);
-    await ui.flush();
-    assert.equal(flowWin.flowLastToast, "H9 해결됨 · PO 알림");
-    assert.equal(flowWin.endedHumanItems.length, 0);
-
-    // Runs tab renders both live & ended human items and supports dismiss (✕).
     ui.setProps({});
     const panel = new ui.Team();
     panel.init(null, ui.cx);
     panel.expandedRunParents.add("tpo");
     panel.sliceBoards = new Map([["run001", board]]);
-    panel.endedHumanItems = [endedItem];
+    ui.setCards(panel, cards);
     ui.nodes.length = 0;
     panel.renderRuns(ui.theme, runs, null, [], allTerms);
-    assert.ok(ui.nodes.some(n => n.id === "runs-human-card-run001-H1"));
-    assert.ok(ui.nodes.some(n => n.id === "runs-ended-human-card-old999-H9"));
-    ui.nodes.find(n => n.id === "runs-human-dismiss-run001-H1").click(null, ui.cx);
+    assert.ok(ui.nodes.some(n => n.id === "compact-hc:run001:H1-card"));
+    assert.ok(ui.nodes.some(n => n.id === "compact-hc:old999:H9-card"));
+    ui.nodes.find(n => n.id === "compact-hc:run001:H1-dismiss").click(null, ui.cx);
+    panel.inbox.confirm(ui.cx);
     await ui.flush();
-    assert.deepEqual(ui.calls.at(-1).args, ["human", "resolve", "H1", "--run", "run001", "--dismiss", "--json"]);
-    assert.equal(panel.sliceBoards.get("run001").humanItems.length, 0);
+    assert.deepEqual(ui.calls.at(-1), decisions.answerCommand(live, { dismiss: true }));
   } finally {
     delete globalThis.__teamTestMocks;
   }
@@ -1919,6 +1950,8 @@ test("Runs hides internal in-progress/done slices, renders interactive decision 
   }];
   panel.expandedRunParents.add("tpo");
   panel.sliceBoards = new Map([["run001", board]]);
+  const choice = runCard(question, "H1"), verify = runCard(action, "H2");
+  ui.setCards(panel, [choice, verify]);
   try {
     ui.nodes.length = 0;
     panel.renderRuns(ui.theme, runs, null, [], allTerms);
@@ -1931,28 +1964,28 @@ test("Runs hides internal in-progress/done slices, renders interactive decision 
     assert.equal(ui.nodes.some(n => n.children.some(c => typeof c === "string" && (c.startsWith("✓ 완료") || c.startsWith("종료 ")))), false, "done/closed badges hidden from Runs");
 
     // Genuine human decisions (H1, H2) and needs-human slice (S62) DO appear.
-    assert.ok(ui.nodes.some(n => n.id === "runs-human-card-run001-H1"));
-    assert.ok(ui.nodes.some(n => n.id === "runs-human-opt-run001-H1-A"), "decision option A renders");
-    assert.ok(ui.nodes.some(n => n.id === "runs-human-opt-run001-H1-B"), "decision option B renders");
-    assert.equal(ui.nodes.some(n => n.id === "runs-human-resolve-run001-H1"), false, "option card omits ambiguous generic resolve button");
-    assert.ok(ui.nodes.some(n => n.id === "runs-human-resolve-run001-H2"), "non-option card keeps resolve button");
+    assert.ok(ui.nodes.some(n => n.id === "compact-hc:run001:H1-option-A"));
+    assert.ok(ui.nodes.some(n => n.id === "compact-hc:run001:H1-option-B"));
+    assert.ok(!ui.nodes.some(n => n.id === "compact-hc:run001:H1-done"));
+    assert.ok(ui.nodes.some(n => n.id === "compact-hc:run001:H2-done"));
     assert.ok(ui.nodes.some(n => n.id === "sl-close-run001-S62"), "needs-human slice keeps 1-click close button");
 
-    // Clicking option A resolves H1 with --choice A --notify-parent.
-    ui.nodes.find(n => n.id === "runs-human-opt-run001-H1-A").click(null, ui.cx);
-    await ui.flush();
-    assert.deepEqual(ui.calls.at(-1).args, ["human", "resolve", "H1", "자동 생성", "--run", "run001", "--choice", "A", "--notify-parent", "--json"]);
-    assert.equal(panel.sliceBoards.get("run001").humanItems.some(h => h.id === "H1"), false);
-
-    // Opening inline custom reply on H2 and submitting sends the user's text to PO.
-    ui.nodes.find(n => n.id === "runs-human-reply-toggle-run001-H2").click(null, ui.cx);
-    panel.humanReplyInputs.get("run001:H2").set_value("토큰 등록 완료, dev-3 계속 진행해줘");
+    ui.nodes.find(n => n.id === "compact-hc:run001:H1-option-A").click(null, ui.cx);
+    assert.equal(ui.calls.length, 0, "preview does not resolve");
     ui.nodes.length = 0;
     panel.renderRuns(ui.theme, runs, null, [], allTerms);
-    ui.nodes.find(n => n.id === "runs-human-reply-send-run001-H2").click(null, ui.cx);
+    ui.nodes.find(n => n.id === "compact-hc:run001:H1-choose").click(null, ui.cx);
     await ui.flush();
-    assert.deepEqual(ui.calls.at(-1).args, ["human", "resolve", "H2", "토큰 등록 완료, dev-3 계속 진행해줘", "--run", "run001", "--notify-parent", "--json"]);
-    assert.equal(panel.humanReplyInputs.has("run001:H2"), false, "reply input released after submit");
+    assert.deepEqual(ui.calls.at(-1), decisions.answerCommand(choice, { choice: "A" }));
+
+    ui.nodes.find(n => n.id === "compact-hc:run001:H2-reply").click(null, ui.cx);
+    panel.inbox.draft.input.set_value("토큰 등록 완료");
+    ui.nodes.length = 0;
+    panel.renderRuns(ui.theme, runs, null, [], allTerms);
+    ui.nodes.find(n => n.id === "compact-hc:run001:H2-submit").click(null, ui.cx);
+    await ui.flush();
+    assert.deepEqual(ui.calls.at(-1), decisions.answerCommand(verify, { text: "토큰 등록 완료" }));
+    assert.equal(panel.inbox.draft, null);
 
     // Closing needs-human S62 removes it cleanly.
     ui.nodes.find(n => n.id === "sl-close-run001-S62").click(null, ui.cx);
@@ -1987,14 +2020,117 @@ test("deriveSliceBoard counts >=3 decisions without duplicates, preserves import
     panel.init(null, ui.cx);
     panel.expandedRunParents = new Set(["tpo"]);
     panel.sliceBoards = new Map([["run001", board]]);
+    ui.setCards(panel, [{ ...runCard(question, "H1"), importance: 9 }]);
     ui.nodes.length = 0;
     panel.renderRuns(ui.theme, runs, null, [], allTerms);
 
     const logBtn = ui.nodes.find(n => n.id === "run-decisions-run001");
     assert.ok(logBtn, "decision log button renders when decisionCount > 0");
     assert.ok(logBtn.children.includes("결정 로그 3"));
-    assert.ok(ui.nodes.some(n => n.children.includes("중요도 9/10")), "importance badge renders on decision card");
+    assert.ok(ui.nodes.some(n => n.children.some(c => typeof c === "string" && c.includes("중요도 9/10"))), "importance badge renders on decision card");
   } finally {
     delete globalThis.__teamTestMocks;
   }
+});
+
+test("ADE pointers are not decision log entries", () => {
+  const need = { kind: "human-need", humanId: "H1", category: "decision", link: reportCard.key, importance: 7 };
+  const resolved = { kind: "human-resolve", humanId: "H1", summary: "mirror" };
+  for (const events of [[need], [need, resolved]]) {
+    assert.equal(deriveSliceBoard(events.map(e => JSON.stringify(e)).join("\n")).decisionCount, 0);
+  }
+});
+
+test("linked runs receive priority", () => {
+  const runs = groupRuns(["aaa001", "zzz002"].map(run => terminal(run, { labels: teamLabels(run, { "hc.team.role": "dev" }) })));
+  const graph = parentRunsToFlowGraph({ parent: "tpo", runs, cards: [{ ...reportCard, linked: ["zzz002.H1"] }] });
+  assert.equal(graph.groups[0].data.runId, "zzz002");
+});
+
+test("reused addresses cannot take focus for ADE decisions", async () => {
+  const terms = ["aaa001", "zzz002"].map((run, i) => terminal("t" + i, {
+    created_ms: i + 10, labels: teamLabels(run, { "hc.team.parent": "tpo", "hc.team.role": "dev" }),
+  }));
+  const runs = groupRuns(terms);
+  const linked = { ...reportCard, source: { ...reportCard.source, from: null },
+    recipient: { address: "t1", created_ms: 11 }, linked: ["zzz002.H1"] };
+  const graph = parentRunsToFlowGraph({ parent: "tpo", runs, cards: [linked] });
+  const ui = await mockTeamView();
+  ui.setTerminals(terms);
+  const win = new ui.Team();
+  win.init(null, ui.cx);
+  const selected = [];
+  win.flow = { layout: { node: () => true }, select: id => selected.push(id), centerOn() {} };
+  win.decisionCard(linked, runs, graph);
+  const nodeId = `compact-${linked.key}-node`;
+  const button = ui.nodes.find(n => n.id === nodeId);
+  assert.ok(button);
+
+  ui.setTerminals([terms[0], { ...terms[1], created_ms: 12 }]);
+  button.click(null, ui.cx);
+  assert.deepEqual(selected, []);
+  assert.doesNotMatch(button.children.join(""), /null/);
+  ui.nodes.length = 0;
+  win.decisionCard(linked, runs, graph);
+  assert.ok(!ui.nodes.some(n => n.id === nodeId));
+});
+
+test("flow isolates report authors, linked decisions, and ended runs; delivery is not activity", () => {
+  const author = { ...reportCard.recipient, state: "live", labels: teamLabels("run001", { "hc.team.parent": "tpo", "hc.team.role": "dev" }) };
+  const other = terminal("tother", { labels: teamLabels("run002", { "hc.team.parent": "other", "hc.team.role": "dev" }) });
+  const terms = [author, other, terminal("tpo", { created_ms: 11 })];
+  const report = { ...reportCard, linked: [] };
+  const fromPO = { ...report, key: "ade:id:po", recipient: terms[2] };
+  const linked = { ...report, key: "ade:id:linked", recipient: null, linked: ["run001.H2"] };
+  const stale = { ...report, key: "ade:id:stale", recipient: { ...author, created_ms: 10 } };
+  const cards = [report, fromPO, linked, stale, runCard(action, "H2", "run002", "other")];
+  const groups = groupRunsByParent(groupRuns(terms), null, null, terms, null, {
+    cards, cardsForParent: decisions.cardsForParent, recipientKey,
+  });
+  const pg = groups.find(g => g.parent === "tpo");
+  assert.deepEqual(pg.cards, [report, fromPO, linked]);
+  assert.equal(pg.humanItemsCount, pg.cards.length);
+  const board = deriveSliceBoard(JSON.stringify({ kind: "human-delivery", slice: "S9", url: "ignore" }));
+  assert.deepEqual(board.recentEvents, []);
+  assert.deepEqual(board.slices, []);
+  assert.equal(board.previewUrl, null);
+});
+
+test("ended HC runs follow the stamped PO, never a new PO at the same address", () => {
+  const old = { ...question, state: "open", answer: null };
+  const parent = old.source.parent;
+  const liveRole = terminal("tnow", { labels: teamLabels("other1", { "hc.team.parent": parent, "hc.team.role": "dev" }) });
+  for (const created_ms of [old.recipient.created_ms, 2000000000000]) {
+    const po = terminal(parent, { created_ms });
+    const terms = [po, liveRole];
+    const expected = created_ms === old.recipient.created_ms ? [old] : [];
+    const scope = { cards: [old], cardsForParent: decisions.cardsForParent, recipientKey };
+    const [bucket] = groupRunsByParent(groupRuns(terms), new Map(terms.map(t => [t.address, t])), null, terms, null, scope);
+    assert.deepEqual(bucket.cards, expected);
+    assert.equal(bucket.humanItemsCount, expected.length);
+    const graph = parentRunsToFlowGraph({ parent, parentTerm: po, runs: bucket.runs, cards: bucket.cards });
+    assert.deepEqual(graph.cards, expected);
+    assert.equal(graph.summary.humanItems, expected.length);
+    assert.deepEqual(scope.cards, [old], "the global inbox keeps the old decision");
+  }
+});
+
+test("an ADE pointer is enough to find a finished run's PO after the author has left", () => {
+  const { recipient, source: { parent, run } } = question;
+  const pointer = { run, parent, recipient, id: run + ".H2", link: reportCard.key, state: "open", slice: "S1" };
+  const { cards } = decisions.mergeLinked([{ ...reportCard, linked: [] }], { pointers: [pointer] });
+  const scope = { cards, cardsForParent: decisions.cardsForParent, recipientKey };
+  for (const [po, visible] of [[terminal(parent, recipient), true], [terminal(parent, { created_ms: 2000000000000 }), false]]) {
+    const groups = groupRunsByParent([], new Map([[parent, po]]), null, [po], null, scope);
+    assert.equal(groups.length, Number(visible));
+    if (visible) {
+      assert.equal(groups[0].parent, parent);
+      assert.deepEqual(groups[0].cards, cards);
+      assert.equal(groups[0].humanItemsCount, 1);
+    }
+  }
+  const unowned = decisions.mergeLinked([reportCard], { pointers: [{ ...pointer, parent: null, recipient: null }] });
+  const [group] = groupRunsByParent([], null, null, [], null, { ...scope, cards: unowned.cards });
+  assert.equal(group.parent, null);
+  assert.equal(group.cards.length, 1);
 });

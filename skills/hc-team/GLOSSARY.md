@@ -57,8 +57,12 @@ The batched, coalesced status summary delivered to the coordinator instead of pe
 _Avoid_: Notification, report, heartbeat
 
 **Human Need**:
-A tracked decision or blocker recorded inside a **Run** that requires human input to resolve.
+A tracked choice or blocker that only a person can settle, raised inside a **Run** or by a standalone session.
 _Avoid_: Question, escalation, prompt
+
+**Decision Card**:
+The common form in which a **Human Need** or an ADE report's decision or form is shown to a person, whichever store owns it.
+_Avoid_: Ticket, request, notification
 
 **Decision**:
 A recorded architectural or product choice inside a **Run** with an importance score that determines whether the coordinator, an advisor, or the human decides.

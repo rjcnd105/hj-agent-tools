@@ -27,7 +27,7 @@ import {
   worktreePath,
 } from './core.mjs';
 import { loadRoutes, presetViews, resolveExecutable } from './presets.mjs';
-import { decisionRoutingFor, formatDecisionPolicyLine } from './projections.mjs';
+import { decisionRoutingFor, formatDecisionPolicyLine, HUMAN_POLICY } from './projections.mjs';
 import { listOverlayTools, listTerminals, resolveSkillPath } from './runtime.mjs';
 
 function roleOrdinal(templateId, instanceId) {
@@ -416,7 +416,7 @@ export async function writeBrief(role, plan, snapshot, overlayDir, task, parent 
   const isAdvisorRole = tplId === 'advisor' || role.id === 'advisor';
   const decisionLine = isAdvisorRole
     ? `- Decisions (advisor): you own imp 4–8 (0–3 PO, 9–10 user via PO). Log each decision you settle once via \`hc-team decision log "<topic>" --importance <4-8> --decision "<chosen>" --why "<reason>" --run ${runId}\`.\n`
-    : `- Decisions: settle imp 0–2 internal details yourself; escalate imp ≥3 choices via \`hc-team send parent "<topic>" --kind ask --run ${runId}\`. Queue \`hc-team human add "<summary>" --category <auth|secret|permission|verify> --action "<step>" --impact "<skipped>" [--slice S#] [--url <url>] --run ${runId}\` only for external human-only gates (auth/SSO/secrets/OS permissions).\n`;
+    : `- Decisions: settle imp 0–2 internal details yourself; escalate imp ≥3 choices via \`hc-team send parent "<topic>" --kind ask --run ${runId}\`.\n`;
   // Prefix-cache friendly ordering (RelayCaching / SwarmKV / Prompt Cache best practice):
   // Immutable role/project prefix comes FIRST so every slice & refresh shares the identical KV prefix;
   // dynamic run facts, waivers, continuation, and current task come LAST.
@@ -433,7 +433,7 @@ export async function writeBrief(role, plan, snapshot, overlayDir, task, parent 
     + list('Talks to', role.talksTo) + list('Checkpoints', role.checkpoints)
     + list('Context files', contextFiles)
     + `\n## Coordination\n- Message parent/peers: \`hc-team send <role|parent> "<summary>" --run ${runId} --kind <handoff|result|review|blocked|ask>\` · Silent progress: \`hc-team report "<note>" --run ${runId}\` · Blackboard: \`hc-team board ${runId} --json\` · URLs: \`hc-team servers --run ${runId}\`.\n`
-    + decisionLine
+    + `- ${HUMAN_POLICY}\n` + decisionLine
     + list('Verified Run Facts', factsLines)
     + list('Active Gate Waivers', waiverLines)
     + continuationSection
@@ -837,7 +837,7 @@ export async function writePoGuide(runDir, { runId, preset, activeRoles, verifyR
       : `1. **Slices**: dispatch small verifiable slices via \`hc-team send ${writerExample}\` (back-to-back slices queue automatically). ${parallelClause}`,
     `2. **Auto-routing**: \`hc-team ready\` snapshots diffs/URLs, fans out to live verifiers (${verifiers.join(', ') || 'none'}), and notifies you on \`ready\`/\`settled\` (no manual relay).`,
     `3. **Resident roster**: roles stay alive until \`hc-team stop ${runId}\`. Add via \`launch --run\`, import via \`spawn --from <preset>.<role>\`, or spawn ad-hoc only if no preset role fits.`,
-    `4. **Decisions & close**: ${formatDecisionPolicyLine(activeRoles, runId, { conditional: true })} Package user choices (\`--context/--options/--recommend/--resume\`) and dismiss obsolete items; plain messages never close slices (\`hc-team close\`).`,
+    `4. **Decisions & close**: ${formatDecisionPolicyLine(activeRoles, runId, { conditional: true })} Dismiss obsolete items; only \`hc-team close\` withdraws slices.`,
     ...(reporters.length ? [`5. **Report flow**: ${reportRule(reporters, runId)}`] : []),
     `${reporters.length ? 6 : 5}. **Context & compaction**: \`status\` shows \`context%/turn\` meters; reset polluted/heavy roles with \`hc-team refresh\` between waves. PO role persists across compactions (\`hc-team po-brief\` or re-read this file).`,
     '',
@@ -850,7 +850,7 @@ export async function writePoGuide(runDir, { runId, preset, activeRoles, verifyR
     `- Slice: \`hc-team send ${writerExample} "<goal>" --accept "<check>" --run ${runId}\` · Update: \`--slice S1\` · Close: \`hc-team close S1 "<reason>" --run ${runId}\``,
     `- Context refresh: \`hc-team refresh <role> --run ${runId} --context "<brief>" [--context-file <path>] [--no-resume] --json\``,
     `- Decision log (imp ≥3): \`hc-team decision log "<topic>" --importance <3-${decisionRoutingFor(activeRoles).userMin - 1}> --decision "<chosen>" --why "<reason>" --run ${runId}\` · \`hc-team decision list --run ${runId}\``,
-    `- Human queue: \`hc-team human add "<q>" --category decision --importance <${decisionRoutingFor(activeRoles).userMin}-10> --context "<why>" --options "A: ... — ... | B: ... — ..." --recommend "A — ..." --resume "<next step>" --run ${runId}\` · \`human list\` · \`human resolve H1 "<note>" [--choice A|--dismiss]\``,
+    `- Human queue: \`hc-team human add "<q>" --reason <reason> --while-pending <hold|proceed> --run ${runId}\` (include --context/--options/--recommend/--resume); \`human list\`, \`human resolve H1 --dismiss\``,
     ...(dynamicModels ? [`- Fallback: \`hc-team fallback <role> --run ${runId} [--exhausted-harness <h>] --json\``] : []),
     `- State & ops (\`--run ${runId}\`): \`hc-team status\` · \`board\` · \`po-brief\` · \`inbox --pop\` · \`flush-po\` · \`report\` · \`lease\` · \`waive\` · \`meta-audit\` · \`stop\``,
     '',

@@ -1,10 +1,11 @@
 import { div } from "gpui-kit";
 import { h_flex, Textarea, TextareaState, v_flex } from "gpui-base";
-import { exec } from "herdr";
+import { exec, terminals } from "herdr";
+import { deliveryActionState } from "./agent-delivery.js";
 import { label, markdown, tone } from "./blocks.js";
 import { hasOpenAsk, hasOpenSwitch, historyBlock, historyModel, historyRows, pendingSwitchIndex } from "./history-model.js";
 import { canRetryDelivery, deliveryRecoveryAt, needsDeliveryStatus } from "./comment-delivery.js";
-import { anchorSlot, commentArgs, draftId, Drafts, draftStorageKey, entryTarget, feedbackTarget, isHeadAnchor, pinModel, pinTarget,
+import { anchorSlot, commentArgs, draftId, Drafts, draftStorageKey, entryTarget, feedbackTarget, isDecisionPin, isHeadAnchor, pinModel, pinTarget,
   PROMPTS, recipientChoice, recipientStorageKey, replyTarget, selectedAnchor } from "./comments-model.js";
 
 const stop = (_e, cx) => cx.stop_propagation();
@@ -41,8 +42,8 @@ export function commentControl(t, id, text, act, { tooltip, active = false, colo
 // One instance per retained Viewer. The CLI owns threads and their placement;
 // this object only owns the active composer, picker and view preferences.
 export class Comments {
-  constructor({ id, location, delivery, focus, reload, jump, go, qa, redraw, timelineScroll, onOpenLink }) {
-    Object.assign(this, { id, location, delivery, focus, reload, jump, go, qa, redraw, timelineScroll, onOpenLink });
+  constructor({ id, location, delivery, decisionDelivery, inbox, focus, reload, jump, go, qa, redraw, timelineScroll, onOpenLink }) {
+    Object.assign(this, { id, location, delivery, decisionDelivery, inbox, focus, reload, jump, go, qa, redraw, timelineScroll, onOpenLink });
     this.renderRevision = 0;
     this.drafts = new Drafts(localStorage, draftStorageKey(location.store, id));
     this.recipientKey = recipientStorageKey(location.store, id);
@@ -87,6 +88,7 @@ export class Comments {
     this.drafts.flush();
     this.editor?.input.release();
     this.feedback.input.release();
+    this.direct?.input.release();
   }
   begin(box, cx) {
     cx.timer.after(0, () => {
@@ -146,6 +148,7 @@ export class Comments {
     this.model = model;
     this.projection = pinModel(model);
     this.history = historyModel(model, this.projection);
+    this.cardByDeliveryId = this.projection.cardByDeliveryId;
     if (this.selection && this.selection.version !== model.version) this.selection = null;
     this.blocks = model.sections.flatMap((section) => section.blocks);
     if (!this.blocks.some((b) => b.id === this.cursor)) this.cursor = null;
@@ -156,7 +159,9 @@ export class Comments {
     this.syncModel(model);
     this.draftEntries = this.drafts.entries();
     this.deliveryItems = this.delivery.read(this.location.store);
-    if (this.open == null) this.open = !narrow && Boolean(this.projection.pins.length || this.projection.feedback.length || this.draftEntries.size);
+    this.decisionItems = this.decisionDelivery?.read(this.location.store);
+    if (this.open == null) this.open = !narrow && Boolean(this.projection.pins.length || this.projection.feedback.length ||
+      this.draftEntries.size || this.history.decisions.some(row => row.state === "answered"));
   }
   syncRecipient(live, space, cx) {
     const before = this.choice;
@@ -256,7 +261,7 @@ export class Comments {
     });
   }
   mutate(action, thread, cx) {
-    if (this.busy) return;
+    if (this.busy || isDecisionPin(thread, this.cardByDeliveryId)) return;
     this.busy = thread.id;
     this.error = null;
     this.notify(cx);
@@ -264,7 +269,9 @@ export class Comments {
       try {
         await this.ade(["comment", action, "--", thread.id]);
         if (action === "delete" || action === "resolve") {
-          this.delivery.cancel(this.location, [thread.id, ...(thread.replies ?? []).map((r) => r.id)], cx);
+          const ids = [thread.id, ...(thread.replies ?? []).map((r) => r.id)];
+          this.delivery.cancel(this.location, ids, cx);
+          this.decisionDelivery?.cancel(this.location, ids, cx);
         }
         if (action === "delete") {
           this.drafts.discard(replyTarget(thread.id));
@@ -326,6 +333,7 @@ export class Comments {
     this.notify(cx);
   }
   escape(cx) {
+    if (this.direct) { this.closeDirect(cx); return true; }
     if (this.historyArmed) { this.clearHistoryArm(cx); return true; }
     if (this.editor) { this.endEdit(cx); return true; }
     if (this.picker) { this.closePicker(); this.notify(cx); return true; }
@@ -430,7 +438,7 @@ export class Comments {
     this.sideKeys = true;
     this.focus();
     if (row.kind === "version" && !this.history.nested.has(row.id)) { this.jumpHistory(row, cx); return; }
-    if (row.kind === "decision" && row.pickedIndex == null) {
+    if (row.kind === "decision" && row.pending) {
       if (this.collapsedDecisions.has(row.id)) this.collapsedDecisions.delete(row.id);
       else this.collapsedDecisions.add(row.id);
       this.notify(cx);
@@ -505,23 +513,85 @@ export class Comments {
       } finally { this.busy = null; if (!this.closed) this.notify(cx); }
     });
   }
-  confirmDecision(block, row, optionName, cx) {
-    if (this.busy || !this.model) return;
-    const key = `decision:${block}:${row}`;
-    if (this.historyArmed !== key) { this.historyArmed = key; this.notify(cx); return; }
-    this.clearHistoryArm(cx);
-    this.send(pinTarget(this.model.version, { block, row }), `이 안으로 결정합니다: ${optionName}`, null, cx);
+  confirmDecision(card, input, cx) {
+    if (this.closed || this.busy || !card) return;
+    const replace = card.answer?.delivery_id;
+    if (replace) input = { ...input, replace };
+    if (this.choice?.recipient && !this.choice.isAuthor) input = { ...input, recipient: this.choice.recipient };
+    this.busy = card.key;
+    this.error = null;
+    this.historyArmed = null;
+    this.notify(cx);
+    cx.spawn(async (cx) => {
+      try {
+        const result = await this.inbox.answer(card, input, cx);
+        if (this.closed) return;
+        if (input.text && !result.already && this.direct?.input.value().trim() === input.text) this.closeDirect(cx);
+        if (result.already) this.error = "다른 화면에서 먼저 답했습니다. 저장된 답을 확인하세요.";
+        this.reload(cx);
+      } catch (error) {
+        this.errorDetail = firstLine(error);
+        this.error = `결정을 저장하지 못했습니다 · ${this.errorDetail}`;
+        if (!this.closed && /stale|replace/i.test(this.errorDetail)) this.reload(cx);
+      } finally {
+        this.busy = null;
+        if (!this.closed) this.notify(cx);
+      }
+    });
   }
-  decisionAction(block, row, optionName) {
-    if (!this.model) return null;
-    const key = `decision:${block}:${row}`;
+  decisionAction(block, row) {
+    const decision = this.history?.decisionByBlock.get(block);
+    const card = decision?.card, option = card?.options[row];
+    if (!option) return null;
+    // Confirmation never follows an external edit or silently replaces a newer answer.
+    const key = JSON.stringify([card.key, card.rev, card.answer?.delivery_id, option.id]);
     const armed = this.historyArmed === key;
-    const sent = (this.projection?.at.get(anchorSlot({ block, row })) ?? []).some((pin) => !pin.resolved);
     return {
-      key, armed, sent, busy: Boolean(this.busy),
-      choose: (cx) => this.confirmDecision(block, row, optionName, cx),
+      key, armed, sent: decision.pickedIndex === row, busy: Boolean(this.busy || this.direct), decision,
+      choose: (cx) => {
+        if (this.busy || this.direct) return;
+        if (!armed) { this.historyArmed = key; this.notify(cx); }
+        else if (this.historyArmed === key) this.confirmDecision(card, { choice: option.id }, cx);
+      },
+      reply: (cx) => this.openDirect(card, cx),
       cancel: (cx) => { if (this.historyArmed === key) this.clearHistoryArm(cx); },
     };
+  }
+  openDirect(card, cx) {
+    if (this.busy || this.direct) return;
+    if (this.narrow && this.open) this.closeSidebar(cx);
+    this.historyArmed = null;
+    const input = TextareaState.new({ ...textareaOptions, placeholder: "직접 답변" });
+    input.set_auto_grow(2, 5);
+    const direct = this.direct = { card, input };
+    input.on("focus", () => { this.focused = direct; });
+    input.on("blur", () => { if (this.focused === direct) this.focused = null; });
+    input.on("submit", (e, cx) => { if (e.secondary && !e.shift) this.submitDirect(cx); });
+    cx.timer.after(0, () => { if (!this.closed && this.direct === direct) input.focus(); });
+    this.notify(cx);
+  }
+  closeDirect(cx) {
+    if (!this.direct) return;
+    if (this.focused === this.direct) this.focused = null;
+    this.direct.input.release();
+    this.direct = null;
+    this.focus();
+    this.notify(cx);
+  }
+  submitDirect(cx) {
+    const text = this.direct?.input.value().trim();
+    if (text) this.confirmDecision(this.direct.card, { text }, cx);
+  }
+  directView(t) {
+    const { card, input } = this.direct;
+    return v_flex().p(8).gap(4).bg(t.raised).border_b_1().border_color(t.border)
+      .child(label(card.question, t.foreground, 12).font_semibold())
+      .child(Textarea.new(input).w_full().min_w(0).text_size(12).px(6).py(4).rounded(4)
+        .border_1().border_color(t.input).bg(t.background).text_color(t.foreground))
+      .child(h_flex().gap(6).justify_end()
+        .child(commentControl(t, "decision-direct-cancel", "취소", (cx) => this.closeDirect(cx)))
+        .child(commentControl(t, "decision-direct-save", card.answer ? "답변 변경 ⌘↵" : "답변 저장 ⌘↵",
+          this.busy ? null : (cx) => this.submitDirect(cx), { color: t.accent })));
   }
   qaHistory(command, cx) {
     const rows = this.visibleHistory();
@@ -543,7 +613,7 @@ export class Comments {
   dump() {
     const threads = [...(this.projection?.pins ?? []), ...(this.projection?.feedback ?? [])];
     const delivery = threads.flatMap((thread) => [thread, ...(thread.replies ?? [])]).flatMap(({ id }) => {
-      const item = this.deliveryItems?.[id];
+      const item = this.deliveryItem(id);
       return item ? [{ id, state: item.state, transitions: item.transitions ?? [], retry: canRetryDelivery(item),
         code: item.code ?? null, reason: item.reason ?? null }] : [];
     });
@@ -558,17 +628,42 @@ export class Comments {
       prose_selection_event: this.selectionEvent ?? null,
     };
   }
+  deliveryItem(id) {
+    return this.decisionItems?.[id] ?? this.deliveryItems?.[id];
+  }
+  answerAction(card) {
+    const item = this.decisionItems?.[card?.answer?.delivery_id];
+    return deliveryActionState(card, terminals(), item);
+  }
   retry(record, cx) {
-    const item = this.deliveryItems?.[record.id];
-    if (!canRetryDelivery(item)) return;
+    const item = this.deliveryItem(record.id);
+    const card = this.cardByDeliveryId?.get(record.id);
+    if (this.busy || !(card ? this.answerAction(card).retry : canRetryDelivery(item))) return;
     const { recipient, isAuthor } = this.choice ?? {};
     if (!recipient) { if (!this.picker) this.openPicker(cx); return; }
-    this.delivery.retry(this.location, item, recipient, isAuthor, cx);
+    if (!card) {
+      const owner = this.decisionItems?.[record.id] ? this.decisionDelivery : this.delivery;
+      owner.retry(this.location, item, recipient, isAuthor, cx);
+      return;
+    }
+    this.busy = record.id;
+    this.error = null;
+    this.notify(cx);
+    cx.spawn(async (cx) => {
+      try {
+        await this.inbox.retry(card, recipient, cx);
+        if (!this.closed) this.reload(cx);
+      } catch (error) {
+        this.error = `답변을 전달하지 못했습니다 · ${firstLine(error)}`;
+      } finally { this.busy = null; if (!this.closed) this.notify(cx); }
+    });
   }
   status(record, t, scope) {
-    const item = this.deliveryItems[record.id];
-    if (!item) return label("저장됨 · 이 창에는 전송 기록 없음", t.dim, 11);
-    const [text, color] = {
+    const item = this.deliveryItem(record.id);
+    const card = this.cardByDeliveryId?.get(record.id);
+    const status = { unclaimed: "전달 대기", claimed: "보내는 중…", sent: "전달 확인 중", delivered: "전달됨" }[card?.answer.delivery?.state];
+    const [text, color] = !item || card?.answer.delivery?.state === "delivered"
+      ? [status ?? "저장됨 · 이 창에는 전송 기록 없음", t.dim] : {
       queued: [`대기 중 · ${item.label || "수신자"}`, t.working],
       claimed: [item.claimedAt && Date.now() - item.claimedAt >= 3000
         ? `${item.label || "수신자"} 입력 대기 중 · 작성 중인 내용이 있을 수 있습니다` : "보내는 중…", t.muted],
@@ -578,9 +673,12 @@ export class Comments {
         : deliveryRecoveryAt(item) != null ? ["전송 확인 중 · 예약 만료 후 다시 확인합니다", t.working]
         : [`전송 실패 · ${deliveryReason(item)}`, t.blocked],
     }[item.state] ?? ["저장됨", t.dim];
-    const retry = canRetryDelivery(item);
-    return h_flex().gap(4).items_center().child(div().flex_1().min_w(0).child(label(text, color, 11)))
-      .when(retry, (e) => e.child(commentControl(t, `retry-${scope}-${record.id}`, "다시 시도", (cx) => this.retry(record, cx), { color: t.accent })));
+    const action = card && this.answerAction(card);
+    const retry = !this.busy && (card ? action.retry : canRetryDelivery(item));
+    return h_flex().gap(4).items_center().child(div().flex_1().min_w(0)
+      .child(label(action?.reason ?? text, action?.reason ? t.working : color, 11)))
+      .when(retry, (e) => e.child(commentControl(t, `retry-${scope}-${record.id}`, retry === "resend" ? "다시 보내기" : "다시 시도",
+        (cx) => this.retry(record, cx), { color: t.accent })));
   }
   boxView(box, t, suffix, close = null) {
     const id = draftId(box.target), blocking = !this.choice?.recipient || Boolean(this.busy);
@@ -627,7 +725,7 @@ export class Comments {
     entry.child(isHighlight && !thread.body ? label("형광펜 표시 · 에이전트에 전송되지 않음", t.dim, 11) : this.status(thread, t, scope));
     for (const reply of thread.replies ?? []) entry.child(v_flex().pl(8).py(2).gap(2).border_l_1().border_color(t.border)
       .child(label(reply.body, t.foreground, 12))
-      .child(this.deliveryItems[reply.id] ? this.status(reply, t, scope)
+      .child(this.deliveryItem(reply.id) ? this.status(reply, t, scope)
         : label(reply.created_ms ? `답글 · ${clock(reply.created_ms)}` : "답글", t.dim, 11)));
     const act = (kind, text, cb) => commentControl(t, `${kind}-${scope}-${thread.id}`, text, this.busy ? null : cb);
     const actions = h_flex().gap(4).items_center();
@@ -767,32 +865,42 @@ export class Comments {
   }
   decisionHistoryRow(row, t, selected, go) {
     const { id, block, title, question, opts, defer, pickedIndex } = row;
-    const pending = pickedIndex == null;
+    const { pending, answerText, replies } = row;
+    const dismissed = row.state === "dismissed";
     const expanded = pending ? !this.collapsedDecisions.has(id) : this.expanded.has(id);
     const solidBg = t.solid ?? t.accent, solidFg = t.solid_foreground ?? t.background;
     const okColor = tone(t, "+") ?? t.accent;
-    const actions = opts.map((opt) => this.decisionAction(block, opt.index, opt.name));
+    const actions = opts.map((opt) => this.decisionAction(block, opt.index));
     const anyArmed = actions.some((a) => a?.armed);
     const badge = pending
       ? label("직접 선택", solidFg, 11).font_semibold().px(5).rounded(4).bg(solidBg).flex_none()
-      : label("✓ 선택 완료", solidFg, 11).font_semibold().px(5).rounded(4).bg(okColor).flex_none();
+      : label(dismissed ? "제외됨" : "✓ 선택 완료", solidFg, 11).font_semibold().px(5).rounded(4).bg(dismissed ? t.muted : okColor).flex_none();
     const metaRow = h_flex().gap(6).items_center().min_w(0)
       .child(label(expanded ? "▾" : "▸", t.muted, 11).flex_none())
       .child(badge)
-      .child(label(pending ? "선택 대기" : opts[pickedIndex]?.name ?? "선택됨", pending ? t.accent : okColor, 11)
-        .font_semibold().flex_1().truncate());
+      .child(label(pending ? "선택 대기" : opts[pickedIndex]?.name ?? (dismissed ? "다시 선택 가능" : "직접 답변"), pending ? t.accent : okColor, 11)
+        .font_semibold().flex_1().truncate())
+      .when(replies.length > 0, (e) => e.child(label(`처리 결과 ${replies.length}`, t.muted, 11).flex_none()));
     const top = v_flex().id(`history-toggle-${id}`).flex_1().min_w(0).gap(3).px(8).py(7)
       .role("button").cursor_pointer().hover((s) => s.bg(t.hover))
       .on_mouse_down("left", stop).on_click((_ev, cx) => this.toggleHistoryRow(row, cx))
       .child(metaRow)
+      .when(Boolean(answerText), (e) => e.child(label(answerText, t.foreground, 12)))
       .when(Boolean(title), (e) => e.child(label(title, t.dim, 11).truncate()))
       .child(label(question || "결정이 필요합니다", t.foreground, 12).font_semibold());
     const card = v_flex().id(`history-row-${id}`).min_w(0).rounded(8).overflow_hidden()
       .border_1().border_color(selected || pending ? t.accent : okColor).bg(t.background)
       .child(h_flex().items_start().min_w(0).when(selected, (e) => e.bg(t.selected))
         .child(top).when(Boolean(go), (e) => e.child(div().pt(4).pr(4).flex_none().child(go))));
+    const deliveryId = row.card?.answer?.delivery_id;
+    if (row.state === "answered" && deliveryId && row.card.answer.delivery) {
+      card.child(div().px(8).pb(6).child(this.status({ id: deliveryId }, t, "side")));
+    }
     if (!expanded) return card;
     const body = v_flex().px(8).pb(8).pt(6).gap(6).min_w(0).border_t_1().border_color(t.border);
+    for (const reply of replies) body.child(v_flex().gap(2).min_w(0).pl(7).border_l_2().border_color(t.border)
+      .child(label(`처리 결과 · ${clock(reply.created_ms)}`, t.muted, 11))
+      .child(label(reply.body, t.foreground, 12)));
     const warnColor = tone(t, "?") ?? t.working;
     const micro = (tag, text, color) => h_flex().gap(5).items_start().min_w(0)
       .child(label(tag, color, 10).font_semibold().w(46).flex_none())
@@ -838,13 +946,13 @@ export class Comments {
           .when(!sent && opt.pick, (e) => e.child(label("에이전트 권고", t.accent, 10).font_semibold().px(5).rounded(4)
             .bg(t.raised).flex_none())))
         .child(details)
-        .when(armed, (e) => e.child(div().ml(21).mt(2).p(6).rounded(5).bg(t.background).border_1().border_color(t.accent)
-          .child(label("확정하면 작성 에이전트에게 선택 결과가 전달됩니다", t.accent, 10.5).font_semibold())))
         .child(h_flex().pl(21).pt(2).gap(4).items_center().justify_end()
           .when(armed, (e) => e.child(commentControl(t, `history-decision-cancel-${block}:${i}`, "취소",
             (cx) => action.cancel(cx), { color: t.muted, size: 22 })))
           .child(btn)));
     }
+    if (actions[0]) body.child(commentControl(t, `history-decision-direct-${block}`, "직접 답변",
+      actions[0].busy ? null : actions[0].reply, { color: t.accent }));
     if (defer) body.child(h_flex().gap(6).items_start().px(7).py(5).rounded(5).bg(t.raised).border_l_2().border_color(tone(t, "?") ?? t.working)
       .child(label("미루면", tone(t, "?") ?? t.working, 11).font_semibold().flex_none())
       .child(label(`${defer.when} · ${defer.what}`, t.muted, 11).flex_1()));

@@ -62,8 +62,12 @@ export function parseHumanOptions(raw) {
       const label = String(entry.label ?? entry.title ?? entry.name ?? '').trim();
       if (!label) return null;
       const id = String(entry.id ?? fallbackId).trim() || fallbackId;
-      const detail = typeof entry.detail === 'string' && entry.detail.trim() ? entry.detail.trim() : null;
-      return { id, label, ...(detail ? { detail } : {}) };
+      const option = { id, label };
+      for (const field of ['detail', 'gain', 'cost', 'next', 'revert']) {
+        const value = entry[field] ?? (field === 'detail' ? entry.summary : null);
+        if (typeof value === 'string' && value.trim()) option[field] = value.trim();
+      }
+      return option;
     }
     const text = String(entry ?? '').trim();
     if (!text) return null;
@@ -98,78 +102,110 @@ export function parseHumanOptions(raw) {
   return list;
 }
 
+// A retry can add a gate but cannot remove one. Preserve the cause, not
+// just this event's mode: the next retry must see the same restriction.
+export function humanHold(existing, incoming) {
+  const category = [existing?.category, incoming.category].find(c => ['auth', 'permission', 'secret'].includes(c));
+  const reason = [existing?.reason, incoming.reason].find(r => ['access', 'authority', 'irreversible'].includes(r));
+  if (!category && !reason) return null;
+  return { ...(category && { category }), ...(reason && { reason }), whilePending: 'hold', proceedWith: null };
+}
+
+// Both full replay and incremental blackboard updates use this transition.
+// A null result means the event is invalid or superseded.
+export function foldHumanItem(existing, event) {
+  if (!event || typeof event.humanId !== 'string' || !humanIdPattern.test(event.humanId)) return null;
+  if (event.kind === 'human-need') {
+    const sliceVal = typeof event.slice === 'string' && sliceIdPattern.test(event.slice) ? event.slice : null;
+    const opts = Array.isArray(event.options) ? parseHumanOptions(event.options) : [];
+    const extra = {};
+    for (const key of ['reason', 'whilePending', 'proceedWith', 'why', 'report', 'link', 'session', 'projectRoot', 'recipient', 'parent']) {
+      if (Object.hasOwn(event, key)) extra[key] = event[key];
+    }
+    if (existing && !existing.resolved) {
+      const hold = humanHold(existing, event);
+      if (sliceVal && !existing.slices.includes(sliceVal)) existing.slices.push(sliceVal);
+      if (!existing.slice && sliceVal) existing.slice = sliceVal;
+      if (event.summary) existing.summary = event.summary;
+      if (humanCategories.has(event.category) && (event.category !== 'other' || existing.category === 'other')) {
+        existing.category = event.category;
+      }
+      Object.assign(existing, extra, hold);
+      if (event.context) existing.context = event.context;
+      if (opts.length) existing.options = opts;
+      if (event.recommend) existing.recommend = event.recommend;
+      if (event.resume) existing.resume = event.resume;
+      if (event.resumeFile) existing.resumeFile = event.resumeFile;
+      if (event.action) existing.action = event.action;
+      if (event.impact) existing.impact = event.impact;
+      if (event.url) existing.url = event.url;
+      if (event.artifact) existing.artifact = event.artifact;
+      if (Number.isInteger(event.importance)) existing.importance = event.importance;
+      if (event.dedupeKey) existing.dedupeKey = event.dedupeKey;
+      existing.updatedAt = event.ts ?? existing.updatedAt;
+      return existing;
+    }
+    return {
+      ...extra,
+      id: event.humanId,
+      category: humanCategories.has(event.category) ? event.category : 'other',
+      importance: Number.isInteger(event.importance) ? event.importance : null,
+      summary: event.summary ?? event.link ?? '',
+      context: event.context ?? null,
+      options: opts,
+      recommend: event.recommend ?? null,
+      resume: event.resume ?? null,
+      resumeFile: event.resumeFile ?? null,
+      action: event.action ?? null,
+      impact: event.impact ?? null,
+      from: event.from ?? null,
+      slice: sliceVal,
+      slices: sliceVal ? [sliceVal] : [],
+      dedupeKey: typeof event.dedupeKey === 'string' && event.dedupeKey.trim() ? event.dedupeKey.trim() : null,
+      url: event.url ?? null,
+      artifact: event.artifact ?? null,
+      createdAt: event.ts ?? null,
+      updatedAt: event.ts ?? null,
+      resolved: false,
+      dismissed: false,
+      resolvedAt: null,
+      resolvedBy: null,
+      choice: null,
+      resolution: null,
+    };
+  }
+  if (event.kind === 'human-resolve' && existing &&
+      (!existing.resolved || (event.replaces && event.replaces === existing.deliveryId))) {
+    const item = existing;
+    item.resolved = true;
+    if (event.deliveryId) {
+      item.deliveryId = event.deliveryId;
+      item.replaces = event.replaces ?? null;
+      item.viaAgent = Boolean(event.viaAgent);
+    }
+    item.dismissed = Boolean(event.dismissed);
+    item.resolvedAt = event.ts ?? null;
+    item.resolvedBy = event.from ?? 'human';
+    item.choice = typeof event.choice === 'string' && event.choice.trim() ? event.choice.trim() : null;
+    item.resolution = event.summary ?? null;
+    item.updatedAt = event.ts ?? item.updatedAt;
+    return item;
+  }
+  return null;
+}
+
 export function deriveHumanItems(events = []) {
   const map = new Map();
   for (const event of events) {
-    if (!event || typeof event !== 'object') continue;
-    if (event.kind === 'human-need' && typeof event.humanId === 'string' && humanIdPattern.test(event.humanId)) {
-      const sliceVal = typeof event.slice === 'string' && sliceIdPattern.test(event.slice) ? event.slice : null;
-      const opts = Array.isArray(event.options) ? parseHumanOptions(event.options) : [];
-      const existing = map.get(event.humanId);
-      if (existing && !existing.resolved) {
-        if (sliceVal && !existing.slices.includes(sliceVal)) existing.slices.push(sliceVal);
-        if (!existing.slice && sliceVal) existing.slice = sliceVal;
-        if (event.summary) existing.summary = event.summary;
-        if (humanCategories.has(event.category) && (event.category !== 'other' || existing.category === 'other')) {
-          existing.category = event.category;
-        }
-        if (event.context) existing.context = event.context;
-        if (opts.length) existing.options = opts;
-        if (event.recommend) existing.recommend = event.recommend;
-        if (event.resume) existing.resume = event.resume;
-        if (event.resumeFile) existing.resumeFile = event.resumeFile;
-        if (event.action) existing.action = event.action;
-        if (event.impact) existing.impact = event.impact;
-        if (event.url) existing.url = event.url;
-        if (event.artifact) existing.artifact = event.artifact;
-        if (Number.isInteger(event.importance)) existing.importance = event.importance;
-        if (event.dedupeKey) existing.dedupeKey = event.dedupeKey;
-        existing.updatedAt = event.ts ?? existing.updatedAt;
-      } else {
-        map.set(event.humanId, {
-          id: event.humanId,
-          category: humanCategories.has(event.category) ? event.category : 'other',
-          importance: Number.isInteger(event.importance) ? event.importance : null,
-          summary: event.summary ?? '',
-          context: event.context ?? null,
-          options: opts,
-          recommend: event.recommend ?? null,
-          resume: event.resume ?? null,
-          resumeFile: event.resumeFile ?? null,
-          action: event.action ?? null,
-          impact: event.impact ?? null,
-          from: event.from ?? null,
-          slice: sliceVal,
-          slices: sliceVal ? [sliceVal] : [],
-          dedupeKey: typeof event.dedupeKey === 'string' && event.dedupeKey.trim() ? event.dedupeKey.trim() : null,
-          url: event.url ?? null,
-          artifact: event.artifact ?? null,
-          createdAt: event.ts ?? null,
-          updatedAt: event.ts ?? null,
-          resolved: false,
-          dismissed: false,
-          resolvedAt: null,
-          resolvedBy: null,
-          choice: null,
-          resolution: null,
-        });
-      }
-      continue;
-    }
-    if (event.kind === 'human-resolve' && typeof event.humanId === 'string') {
-      const item = map.get(event.humanId);
-      if (item && !item.resolved) {
-        item.resolved = true;
-        item.dismissed = Boolean(event.dismissed);
-        item.resolvedAt = event.ts ?? null;
-        item.resolvedBy = event.from ?? 'human';
-        item.choice = typeof event.choice === 'string' && event.choice.trim() ? event.choice.trim() : null;
-        item.resolution = event.summary ?? null;
-        item.updatedAt = event.ts ?? item.updatedAt;
-      }
-    }
+    const item = foldHumanItem(map.get(event?.humanId), event);
+    if (item) map.set(item.id, item);
   }
   return [...map.values()];
+}
+
+export function isLoggedHuman(item) {
+  return !item.link && item.category === 'decision' &&
+    (item.importance == null || item.importance >= DECISION_LOG_MIN_IMPORTANCE);
 }
 
 function nextHumanId(items) {
@@ -217,11 +253,12 @@ export function formatDecisionTierSummary(roles) {
     : `imp 0–${r.poMax} PO · ${r.userMin}–10 user`;
 }
 
+export const HUMAN_POLICY = 'team_human ask: preference/scope/authority/irreversible/access at any score. Continue independently; hold sensitive steps, proceed if reversible. Log clear technical choices.';
+
 export function formatDecisionPolicyLine(roles, runId, { withCommand = true, conditional = false } = {}) {
   const r = decisionRoutingFor(roles);
-  const rubric = ' (0–2 trivial/reversible · 3–8 internal tradeoff · 9–10 user-facing/irreversible)';
   if (conditional) {
-    return `Decisions${rubric}: with live \`advisor\`, 0–3 PO / 4–8 \`advisor\` / 9–10 user; without \`advisor\`, 0–7 PO / 8–10 user. Settling owner logs every imp ≥3 once (\`hc-team decision log\`; \`human add\` auto-logs user choices → \`decisions.md\`).`;
+    return `${HUMAN_POLICY} Technical: with live \`advisor\`, 0–3 PO / 4–8 \`advisor\` / 9–10 user; without \`advisor\`, 0–7 PO / 8–10 user. Owner logs imp ≥3 once; user choices auto-log.`;
   }
   const tierPrefix = r.hasAdvisor
     ? `Decisions (advisor live): ${formatDecisionTierSummary(roles)}`
@@ -229,7 +266,7 @@ export function formatDecisionPolicyLine(roles, runId, { withCommand = true, con
   const logPart = withCommand
     ? ` Settling owner logs imp ≥3 once via \`hc-team decision log "<topic>" --importance <3-${r.userMin - 1}> --decision "<chosen>" --why "<reason>" --run ${runId}\` (\`decisions.md\`).`
     : ' Settling owner logs imp ≥3 once (`hc-team decision log` → `decisions.md`).';
-  return `${tierPrefix} (\`hc-team human add\`).${logPart}`;
+  return `${HUMAN_POLICY} ${tierPrefix} (\`hc-team human add\`).${logPart}`;
 }
 
 export function deriveDecisions(events = []) {
@@ -268,8 +305,7 @@ export function deriveDecisions(events = []) {
   const fromHuman = [];
   for (const item of humanItems) {
     if (linkedHumanIds.has(item.id) && item.dismissed) continue;
-    if (item.category !== 'decision') continue;
-    if (Number.isInteger(item.importance) && item.importance < DECISION_LOG_MIN_IMPORTANCE) continue;
+    if (!isLoggedHuman(item)) continue;
     const chosenOpt = item.choice && Array.isArray(item.options)
       ? item.options.find(o => o.id.toLowerCase() === String(item.choice).toLowerCase())
       : null;
@@ -400,6 +436,10 @@ export function buildHumanNeedRecord(existingItems, {
   if (sliceOpt && !sliceIdPattern.test(sliceOpt)) {
     throw new CliError(`Invalid slice ID: ${sliceOpt}; expected S1, S2, ...`);
   }
+  const cleanUrl = url?.trim();
+  if (cleanUrl && (!/^https?:\/\/[^\s\\]+$/i.test(cleanUrl) || !URL.canParse(cleanUrl))) {
+    throw new CliError('Invalid --url: expected an HTTP(S) URL');
+  }
   const parsedOptions = parseHumanOptions(options);
   const dedupeKey = key?.trim() || null;
   const openMatch = dedupeKey ? existingItems.find(i => !i.resolved && i.dedupeKey === dedupeKey) : null;
@@ -422,7 +462,7 @@ export function buildHumanNeedRecord(existingItems, {
     ...(action?.trim() ? { action: action.trim() } : {}),
     ...(impact?.trim() ? { impact: impact.trim() } : {}),
     ...(sliceOpt ? { slice: sliceOpt } : {}),
-    ...(url?.trim() ? { url: url.trim() } : {}),
+    ...(cleanUrl ? { url: cleanUrl } : {}),
     ...(artifact?.trim() ? { artifact: resolve(artifact.trim()) } : {}),
   };
   return { event, humanId, merged: Boolean(openMatch) };
@@ -431,7 +471,7 @@ export function buildHumanNeedRecord(existingItems, {
 const PO_GUIDANCE_KINDS = new Set(['handoff', 'review', 'result', 'ask']);
 
 const NON_SLICE_EVENT_KINDS = new Set([
-  'human-need', 'human-resolve', 'decision',
+  'human-need', 'human-resolve', 'human-delivery', 'decision',
   'fact-add', 'fact-clear', 'waive-add', 'waive-clear',
   'po-inbox', 'po-inbox-clear', 'mailbox-put', 'mailbox-clear', 'report',
 ]);
@@ -764,7 +804,7 @@ export function formatPoBrief(liveRuns, parentAddr = null) {
     '### PO Mechanics',
     `- Dispatch: \`hc-team send <role> "<goal>" --accept "<check>" --run ${runFlag}\` (${briefParallel}; auto-routes on \`ready\`).`,
     `- Close/refresh: \`hc-team close <S#> "<reason>" --run ${runFlag}\` · \`hc-team refresh <role> --run ${runFlag} --context "<brief>" --json\` between waves.`,
-    `- Decisions (${tierHint}): settling owner logs imp ≥3 once via \`hc-team decision log "<topic>" --importance <3-${maxLogImp}> --decision "<chosen>" --why "<reason>" --run ${runFlag}\`; queue user choices via \`hc-team human add\` (\`--importance\`, \`--context\`, \`--options\`, \`--recommend\`, \`--resume\`).`,
+    `- ${HUMAN_POLICY} Decisions (${tierHint}): \`hc-team decision log "<topic>" --importance <3-${maxLogImp}> --decision "<chosen>" --why "<reason>" --run ${runFlag}\`.`,
     `- Docs: \`hc-team status\` · \`PO.md\` · \`po-brief\` after compaction.`,
   );
   return lines.join('\n');

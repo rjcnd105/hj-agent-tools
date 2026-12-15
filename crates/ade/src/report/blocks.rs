@@ -516,7 +516,7 @@ pub(super) fn parse(
                     l.n,
                     "states-not-table",
                     "::states must contain a Markdown table",
-                    "| Item | 결과 |\n|---|---|\n| Example | 됨 |",
+                    "| Item | 결과 |\n|---|---|\n| Example | 완료 |",
                 );
                 Table::default()
             } else if rows.is_empty() {
@@ -1090,7 +1090,7 @@ fn matrix(mut table: Table, line: usize, gate: &mut Gate) -> BlockData {
                     row.line,
                     "state-mark",
                     format!("{head:?} cell has ! without a state"),
-                    "write !안 됨 or !됨",
+                    "write !실패 or !통과",
                 );
             } else if let Some(words) = &accepted
                 && !text.is_empty()
@@ -1205,7 +1205,7 @@ fn matrix(mut table: Table, line: usize, gate: &mut Gate) -> BlockData {
             line,
             "states-no-state",
             "::states has no state cell",
-            "write 됨 / 안 됨 / ?, or use a plain Markdown table",
+            "write 완료 / 실패 / 미확인, or use a plain Markdown table",
         );
     }
     let all_ok = heads

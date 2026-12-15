@@ -25,6 +25,7 @@ pub struct View {
     sections: Vec<SectionWire>,
     pub pins: Vec<Pin>,
     pub feedback: Vec<Thread>,
+    pub decisions: Vec<crate::store::comments::decision::Card>,
     pub history: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub form: Option<FormState>,
@@ -548,14 +549,7 @@ fn states(table: &Table, state_cols: &[bool], groups: &[StateGroup], all_ok: &[u
             .iter()
             .map(|&column| {
                 let h = plain_label(&table.headers[column]).into_string();
-                let ends_in_consonant = h.chars().last().map(u32::from).is_some_and(|c| {
-                    (0xac00..=0xd7a3).contains(&c) && !(c - 0xac00).is_multiple_of(28)
-                });
-                format!(
-                    "{h}{} {}개 모두 됨",
-                    if ends_in_consonant { "은" } else { "는" },
-                    table.rows.len()
-                )
+                format!("{h}: {}건 확인 완료", table.rows.len())
             })
             .collect::<Vec<_>>()
             .join(" · ")
@@ -861,11 +855,15 @@ fn compare_order(table: &Table, picked: Option<usize>) -> impl Iterator<Item = u
         .chain((0..table.rows.len()).filter(move |i| picked != Some(*i)))
 }
 
+pub fn cell_text(cell: &Cell) -> String {
+    Text::cell(cell).t
+}
+
 // Same order and text as the full-depth row arrays (decision uses `opts`).
 // Keep cell boundaries. States use original source cells for pin identity,
 // since a rendered value may be a derived label for an empty cell.
 pub fn row_cells(block: &Block) -> Vec<Vec<String>> {
-    let text = |c: &Cell| Text::cell(c).t;
+    let text = cell_text;
     let cells = |r: &TableRow| r.cells.iter().map(text).collect();
     match &block.data {
         BlockData::Stats { rows, .. } => rows
@@ -999,6 +997,7 @@ pub fn view(
         sections,
         pins: vec![],
         feedback: vec![],
+        decisions: vec![],
         history: vec![],
         form: None,
         warnings,

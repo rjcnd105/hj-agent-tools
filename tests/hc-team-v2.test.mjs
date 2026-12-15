@@ -353,7 +353,13 @@ test('sparse verifyWhen routing, vendor diff exclusion, Stage-0 Write-Set & read
   assert.equal(r1.waivedBy.length, 1);
 
   // 5. Reviewer passes S1 -> S1 settles -> Wave DAG AUTOMATICALLY unblocks & delivers S2 to dev-2 AND auto-clears W1!
-  const passRes = box.json(['send', 'dev', 'LGTM', '--slice', s1.slice, '--verdict', 'pass', '--run', runId], { env: revEnv });
+  const proof = 'Schema verified. ' + '📎 '.repeat(350) + 'last assertion';
+  const passRes = box.json(['send', 'dev', proof, '--slice', s1.slice, '--verdict', 'pass', '--run', runId], { env: revEnv });
+  const notice = readLog(box.log).find(x => x.args[0] === 'send' && x.args.at(-1).includes(`[review ${s1.slice} pass ← reviewer]`)).args.at(-1);
+  assert.ok(notice.includes('Schema verified.') && notice.includes(`hc-team board ${runId} --slice ${s1.slice}`));
+  assert.ok(notice.length < proof.length && !notice.includes('�'));
+  const board = box.json(['board', runId, '--slice', s1.slice], { env: devEnv });
+  assert.equal(board.slice.verdicts.reviewer.summary, proof);
   assert.equal(passRes.unblockedSlices.length, 1);
   assert.equal(passRes.unblockedSlices[0].slice, s2.slice);
   assert.equal(passRes.unblockedSlices[0].owner, 'dev-2');
@@ -800,8 +806,10 @@ test('Fable audit regressions: lossless PO digest, count-scoped splice, urgent p
     { ts: '2026-12-03T11:00:01Z', from: 'dev', to: 'parent', kind: 'po-inbox', item: { kind: 'result', from: 'dev', summary: 'msg 2' } },
     { ts: '2026-12-03T11:00:02Z', from: 'dev', to: 'parent', kind: 'po-inbox', item: { kind: 'result', from: 'dev', summary: 'arrived-during-deliver' } },
     { ts: '2026-12-03T11:00:03Z', from: 'system', to: 'parent', kind: 'po-inbox-clear', count: 2 },
+    { ts: '2026-12-03T11:00:04Z', kind: 'human-delivery', op: 'ack', slice: 'S1', deliveryId: 'f10001.H1-1' },
   ].map(e => JSON.stringify(e)).join('\n') + '\n');
   const loadedSplice = await loadBlackboard(runDir, { runId, hasParent: true, persist: true });
+  assert.deepEqual(loadedSplice.state.slices, {});
   assert.equal(loadedSplice.state.poInbox.length, 1);
   assert.equal(loadedSplice.state.poInbox[0].summary, 'arrived-during-deliver');
 
@@ -904,6 +912,7 @@ test('Fable audit regressions: lossless PO digest, count-scoped splice, urgent p
   assert.deepEqual(fastBoard.peerInboxes, nodeBoard.peerInboxes);
   assert.deepEqual(fastBoard.openHumanItems, nodeBoard.openHumanItems);
   assert.equal(fastBoard.decisionCount, nodeBoard.decisionCount);
+  assert.deepEqual(fastBoard.slices, []);
 
   // `--run=id` equals `--run id`
   const lEq = JSON.parse((await execFileAsync(frontBin, ['lease', 'list', `--run=${runId}`], { env: fEnv })).stdout);
@@ -1201,6 +1210,19 @@ test('Astra audit regressions: ID-scoped inbox ACK, bounded digest with artifact
   assert.equal(rp1.truncated, true);
   const rp2 = await rCli.call('mq.pull', { runId, target: 'budget-rs', pop: true, maxBytes: 12000 });
   assert.equal(rp2.count, 1);
+
+  // board.report only appends, so the disk snapshot is stale. A human queue
+  // mutation must refresh it and leave the peer inbox and slice board intact.
+  assert.equal((await rCli.call('board.get', { runId })).stale, true);
+  const human = (...args) => box.json(['human', ...args], { env: rEnv });
+  const item = human('add', 'Confirm access', '--category', 'auth', '--run', runId);
+  const { delivery_id } = human('resolve', item.id, 'yes', '--run', runId);
+  const beforeClaim = await rCli.call('board.get', { runId });
+  human('deliver', 'claim', delivery_id, '--route', 'hc-send');
+  const afterClaim = await rCli.call('board.get', { runId });
+  assert.equal(afterClaim.mode, 'disk-hit');
+  assert.deepEqual(afterClaim.slices, beforeClaim.slices);
+  assert.deepEqual(afterClaim.peerInboxes, beforeClaim.peerInboxes);
 
   // Rust UTF-8 worker `inbox` fast-path (text + --json) WITHOUT Node fallback (poisoned HC_TEAM_NODE_BIN!)
   const inboxEnv = { ...rEnv, HC_TEAM_NODE_BIN: '/nonexistent/must-not-spawn-node' };

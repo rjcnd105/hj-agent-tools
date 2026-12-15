@@ -3207,7 +3207,7 @@ test('explicit close, parallel rework safety, persistent human queue, atomic --h
   const qaEnv = { HC_TERMINAL_ID: qaAddr };
   mockHc(box, {
     terminals: [
-      { address: 'tpo', name: 'po', state: 'live', status: 'idle', program: { agent: true } },
+      { address: 'tpo', created_ms: 100, name: 'po', state: 'live', status: 'idle', program: { agent: true } },
       { address: devAddr, name: `${runId}-dev`, state: 'live', status: 'idle', labels: launchLabels(runId, 'dev', repo, 'tpo') },
       { address: qaAddr, name: `${runId}-qa`, state: 'live', status: 'idle', labels: launchLabels(runId, 'qa', repo, 'tpo') },
     ],
@@ -3227,6 +3227,7 @@ test('explicit close, parallel rework safety, persistent human queue, atomic --h
     '--human-key', 'staging-sso',
   ], { env: qaEnv });
   assert.equal(failS1.humanItem.id, 'H1');
+  assert.equal(readJson(join(box.home, '.local/state/hc-team/inbox/index.json')).logs[runId].cards[0].key, `hc:${runId}:H1`);
   assert.equal(deriveSlices(readLog(join(launched.runDir, 'events.jsonl'))).find(s => s.id === s1.slice).phase, 'fixing');
 
   // 2. Regression for c7ff6c S7: PO dispatching S2 while S1 is fixing MUST NOT auto-close S1!
@@ -3583,7 +3584,7 @@ test('human decision packet stores context/options/recommend/resume, delivers fu
   const poEnv = { HC_TERMINAL_ID: 'tpo' };
   mockHc(box, {
     terminals: [
-      { address: 'tpo', name: 'po', state: 'live', status: 'idle', program: { agent: true } },
+      { address: 'tpo', created_ms: 100, name: 'po', state: 'live', status: 'idle', program: { agent: true } },
       { address: devAddr, name: `${runId}-dev`, cwd: repo, state: 'live', status: 'idle', labels: launchLabels(runId, 'dev', repo, 'tpo') },
     ],
   });
@@ -3828,13 +3829,15 @@ test('decision importance routing (with/without advisor) and auditable >=3 decis
   }));
   const poEnv = { HC_TERMINAL_ID: 'tpo' };
 
-  // 2. Run WITHOUT advisor -> PO.md uses conditional rule (never drifts on mid-run changes), launch notice reflects 0-7 PO / 8-10 user, dev brief excludes `decision` from external human add.
+  // 2. Run WITHOUT advisor -> PO.md uses conditional rule (never drifts on mid-run changes), launch notice reflects 0-7 PO / 8-10 user, both briefs explain human-only questions.
   mockHc(box, { terminals: [{ address: 'tpo', name: 'po', state: 'live', status: 'idle', program: { agent: true } }] });
   const runNoAdv = box.json(['launch', 'squad', '--cwd', repo, '--roles', 'dev', '--parent', 'tpo', '--notify-parent']);
   assert.match(readFileSync(runNoAdv.poGuide, 'utf8'), /with live `advisor`, 0–3 PO \/ 4–8 `advisor` \/ 9–10 user; without `advisor`, 0–7 PO \/ 8–10 user/);
   const devBrief = readFileSync(runNoAdv.roles.find(r => r.id === 'dev').briefPath, 'utf8');
   assert.match(devBrief, /settle imp 0–2 internal details yourself; escalate imp ≥3 choices/);
-  assert.doesNotMatch(devBrief, /--category <[^>]*decision/);
+  for (const brief of [devBrief, readFileSync(runNoAdv.poGuide, 'utf8')]) {
+    for (const word of ['team_human', 'preference', 'scope', 'authority', 'irreversible', 'access']) assert.ok(brief.includes(word));
+  }
 
   // 3. Adding advisor mid-run -> advisor brief names imp 4-8 ownership and single-owner logging (without redundant --by).
   const addedAdv = box.json(['launch', 'squad', '--cwd', repo, '--run', runNoAdv.runId, '--roles', 'advisor', '--notify-parent']);

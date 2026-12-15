@@ -166,6 +166,68 @@ describe('hc-team native Rust MCP stdio server', () => {
     }
   });
 
+  it('loads the inbox projection directly on warm reads, without bypassing invalidation or CLI filters', () => {
+    const home = mkdtempSync(join(tmp, 'cards-'));
+    const env = { HOME: home, PATH: tmp, HC_TEAM_NODE_BIN: process.execPath, HC_TEAM_NO_LOGIN_SHELL: '1' };
+    const args = ['human', 'list', '--cards', '--state', 'all', '--json'];
+    const cli = (...argv) => execFileSync(process.execPath, [HC_TEAM_MJS, ...argv], { env, encoding: 'utf8' });
+    const list = (argv = args, options = env) => execFileSync(binPath, argv, { env: options, encoding: 'utf8' });
+    assert.equal(list(), cli(...args));
+    cli('human', 'add', '선택?', '--standalone', '--reason', 'scope', '--json');
+    const expected = cli(...args);
+    assert.equal(JSON.parse(expected).cards.length, 1);
+    const preflight = join(home, 'check-imports.mjs');
+    writeFileSync(preflight, `import { registerHooks } from 'node:module';
+      registerHooks({ resolve(specifier, context, next) {
+        if (/(?:hc-team|runtime|lifecycle)\\.mjs$/.test(specifier)) throw Error('unexpected CLI import: ' + specifier);
+        return next(specifier, context);
+      }});`);
+    assert.equal(list(args, { ...env, NODE_OPTIONS: `--import=${JSON.stringify(preflight)}` }), expected);
+    const active = args.map(arg => arg === 'all' ? 'active' : arg);
+    assert.equal(list(active, { ...env, NODE_OPTIONS: `--import=${JSON.stringify(preflight)}` }), expected);
+    writeFileSync(join(home, '.local/state/hc-team/inbox/index.json'), '{');
+    assert.equal(list(), expected);
+    const filtered = [...args, '--run', 'abc123'];
+    assert.equal(list(filtered), cli(...filtered));
+    assert.deepEqual(JSON.parse(list(filtered)).cards, []);
+    cli('human', 'resolve', 'H1', '--dismiss', '--run', 'inbox', '--json');
+    assert.deepEqual(JSON.parse(list(active, { ...env, NODE_OPTIONS: `--import=${JSON.stringify(preflight)}` })).cards, []);
+    assert.equal(JSON.parse(list()).cards[0].state, 'dismissed');
+  });
+
+  it('routes team_human through the real Node fallback and retains caller identity across one-shot processes', async () => {
+    const env = {
+      HOME: tmp, HC_TEAM_NO_BROKER: '1', HC_TERMINAL_ID: '', HC_TEAM_NODE_BIN: process.execPath,
+      PI_SESSION_ID: '', CLAUDE_SESSION_ID: '', CODEX_THREAD_ID: '', PATH: tmp, HC_TEAM_NO_LOGIN_SHELL: '1',
+    };
+    const c = spawnMcpClient(binPath, env);
+    const other = spawnMcpClient(binPath, env);
+    const call = async (client, args) => {
+      client.send({ jsonrpc: '2.0', id: 42, method: 'tools/call', params: { name: 'team_human', arguments: args } });
+      return (await client.next()).result;
+    };
+    try {
+      const ask = { action: 'ask', question: '어떤 말투?', reason: 'preference' };
+      const first = await call(c, ask);
+      assert.equal(first.isError, false, JSON.stringify(first));
+      const id = first.structuredContent.id;
+      assert.equal(id, 'inbox.H1');
+      assert.equal((await call(c, ask)).structuredContent.merged, true);
+      assert.deepEqual((await call(other, { action: 'list' })).structuredContent.items, []);
+      assert.equal((await call(other, { action: 'withdraw', id, note: 'wrong session' })).isError, true);
+      assert.equal((await call(c, { action: 'get', id })).structuredContent.state, 'open');
+      execFileSync(process.execPath, [HC_TEAM_MJS, 'human', 'resolve', 'H1', '해요체', '--run', 'inbox'], { env });
+      const answer = (await call(c, { action: 'get', id })).structuredContent;
+      assert.equal(answer.state, 'done');
+      assert.equal(answer.answer.text, '해요체');
+      assert.equal(answer.answer.delivery.comment.resolved, true);
+      const second = (await call(c, { ...ask, question: 'Another question?' })).structuredContent;
+      assert.equal((await call(c, { action: 'withdraw', id: second.id, note: 'obsolete' })).structuredContent.state, 'dismissed');
+    } finally {
+      await Promise.all([c.close(), other.close()]);
+    }
+  });
+
   it('serves broker-native tools directly over UDS without spawning Node', async () => {
     const sock = join(tmp, 'broker-ok.sock');
     const seen = [];

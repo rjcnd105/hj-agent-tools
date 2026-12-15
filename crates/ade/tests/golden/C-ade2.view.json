@@ -8,6 +8,7 @@
     "model": "qa",
     "name": null
   },
+  "decisions": [],
   "feedback": [],
   "head": {
     "ask": null,

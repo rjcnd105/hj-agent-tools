@@ -1,3 +1,5 @@
+pub mod decision;
+
 use super::*;
 use crate::model::{BlockData, TableRow};
 use std::{
@@ -86,6 +88,10 @@ enum Action {
         entry: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         intent: Option<Intent>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        decide: Option<Box<decision::Decide>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        form: Option<decision::Submission>,
     },
     Reply {
         thread: String,
@@ -116,6 +122,8 @@ pub struct Thread {
     resolved: bool,
     #[serde(skip)]
     resolved_by_legacy_reply: bool,
+    #[serde(skip)]
+    updated_ms: i64,
     replies: Vec<Reply>,
     #[serde(skip_serializing_if = "Option::is_none")]
     anchor: Option<Anchor>,
@@ -125,6 +133,10 @@ pub struct Thread {
     intent: Option<Intent>,
     #[serde(skip)]
     row_key: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decide: Option<Box<decision::Decide>>,
+    #[serde(skip)]
+    form: Option<decision::Submission>,
 }
 
 impl Thread {
@@ -157,6 +169,7 @@ pub struct Pin {
 pub struct Threads {
     seq: usize,
     live: Vec<Thread>,
+    superseded: HashSet<String>,
 }
 
 impl Threads {
@@ -209,20 +222,31 @@ impl Threads {
                 row_key,
                 entry,
                 intent,
-            } => self.live.push(Thread {
-                id,
-                kind,
-                version,
-                created_ms,
-                body,
-                anchor,
-                row_key,
-                entry,
-                intent,
-                resolved: false,
-                resolved_by_legacy_reply: false,
-                replies: Vec::new(),
-            }),
+                decide,
+                form,
+            } => {
+                if let Some(d) = &decide {
+                    self.superseded
+                        .extend(d.replaces.iter().chain(&d.displaced).cloned());
+                }
+                self.live.push(Thread {
+                    decide,
+                    form,
+                    id,
+                    kind,
+                    version,
+                    created_ms,
+                    body,
+                    anchor,
+                    row_key,
+                    entry,
+                    intent,
+                    resolved: false,
+                    resolved_by_legacy_reply: false,
+                    updated_ms: created_ms,
+                    replies: Vec::new(),
+                });
+            }
             Action::Reply {
                 thread,
                 body,
@@ -248,12 +272,14 @@ impl Threads {
                     "comment already resolved: {thread}"
                 );
                 target.resolved = true;
+                target.updated_ms = created_ms;
                 target.resolved_by_legacy_reply = false;
             }
             Action::Reopen { thread } => {
                 let target = self.thread_mut(&thread)?;
                 ensure!(target.resolved, "comment is already open: {thread}");
                 target.resolved = false;
+                target.updated_ms = created_ms;
                 target.resolved_by_legacy_reply = false;
             }
             Action::Delete { thread } => {
@@ -775,6 +801,8 @@ pub fn add(root: &Path, artifact_id: &str, input: Add) -> Result<String> {
             row_key,
             entry,
             intent,
+            decide: None,
+            form: None,
         },
     )
 }
@@ -877,7 +905,19 @@ pub enum DeliveryRoute {
 }
 
 #[derive(Deserialize, Serialize)]
+pub struct Recipient {
+    address: String,
+    machine: Option<String>,
+    created_ms: u64,
+}
+
+#[derive(Deserialize, Serialize)]
 struct Claim {
+    // Pulled by the original recipient. This closes push delivery, not the thread.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    acknowledged: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recipient: Option<Recipient>,
     state: ClaimState,
     token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -899,7 +939,9 @@ fn read_claim(path: &Path) -> Result<Option<(Claim, SystemTime)>> {
     // The original CLI kept empty claim files and wrote no receipts.
     let claim = if raw.is_empty() {
         Claim {
+            acknowledged: false,
             state: ClaimState::Claimed,
+            recipient: None,
             token: None,
             route: None,
             claimed_ms: None,
@@ -919,16 +961,16 @@ fn unix_ms(time: SystemTime) -> u64 {
     .unwrap_or(u64::MAX)
 }
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
 struct DeliveryComment {
     exists: bool,
     resolved: bool,
     outdated: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct DeliveryStatus {
-    state: &'static str,
+    state: String,
     token: Option<String>,
     claimed_ms: Option<u64>,
     age_ms: Option<u64>,
@@ -953,19 +995,26 @@ pub fn delivery_status(root: &Path, id: &str) -> Result<DeliveryStatus> {
     let mut threads = Threads::read(&dir, artifact_id)?;
     let comment = match threads.message(id) {
         Ok((thread, _)) => {
-            let resolved = thread.resolved;
-            let outdated = if thread.anchor.is_some() {
-                let (_, doc, _) =
-                    inspect_revision(&revision_path(&dir, &m), Some(&m.report_sha256), false)?;
-                threads.restore_row_keys(&dir, &doc, m.row.version);
-                threads.message(id)?.0.locate(&doc, m.row.version).is_none()
+            if let Some(comment) = decision::delivery_comment(&dir, &m, &threads, thread)? {
+                if thread.id == id && thread.decide.as_ref().is_some_and(|d| d.via_agent) {
+                    return Ok(DeliveryStatus::empty("delivered", comment));
+                }
+                comment
             } else {
-                false
-            };
-            DeliveryComment {
-                exists: true,
-                resolved,
-                outdated,
+                let resolved = thread.resolved;
+                let outdated = if thread.anchor.is_some() {
+                    let (_, doc, _) =
+                        inspect_revision(&revision_path(&dir, &m), Some(&m.report_sha256), false)?;
+                    threads.restore_row_keys(&dir, &doc, m.row.version);
+                    threads.message(id)?.0.locate(&doc, m.row.version).is_none()
+                } else {
+                    false
+                };
+                DeliveryComment {
+                    exists: true,
+                    resolved,
+                    outdated,
+                }
             }
         }
         Err(unknown) => {
@@ -990,16 +1039,34 @@ pub fn delivery_status(root: &Path, id: &str) -> Result<DeliveryStatus> {
             DeliveryComment::default()
         }
     };
-    let Some((claim, modified)) = read_claim(&root.join(".local/claims").join(id))? else {
-        return Ok(DeliveryStatus {
-            state: "unclaimed",
+    Ok(receipt(root, id, comment)?.0)
+}
+
+impl DeliveryStatus {
+    fn empty(state: &str, comment: DeliveryComment) -> Self {
+        Self {
+            state: state.into(),
             token: None,
             claimed_ms: None,
             age_ms: None,
             route: None,
             comment,
-        });
+        }
+    }
+}
+
+fn receipt(
+    root: &Path,
+    id: &str,
+    mut comment: DeliveryComment,
+) -> Result<(DeliveryStatus, Option<Recipient>)> {
+    let Some((claim, modified)) = read_claim(&root.join(".local/claims").join(id))? else {
+        return Ok((DeliveryStatus::empty("unclaimed", comment), None));
     };
+    comment.resolved |= claim.acknowledged;
+    if claim.acknowledged && claim.claimed_ms.is_none() {
+        return Ok((DeliveryStatus::empty("delivered", comment), claim.recipient));
+    }
     let (state, claimed_ms) = match claim.state {
         ClaimState::Claimed => ("claimed", unix_ms(modified)),
         ClaimState::Sent => (
@@ -1011,28 +1078,58 @@ pub fn delivery_status(root: &Path, id: &str) -> Result<DeliveryStatus> {
             claim.claimed_ms.unwrap_or_else(|| unix_ms(modified)),
         ),
     };
-    Ok(DeliveryStatus {
-        state,
-        token: claim.token,
-        claimed_ms: Some(claimed_ms),
-        age_ms: Some(unix_ms(SystemTime::now()).saturating_sub(claimed_ms)),
-        route: claim.route,
-        comment,
-    })
+    Ok((
+        DeliveryStatus {
+            state: state.into(),
+            token: claim.token,
+            claimed_ms: Some(claimed_ms),
+            age_ms: Some(unix_ms(SystemTime::now()).saturating_sub(claimed_ms)),
+            route: claim.route,
+            comment,
+        },
+        claim.recipient,
+    ))
 }
 
-fn with_delivery<T>(root: &Path, id: &str, edit: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+fn with_delivery<T>(
+    root: &Path,
+    id: &str,
+    acquiring: bool,
+    edit: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
     let (artifact_id, _) = split_id(id)?;
     let dir = artifact(root, artifact_id)?;
     let _lock = lock(root, true)?;
-    read_meta(&dir, artifact_id)?;
-    Threads::read(&dir, artifact_id)?.message(id)?;
+    let meta = read_meta(&dir, artifact_id)?;
+    let threads = Threads::read(&dir, artifact_id)?;
+    let (thread, _) = threads.message(id)?;
+    // A stale delivery journal must not obtain (or take over) a closed answer.
+    // Ordinary comments keep their existing reply/receipt lifecycle.
+    if acquiring && let Some(status) = decision::delivery_comment(&dir, &meta, &threads, thread)? {
+        ensure!(!status.resolved, "comment already sent: {id}");
+    }
     edit(&root.join(".local/claims").join(id))
 }
 
-pub fn claim(root: &Path, id: &str, route: Option<DeliveryRoute>) -> Result<String> {
-    with_delivery(root, id, |path| {
-        if let Some((claim, modified)) = read_claim(path)? {
+pub fn claim(
+    root: &Path,
+    id: &str,
+    route: Option<DeliveryRoute>,
+    recipient: Option<Recipient>,
+    expected_token: Option<&str>,
+) -> Result<String> {
+    if let Some(r) = &recipient {
+        ensure!(!r.address.trim().is_empty(), "invalid --recipient address");
+    }
+    with_delivery(root, id, true, |path| {
+        let current = read_claim(path)?;
+        if let Some(expected) = expected_token {
+            ensure!(
+                current.as_ref().and_then(|(c, _)| c.token.as_deref()) == Some(expected),
+                "comment claim token no longer matches: {id}"
+            );
+        }
+        if let Some((claim, modified)) = current {
             ensure!(
                 claim.state == ClaimState::Claimed,
                 "comment already sent: {id}"
@@ -1048,8 +1145,10 @@ pub fn claim(root: &Path, id: &str, route: Option<DeliveryRoute>) -> Result<Stri
         write_json(
             path,
             &Claim {
+                acknowledged: false,
                 state: ClaimState::Claimed,
                 token: Some(token.clone()),
+                recipient,
                 route,
                 claimed_ms: None,
             },
@@ -1071,7 +1170,8 @@ pub fn update_delivery(
     token: Option<&str>,
     update: DeliveryUpdate,
 ) -> Result<()> {
-    with_delivery(root, id, |path| {
+    let renewing = matches!(update, DeliveryUpdate::Refresh);
+    with_delivery(root, id, renewing, |path| {
         let (mut claim, modified) =
             read_claim(path)?.with_context(|| format!("comment has no claim: {id}"))?;
         // An expired holder cannot alter its successor's active claim.
@@ -1119,17 +1219,18 @@ fn agent_message(
     dir: &Path,
     doc: &Document,
     thread: &Thread,
-    message: (&str, &str),
+    message: (&str, &str, Option<decision::Actionable>),
     m: &Meta,
     ade: &str,
     alternate_recipient: bool,
 ) -> String {
     use std::fmt::Write as _;
-    let (comment_id, body) = message;
+    let (comment_id, body, action) = message;
     let intent = (thread.id == comment_id).then_some(thread.intent).flatten();
     let kind = match intent {
         Some(Intent::Ask) => "question",
         Some(Intent::Switch) => "change",
+        None if thread.decide.is_some() => "decision",
         None if thread.anchor.is_some() => "pin",
         None => "feedback",
     };
@@ -1158,6 +1259,10 @@ fn agent_message(
     )
     .unwrap();
     writeln!(out, "Comment: {comment_id}").unwrap();
+    if let Some(action) = action {
+        decision::agent_message(&mut out, action, thread, ade);
+        return out;
+    }
     let entry = thread.entry.as_ref().and_then(|id| {
         let entry = log::target(dir, artifact, id).ok()?;
         match &entry {
@@ -1300,11 +1405,12 @@ pub fn for_agent(root: &Path, id: &str, alternate_recipient: bool) -> Result<Str
     let (doc, _) = read_revision(&revision_path(&dir, &m), Some(&m.report_sha256))?;
     threads.restore_row_keys(&dir, &doc, m.row.version);
     let (thread, body) = threads.message(id)?;
+    let selection = decision::Selection::read(&dir, &doc, m.row.version, &threads)?;
     Ok(agent_message(
         &dir,
         &doc,
         thread,
-        (id, body),
+        (id, body, selection.action(thread)),
         &m,
         &ade_invocation(root),
         alternate_recipient,
@@ -1320,18 +1426,31 @@ pub fn list_for_agent(root: &Path, id: &str, open: bool) -> Result<String> {
     threads.restore_row_keys(&dir, &doc, m.row.version);
     let mut out = String::new();
     let ade = ade_invocation(root);
+    let selection = decision::Selection::read(&dir, &doc, m.row.version, &threads)?;
     for thread in &threads.live {
-        if open && (thread.resolved || (matches!(thread.kind, Kind::Highlight) && thread.body.is_empty() && thread.replies.is_empty())) {
+        let action = selection.action(thread);
+        let closed = thread.resolved || matches!(action, Some(decision::Actionable::Closed));
+        if open
+            && (closed
+                || (matches!(thread.kind, Kind::Highlight)
+                    && thread.body.is_empty()
+                    && thread.replies.is_empty()))
+        {
             continue;
         }
         if !out.is_empty() {
             out.push('\n');
         }
         out.push_str(&thread.id);
-        if thread.resolved {
+        if closed {
             out.push_str(" · resolved");
         }
-        if thread.anchor.is_some() && thread.locate(&doc, m.row.version).is_none() {
+        let outdated = if action.is_some() {
+            selection.status(thread).outdated
+        } else {
+            thread.anchor.is_some() && thread.locate(&doc, m.row.version).is_none()
+        };
+        if outdated {
             out.push_str(" · outdated");
         }
         out.push('\n');
@@ -1339,7 +1458,7 @@ pub fn list_for_agent(root: &Path, id: &str, open: bool) -> Result<String> {
             &dir,
             &doc,
             thread,
-            (&thread.id, &thread.body),
+            (&thread.id, &thread.body, action),
             &m,
             &ade,
             false,

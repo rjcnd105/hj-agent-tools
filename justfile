@@ -164,7 +164,14 @@ herdr-mods:
           libs+=("--exclude=$name")
         done
       fi
+      if [ "$mod" = herdr/hj-team/ ] || [ "$mod" = herdr/hj-inbox/ ]; then
+        cmp -s herdr/hj-artifacts/settings.js "$dest/artifacts-settings.js" || cp -f herdr/hj-artifacts/settings.js "$dest/artifacts-settings.js"
+        cmp -s herdr/hj-artifacts/links.js "$dest/artifact-links.js" || cp -f herdr/hj-artifacts/links.js "$dest/artifact-links.js"
+        libs+=("--exclude=artifacts-settings.js" "--exclude=artifact-links.js")
+      fi
       if [ "$mod" = herdr/hj-team/ ]; then
+        cmp -s herdr/hj-inbox/view.js "$dest/inbox-view.js" || cp -f herdr/hj-inbox/view.js "$dest/inbox-view.js"
+        libs+=("--exclude=inbox-view.js")
         cmp -s skills/hc-team/scripts/model-pool.mjs "$dest/model-pool.js" || cp -f skills/hc-team/scripts/model-pool.mjs "$dest/model-pool.js"
         libs+=("--exclude=model-pool.js")
       fi

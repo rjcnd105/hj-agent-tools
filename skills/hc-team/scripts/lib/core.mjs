@@ -3,6 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { link, lstat, mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 
 export const exec = promisify(execFile);
@@ -137,6 +138,74 @@ export async function atomicWrite(path, data, { replace = false, expectedSha, mo
   }
 }
 
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+export async function withFileLock(lockPath, fn, busyMessage = 'Operation is already in progress', { waitMs = 0, staleMs = 15000 } = {}) {
+  let lock;
+  let ownedIno = null;
+  const deadline = waitMs > 0 ? Date.now() + waitMs : 0;
+  const token = `${process.pid}:${Date.now()}:${randomBytes(6).toString('hex')}`;
+  try {
+    while (true) {
+      try {
+        lock = await open(lockPath, 'wx', 0o600);
+        await lock.writeFile(`${process.pid}\n${Date.now()}\n${token}\n`, 'utf8').catch(() => {});
+        ownedIno = (await lock.stat().catch(() => null))?.ino ?? null;
+        break;
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        // Stale-PID recovery serialized via reclaim side-lock + inode re-check so two waiters NEVER unlink a freshly acquired lock!
+        const st = await stat(lockPath).catch(() => null);
+        if (st && (Date.now() - st.mtimeMs) > staleMs) {
+          const reclaimPath = `${lockPath}.reclaim`;
+          const reclaimHandle = await open(reclaimPath, 'wx', 0o600).catch(() => null);
+          if (reclaimHandle) {
+            try {
+              const st2 = await stat(lockPath).catch(() => null);
+              if (st2 && st2.ino === st.ino && (Date.now() - st2.mtimeMs) > staleMs) {
+                const raw = await readFile(lockPath, 'utf8').catch(() => '');
+                const holderPid = Number.parseInt(raw.split('\n')[0] ?? '', 10);
+                if (!Number.isInteger(holderPid) || !isPidAlive(holderPid)) {
+                  await unlink(lockPath).catch(() => {});
+                }
+              }
+            } finally {
+              await reclaimHandle.close().catch(() => {});
+              await unlink(reclaimPath).catch(() => {});
+            }
+            continue;
+          }
+          // Clean up abandoned reclaim side-lock if older than staleMs
+          const rst = await stat(reclaimPath).catch(() => null);
+          if (rst && (Date.now() - rst.mtimeMs) > staleMs) {
+            await unlink(reclaimPath).catch(() => {});
+          }
+        }
+        if (!deadline || Date.now() >= deadline) throw new CliError(busyMessage);
+        await delay(25);
+      }
+    }
+    return await fn();
+  } finally {
+    if (lock) {
+      try { await lock.close(); } finally {
+        const curStat = await stat(lockPath).catch(() => null);
+        if (curStat && (ownedIno == null || curStat.ino === ownedIno)) {
+          await unlink(lockPath).catch(error => { if (error.code !== 'ENOENT') throw error; });
+        }
+      }
+    }
+  }
+}
+
 export async function statFile(path) {
   return lstat(path).catch(error => {
     if (error.code === 'ENOENT') return false;
@@ -169,6 +238,7 @@ export const overlayPath = (root, id) => join(root, 'docs/agent-presets', id);
 export const presetPath = id => join(getPresetsDir(), `${id}.json`);
 
 export const runPath = id => join(runsDir, id);
+export const humanPath = id => id === 'inbox' ? join(runsDir, '../inbox') : runPath(id);
 
 export const worktreePath = (runId, instanceId) => join(runPath(runId), 'worktrees', instanceId);
 

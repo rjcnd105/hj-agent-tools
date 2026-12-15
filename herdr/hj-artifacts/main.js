@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState, ScrollHandle } from "gpui-base";
-import { agents, appHome, checking, closeOverlay, exec, focused, home, layout, machines, nextCommand,
-  panes, pickFolder, props, readTextFile, run, setShared, shared, spaces,
+import { agents, appHome, checking, closeOverlay, exec, focused, home, layout, machines, nextCommand, notify,
+  panes, pickFolder, props, readTextFile, run, setBadge, setShared, shared, spaces,
   terminals, theme, watchFolder, window, writeTextFile } from "herdr";
 import { mkdir, writeFile } from "fs/promises";
 // Shared helpers are copied beside main.js by `just herdr-mods`.
@@ -10,7 +10,9 @@ import { createModConfig, normalizeDir, SETTINGS_REV } from "./mod-config.js";
 import { shownIn } from "./shown.js";
 import declaration from "./settings.js";
 import { Viewer } from "./viewer.js";
-import { CommentDelivery } from "./comment-delivery.js";
+import { CommentDelivery, createDecisionDeliveries } from "./comment-delivery.js";
+import { createDecisionInbox } from "./decision-inbox.js";
+import { isUnread, triageKey } from "./decision-card.js";
 import { hasDrafts } from "./comments-model.js";
 import { renderFace } from "./card-face.js";
 import { CARD_FOOTER_HEIGHT, CARD_PAD, MOD, Pages, artifactsTab, authorKey, cardCursor, cardFace, gridMetrics, gridRows, listArgs,
@@ -31,10 +33,21 @@ const foldedKey = `${MOD}.folded`;
 const rowHasCursor = (row, cursor) => row.section ? sectionCursor(row.section) === cursor
   : row.cards?.some(({ id }) => cardCursor(id) === cursor);
 
+const openKey = `${MOD}.open`;
+const toastKey = `${MOD}.decision-toasts`;
+const openInbox = () => run("mod.open", { name: "hj-inbox" });
+const hasButton = (node) => node?.content?.mod === MOD && node.content.props?.role === "button" ||
+  Boolean(node?.children?.some(hasButton));
+
 function useTab() {
   const space = activeSpace();
   const key = space ? previousKey(space.id) : null;
-  const { command, args, remember } = tabAction(space, panes(), key ? shared(key) : null);
+  const request = shared(openKey);
+  const selectOnly = Boolean(request?.id && request.nonce != null);
+  const { command, args, remember } = tabAction(space, panes(), key ? shared(key) : null, { selectOnly });
+  // The first shared write may redraw a visible grid before the launcher runs.
+  // Only let that grid consume the link once the launcher has selected its destination.
+  if (selectOnly) setShared(openKey, { ...request, ready: true, tab: args.id ?? null });
   if (key && remember && shared(key) !== remember) setShared(key, remember);
   run(command, args);
 }
@@ -44,7 +57,7 @@ function control(t, id, label, content, action, { selected = false, outlined = f
     .text_size(12).text_color(selected ? t.foreground : t.muted).when(selected, (e) => e.bg(t.selected))
     .when(outlined, (e) => e.border_1().border_color(t.border))
     .when(Boolean(action), (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => action(cx)))
-    .tooltip(label).on_mouse_down("left", stop).child(content);
+    .tooltip(label).accessibility_label(label).on_mouse_down("left", stop).child(content);
 }
 
 function relativeTime(ms) {
@@ -128,6 +141,7 @@ export default class Artifacts extends View {
   }
 
   close() {
+    this.stopInbox();
     this.stopWatch();
     this.releaseViewer();
     this.timelineScroll?.release();
@@ -158,14 +172,83 @@ export default class Artifacts extends View {
     const store = normalizeDir(this.p.store ?? values.store, home(), "");
     if (cli !== this.location?.cli || store !== this.location?.store) {
       this.stopWatch();
+      this.stopInbox();
       this.watchRetryAt = null;
       this.watchRetryDelay = null;
       this.unseen = 0;
       if (store !== this.location?.store) this.releaseViewer();
       this.location = { cli, store };
-      if (this.viewer) this.viewer.comments.location = this.location;
+      if (this.role === "grid" && store) {
+        this.createInbox();
+        if (this.viewer) Object.assign(this.viewer.comments, {
+          location: this.location, inbox: this.inbox, decisionDelivery: this.decisions.ade,
+        });
+      }
     }
     this.values = values;
+  }
+
+  createInbox() {
+    const delivery = this.decisions = createDecisionDeliveries();
+    const inbox = this.inbox = createDecisionInbox({
+      exec, home, terminals, shared, setShared, watchFolder, checking, delivery,
+      history: this.role === "grid", coordinated: this.role === "button",
+      locations: { ade: this.location.store ? this.location : null },
+      onChange: (snapshot) => {
+        if (this.role === "button" && this.inbox === inbox) this.updateAlerts(snapshot, { prune: true });
+      },
+    });
+  }
+
+  stopInbox() {
+    this.inbox?.stop();
+    this.inbox = null;
+    if (this.badge) this.setOpenCount(0);
+  }
+
+  setOpenCount(count) {
+    const text = count && this.values.decisionBadge !== false ? String(count) : null;
+    if (this.badge === text) return;
+    this.badge = text;
+    setBadge(text);
+  }
+
+  updateAlerts({ counts, groups, triage, errors }, { prune = false } = {}) {
+    this.setOpenCount(counts.open);
+    if (!prune && !groups.hold.length) return;
+    const previous = shared(toastKey) ?? {};
+    const fresh = groups.hold.filter((card) => !previous[triageKey(card)] && isUnread(card, triage));
+    if (!prune && !fresh.length) return;
+    // Only a completed read establishes absence. A render can see the empty
+    // startup snapshot, and snoozing a question must not re-arm its toast.
+    const seen = { ...previous };
+    let changed = false;
+    if (prune && !errors?.length) {
+      const active = new Set([...groups.hold, ...groups.snoozed].map(triageKey));
+      for (const key of Object.keys(seen)) if (!active.has(key)) {
+        delete seen[key];
+        changed = true;
+      }
+    }
+    for (const card of fresh) seen[triageKey(card)] = true;
+    if (changed || fresh.length) setShared(toastKey, seen);
+    if (!fresh.length || this.values.decisionToast === false) return;
+    const [card] = fresh;
+    const batch = fresh.length > 1;
+    const sensitive = card.reason === "access" || ["auth", "permission", "secret"].includes(card.category) ||
+      /비밀번호|암호|토큰|시크릿|인증\s*코드|api[ _-]?key|password|secret|bearer|token|https?:\/\/\S+[?@]|\S+@\S+\.\S+/i.test(card.question);
+    notify({ title: batch ? `결정 필요 ${fresh.length}건` : "결정 필요",
+      body: batch || sensitive ? "눌러서 결정함 열기" : card.question,
+      action: { name: "mod.open", args: { name: "hj-inbox" } } });
+  }
+
+  syncInbox(tree, cx) {
+    // Unlike the unread-report counter, decisions must reach the Dock even when minimized.
+    if (checking() || !this.values || !hasButton(tree)) { this.stopInbox(); return; }
+    if (!this.inbox) {
+      this.createInbox();
+      this.inbox.start(cx);
+    } else this.updateAlerts(this.inbox.snapshot(cx));
   }
 
   stopWatch() {
@@ -370,12 +453,34 @@ export default class Artifacts extends View {
     this.handle.focus();
   }
 
-  open(row, cx, { initial = false } = {}) {
+  consumeLink(cx) {
+    const request = shared(openKey);
+    if (!request?.ready || !request.id || this.p.overlay || !this.tabId || !this.location?.store ||
+      (request.tab && this.tabId !== request.tab) || this.linkPending === request.nonce) return;
+    this.linkPending = request.nonce;
+    cx.timer.after(0, (cx) => {
+      this.linkPending = null;
+      if (!windowVisible() || !this.watchShowing() || shared(openKey)?.nonce !== request.nonce) return;
+      setShared(openKey, null);
+      if (this.settingsOpen) this.closeSettings(cx);
+      this.menu = null;
+      if (this.viewer?.row.id === request.id) {
+        // Report-only links must keep the same editor and its unsubmitted fields, too.
+        if (request.block) this.viewer.targetBlock = request.block;
+        if (this.viewer.comments.narrow && this.viewer.comments.open) this.viewer.comments.closeSidebar(cx);
+        this.focusGrid();
+        this.refreshCurrent(cx);
+      } else this.open({ id: request.id, title: request.id }, cx, { block: request.block });
+    });
+  }
+
+  open(row, cx, { initial = false, block = null } = {}) {
     if (!this.location?.store) return;
     this.cursor = cardCursor(row.id);
     this.releaseViewer();
     this.viewer = new Viewer(row, { width: this.scroller.width, height: this.scroller.height }, {
       qa: Boolean(this.p.store), location: this.location, delivery: this.delivery, focus: () => this.focusGrid(),
+      inbox: this.inbox, decisionDelivery: this.decisions?.ade, block,
       timelineScroll: this.timelineScroll, homeDir: home(), platform: window()?.platform ?? "macos",
       reload: (cx) => this.refreshCurrent(cx), go: (agent) => this.focusAgent(agent),
       onSeen: (location, cx) => { if (this.location === location) this.refresh(cx); },
@@ -496,7 +601,8 @@ export default class Artifacts extends View {
     this.filter.blur();
     this.settingsInputs.store.set_value(this.values?.store ?? "");
     this.settingsInputs.cli.set_value(this.values?.cli ?? cliLabel);
-    this.settingsReading = { readingFlow: this.values?.readingFlow ?? "scroll", readingRuler: this.values?.readingRuler ?? false };
+    this.settingsReading = { readingFlow: this.values?.readingFlow ?? "scroll", readingRuler: this.values?.readingRuler ?? false,
+      decisionBadge: this.values?.decisionBadge !== false, decisionToast: this.values?.decisionToast !== false };
     this.handle.focus();
     cx.notify();
   }
@@ -557,6 +663,10 @@ export default class Artifacts extends View {
         .child(control(t, "artifacts-ruler", "포인터가 가리키는 문단이나 행 표시", this.settingsReading.readingRuler ? "읽기 가이드 켬" : "읽기 가이드 끔",
           (cx) => { this.settingsReading.readingRuler = !this.settingsReading.readingRuler; cx.notify(); },
           { outlined: true, selected: this.settingsReading.readingRuler }))
+        .child(h_flex().gap(4).children(declaration.fields.filter(({ key }) => key.startsWith("decision")).map(({ key, label, description }) =>
+          control(t, `artifacts-${key}`, description, `${label} ${this.settingsReading[key] ? "켬" : "끔"}`,
+            (cx) => { this.settingsReading[key] = !this.settingsReading[key]; cx.notify(); },
+            { outlined: true, selected: this.settingsReading[key] }))))
         .when(Boolean(this.settingsError), (e) => e.child(div().text_color(t.blocked).child(this.settingsError)))
         .child(h_flex().justify_end().gap(6)
           .child(control(t, "artifacts-settings-cancel", "취소", "취소", (cx) => this.closeSettings(cx)))
@@ -586,6 +696,7 @@ export default class Artifacts extends View {
         .flex_none().child(this.myTurn ? `${this.sections.ended.length}${this.pages.next ? "+" : ""}`
           : String(this.sections.live.length + this.pages.total))));
     return controlRow
+      .child(control(t, "artifacts-inbox", "전체 결정함 열기", "결정함", openInbox, { outlined: true }))
       .child(control(t, "artifacts-refresh", "새로 고침 (⌘R)", (this.viewer ? this.viewer.request : this.pages.active?.first) ? icon("spinner", 14).spin(900) : "↻",
         (cx) => { this.refreshCurrent(cx); cx.notify(); }))
       .child(control(t, "artifacts-settings", "보고서 설정", icon("settings"), (cx) => this.openSettings(cx)));
@@ -748,13 +859,16 @@ export default class Artifacts extends View {
         const key = previousKey(space.id);
         if (shared(key) !== current.id) setShared(key, current.id);
       }
-      const showing = shownIn(layout(), MOD, (p) => p?.role === "button") && windowVisible();
+      const tree = layout();
+      this.syncInbox(tree, cx);
+      const showing = shownIn(tree, MOD, (p) => p?.role === "button") && windowVisible();
       this.syncWatch(showing, cx);
       const count = this.unseen ?? 0;
       return h_flex().size_full().items_center().bg(t.chrome).border_b_1().border_color(t.border)
         .child(control(t, "artifacts-entry", count ? `보고서 · 새 글 ${count}개` : "보고서",
-          h_flex().gap(5).items_center().child(icon("archive")).child("보고서")
-            .when(count > 0, (e) => e.child(circle(6, t.accent))), useTab, { selected: tab?.active === true }));
+          h_flex().relative().child(icon("archive"))
+            .when(count > 0, e => e.child(circle(5, t.accent).absolute().top(-2).right(-3))),
+          useTab, { selected: tab?.active === true }));
     }
     if (!checking() && this.location?.store) this.delivery?.sync(this.location, cx);
     const isVisible = windowVisible();
@@ -780,6 +894,7 @@ export default class Artifacts extends View {
     this.syncWatch(shown && isVisible, cx);
     this.offline = new Set(machines().filter((machine) => machine.layout === "unavailable").map((machine) => machine.name));
     if (!checking() && shown && isVisible && this.location) {
+      this.consumeLink(cx);
       const hadQuery = this.args;
       this.syncQuery(space, cx);
       if (!this.wasShown && hadQuery === this.args) this.refresh(cx);

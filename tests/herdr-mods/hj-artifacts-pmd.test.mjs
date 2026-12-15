@@ -21,6 +21,7 @@ export async function exec(bin, argv) {
   return { code: 0, stdout: "", stderr: "" };
 }
 export const readTextFile = null;
+export const terminals = () => [];
 export class View {}
 export function element(type = "div", source) {
   const spec = { type, source, id: null, children: [], styles: new Map(), events: new Map(), highlights: [], attached: false };
@@ -61,6 +62,7 @@ const mocks = {
   "gpui-kit": host,
   "gpui-base": host,
   herdr: host,
+  "./agent-delivery.js": new URL("../lib/agent-delivery.js", path).href,
   "./comment-delivery.js": data(`export const canRetryDelivery = () => false, deliveryRecoveryAt = () => null, needsDeliveryStatus = () => false;`),
   "./scroller.js": data(`export class Scroller { setTop(top) { this.top = top; } } export const unzoom = (n) => n;`),
 };

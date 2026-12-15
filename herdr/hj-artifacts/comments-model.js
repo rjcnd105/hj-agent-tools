@@ -14,6 +14,10 @@ export const headAnchorBlocks = (model) => {
 };
 export const anchorSlot = ({ block, row }) => JSON.stringify([block, row ?? null]);
 
+// ADE stores decision records as pins. Older views only identify the current
+// record by its delivery ID; an ordinary question on the same row is still a pin.
+export const isDecisionPin = (thread, cards) => thread.decide != null || cards?.get(thread.id)?.kind === "decision";
+
 export function pinModel(model) {
   const at = new Map(), outdated = [], placed = [];
   const allIds = [
@@ -21,8 +25,16 @@ export function pinModel(model) {
     ...(model.sections ?? []).flatMap((section) => section.blocks).map(({ id }) => id),
   ];
   const order = new Map(allIds.map((id, i) => [id, i]));
-  const pins = (model.pins ?? []).map((pin, i) => ({ ...pin, number: i + 1 }));
-  for (const pin of pins) {
+  const cardByDeliveryId = new Map((model.decisions ?? []).filter((card) => card.answer?.delivery_id)
+    .map((card) => [card.answer.delivery_id, card]));
+  const pins = [], decisionReplies = new Map();
+  for (const thread of model.pins ?? []) {
+    if (isDecisionPin(thread, cardByDeliveryId)) {
+      if (thread.replies?.length) decisionReplies.set(thread.id, thread.replies);
+      continue;
+    }
+    const pin = { ...thread, number: pins.length + 1 };
+    pins.push(pin);
     const { location } = pin;
     if (pin.outdated || !order.has(location?.block)) { outdated.push(pin); continue; }
     placed.push(pin);
@@ -32,7 +44,7 @@ export function pinModel(model) {
   }
   placed.sort((a, b) => order.get(a.location.block) - order.get(b.location.block) ||
     (a.location.row ?? -1) - (b.location.row ?? -1) || a.number - b.number);
-  return { at, outdated, placed, pins, feedback: model.feedback ?? [] };
+  return { at, outdated, placed, pins, feedback: model.feedback ?? [], cardByDeliveryId, decisionReplies };
 }
 
 // TextView's text is trimmed like Copy and omits Markdown syntax. Its range,
