@@ -1627,15 +1627,15 @@ test("Launch modal filters models by checked providers, previews role fallbacks,
   noParentModal.init(null, ui.cx);
   ui.nodes.length = 0;
   noParentModal.dialog(ui.theme, noParentProps, ui.cx);
-  assert.equal(noParentModal.launchDynamicModels, false);
-  assert.equal(ui.nodes.find(n => n.id === "launch-dynamic-models").disabled, true);
+  assert.equal(noParentModal.launchDynamicModels, true);
+  assert.equal(ui.nodes.find(n => n.id === "launch-dynamic-models").disabled, false);
 
-  // With parent: Dynamic models defaults to false (opt-in) and can be toggled on before confirm.
+  // Dynamic models defaults on and can be disabled for this launch.
   const dialogProps = { ...ui.opened[0].props, parent: "tpo", overlay: "launch-ov" };
   ui.setProps(dialogProps);
   const modal = new ui.Team();
   modal.init(null, ui.cx);
-  assert.equal(modal.launchDynamicModels, false, "Dynamic models is opt-in by default");
+  assert.equal(modal.launchDynamicModels, true);
   ui.nodes.length = 0;
   modal.dialog(ui.theme, dialogProps, ui.cx);
   assert.equal(ui.nodes.find(n => n.id === "launch-model-claude-claude-fable-5-2").disabled, false);
@@ -1657,13 +1657,13 @@ test("Launch modal filters models by checked providers, previews role fallbacks,
   modal.dialog(ui.theme, dialogProps, ui.cx);
   assert.equal(ui.nodes.find(n => n.id === "launch-confirm").disabled, true);
 
-  // Re-check Astra and Sol, opt in to Dynamic models, and confirm Launch.
+  // Re-check Astra and Sol, opt out of Dynamic models, and confirm Launch.
   ui.nodes.find(n => n.id === "launch-model-pi-openai/gpt-6.2-astra").click(null, ui.cx);
   ui.nodes.find(n => n.id === "launch-model-pi-openai/gpt-6.2-sol").click(null, ui.cx);
   ui.nodes.find(n => n.id === "launch-dynamic-models").click(null, ui.cx);
   ui.nodes.length = 0;
   // Pass parent:null for confirmLaunchInDialog space check (mockTeamView spaces() is empty); verify dynamicModels via direct state + args.
-  assert.equal(modal.launchDynamicModels, true);
+  assert.equal(modal.launchDynamicModels, false);
   const confirmProps = { ...dialogProps, parent: "tpo" };
   // Stub available parent in active space by verifying buildLaunchArgs via preview + confirm when parent is null vs present.
   modal.dialog(ui.theme, { ...confirmProps, parent: null }, ui.cx);
@@ -1674,7 +1674,7 @@ test("Launch modal filters models by checked providers, previews role fallbacks,
   const launchCall = ui.calls.at(-1).args;
   assert.equal(launchCall[launchCall.indexOf("--allow-harnesses") + 1], "pi");
   assert.equal(launchCall[launchCall.indexOf("--allow-models") + 1], "pi:openai/gpt-6.2-astra,pi:openai/gpt-6.2-sol");
-  assert.equal(launchCall.includes("--dynamic-models"), false, "no-parent launch omits --dynamic-models");
+  assert.ok(launchCall.includes("--no-dynamic-models"));
   assert.deepEqual(ui.closed, ["launch-ov"]);
   assert.equal(ui.store.get("hj-team.launch-result").success, true);
   assert.ok(buildLaunchArgs({ presetId: "squad", cwd: "/p", parent: "tpo", dynamicModels: true }).includes("--dynamic-models"));

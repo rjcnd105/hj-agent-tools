@@ -11,7 +11,6 @@ import { auditRunMeta, renderMetaRetroMarkdown } from '../meta-audit.mjs';
 import {
   CliError,
   DECISION_LOG_MIN_IMPORTANCE,
-  QUOTA_LIMIT_RE,
   assertRunId,
   atomicWrite,
   cwdLabel,
@@ -62,14 +61,14 @@ import {
   readAllEvents,
   readRunBlackboard,
   readTerminalScreen,
-  readTerminalTail,
   resolveBoardRunId,
   resolveRunContextForEvent,
-  summarizeScreenTail,
+  quotaDetail,
   withFileLock,
 } from './runtime.mjs';
 import {
   computeAvailableRoles,
+  runPoProtocol,
   computeScalableRoles,
   findRoleSpec,
   isRoleLiveIn,
@@ -298,7 +297,7 @@ export async function status(runId, { light = false, openOnly = false } = {}) {
   for (const run of runs.values()) {
     const preset = snapshots.get(run.runId);
     const meta = metas.get(run.runId);
-    if (meta?.dynamicModels) run.dynamicModels = true;
+    if (meta && meta.dynamicModels !== false) run.dynamicModels = true;
     const liveIds = new Set(run.roles.map(r => r.id));
     await Promise.all(run.roles.map(async role => {
       const spec = preset ? findRoleSpec(preset, role.id) : null;
@@ -320,7 +319,7 @@ export async function status(runId, { light = false, openOnly = false } = {}) {
       role.latestEvent = run.events.findLast(event => event?.from === role.id) ?? null;
       role.latestIncoming = run.events.findLast(event => event?.to === role.id) ?? null;
       const statusState = typeof role.status === 'string' ? role.status : role.status?.state;
-      const needQuotaCheck = Boolean(meta?.dynamicModels && (statusState === 'blocked' || statusState === 'error'));
+      const needQuotaCheck = Boolean(run.dynamicModels && (statusState === 'blocked' || statusState === 'error'));
       // Check context usage for ALL live roles (not just turn >= 5) so low-turn multi-tool harnesses like pi (0..4t at 70-85% ctx) are never missed.
       const needContextCheck = role.state === 'live';
       if (needQuotaCheck || needContextCheck) {
@@ -328,14 +327,12 @@ export async function status(runId, { light = false, openOnly = false } = {}) {
         if (screen) {
           const pct = parseContextUsage(screen);
           if (pct !== null) role.contextPct = pct;
-          if (needQuotaCheck) {
-            const tail = summarizeScreenTail(screen);
-            if (tail && QUOTA_LIMIT_RE.test(tail)) {
-              role.quotaExhausted = true;
-              role.quotaDetail = tail;
-              role.fallbackCommand = `hc-team fallback ${role.id} --run ${run.runId} --json`;
-            }
-          }
+        }
+        const detail = needQuotaCheck && quotaDetail(role.status, screen);
+        if (detail) {
+          role.quotaExhausted = true;
+          role.quotaDetail = detail;
+          role.fallbackCommand = `hc-team fallback ${role.id} --run ${run.runId} --json`;
         }
       }
       if ((role.contextPct != null && role.contextPct >= 65) || (Number.isInteger(role.turn) && role.turn >= 25)) {
@@ -344,14 +341,14 @@ export async function status(runId, { light = false, openOnly = false } = {}) {
       }
     }));
     // Also detect finished/exited roles in dynamicModels runs that exited due to quota exhaustion.
-    if (meta?.dynamicModels) {
+    if (run.dynamicModels) {
       queriedAll ??= await listTerminals(runId, { includeFinished: true });
       const finishedRoles = queriedAll.filter(t => t.state !== 'live' && t.labels?.[runLabel] === run.runId && t.labels?.[roleLabel] && !liveIds.has(t.labels[roleLabel]));
       const exitedQuota = [];
       await Promise.all(finishedRoles.map(async term => {
         const rid = term.labels[roleLabel];
-        const tail = await readTerminalTail(term.address);
-        if (tail && QUOTA_LIMIT_RE.test(tail)) {
+        const tail = quotaDetail(term.status, await readTerminalScreen(term.address));
+        if (tail) {
           exitedQuota.push({
             id: rid, address: term.address, state: term.state,
             quotaExhausted: true, quotaDetail: tail,
@@ -372,7 +369,8 @@ export async function status(runId, { light = false, openOnly = false } = {}) {
     if (preset) {
       const wf = runWorkflow(preset, liveIds);
       run.workflow = { lines: workflowLines(wf).map(line => line.slice(2)), head: wf.head, intake: wf.intake, sliceRole: sliceExampleRole(wf, run.roles.map(r => ({ ...(findRoleSpec(preset, r.id) ?? {}), id: r.id }))) };
-      if (preset.po) run.poProtocol = preset.po;
+      const protocol = runPoProtocol(preset, meta);
+      if (protocol) run.poProtocol = protocol;
     }
   }
   return [...runs.values()];

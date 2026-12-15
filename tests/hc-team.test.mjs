@@ -1360,6 +1360,7 @@ test('launch freezes routed commands and the original parent and cwd even after 
   assert.deepEqual(initial.roles.map(r => [r.sent, r.reason]), [[true, null], [false, 'unknown route: obsolete']]);
   assert.deepEqual(readJson(join(initial.runDir, 'meta.json')), {
     runId: initial.runId, presetId: 'example', projectRoot: box.cwd, parent: 'tparent',
+    dynamicModels: true, modelPool: { allowHarnesses: null, allowModels: null, exhaustedHarnesses: [], exhaustedModels: [] },
     poNotify: 'all', peerDelivery: 'direct', hindsightWorkers: 'off',
   });
   const snapshot = readJson(join(initial.runDir, 'preset.json'));
@@ -3161,6 +3162,54 @@ test('fallback preserves old terminal on failure, isolates scaled instances, enf
   const noRoDry = box.command(['launch', 'scaled', '--cwd', repo, '--no-parent', '--roles', 'qa', '--allow-harnesses', 'agy', '--dry-run', '--json']);
   assert.equal(noRoDry.status, 1);
   assert.match(noRoDry.stderr + noRoDry.stdout, /읽기 전용 도구 제한/);
+});
+
+test('selected runner stays scoped across PO handoffs and quota fallback to agy', t => {
+  const box = sandbox(t);
+  for (const bin of ['pi', 'agy']) box.executable(bin, 'process.exit(0);');
+  box.run(['routes', 'save', '--stdin'], { input: JSON.stringify({
+    schemaVersion: 1, reviewed: '2026-12-03',
+    models: { 'gemini-4-neon': { harness: 'agy', command: ['agy', '--model', 'gemini-4-neon-{effort}'], efforts: ['xhigh'] } },
+    routes: { optimize: { command: ['pi', '--provider', 'google-ai-ultra', '--model', 'gemini-4-neon', '--thinking', 'xhigh'],
+      fallbacks: [{ model: 'gemini-4-neon', effort: 'xhigh' }] } },
+  }) });
+  box.save(preset({ po: 'Always launch the full squad.', roles: [role('coder'), role('optimizer', { route: 'optimize', readOnly: true, verify: true })] }));
+  const parent = { address: 'tpo', state: 'live', status: { state: 'idle' } };
+  mockHc(box, { trackRuns: true, terminals: [parent] });
+  const args = ['launch', 'example', '--parent', 'tpo', '--roles', 'optimizer', '--notify-parent'];
+  const run = box.json(args);
+  assert.deepEqual(run.roles.map(r => r.id), ['optimizer']);
+  assert.equal(run.dynamicModels, true);
+  const notice = readLog(box.log).findLast(x => x.args[0] === 'send' && x.args.at(-2) === 'tpo').args.at(-1);
+  const env = { HC_TERMINAL_ID: 'tpo' };
+  const roleTerm = { address: 'toptimizer', state: 'live', labels: launchLabels(run.runId, 'optimizer', box.cwd, 'tpo'),
+    status: { state: 'error', msg: "429 You've reached your monthly Google AI Ultra allowance in third-party apps." } };
+  mockHc(box, { terminals: [parent, roleTerm], blockedOnceDuringWait: ['toptimizer-fb'],
+    readText: { toptimizer: 'footer only', 'toptimizer-fb': '▄▀▀      ▀▀▄\n>\n? for shortcuts' } });
+  // The incident predates the dynamicModels key. Its current error must still be actionable.
+  const metaFile = join(run.runDir, 'meta.json');
+  const meta = readJson(metaFile);
+  assert.equal(meta.dynamicModels, true);
+  delete meta.dynamicModels;
+  writeFileSync(metaFile, JSON.stringify(meta));
+  const [status] = box.json(['status', run.runId], { env });
+  assert.equal(status.roles[0].quotaExhausted, true);
+  for (const msg of [notice, status.poProtocol, readFileSync(run.poGuide, 'utf8'), box.run(['po-brief', '--run', run.runId, '--hook', 'plain'], { env }).stdout]) {
+    assert.match(msg, /Selected roles only/);
+    assert.doesNotMatch(msg, /Always launch the full squad|Available preset roles to add|hc-team send dev /);
+  }
+  const add = ['launch', 'example', '--run', run.runId, '--roles', 'coder'];
+  assert.equal(box.command(add, { env }).status, 1);
+  const replace = ['fallback', 'optimizer', '--run', run.runId, '--if-quota-at'];
+  assert.ok(box.json([...replace, 'tstale'], { env }).skipped);
+  const fb = box.json([...replace, roleTerm.address], { env });
+  assert.equal(fb.to.harness, 'agy');
+  assert.equal(fb.sent, true);
+  assert.match(readFileSync(run.poGuide, 'utf8'), /Selected roles only/);
+  assert.equal(readLog(box.log).filter(x => x.args[0] === 'wait' && x.args.at(-1) === 'toptimizer-fb').length, 2);
+  assert.equal(readLog(box.log).filter(x => x.args[0] === 'run').length, 2);
+  assert.deepEqual(box.json(add).roles.map(r => r.id), ['coder'], 'operator can still add a specific role');
+  assert.ok(!box.json([...args, '--dry-run', '--no-dynamic-models']).dynamicModels);
 });
 
 test('launch --dynamic-models automatically retries a role on fallback model when initial spawn blocks on quota', t => {

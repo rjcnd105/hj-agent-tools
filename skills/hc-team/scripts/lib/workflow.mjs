@@ -829,15 +829,24 @@ export function sliceExampleRole(wf, activeRoles) {
   return work.find(id => !byId.get(id).readOnly && !byId.get(id).adhoc)
     ?? work.find(id => !byId.get(id).readOnly)
     ?? work[0]
-    ?? null;
+    ?? (activeRoles.length === 1 ? activeRoles[0].id : null);
 }
 
-export async function writePoGuide(runDir, { runId, preset, activeRoles, verifyRoles, servers, otherPresetRoles = [], dynamicModels = false, modelPool = null }) {
+export function runPoProtocol(preset, meta) {
+  return meta?.selectedRolesOnly
+    ? 'Selected roles only. Use the active roster. Do not add, spawn, or scale roles unless the user explicitly requests it. Model fallback replaces only the same role.'
+    : preset.po;
+}
+
+export async function writePoGuide(runDir, { runId, preset, activeRoles, verifyRoles, servers, otherPresetRoles = [], meta }) {
+  const { modelPool, selectedRolesOnly } = meta;
+  const dynamicModels = meta.dynamicModels !== false;
+  const protocol = runPoProtocol(preset, meta);
   const reporters = activeRoles.filter(isReportRole).map(r => r.id);
   const verifiers = verifyRoles.map(r => r.id);
   const wf = runWorkflow(preset, new Set(activeRoles.map(r => r.id)));
-  const writerExample = sliceExampleRole(wf, activeRoles) ?? 'dev';
-  const crossPresetBlock = !otherPresetRoles.length
+  const writerExample = sliceExampleRole(wf, activeRoles) ?? activeRoles[0]?.id ?? '<role>';
+  const crossPresetBlock = selectedRolesOnly || !otherPresetRoles.length
     ? []
     : otherPresetRoles.length <= 6
       ? [
@@ -869,10 +878,10 @@ export async function writePoGuide(runDir, { runId, preset, activeRoles, verifyR
     `# PO Guide · ${preset.name} (${preset.id}) · run #${runId}`,
     '',
     ...(flowLines.length ? ['## Default Workflow', 'Every active role has a stage here; use each without being asked.', ...flowLines, ''] : []),
-    ...(preset.po ? ['## Preset PO protocol', preset.po, ''] : []),
+    ...(protocol ? ['## Preset PO protocol', protocol, ''] : []),
     ...(dynamicModels ? [
       '## Dynamic Models (Auto-Fallback)',
-      `Enabled${poolDesc ? ` (${poolDesc})` : ''}: on quota/rate limit, run \`hc-team fallback <role> --run ${runId} --json\` (\`--exhausted-harness <h>\` if provider-wide) — preserves worktree/edits/servers and resumes active slices.`,
+      `Enabled${poolDesc ? ` (${poolDesc})` : ''}: hc-teamd handles reported quota errors. If still blocked, verify the address before \`hc-team fallback <role> --run ${runId} --json\`.`,
       '',
     ] : []),
     '## Runtime Mechanics',
@@ -880,7 +889,7 @@ export async function writePoGuide(runDir, { runId, preset, activeRoles, verifyR
       ? `1. **New work goes through the workflow**: ${startRule} ${parallelClause}`
       : `1. **Slices**: dispatch small verifiable slices via \`hc-team send ${writerExample}\` (back-to-back slices queue automatically). ${parallelClause}`,
     `2. **Auto-routing**: \`hc-team ready\` snapshots diffs/URLs, fans out to live verifiers (${verifiers.join(', ') || 'none'}), and notifies you on \`ready\`/\`settled\` (no manual relay).`,
-    `3. **Resident roster**: roles stay alive until \`hc-team stop ${runId}\`. Add via \`launch --run\`, import via \`spawn --from <preset>.<role>\`, or spawn ad-hoc only if no preset role fits.`,
+    selectedRolesOnly ? '3. **Resident roster**: only use the active roles below.' : `3. **Resident roster**: roles stay alive until \`hc-team stop ${runId}\`. Add via \`launch --run\`, import via \`spawn --from <preset>.<role>\`, or spawn ad-hoc only if no preset role fits.`,
     `4. **Decisions & close**: ${formatDecisionPolicyLine(activeRoles, runId, { conditional: true })} Dismiss obsolete items; only \`hc-team close\` withdraws slices.`,
     ...(reporters.length ? [`5. **Report flow**: ${reportRule(reporters, runId)}`] : []),
     `${reporters.length ? 6 : 5}. **Context & compaction**: \`status\` shows \`context%/turn\` meters; reset polluted/heavy roles with \`hc-team refresh\` between waves. PO role persists across compactions (\`hc-team po-brief\` or re-read this file).`,
@@ -895,7 +904,6 @@ export async function writePoGuide(runDir, { runId, preset, activeRoles, verifyR
     `- Context refresh: \`hc-team refresh <role> --run ${runId} --context "<brief>" [--context-file <path>] [--no-resume] --json\``,
     `- Decision log (imp ≥3): \`hc-team decision log "<topic>" --importance <3-${decisionRoutingFor(activeRoles).userMin - 1}> --decision "<chosen>" --why "<reason>" --run ${runId}\` · \`hc-team decision list --run ${runId}\``,
     `- Human queue: \`hc-team human add "<q>" --reason <reason> --while-pending <hold|proceed> --run ${runId}\` (include --context/--options/--recommend/--resume); \`human list\`, \`human resolve H1 --dismiss\``,
-    ...(dynamicModels ? [`- Fallback: \`hc-team fallback <role> --run ${runId} [--exhausted-harness <h>] --json\``] : []),
     `- State & ops (\`--run ${runId}\`): \`hc-team status\` · \`board\` · \`po-brief\` · \`inbox --pop\` · \`flush-po\` · \`report\` · \`lease\` · \`waive\` · \`meta-audit\` · \`stop\``,
     '',
   ].join('\n');

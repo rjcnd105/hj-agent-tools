@@ -2259,7 +2259,8 @@ struct HcBridge {
 
 struct FlushJob {
     run_id: String,
-    role: Option<String>, // None => flush-po, Some(role) => flush-inbox --role
+    role: Option<String>, // None => flush-po, Some(role) => flush-inbox or quota check
+    quota_address: Option<String>,
     due: Instant,
     first_queued: Instant,
     retries: u8,
@@ -3375,6 +3376,7 @@ impl Daemon {
             i += 1;
         }
         release_unused_memory(&self.db);
+        self.check_existing_failures();
         // Sweep any live run whose parent is already idle/done and has stranded poInbox items!
         self.sweep_idle_po_flushes();
     }
@@ -3432,6 +3434,7 @@ impl Daemon {
                 FlushJob {
                     run_id: run_id.to_string(),
                     role: role.map(String::from),
+                    quota_address: None,
                     due: target_due,
                     first_queued: now,
                     retries: 0,
@@ -3489,6 +3492,26 @@ impl Daemon {
         true
     }
 
+    // Reuse the bounded child queue. The CLI owns quota classification, model policy
+    // and revalidating the exact terminal before and after staging its replacement.
+    fn check_existing_failures(&mut self) {
+        let failed: Vec<_> = self.terminals.values()
+            .filter(|t| matches!(t.status_state.as_str(), "blocked" | "error"))
+            .map(|t| t.address.clone()).collect();
+        for addr in failed { self.queue_quota_check(&addr); }
+    }
+
+    fn queue_quota_check(&mut self, addr: &str) {
+        if !self.auto_flush_enabled { return; }
+        let Some(t) = self.terminals.get(addr) else { return };
+        let (Some(run), Some(role)) = (t.label("hc.team.run"), t.label("hc.team.role")) else { return };
+        let now = Instant::now();
+        self.flush_jobs.entry(format!("{run}:quota:{addr}")).or_insert_with(|| FlushJob {
+            run_id: run.to_owned(), role: Some(role.to_owned()), quota_address: Some(addr.to_owned()),
+            due: now + Duration::from_millis(2000), first_queued: now, retries: 0,
+        });
+    }
+
     fn apply_hc_event(&mut self, rec: &Json) {
         self.hc_events += 1;
         self.terminals_json_cache = None;
@@ -3501,6 +3524,7 @@ impl Daemon {
                     }
                 }
             }
+            self.check_existing_failures();
             release_unused_memory(&self.db);
             return;
         }
@@ -3546,6 +3570,8 @@ impl Daemon {
                     if st_str == "idle" || st_str == "done" {
                         self.maybe_schedule_po_flush(addr);
                         self.maybe_schedule_worker_mailbox_flush(addr);
+                    } else if matches!(st_str.as_str(), "error" | "blocked") {
+                        self.queue_quota_check(addr);
                     }
                 }
             }
@@ -3721,10 +3747,11 @@ impl Daemon {
             let mut status: c_int = 0;
             let rc = unsafe { waitpid(pid, &mut status, WNOHANG) };
             if rc == 0 {
-                if fc.spawned_at.elapsed() > Duration::from_secs(30) {
+                let timeout = if fc.job.quota_address.is_some() { 150 } else { 30 };
+                if fc.spawned_at.elapsed() > Duration::from_secs(timeout) {
                     let _ = fc.child.kill();
                     let _ = fc.child.wait();
-                    if fc.job.retries < 2 {
+                    if fc.job.quota_address.is_none() && fc.job.retries < 2 {
                         fc.job.retries += 1;
                         fc.job.due = now + Duration::from_millis(2000 * (fc.job.retries as u64));
                         fc.job.first_queued = now;
@@ -3735,7 +3762,7 @@ impl Daemon {
                 }
             } else {
                 let exited_ok = (status & 0x7f) == 0 && ((status >> 8) & 0xff) == 0;
-                if !exited_ok && fc.job.retries < 3 {
+                if !exited_ok && fc.job.quota_address.is_none() && fc.job.retries < 3 {
                     fc.job.retries += 1;
                     fc.job.due = now + Duration::from_millis(2000 * (fc.job.retries as u64));
                     fc.job.first_queued = now;
@@ -3784,7 +3811,11 @@ impl Daemon {
                 continue;
             };
             let mut cmd = Command::new(&bin);
-            if let Some(ref role) = job.role {
+            if let (Some(addr), Some(role)) = (&job.quota_address, &job.role) {
+                let Some(t) = self.terminals.get(addr) else { continue };
+                if !matches!(t.status_state.as_str(), "blocked" | "error") { continue; }
+                cmd.args(["fallback", role, "--run", &job.run_id, "--if-quota-at", addr, "--json"]);
+            } else if let Some(ref role) = job.role {
                 cmd.args(["flush-inbox", "--role", role, "--run", &job.run_id, "--json"]);
             } else {
                 cmd.args(["flush-po", "--run", &job.run_id, "--json"]);

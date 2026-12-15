@@ -248,7 +248,7 @@ export const modelsPath = () => join(getPresetsDir(), '_models.md');
 
 export const toolsPath = () => join(getPresetsDir(), '_tools.md');
 
-export const QUOTA_LIMIT_RE = /you(?:'ve| have) hit your (?:\d+[-\s]?hour|daily|weekly|usage|session) limit|\b(?:5-hour|weekly) limit\b|out of usage credits|credit balance is too low|insufficient_quota|quota[ _-]exceeded|rate_limit_error|usage[ _-]limit[ _-](?:reached|exceeded)|too many requests.*(?:try again|later)|limit reached.*resets \d/i;
+export const QUOTA_LIMIT_RE = /you(?:['’]ve| have) reached your (?:monthly|daily) Google AI (?:Ultra|Pro) allowance\b|you(?:'ve| have) hit your (?:\d+[-\s]?hour|daily|weekly|usage|session) limit|\b(?:5-hour|weekly) limit\b|out of usage credits|credit balance is too low|insufficient_quota|quota[ _-]exceeded|rate_limit_error|usage[ _-]limit[ _-](?:reached|exceeded)|too many requests.*(?:try again|later)|limit reached.*resets \d/i;
 
 export const MAX_ROLE_INSTANCES = 8;
 

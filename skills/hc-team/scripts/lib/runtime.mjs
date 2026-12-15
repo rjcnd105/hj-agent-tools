@@ -32,6 +32,7 @@ import { inFolder, scanServers } from '../servers.mjs';
 import {
   CliError,
   EMPTY_GIT_TREE,
+  QUOTA_LIMIT_RE,
   assertRunId,
   atomicWrite,
   effectivePoNotify,
@@ -409,6 +410,17 @@ export function parseContextUsage(screen) {
   return null;
 }
 
+// Prefer the host error: a Pi footer can push the actual quota message off the last three lines.
+export function quotaDetail(status, screen = '') {
+  const msg = oneLine(status?.msg ?? '');
+  if (msg) return QUOTA_LIMIT_RE.test(msg) ? msg.slice(0, 240) : '';
+  const tail = summarizeScreenTail(screen);
+  if (QUOTA_LIMIT_RE.test(tail)) return tail;
+  const lastError = screen.split(/\r?\n/).slice(-20).join('\n').split(/(?:^|\n)\s*Error:\s*/i);
+  const error = lastError.length > 1 ? oneLine(lastError.at(-1)).slice(0, 240) : '';
+  return QUOTA_LIMIT_RE.test(error) ? error : '';
+}
+
 export function summarizeScreenTail(screen) {
   if (typeof screen !== 'string' || !screen.trim()) return '';
   const meaningful = screen.split(/\r?\n/)
@@ -427,7 +439,8 @@ export async function readTerminalScreen(address) {
 }
 
 export async function readTerminalTail(address) {
-  return summarizeScreenTail(await readTerminalScreen(address));
+  const screen = await readTerminalScreen(address);
+  return quotaDetail(null, screen) || summarizeScreenTail(screen);
 }
 
 export async function spawnTerminal(plan, parent) {
@@ -501,7 +514,7 @@ export async function deliver(address, text, { idleOnly = false } = {}) {
   return { sent: true, ...(result.started === true ? { started: true } : {}), reason: null };
 }
 
-export async function waitForRole(address) {
+export async function waitForRole(address, executable) {
   const deadline = Date.now() + 45000;
   let transientBlockedUntil = 0;
   for (let remaining = deadline - Date.now(); remaining > 0; remaining = deadline - Date.now()) {
@@ -510,7 +523,10 @@ export async function waitForRole(address) {
     if (state.reason === 'status' && ['idle', 'done'].includes(state.status)) return;
     const detail = (state.reason === 'status' ? state.status : state.reason) ?? 'unknown';
     const tail = await readTerminalTail(address);
-    if (detail === 'blocked' && /signing in|authenticating|connecting/i.test(tail)) {
+    // Antigravity briefly reports blocked between the splash and its first idle event.
+    // Only retry its empty prompt; never submit to a blocked terminal.
+    const agySplash = normalizeHarness(executable) === 'agy' && /(?:^|\| )>\s*\| \? for shortcuts$/.test(tail);
+    if (detail === 'blocked' && !QUOTA_LIMIT_RE.test(tail) && (agySplash || /signing in|authenticating|connecting/i.test(tail))) {
       if (!transientBlockedUntil) transientBlockedUntil = Math.min(deadline, Date.now() + 12000);
       if (Date.now() < transientBlockedUntil) {
         await delay(1000);

@@ -31,7 +31,6 @@ const REVISION = "hj-team.presets-revision";
 const LAUNCH_RESULT = "hj-team.launch-result";
 const FLOW_PRESETS = "hj-team.flow-presets";
 const LAST_USED = "lastUsed";
-const DYNAMIC_MODELS_KEY = "hj-team.dynamicModels";
 const PRESET_TIMEOUT_MS = 8_000, STOP_TIMEOUT_MS = 60_000, LAUNCH_TIMEOUT_MS = 240_000;
 const VISIBLE_PRESET_ROWS = 5;
 const FLOW_HEIGHT = 872, PRESET_FLOW_WIDTH = 1200, RUN_FLOW_WIDTH = 1360, FLOW_INBOX_WIDTH = 408;
@@ -305,13 +304,7 @@ export default class Team extends View {
         this.launchHarnesses = harnesses;
         this.launchEnabledHarnesses = new Set(harnesses.map(h => h.id));
         this.launchEnabledModels = new Set(Object.keys(catalog));
-        let savedDynamic = false;
-        try {
-          const raw = localStorage.getItem(DYNAMIC_MODELS_KEY);
-          if (raw === "true") savedDynamic = true;
-          else if (raw === "false") savedDynamic = false;
-        } catch { /* Ignore unavailable storage. */ }
-        this.launchDynamicModels = Boolean(p.parent && savedDynamic);
+        this.launchDynamicModels = true;
         this.focusHandle = cx?.focus_handle?.() ?? null;
         if (!checking() && this.focusHandle) {
           this.focusHandle.focus();
@@ -1337,9 +1330,6 @@ export default class Team extends View {
       cx.notify();
       return;
     }
-    if (p.parent) {
-      try { localStorage.setItem(DYNAMIC_MODELS_KEY, String(Boolean(this.launchDynamicModels))); } catch { /* Ignore unavailable storage. */ }
-    }
     const args = buildLaunchArgs({
       presetId: p.presetId, cwd: p.cwd, parent: p.parent,
       selectedRoles: p.selectedRoles, roleCounts: p.roleCounts,
@@ -1347,7 +1337,7 @@ export default class Team extends View {
       noPair: Boolean(p.noPair),
       allowHarnesses: preview.isRestricted ? preview.allowHarnesses : null,
       allowModels: preview.isRestricted ? preview.allowModels : null,
-      dynamicModels: Boolean(p.parent && this.launchDynamicModels),
+      dynamicModels: this.launchDynamicModels,
     });
     this.busy = true;
     this.error = null;
@@ -2602,15 +2592,12 @@ export default class Team extends View {
           })))
           .when(!preview.hasValidPool, el => el.child(div().text_size(11).text_color(t.ansi1).child("최소 1개 이상의 Runner와 Model을 선택하세요.")))))
       .child(h_flex().flex_none().px(10).py(7).rounded(8).bg(t.chrome).border_1().border_color(t.border).items_center().gap(6)
-        .child(checkbox(t, "launch-dynamic-models", "Dynamic models", Boolean(p.parent && this.launchDynamicModels), (_e, cx) => {
-          if (!p.parent) return;
+        .child(checkbox(t, "launch-dynamic-models", "Dynamic models", this.launchDynamicModels, (_e, cx) => {
           this.launchDynamicModels = !this.launchDynamicModels;
-          try { localStorage.setItem(DYNAMIC_MODELS_KEY, String(this.launchDynamicModels)); } catch { /* Ignore unavailable storage. */ }
           cx.notify();
-        }, p.parent ? "실행 중 특정 모델/제공사 할당량을 다 쓰면 PO가 fallback 모델로 교체하고 미결 슬라이스·검토를 인계합니다." : "Parent(PO)가 있는 실행에서만 사용할 수 있습니다.", Boolean(this.busy || !p.parent)))
-        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(p.parent
-          ? "할당량 소진 시 PO가 fallback 모델로 교체 후 미결 작업 인계"
-          : "Parent(PO)가 있는 실행에서만 사용할 수 있습니다")))
+        }, "이번 실행에서 할당량이 소진되면 같은 역할을 허용된 대체 모델로 전환합니다.", Boolean(this.busy)))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim)
+          .child(this.launchDynamicModels ? "한도 초과 시 같은 역할의 대체 모델로 전환" : "이번 실행에서는 자동 전환 안 함")))
       .child(v_flex().flex_1().min_h(0).gap(5)
         .child(h_flex().gap(6).items_center().flex_none()
           .child(caption(t, `실행 예정 역할 (${preview.entries.length})`))

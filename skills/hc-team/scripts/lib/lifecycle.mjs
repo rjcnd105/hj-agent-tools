@@ -77,6 +77,7 @@ import {
   mergeExhaustedPool,
   parentLiveRuns,
   projectHasCargo,
+  quotaDetail,
   readAllEvents,
   readRunBlackboard,
   resolveBoardRunId,
@@ -99,6 +100,7 @@ import {
   parseRoleSelection,
   planTerminal,
   reportRule,
+  runPoProtocol,
   runWorkflow,
   sliceExampleRole,
   waitForServers,
@@ -127,7 +129,7 @@ async function launchRolePlan(roleSpec, plan, {
       plan.address = active.address;
       throw new CliError('Role is already live; stop that terminal before replacing it');
     }
-    const maxAttempts = meta?.dynamicModels ? 4 : 1;
+    const maxAttempts = meta?.dynamicModels === false ? 1 : 4;
     let activeRoleSpec = roleSpec;
     const localExclH = new Set((meta?.modelPool?.exhaustedHarnesses ?? []).map(normalizeHarness).filter(Boolean));
     const localExclM = new Set((meta?.modelPool?.exhaustedModels ?? []).filter(Boolean));
@@ -136,7 +138,7 @@ async function launchRolePlan(roleSpec, plan, {
         const bbLaunch = await readRunBlackboard(runId, { hasParent: parent !== null, persist: false }).catch(() => null);
         const bbViewsLaunch = bbLaunch ? blackboardViews(bbLaunch.state) : { facts: [], waivers: [] };
         await writeBrief(activeRoleSpec, plan, snapshot, overlayPath(projectRoot, id), task, parent, {
-          projectRoot, roleServers, preset, dynamicModels: Boolean(meta?.dynamicModels),
+          projectRoot, roleServers, preset, dynamicModels: meta.dynamicModels !== false,
           facts: bbViewsLaunch.facts, waivers: bbViewsLaunch.waivers,
         });
         // Centrally apply per-role / run Hindsight policy for ALL launch paths (launch, ad-hoc spawn, refresh, fallback).
@@ -150,7 +152,7 @@ async function launchRolePlan(roleSpec, plan, {
           plan.extraEnv = { ...worktreeCargoEnv(runDir, plan.id, true, plan.extraEnv), ...(plan.extraEnv ?? {}) };
         }
         await spawnTerminal(plan, parent);
-        await waitForRole(plan.address);
+        await waitForRole(plan.address, plan.rawExe);
         await delay(800);
         const trimmedTask = oneLine(task);
         const kickoff = trimmedTask
@@ -179,7 +181,7 @@ async function launchRolePlan(roleSpec, plan, {
         return;
       } catch (error) {
         const errMsg = messageOf(error);
-        if (!meta?.dynamicModels || attempt + 1 >= maxAttempts || !QUOTA_LIMIT_RE.test(errMsg)) throw error;
+        if (attempt + 1 >= maxAttempts || !QUOTA_LIMIT_RE.test(errMsg)) throw error;
         if (plan.address) {
           await hc(['kill', plan.address]).catch(() => {});
           await hc(['rm', plan.address]).catch(() => {});
@@ -258,7 +260,8 @@ export async function launch(id, options) {
   const metaPath = join(runDir, 'meta.json');
   const allowHarnessesOpt = options['allow-harnesses'] !== undefined ? [...parseCsvSet(options['allow-harnesses'], normalizeHarness)] : null;
   const allowModelsOpt = options['allow-models'] !== undefined ? [...parseCsvSet(options['allow-models'])] : null;
-  const dynamicModelsOpt = Boolean(options['dynamic-models']);
+  if (options['dynamic-models'] && options['no-dynamic-models']) throw new CliError('Conflicting dynamic model options');
+  const dynamicModelsOpt = options['no-dynamic-models'] ? false : options['dynamic-models'] || !existing ? true : undefined;
   const poNotifyOpt = options['po-notify'] !== undefined ? String(options['po-notify']).trim() : undefined;
   if (poNotifyOpt !== undefined && !['all', 'digest', 'exceptions'].includes(poNotifyOpt)) {
     throw new CliError(`Invalid --po-notify value: ${poNotifyOpt}; expected all, digest, or exceptions`);
@@ -279,6 +282,9 @@ export async function launch(id, options) {
       || !isAbsolute(meta.projectRoot) || !(meta.parent === null || (typeof meta.parent === 'string' && meta.parent))) {
       throw new CliError(`Invalid metadata for run ${runId}`);
     }
+    if (meta.selectedRolesOnly && (!options.roles || (meta.parent && process.env.HC_TERMINAL_ID === meta.parent))) {
+      throw new CliError('Selected roles only; add roles explicitly from the Runs panel');
+    }
     if (meta.presetId !== id) throw new CliError(`Run ${runId} belongs to preset ${meta.presetId}, not ${id}`);
     preset = await readSnapshot(snapshot);
     const pool = meta.modelPool;
@@ -294,13 +300,13 @@ export async function launch(id, options) {
       modelSubstitutions = applied.substitutions;
       modelPoolErrors = applied.errors;
     }
-    if (!options['dry-run'] && (allowHarnessesOpt !== null || allowModelsOpt !== null || (dynamicModelsOpt && !meta.dynamicModels))) {
+    if (!options['dry-run'] && (allowHarnessesOpt !== null || allowModelsOpt !== null || (dynamicModelsOpt !== undefined && dynamicModelsOpt !== meta.dynamicModels))) {
       await mkdir(join(runDir, 'locks'), { recursive: true });
       const synced = await updateRunStateUnderLock(runDir, join(runDir, 'locks'), (latestPreset, latestMeta) => {
         if (!latestMeta) return null;
         const nextMeta = {
           ...latestMeta,
-          ...(dynamicModelsOpt ? { dynamicModels: true } : {}),
+          ...(dynamicModelsOpt !== undefined ? { dynamicModels: dynamicModelsOpt } : {}),
           modelPool: mergeExhaustedPool(latestMeta.modelPool, {
             ...(allowHarnessesOpt !== null ? { allowHarnesses: allowHarnessesOpt } : {}),
             ...(allowModelsOpt !== null ? { allowModels: allowModelsOpt } : {}),
@@ -330,7 +336,7 @@ export async function launch(id, options) {
     }
     meta = {
       runId, presetId: id, projectRoot, parent,
-      ...(dynamicModelsOpt ? { dynamicModels: true } : {}),
+      dynamicModels: dynamicModelsOpt,
       ...(effPoNotify ? { poNotify: effPoNotify } : {}),
       ...(effPeerDelivery ? { peerDelivery: effPeerDelivery } : {}),
       ...(effHindsightWorkers ? { hindsightWorkers: effHindsightWorkers } : {}),
@@ -453,10 +459,13 @@ export async function launch(id, options) {
       }),
     ];
     const selectedTplIds = new Set(selected.flatMap(r => [r.id, r.templateId].filter(Boolean)));
+    if (!existing && options.roles && preset.roles.some(r => r.default && !selectedTplIds.has(r.id))) {
+      meta.selectedRolesOnly = true;
+    }
     const activeSubstitutions = modelSubstitutions.filter(s => selectedTplIds.has(s.roleId));
     const result = {
       runId, presetId: id, projectRoot, parent, runDir, servers, roles,
-      ...(meta.dynamicModels ? { dynamicModels: true } : {}),
+      dynamicModels: dynamicModelsOpt ?? (meta.dynamicModels !== false),
       ...(activeSubstitutions.length ? { modelSubstitutions: activeSubstitutions } : {}),
     };
     if (options['dry-run']) return result;
@@ -535,7 +544,8 @@ export async function launch(id, options) {
     const activeVerifiers = activeRoleList.filter(r => r.verify).map(r => r.id);
     const activeReporters = activeRoleList.filter(isReportRole).map(r => r.id);
     const readyServersList = servers.filter(srv => srv.urls?.length);
-    const otherPresetRoles = await listAllPresetRoles({
+    const protocol = runPoProtocol(preset, meta);
+    const otherPresetRoles = meta.selectedRolesOnly ? [] : await listAllPresetRoles({
       excludePresetId: id, currentPreset: preset, liveRoleIds: activeIdsForGuide,
       allTerminals: allLiveForGuide, projectRoot, runId,
     });
@@ -544,16 +554,15 @@ export async function launch(id, options) {
       verifyRoles: activeRoleList.filter(r => r.verify),
       servers: readyServersList,
       otherPresetRoles,
-      dynamicModels: Boolean(meta.dynamicModels),
-      modelPool: meta.modelPool ?? null,
+      meta,
     });
     const nextHint = buildPoNextHint({ runId, presetId: id, writers: activeWriters, verifiers: activeVerifiers, head: activeWorkflow.head });
     result.poGuide = poGuide;
     result.next = nextHint;
     if (options['notify-parent'] && parent !== null && caller !== parent) {
       const readyRoles = activeRoleList.map(r => `- ${r.id} (${r.address}): ${formatRoleHint(r) || r.id}`);
-      const available = computeAvailableRoles(preset, activeIdsForGuide, allLiveForGuide, runId);
-      const scalable = computeScalableRoles(preset, activeIdsForGuide, activeIdsForGuide, runId);
+      const available = meta.selectedRolesOnly ? [] : computeAvailableRoles(preset, activeIdsForGuide, allLiveForGuide, runId);
+      const scalable = meta.selectedRolesOnly ? [] : computeScalableRoles(preset, activeIdsForGuide, activeIdsForGuide, runId);
       const failedRoles = roles.filter(role => !role.sent).map(role => `- ${role.id}: failed (${role.reason ?? 'unknown'})`);
       const readyServers = readyServersList.map(srv => `- ${srv.id}: ${srv.urls.join(', ')}`);
       const writerExample = activeWriters[0] ?? '<role>';
@@ -591,7 +600,7 @@ export async function launch(id, options) {
         ...(readyServers.length ? ['Servers:', ...readyServers] : []),
         ...(failedRoles.length ? ['Unavailable:', ...failedRoles] : []),
         `PO guide: ${poGuide}`,
-        ...(preset.po ? [`Preset PO protocol: ${preset.po}`] : []),
+        ...(protocol ? [`Preset PO protocol: ${protocol}`] : []),
         `PO dispatch protocol (#${runId}):`,
         (() => {
           const hasWritable = activeRoleList.some(r => !r.readOnly && !r.verify);
@@ -608,7 +617,7 @@ export async function launch(id, options) {
         `2. \`hc-team ready\` auto-routes to verifiers (${activeVerifiers.join(', ') || 'none'}) and notifies you on ready/settled (no relay). Keep roles resident until \`hc-team stop ${runId}\`; close withdrawn slices via \`hc-team close <S#> "<reason>" --run ${runId}\`.`,
         `3. Context & decisions: \`hc-team refresh <role> --run ${runId} --context "<brief>" --json\` for heavy/polluted roles. ${formatDecisionPolicyLine(activeRoleList, runId)} Attach \`--context\`, \`--options\`, \`--recommend\`, \`--resume\` on user choices; dismiss unneeded items via \`--dismiss\`.`,
         ...(activeReporters.length ? [`4. ${reportRule(activeReporters, runId)}`] : []),
-        ...(meta.dynamicModels ? [`Auto-fallback: on quota/rate limit run \`hc-team fallback <role> --run ${runId} --json\` (\`--exhausted-harness <h>\` if provider-wide).`] : []),
+        ...(result.dynamicModels ? [`Auto-fallback: hc-teamd handles quota errors. Check status before manual fallback.`] : []),
         `Live meter & compaction recovery: \`hc-team status ${runId}\` · \`hc-team po-brief --run ${runId}\` (full commands in \`PO.md\`).`,
       ].join('\n');
       try {
@@ -675,7 +684,13 @@ async function replaceRoleSession(targetRoleId, options, { mode = 'fallback' } =
   const oldTerm = inRunLive.find(t => t.labels?.[roleLabel] === targetRoleId)
     ?? inRunAll.findLast(t => t.labels?.[roleLabel] === targetRoleId)
     ?? null;
-  const hasRecordedInstance = Boolean(oldTerm || meta.instanceCommands?.[targetRoleId] || preset.roles.some(r => r.id === targetRoleId));
+  const expected = options['if-quota-at'];
+  const stillExhausted = term => term?.address === expected && term.state === 'live'
+    && ['blocked', 'error'].includes(term.status?.state) && quotaDetail(term.status);
+  if (expected !== undefined && (!isLocal(expected) || meta.dynamicModels === false || !stillExhausted(oldTerm))) {
+    return { skipped: 'No current quota failure at that address' };
+  }
+  const hasRecordedInstance = Boolean(oldTerm || meta.instanceCommands?.[targetRoleId] || (!meta.selectedRolesOnly && preset.roles.some(r => r.id === targetRoleId)));
   if (!hasRecordedInstance) {
     throw new CliError(`Role instance ${targetRoleId} has never been launched in run ${runId}`);
   }
@@ -862,7 +877,7 @@ async function replaceRoleSession(targetRoleId, options, { mode = 'fallback' } =
     const bbRefresh = await readRunBlackboard(runId, { hasParent: parent !== null, persist: false }).catch(() => null);
     const bbRefreshViews = bbRefresh ? blackboardViews(bbRefresh.state) : { facts: [], waivers: [] };
     await writeBrief(updatedRoleSpec, plan, snapshot, overlayPath(projectRoot, presetIdValue), resumeSummary, parent, {
-      projectRoot, roleServers, preset, dynamicModels: Boolean(meta.dynamicModels), continuation,
+      projectRoot, roleServers, preset, dynamicModels: meta.dynamicModels !== false, continuation,
       facts: bbRefreshViews.facts, waivers: bbRefreshViews.waivers,
     });
     const refreshHsEnv = hindsightEnvForMode(resolveRoleHindsightMode(updatedRoleSpec, meta));
@@ -882,7 +897,11 @@ async function replaceRoleSession(targetRoleId, options, { mode = 'fallback' } =
     try {
       await spawnTerminal(stagingPlan, parent);
       plan.address = stagingPlan.address;
-      await waitForRole(plan.address);
+      await waitForRole(plan.address, plan.rawExe);
+      if (expected) {
+        const current = (await listTerminals(runId, { preferBroker: false })).find(t => t.labels?.[roleLabel] === targetRoleId);
+        if (!stillExhausted(current) || current.turn !== oldTerm.turn) throw new CliError('Quota failure changed while staging replacement');
+      }
     } catch (spawnErr) {
       if (stagingPlan.address) {
         await hc(['kill', stagingPlan.address]).catch(() => {});
@@ -980,8 +999,7 @@ async function replaceRoleSession(targetRoleId, options, { mode = 'fallback' } =
       runId, preset: updatedPreset, activeRoles: activeRoleList,
       verifyRoles: activeRoleList.filter(r => r.verify),
       servers: [], otherPresetRoles,
-      dynamicModels: Boolean(updatedMeta?.dynamicModels),
-      modelPool: updatedMeta?.modelPool ?? null,
+      meta: updatedMeta,
     });
     result = {
       runId, roleId: targetRoleId, mode, oldAddress: oldTerm?.address ?? null,
@@ -1033,6 +1051,9 @@ export async function spawnRole(options) {
   const { presetId: presetIdValue, projectRoot, parent } = meta;
   if (self && parent && self.address !== parent) {
     throw new CliError(`Terminal ${self.address} is not the parent of run ${runId}`);
+  }
+  if (meta.selectedRolesOnly && parent && process.env.HC_TERMINAL_ID === parent) {
+    throw new CliError('Selected roles only; add roles explicitly from the Runs panel');
   }
   const preset = await readSnapshot(snapshot);
   const prior = terminals.filter(t => t.labels?.[runLabel] === runId);
@@ -1220,7 +1241,7 @@ export async function spawnRole(options) {
   if (plan.sent) activeRoles.set(id, { ...roleSpec, address: plan.address, worktree: Boolean(plan.worktree) });
   const activeList = [...activeRoles.values()];
   const poGuide = await writePoGuide(runDir, {
-    runId, preset: updatedPreset, activeRoles: activeList, verifyRoles: activeList.filter(r => r.verify), servers: [],
+    runId, meta, preset: updatedPreset, activeRoles: activeList, verifyRoles: activeList.filter(r => r.verify), servers: [],
     otherPresetRoles: await listAllPresetRoles({
       excludePresetId: presetIdValue, currentPreset: updatedPreset, liveRoleIds: new Set(activeRoles.keys()),
       allTerminals: allLive, projectRoot, runId,
@@ -1400,8 +1421,7 @@ export async function tuneRun(runIdArg, options) {
         activeRoles,
         verifyRoles,
         servers: [],
-        dynamicModels: Boolean(meta.dynamicModels),
-        modelPool: meta.modelPool ?? null,
+        meta,
       });
       poGuideRefreshed = true;
     }

@@ -621,6 +621,29 @@ test('Rust hc-teamd production chaos: Herdr restart reconnect, SIGKILL WAL recov
   });
   assert.equal(c2.status, 0, c2.stderr);
 
+  // Startup and status notifications can describe the same exhausted runner.
+  // Duplicate events coalesce; a runner that recovered before dispatch is left alone.
+  const quotaLog = join(box.cwd, 'quota-checks');
+  const quotaHc = join(box.cwd, 'quota-hc');
+  const quotaTeam = join(box.cwd, 'quota-team');
+  const quota = { state: 'error', msg: "429 You've reached your monthly Google AI Ultra allowance in third-party apps." };
+  const terms = ['old', 'new', 'recovered'].map((id, i) => ({ address: 't' + id, state: 'live',
+    status: i === 0 ? quota : { state: 'working' }, labels: { 'hc.team.run': runId, 'hc.team.role': id } }));
+  const stream = [{ terminals: terms }, ...['tnew', 'tnew', 'trecovered', 'trecovered'].map((terminal, i) => ({
+    method: 'event', params: { type: 'status', terminal, data: { status: i === 3 ? { state: 'done' } : quota } },
+  }))];
+  writeFileSync(quotaHc, `#!/bin/sh\ncat <<'EVENTS'\n${stream.map(e => JSON.stringify(e)).join('\n')}\nEVENTS\nexec sleep 15\n`, { mode: 0o755 });
+  writeFileSync(quotaTeam, `#!/bin/sh\necho "$*" >> "${quotaLog}"\n`, { mode: 0o755 });
+  const watcher = spawn(daemonBin, ['--socket', join(box.cwd, 'quota.sock'), '--db', join(box.cwd, 'quota.db'),
+    '--runs-dir', runsDir, '--hc-bin', quotaHc, '--hc-team-bin', quotaTeam], { stdio: 'ignore' });
+  try {
+    for (let i = 0; i < 65 && (!existsSync(quotaLog) || readFileSync(quotaLog, 'utf8').trim().split('\n').length < 2); i++) {
+      await new Promise(r => setTimeout(r, 100));
+    }
+    assert.deepEqual(readFileSync(quotaLog, 'utf8').trim().split('\n').sort(),
+      ['new', 'old'].map(id => `fallback ${id} --run ${runId} --if-quota-at t${id} --json`));
+  } finally { watcher.kill('SIGTERM'); }
+
   // Fake `hc` that crashes once (simulating Herdr restart!) then reconnects with updated snapshot
   const hcCountFile = join(box.cwd, 'hc-boots.txt');
   const fakeHc = join(box.cwd, 'fake-hc-restart.sh');
