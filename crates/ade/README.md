@@ -14,7 +14,7 @@ ade view "$id" --json
 
 - `a/<id>/meta.json`이 현재 버전을 가리킨다. 버전별 원본과 블록 맵은 `a/<id>/v/<n>/{report.ade.md,blocks.json}`에 있다. 블록 범위는 원문 기준 UTF-16 `[start, end)`다. 같은 본문은 같은 제목 아래에서 먼저 연결하고, 각 후보 집합의 개수가 같으면 등장 순서로 구별한다. 어느 블록의 ID를 이어받아야 할지 모호하면 새 ID를 발급한다.
 - `index.tsv`는 헤더에 행 수를 기록한다. 각 행의 열은 `id`, `published_ms`, `metadata`다. `metadata`의 `draft_paths`로 초안의 ID를 찾는다. 인덱스가 없거나 잘렸거나 갱신에 실패하면 `meta.json`과 코멘트 기록으로 목록을 복구한다. 읽을 수 없는 `meta.json`은 경고를 내고 건너뛴다. 발행이나 코멘트 기록이 이미 저장됐다면 인덱스 갱신 실패에도 CLI는 ID를 반환한다.
-- 첫 `list`는 `{live, ended:{rows,next,total}}`, `--after <published_ms>,<id>`를 넘긴 호출은 `{rows,next,total}`을 반환한다. `--scope`는 cwd의 경로 요소 단위 prefix다. `--my-turn`은 결정이 필요하거나 요청이 있는 보고서만 골라, 작성자 활동 상태와 무관하게 `ended`에서 최신순으로 반환한다. `--scope`, `--filter`, `--after`, `--limit`와 함께 쓸 수 있고 `total`은 필터를 통과한 전체 수다. 각 행의 `unseen`은 현재 기기에서 최신 버전을 아직 읽지 않았는지 나타낸다.
+- 첫 `list`는 `{live, ended:{rows,next,total}}`, `--after <cursor>`를 넘긴 호출은 `{rows,next,total}`을 반환한다. 커서는 `<published_ms>,<id>`이고, 앞 페이지가 확인한 보고서로 끝나면 `confirmed:<published_ms>,<id>`다. 직접 만들지 말고 직전 응답의 `next`를 그대로 넘긴다. `--scope`는 cwd의 경로 요소 단위 prefix다. `--my-turn`은 결정이 필요하거나 요청이 있는 보고서만 골라, 작성자 활동 상태와 무관하게 `ended`에서 최신순으로 반환하며, 확인한 보고서는 맨 뒤에 둔다. `--scope`, `--filter`, `--after`, `--limit`와 함께 쓸 수 있고 `total`은 필터를 통과한 전체 수다. 각 행의 `unseen`은 현재 기기에서 최신 버전을 아직 읽지 않았는지, `confirmed`는 최신 버전을 [확인했는지](#확인과-삭제) 나타낸다. 확인한 보고서의 `unseen`은 항상 `false`다.
 - 카드의 `row.face`는 발행할 때 `face.json`에 기록한다. 첫 overview 블록을 카드 크기에 맞게 잘라 담는다. 꺼낼 블록이 없으면 첫 절의 lead를 쓴다. 그것도 없으면 일반 표의 첫 데이터 행(셀은 ` · `로 연결), 첫 목록 항목, 본문의 첫 문장 순으로 찾고, 본문에 쓸 문장이 없으면 결론을 쓴다. `list`는 반환할 행의 face만 읽고, 파일이 없거나 캐시에 기록된 요약 규칙·스키마가 현재와 다르거나 본문이 비어 있으면 같은 버전의 보고서에서 메모리로 다시 만든다. 공개 `row.face`의 스키마 번호와 저장용 캐시 버전은 별개다.
 - `view`는 schema 1이다. 블록·행·mark와 막대 비율을 CLI에서 계산한다. Overview에는 접는 순위를 내보내고, 실제 800 px 예산은 pane 크기를 아는 mod가 적용한다.
 - `publish`는 앱 폴더에 쓰지 않는다. 읽을 수 있는 로컬 이미지는 보고서와 같은 디렉터리 아래에 두고, 독립 Markdown 이미지로 넣는다. `view --cache <dir>`는 본문 이미지 파일을 해당 폴더에 hardlink하거나 복사한다. `src`는 해당 폴더 안의 파일 이름이며 Herdr mod가 앱 상대 경로를 붙인다. `check`도 발행과 같은 이미지·Figure 검사를 실행한다. 읽을 수 없는 이미지는 `image`, 렌더링할 수 없는 Figure는 `figure-fallback`으로 알리며 저장소나 캐시에는 쓰지 않는다. Mermaid 렌더러가 없거나 실패하면 원본 코드를 보여 준다. D2와 Typst는 코드로, SVG는 파일로 보여 준다.
@@ -70,6 +70,20 @@ PATH에 `libwebp_anim`을 지원하는 `ffmpeg`가 있으면 1초 지점의 PNG 
 
 `ask`는 화면에 보이는 글자 기준 36자를 넘으면 `ask-long` 경고가 난다. 행동 하나와 예상 소요 시간을 남긴다. 헤더 필드가 두 번 나오면 두 번째를 지운다. 속성값에 공백이 들어가면 따옴표로 묶는다. `block-unclosed`는 여는 `::kind`에 대응하는 닫는 `::`가 없다는 뜻이다. `patch`의 진단 줄 번호는 전체 보고서가 아닌 교체 텍스트 기준이다. 예전 결론 글자 수 규칙에서 통과했던 발행본은 새 규칙에 걸려도 조회할 수 있으며 `verdict-long` 경고를 표시한다.
 
+## 확인과 삭제
+
+```sh
+ade confirm "$id" --version "$version"         # 확인한 보고서를 목록 뒤로 보낸다
+ade confirm "$id" --version "$version" --undo  # 확인을 취소하고 원래 순서로 되돌린다
+ade delete "$id" --version "$version" --yes    # 저장된 보고서를 영구 삭제한다
+```
+
+`confirm`은 현재 기기에서 해당 버전을 확인했다고 기록한다. `list`는 확인한 보고서를 작성자가 활동 중이어도 `live` 대신 `ended`에 넣고, 확인하지 않은 보고서 뒤에 최신순으로 둔다. `count --unseen`에서도 제외한다. 새 버전이 발행되면 확인 표시가 풀려 원래 순서로 돌아간다. `seen`은 읽음만 기록하고 순서는 바꾸지 않는다.
+
+`delete`는 저장소에 있는 보고서의 모든 버전, 첨부 파일, 코멘트, 결정과 히스토리 기록, 현재 기기의 열람, 확인, 발송 기록을 지운다. 되돌릴 수 없으며 `--yes`가 없으면 실행하지 않는다. 저장소 밖의 원본과 초안 파일은 지우지 않는다.
+
+두 명령 모두 `--version`이 최신 버전과 다르면 아무것도 바꾸지 않고 `report version changed; refresh before retrying` 오류를 낸다. 새 버전을 읽은 뒤 그 버전 번호로 다시 실행한다.
+
 ## 코멘트와 블록 수정
 
 ```sh
@@ -93,7 +107,7 @@ ade count --unseen
 
 댓글 추가·답글·해결·다시 열기·삭제는 `a/<artifact>/comments/`에 기록당 JSON 파일 하나를 추가하고 새 기록 ID를 출력한다. `reply`, `resolve`, `reopen`, `delete`에는 최초 `add`의 스레드 ID를 넘긴다. `comment show <id> --for-agent`와 `deliver claim <id>`에는 원문이나 답글 ID를 넘긴다. 작성자가 종료돼 다른 수신자를 골랐다면 `comment show`에 `--alternate-recipient`를 더하면 원 작성자도 메시지에 표시된다. 전달 메시지에는 코멘트 ID와 답글 명령이 있다. Pin에는 2 KB 이하인 블록의 원문과, stdin으로 패치하면서 답글까지 남기는 명령이(더 큰 블록에는 원문 대신 읽는 명령이), Feedback에는 최신 원본 경로에서 다시 발행하는 명령과 새 경로에 초안을 만드는 `read --to` 명령이 붙는다.
 
-`ade deliver claim <id>`는 실제로 발송하지 않고 해당 기기에서 발송 권한을 선점해 토큰을 출력한다. 보내기 직전에 `ade deliver refresh <id> --token <token>`으로 현재 선점을 갱신한다. 전송 실패가 확인되면 `ade deliver release <id> --token <token>`으로 해제한다. 발송 기록 없이 60초가 지난 선점은 다시 가져올 수 있다. 전송이 수락되면 `ade deliver sent <id>`, 수신이 확인되면 `ade deliver delivered <id>`로 기록한다. 두 상태에서는 선점이나 해제가 다시 성공하지 않는다. 호출자는 선점이 교체됐을 때 다른 호출자의 기록을 바꾸지 않도록 `release`, `sent`, `delivered`에 `--token <token>`을 넘긴다. 열람 버전과 발송 기록은 `.local/`에 따로 둔다. `seen --version`에는 화면에 표시한 버전을 넘긴다. 발행이 먼저 끝나도 표시하지 않은 새 버전까지 읽음으로 처리하지 않는다. 뷰어는 `hc send --json`의 종료 코드와 오류 종류가 발송 전 거절을 함께 나타낼 때에만 선점을 즉시 해제한다: `not_found`(3), `blocked`(9), `status_mismatch`(10), `finished`(11). 연결 끊김, 시간 초과, 알림 파일 쓰기 오류로 발송 여부를 알 수 없으면 선점을 유지한다. 토큰은 로컬 기록만 보호한다. 외부 전송이 선점 만료 뒤에 끝나거나, 전송이 수락된 뒤 `sent`를 기록하기 전에 프로세스가 종료되면, 후속 발송과 중복될 수 있다.
+`ade deliver claim <id>`는 실제로 발송하지 않고 해당 기기에서 발송 권한을 선점해 토큰을 출력한다. 보내기 직전에 `ade deliver refresh <id> --token <token>`으로 현재 선점을 갱신한다. 전송 실패가 확인되면 `ade deliver release <id> --token <token>`으로 해제한다. 발송 기록 없이 60초가 지난 선점은 다시 가져올 수 있다. 전송이 수락되면 `ade deliver sent <id>`, 수신이 확인되면 `ade deliver delivered <id>`로 기록한다. 두 상태에서는 선점이나 해제가 다시 성공하지 않는다. 호출자는 선점이 교체됐을 때 다른 호출자의 기록을 바꾸지 않도록 `release`, `sent`, `delivered`에 `--token <token>`을 넘긴다. 열람 버전, 확인한 버전, 발송 기록은 `.local/`에 따로 둔다. `seen --version`에는 화면에 표시한 버전을 넘긴다. 발행이 먼저 끝나도 표시하지 않은 새 버전까지 읽음으로 처리하지 않는다. 뷰어는 `hc send --json`의 종료 코드와 오류 종류가 발송 전 거절을 함께 나타낼 때에만 선점을 즉시 해제한다: `not_found`(3), `blocked`(9), `status_mismatch`(10), `finished`(11). 연결 끊김, 시간 초과, 알림 파일 쓰기 오류로 발송 여부를 알 수 없으면 선점을 유지한다. 토큰은 로컬 기록만 보호한다. 외부 전송이 선점 만료 뒤에 끝나거나, 전송이 수락된 뒤 `sent`를 기록하기 전에 프로세스가 종료되면, 후속 발송과 중복될 수 있다.
 
 `ade deliver claim <id> --route hc-send|notice-file`은 전송 방식도 선점에 기록한다. `ade deliver status <id> --json`은 저장소를 수정하지 않고 `state`, `token`, `claimed_ms`, `age_ms`, `route`, `comment`를 반환한다. `state`는 `unclaimed`, `claimed`, `sent`, `delivered` 중 하나다. `claimed_ms`는 마지막 선점이나 갱신 시각(Unix 밀리초), `age_ms`는 그 뒤 지난 시간이다. 수락·수신 기록 이후에도 선점 시각은 유지한다. `unclaimed` 상태에서는 `token`, 두 시각 필드, `route`가 모두 `null`이다. 방식 없이 선점했거나 이전 CLI가 만든 기록은 `route: null`이다. `comment`는 `exists`, `resolved`, `outdated`를 담는다. 삭제된 댓글이나 답글은 `exists: false`이고, 알려지지 않은 댓글 ID는 종료 코드 `1`을 반환한다.
 

@@ -85,8 +85,8 @@ export const sectionCursor = (id) => `section:${id}`;
 
 export function splitRows(rows, live, myTurn = false) {
   const result = { live: [], ended: [] };
-  for (const row of [...rows].sort(newestFirst)) {
-    result[!myTurn && live.has(authorKey(row.author)) ? "live" : "ended"].push(row);
+  for (const row of [...rows].sort((a, b) => Number(Boolean(a.confirmed)) - Number(Boolean(b.confirmed)) || newestFirst(a, b))) {
+    result[!row.confirmed && !myTurn && live.has(authorKey(row.author)) ? "live" : "ended"].push(row);
   }
   return result;
 }

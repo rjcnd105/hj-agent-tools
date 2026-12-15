@@ -157,6 +157,22 @@ enum Action {
         #[arg(long)]
         version: u64,
     },
+    /// Move the selected revision to the end on this machine, or restore its priority.
+    Confirm {
+        id: String,
+        #[arg(long)]
+        version: u64,
+        #[arg(long)]
+        undo: bool,
+    },
+    /// Permanently remove a stored report and its history, not external drafts.
+    Delete {
+        id: String,
+        #[arg(long)]
+        version: u64,
+        #[arg(long, required = true)]
+        yes: bool,
+    },
     /// Count artifacts with an unseen current revision.
     Count {
         #[arg(long, required = true)]
@@ -554,7 +570,10 @@ fn parse_asset_flags(specs: &[String]) -> Result<std::collections::BTreeMap<Stri
         let (id, path) = spec
             .split_once('=')
             .with_context(|| format!("invalid --asset `{spec}`; expected id=path"))?;
-        anyhow::ensure!(!id.is_empty() && !path.is_empty(), "invalid --asset `{spec}`");
+        anyhow::ensure!(
+            !id.is_empty() && !path.is_empty(),
+            "invalid --asset `{spec}`"
+        );
         map.insert(id.to_owned(), PathBuf::from(path));
     }
     Ok(map)
@@ -609,7 +628,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 .with_context(|| format!("read {}", file.display()))?;
             let (cleaned, notes) = report::tidy(&src);
             for note in &notes {
-                eprintln!("{}:{}: tidy: {}: {}", file.display(), note.line, note.kind, note.message);
+                eprintln!(
+                    "{}:{}: tidy: {}: {}",
+                    file.display(),
+                    note.line,
+                    note.kind,
+                    note.message
+                );
             }
             write_transformed(&file, output.as_deref(), in_place, &cleaned)?;
         }
@@ -622,9 +647,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let root = store_path(cli.store)?;
             let mut pairs = Vec::with_capacity(entries.len());
             for entry in entries {
-                let (k, v) = entry
-                    .split_once('=')
-                    .with_context(|| format!("invalid assignment `{entry}`; expected name=value"))?;
+                let (k, v) = entry.split_once('=').with_context(|| {
+                    format!("invalid assignment `{entry}`; expected name=value")
+                })?;
                 pairs.push((k.to_owned(), v.to_owned()));
             }
             let state = store::form::fill(&root, &id, &pairs, submit)?;
@@ -756,6 +781,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Action::Log(action) => history_log(cli.store, action)?,
         Action::Deliver(action) => deliver(&store_path(cli.store)?, action)?,
         Action::Seen { id, version } => store::seen(&store_path(cli.store)?, &id, version)?,
+        Action::Confirm { id, version, undo } => {
+            store::confirm(&store_path(cli.store)?, &id, version, undo)?
+        }
+        Action::Delete {
+            id,
+            version,
+            yes: _,
+        } => store::delete(&store_path(cli.store)?, &id, version)?,
         Action::Count { unseen: _ } => {
             println!("{}", store::count_unseen(&store_path(cli.store)?)?)
         }

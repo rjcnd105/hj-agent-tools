@@ -1,11 +1,11 @@
 import { View, div, svg } from "gpui-kit";
-import { h_flex, v_flex, Input, InputState, ScrollHandle } from "gpui-base";
+import { h_flex, v_flex, Input, InputState, Popup, ScrollHandle } from "gpui-base";
 import { agents, appHome, checking, closeOverlay, exec, focused, home, layout, machines, nextCommand, notify,
   panes, pickFolder, props, readTextFile, run, setBadge, setShared, shared, spaces,
   terminals, theme, watchFolder, window, writeTextFile } from "herdr";
 import { mkdir, writeFile } from "fs/promises";
 // Shared helpers are copied beside main.js by `just herdr-mods`.
-import { Scroller } from "./scroller.js";
+import { Scroller, unzoom } from "./scroller.js";
 import { createModConfig, normalizeDir, SETTINGS_REV } from "./mod-config.js";
 import { shownIn } from "./shown.js";
 import declaration from "./settings.js";
@@ -177,6 +177,7 @@ export default class Artifacts extends View {
       this.watchRetryDelay = null;
       this.unseen = 0;
       if (store !== this.location?.store) this.releaseViewer();
+      this.menu = this.reportError = null;
       this.location = { cli, store };
       if (this.role === "grid" && store) {
         this.createInbox();
@@ -299,7 +300,7 @@ export default class Artifacts extends View {
           this.stopWatch();
           return;
         } else {
-          const changed = paths.filter((path) => path === location.store ||
+          const changed = paths.filter((path) => path === location.store || path.endsWith("/.local/confirmed.json") ||
             (!path.startsWith(`${location.store}/.local/`) && !/\/\.local\/(?:claims|seen)(?:\/.*)?$/.test(path)));
           if (!changed.length) continue;
           const viewer = this.viewer;
@@ -371,6 +372,7 @@ export default class Artifacts extends View {
     this.args = args;
     this.pendingRefresh = false;
     if (queryChanged) {
+      this.menu = null;
       this.pages.reset();
       this.requests = 0;
       this.scroller.setTop(0);
@@ -546,6 +548,7 @@ export default class Artifacts extends View {
   key(e, cx) {
     const key = e.keystroke;
     if (key === "escape") { if (!e.is_held) this.back(cx); } // A repeat would go on from the list to the previous tab.
+    else if (this.menu) { cx.stop_propagation(); return; }
     else if (key === "cmd-r") { this.refreshCurrent(cx); cx.notify(); }
     else if (this.settingsOpen || this.filterFocused) return;
     else if (!this.viewer && (key === "/" || e.key_char === "/")) this.filter.focus();
@@ -718,12 +721,15 @@ export default class Artifacts extends View {
         if (width > 0 && height > 0) this.firstCardMs ??= Date.now() - this.firstShownAt;
       }))
       .on_mouse_down("left", stop).on_click((_e, cx) => this.open(row, cx))
-      .on_mouse_down("right", (_e, cx) => {
+      .on_mouse_down("right", (ev, cx) => {
         cx.stop_propagation();
+        if (this.changingReport || this.menu?.deleting) return;
+        this.focusGrid();
         this.cursor = cardCursor(row.id);
-        this.menu = row;
+        this.menu = { row, location: this.location, x: unzoom(ev.local_position.x), y: unzoom(ev.local_position.y) };
         cx.notify();
       })
+      .when(this.menu?.row.id === row.id && !this.menu.deleting, e => e.relative().child(this.cardMenu(t)))
       .child(renderFace(row, this.metrics, t, this.cardVariant))
       .child(v_flex().flex_none().h(CARD_FOOTER_HEIGHT).px(CARD_PAD).py(7).gap(4).border_t_1().border_color(t.border)
         // The ask is the one thing to do, so it carries the same weight as the title.
@@ -745,17 +751,73 @@ export default class Artifacts extends View {
       .child(div().h(m.faceHeight).bg(t.background).flex_none()).child(div().m(CARD_PAD).w(64).h(5).rounded(3).bg(t.border));
   }
 
+  changeReport(menu, cx) {
+    const { row, deleting, location } = menu;
+    if (location !== this.location || this.changingReport) return;
+    this.changingReport = menu;
+    this.reportError = null;
+    const args = ["--store", location.store, deleting ? "delete" : "confirm", "--version", String(row.version),
+      ...(deleting ? ["--yes"] : row.confirmed ? ["--undo"] : []), "--", row.id];
+    cx.spawn(async (cx) => {
+      try {
+        const out = await exec(location.cli, args, { timeout: 15000 });
+        if (out.code !== 0) throw new Error(out.stderr.trim() || `ade exited ${out.code}`);
+        if (deleting) {
+          for (const journal of [this.delivery, this.decisions?.ade]) {
+            if (!journal) continue;
+            const ids = Object.keys(journal.read(location.store)).filter(id => id.startsWith(`${row.id}.`));
+            if (ids.length) journal.cancel(location, ids, cx);
+          }
+        }
+      } catch (error) {
+        if (this.location === location) this.reportError = firstLine(error).includes("version changed")
+          ? "새 버전이 발행됐습니다. 내용을 확인한 뒤 다시 시도하세요."
+          : `${deleting ? "삭제" : "확인 상태 변경"} 실패: ${firstLine(error)}`;
+      } finally {
+        if (this.changingReport === menu) this.changingReport = null;
+        if (this.location === location) this.refresh(cx);
+        cx.notify();
+      }
+    });
+  }
+
   cardMenu(t) {
-    const row = this.menu;
-    const width = Math.min(this.scroller.width || 260, 180);
-    const menuItem = (id, text, action) => div().id(id).h(28).px(8).flex().items_center().rounded(4).cursor_pointer()
-      .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.menu = null; action(cx); cx.notify(); }).child(text);
-    return div().absolute().inset_0().on_mouse_down("left", (_e, cx) => { this.menu = null; cx.notify(); })
-      .child(v_flex().id("artifact-card-menu").absolute().top(36).right(8).w(width).p(4).bg(t.popover)
-        .rounded(6).shadow_lg().border_1().border_color(t.border).text_size(12)
-        .on_mouse_down("left", stop)
-        .child(menuItem("artifact-menu-open", "열기", (cx) => this.open(row, cx)))
-        .when(this.live.has(authorKey(row.author)), (e) => e.child(menuItem("artifact-menu-agent", "에이전트로 이동", () => this.goAgent(row)))));
+    const menu = this.menu, { row, x, y } = menu;
+    const dismiss = (cx) => { if (this.menu === menu) { this.menu = null; cx.notify(); } };
+    const item = (id, text, action, danger = false) => div().id(`artifact-menu-${id}`).h(29).px(9).flex().items_center()
+      .rounded(5).role("button").accessibility_label(text).cursor_pointer().text_color(danger ? t.blocked : t.foreground)
+      .hover(s => s.bg(t.hover)).on_click((_e, cx) => {
+        cx.stop_propagation();
+        if (this.menu !== menu) return;
+        dismiss(cx);
+        action(cx);
+      }).child(text);
+    const list = v_flex().id("artifact-card-menu").w(176).p(5).gap(2).bg(t.popover)
+      .rounded(8).shadow_lg().border_1().border_color(t.border).text_size(12)
+      .on_mouse_down("left", stop).on_mouse_down("right", stop).on_mouse_down_out((_e, cx) => dismiss(cx))
+      .child(item("open", "열기", cx => this.open(row, cx)))
+      .when(this.live.has(authorKey(row.author)), e => e.child(item("agent", "에이전트로 이동", () => this.goAgent(row))))
+      .child(item("confirm", row.confirmed ? "확인 취소" : "읽음 (확인했음)", cx => this.changeReport(menu, cx)))
+      .child(div().h(1).mx(6).my(2).bg(t.border))
+      .child(item("delete", "삭제…", cx => { this.menu = { ...menu, deleting: true }; cx.notify(); }, true));
+    return Popup.new("artifact-card-popup", div().size(1)).absolute().left(x).top(y).anchor("top_left").content(list);
+  }
+
+  deleteDialog(t) {
+    const menu = this.menu, { row } = menu;
+    const close = (cx) => { if (this.menu === menu) { this.menu = null; cx.notify(); } };
+    return div().absolute().inset_0().flex().items_center().justify_center().bg("#00000055")
+      .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); close(cx); }).on_mouse_down("right", stop)
+      .child(v_flex().id("artifact-delete-dialog").w(Math.min(388, (this.scroller.width || 420) - 24))
+        .p(16).gap(10).rounded(10).bg(t.popover).border_1().border_color(t.border).shadow_lg().text_size(13)
+        .on_mouse_down("left", stop).on_mouse_down("right", stop)
+        .child(div().font_semibold().child("보고서를 영구 삭제할까요?"))
+        .child(div().max_h(64).overflow_hidden().child(`${row.title} · v${row.version}`))
+        .child(div().text_color(t.muted).child("저장된 모든 버전과 첨부 파일, 의견, 결정 기록이 삭제됩니다. 외부 원본과 초안은 남습니다. 이 작업은 되돌릴 수 없습니다."))
+        .child(h_flex().justify_end().gap(8)
+          .child(control(t, "artifact-delete-cancel", "취소 (Esc)", "취소", close, { outlined: true }))
+          .child(control(t, "artifact-delete-confirm", "보고서 영구 삭제", div().text_color(t.blocked).font_semibold().child("영구 삭제"),
+            cx => { if (this.menu === menu) { close(cx); this.changeReport(menu, cx); } }, { outlined: true }))));
   }
 
   gridRow(t, row, measureFirst) {
@@ -771,10 +833,10 @@ export default class Artifacts extends View {
           .when(this.cursor === sectionCursor(section), (e) => e.bg(t.selected).text_color(t.foreground))
           .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.cursor = sectionCursor(section); this.focusGrid(); this.fold(section, !this.folded[section], cx); })
           .child(icon(this.folded[section] ? "chevron-right" : "chevron-down", 11))
-          .child(live ? "활성" : "종료").child(div().font_normal().text_color(t.dim).child(String(total))));
+          .child(live ? "활성" : this.sections.ended.some(row => row.confirmed) ? "종료 · 확인했음" : "종료").child(div().font_normal().text_color(t.dim).child(String(total))));
     }
     if (footer) {
-      const message = footer === "artifacts-end" ? `종료 보고서 ${this.pages.total}개를 모두 표시했습니다` : `다음 보고서를 불러오지 못했습니다`;
+      const message = footer === "artifacts-end" ? `보고서 ${this.pages.total}개를 모두 표시했습니다` : `다음 보고서를 불러오지 못했습니다`;
       return h_flex().id(footer).h(height).px(this.metrics.inset).items_center().gap(8).text_size(11)
         .text_color(footer === "artifacts-end" ? t.dim : t.blocked).child(div().min_w(0).truncate().child(message))
         .when(footer !== "artifacts-end", (e) => e.child(control(t, "artifacts-load-retry", "다음 페이지 다시 불러오기", "다시 시도", (cx) => { this.load(false, cx, true); cx.notify(); })));
@@ -918,8 +980,11 @@ export default class Artifacts extends View {
       })
       .track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
       .when(Boolean(this.viewer), (e) => e.on_mouse_down("back", (_e, cx) => { cx.stop_propagation(); this.leave(cx); }))
-      .child(this.header(t)).child(this.body(t, space, cx))
+      .child(this.header(t))
+      .when(Boolean(this.reportError), e => e.child(this.notice(t, this.reportError, "artifact-action-dismiss", "닫기",
+        cx => { this.reportError = null; cx.notify(); })))
+      .child(this.body(t, space, cx))
       .when(Boolean(this.settingsOpen), (e) => e.child(this.settingsView(t)))
-      .when(Boolean(this.menu), (e) => e.child(this.cardMenu(t)));
+      .when(Boolean(this.menu?.deleting), e => e.child(this.deleteDialog(t)));
   }
 }

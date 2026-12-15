@@ -11,6 +11,7 @@ export function renderFace(row, { cardWidth, faceHeight }, t, variant = "rows1")
   const face = cardFace(row);
   const header = h_flex().h(18).flex_none().justify_between().items_center()
     .child(chip(face?.status_label ?? "ade 업데이트", t, statusTone(t, row.status)))
+    .when(row.confirmed === true, e => e.child(div().text_size(11).text_color(t.muted).child("✓ 확인했음")))
     .when(row.unseen === true, (e) => e.child(div().size(6).rounded_full().bg(t.accent)));
   // Three tiers: the title leads, the verdict supports it, the data row sits apart below.
   const out = v_flex().h(faceHeight).px(CARD_PAD).pt(10).gap(4).flex_none().w_full().overflow_hidden()

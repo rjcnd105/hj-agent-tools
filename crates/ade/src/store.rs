@@ -16,10 +16,12 @@ use std::{
 };
 use wait_timeout::ChildExt;
 
+mod attention;
 pub mod comments;
 mod drafts;
 pub mod form;
 pub mod log;
+pub use attention::{confirm, count_unseen, delete, seen};
 pub use drafts::{draft_owner, publish_line};
 
 const REPORT: &str = "report.ade.md";
@@ -1078,8 +1080,9 @@ pub struct ListRow {
     pub row: Row,
     pub face: Face,
     pub unseen: bool,
+    pub confirmed: bool,
 }
-fn list_row(root: &Path, row: Row) -> Result<ListRow> {
+fn list_row(root: &Path, row: Row, confirmed: bool) -> Result<ListRow> {
     let version = root
         .join("a")
         .join(&row.id)
@@ -1095,8 +1098,13 @@ fn list_row(root: &Path, row: Row) -> Result<ListRow> {
         })
         // An orphaned index entry may have lost its source as well; keep the card navigable.
         .unwrap_or_else(|| Face::header(&row.status, &row.title, &row.verdict, row.ask.as_deref()));
-    let unseen = is_unseen(root, &row)?;
-    Ok(ListRow { row, face, unseen })
+    let unseen = !confirmed && attention::is_unseen(root, &row)?;
+    Ok(ListRow {
+        row,
+        face,
+        unseen,
+        confirmed,
+    })
 }
 
 #[derive(Serialize)]
@@ -1149,20 +1157,28 @@ pub fn list(
 ) -> Result<List> {
     ensure!(limit > 0, "--limit must be at least 1");
     let cursor = after
-        .map(|s| -> Result<(u64, &str)> {
-            let (ms, id) = s
+        .map(|s| -> Result<(bool, (u64, &str))> {
+            let tail = s.strip_prefix("confirmed:");
+            let (ms, id) = tail
+                .unwrap_or(s)
                 .split_once(',')
                 .context("--after must be <published_ms>,<id>")?;
             ensure!(id_ok(id), "invalid cursor id");
-            Ok((ms.parse().context("invalid cursor timestamp")?, id))
+            Ok((
+                tail.is_none(),
+                (ms.parse().context("invalid cursor timestamp")?, id),
+            ))
         })
         .transpose()?;
     let _lock = lock(root, false)?;
-    let entries = if _lock.is_some() {
+    let confirmed = attention::Confirmations::load(root)?;
+    let mut entries = if _lock.is_some() {
         index(root)?
     } else {
         vec![]
     };
+    // Stable partition keeps the existing descending key order within each tier.
+    entries.sort_by_key(|e| confirmed.contains(&e.row));
     let live_keys: HashSet<_> = live.split(',').filter(|s| !s.is_empty()).collect();
     let mut live_rows = vec![];
     let mut page = Page {
@@ -1201,32 +1217,34 @@ pub fn list(
         {
             continue;
         }
-        if !my_turn
+        let checked = confirmed.contains(&row);
+        if !checked
+            && !my_turn
             && row
                 .author
                 .key()
                 .is_some_and(|k| live_keys.contains(k.as_str()))
         {
             if cursor.is_none() {
-                live_rows.push(list_row(root, row)?);
+                live_rows.push(list_row(root, row, false)?);
             }
             continue;
         }
         page.total += 1;
-        if cursor.is_some_and(|c| cursor_of(&row) >= c) {
+        if cursor.is_some_and(|c| (!checked, cursor_of(&row)) >= c) {
             continue;
         }
         if page.rows.len() < limit {
-            page.rows.push(list_row(root, row)?);
+            page.rows.push(list_row(root, row, checked)?);
         } else {
             more = true;
         }
     }
     if more {
-        page.next = page
-            .rows
-            .last()
-            .map(|entry| format!("{},{}", entry.row.published_ms, entry.row.id));
+        page.next = page.rows.last().map(|entry| {
+            let prefix = if entry.confirmed { "confirmed:" } else { "" };
+            format!("{prefix}{},{}", entry.row.published_ms, entry.row.id)
+        });
     }
     Ok(if cursor.is_none() {
         List::Initial(Initial {
@@ -1312,42 +1330,6 @@ fn inspect_revision(
         block.id = b.id;
     }
     Ok((source, doc, diagnostics))
-}
-
-pub fn seen(root: &Path, id: &str, observed: u64) -> Result<()> {
-    let dir = artifact(root, id)?;
-    let _lock = lock(root, true)?;
-    let m = read_meta(&dir, id)?;
-    let local = root.join(".local/seen");
-    fs::create_dir_all(&local)?;
-    write_json(&local.join(id), &observed.min(m.row.version))
-}
-
-fn is_unseen(root: &Path, row: &Row) -> Result<bool> {
-    let path = root.join(".local/seen").join(&row.id);
-    match read_json::<u64>(&path) {
-        Ok(version) => Ok(version != row.version),
-        Err(e)
-            if e.downcast_ref::<io::Error>()
-                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
-        {
-            Ok(true)
-        }
-        Err(e) => Err(e),
-    }
-}
-
-pub fn count_unseen(root: &Path) -> Result<usize> {
-    let Some(_lock) = lock(root, false)? else {
-        return Ok(0);
-    };
-    let mut count = 0;
-    for e in index(root)? {
-        if is_unseen(root, &e.row)? {
-            count += 1;
-        }
-    }
-    Ok(count)
 }
 
 pub fn read(root: &Path, id: &str, block: Option<&str>) -> Result<String> {

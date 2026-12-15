@@ -560,6 +560,99 @@ fn a09_seen_marks_the_observed_version_and_list_uses_the_same_local_state() {
 }
 
 #[test]
+fn explicit_confirmation_sorts_after_unconfirmed_across_pages_until_republished() {
+    let c = Case::new("Oldest.");
+    for name in ["B", "C"] {
+        let file = c._tmp.path().join(format!("{name}.ade.md"));
+        fs::write(&file, format!("{HEAD}{name}.\n")).unwrap();
+        pass(&c.run(&["publish", file.to_str().unwrap()]));
+    }
+    let rows = value(&c.run(&["list", "--json"]));
+    let ordered = rows["ended"]["rows"].as_array().unwrap();
+    let ids = ordered
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    for id in &ids[..2] {
+        pass(&c.run(&["confirm", "--version", "1", "--", id]));
+    }
+    assert_eq!(pass(&c.run(&["count", "--unseen"])).trim(), "1");
+    let mut page = value(&c.run(&["list", "--limit", "1", "--json"]))["ended"].take();
+    for (i, id) in [ids[2], ids[0], ids[1]].iter().enumerate() {
+        assert_eq!(page["rows"][0]["id"], *id);
+        assert_eq!(page["rows"][0]["confirmed"], i > 0);
+        assert_eq!(page["rows"][0]["unseen"], i == 0);
+        if i < 2 {
+            page = value(&c.run(&[
+                "list",
+                "--limit",
+                "1",
+                "--json",
+                "--after",
+                page["next"].as_str().unwrap(),
+            ]));
+        }
+    }
+    assert!(page["next"].is_null());
+    pass(&c.run(&["confirm", "--version", "1", "--undo", ids[0]]));
+    assert_eq!(pass(&c.run(&["count", "--unseen"])).trim(), "2");
+    pass(&c.run(&["confirm", "--version", "1", &c.id]));
+    pass(&c.publish("Revised."));
+    fail(
+        &c.run(&["confirm", "--version", "1", &c.id]),
+        "version changed",
+    );
+    assert_eq!(c.row()["confirmed"], false);
+    assert_eq!(c.row()["unseen"], true);
+}
+
+#[test]
+fn permanent_delete_checks_the_version_and_removes_only_the_owned_tree() {
+    let c = Case::new("First.");
+    pass(&c.publish("Second."));
+    pass(&c.run(&["seen", "--version", "2", &c.id]));
+    pass(&c.run(&["confirm", "--version", "2", &c.id]));
+    let other = c._tmp.path().join("keep.ade.md");
+    fs::write(&other, format!("{HEAD}Other.\n")).unwrap();
+    let keep = pass(&c.run(&["publish", other.to_str().unwrap()]))
+        .trim()
+        .to_owned();
+    let delete = |version| c.run(&["delete", "--version", version, "--yes", "--", &c.id]);
+    fail(&c.run(&["delete", "--version", "2", &c.id]), "--yes");
+    fail(&delete("1"), "version changed");
+    assert!(c.file("v/1/report.ade.md").is_file());
+    assert!(c.file("v/2/report.ade.md").is_file());
+    #[cfg(unix)]
+    {
+        let real = c.store.join("saved");
+        fs::rename(c.file(""), &real).unwrap();
+        let link = c.store.join("a").join(&c.id);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        fail(&delete("2"), "not a stored report directory");
+        fs::remove_file(&link).unwrap();
+        fs::rename(&real, &link).unwrap();
+        std::os::unix::fs::symlink(&other, c.file("external")).unwrap();
+    }
+    pass(&delete("2"));
+    assert!(!c.file("").exists());
+    assert!(!c.store.join(".local/seen").join(&c.id).exists());
+    assert_eq!(
+        fs::read_to_string(&c.draft).unwrap(),
+        format!("{HEAD}Second.\n")
+    );
+    assert_eq!(
+        fs::read_to_string(other).unwrap(),
+        format!("{HEAD}Other.\n")
+    );
+    for _ in 0..2 {
+        let list = value(&c.run(&["list", "--json"]));
+        assert_eq!(list["ended"]["total"], 1);
+        assert_eq!(list["ended"]["rows"][0]["id"], keep);
+        fs::write(c.store.join(".index-dirty"), "").unwrap();
+    }
+}
+
+#[test]
 fn a10_patch_checks_the_observed_text_only_for_the_target_block() {
     let c = Case::new("One.\n\nTwo.");
     let a = c.block(0, 0);

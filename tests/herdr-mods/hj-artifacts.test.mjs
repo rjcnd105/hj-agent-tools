@@ -230,7 +230,7 @@ async function gridHarness() {
       return pending;
     };
     export const props = () => state.props, home = () => "/test/home";
-    export const agents = null, closeOverlay = () => {}, exec = null,
+    export const agents = null, closeOverlay = () => {}, exec = (...args) => state.exec(...args),
       layout = () => state.layout, nextCommand = () => state.commands.shift() ?? new Promise(() => {}), pickFolder = null, readTextFile = null,
       run = (...args) => state.runs.push(args), terminals = null, writeTextFile = null;
   `);
@@ -242,18 +242,19 @@ async function gridHarness() {
         if (key === "on_size_change") return fn => { t.resize = fn; return node; };
         if (key === "resize") return t.resize;
         if (key === "recording") return { calls, children };
-        if (key === "child") return (child) => { children.push(child); return node; };
+        if (key === "child" || key === "content") return (child) => { children.push(child); return node; };
         if (key === "when") return (yes, branch) => yes ? branch(node) : node;
         return (...args) => { calls.push([key, ...args]); return node; };
       }});
       return node;
     }
     export const InputState = { new: () => ({ on() {}, blur() {}, release() {} }) };
+    export const Popup = { new: () => v_flex() };
     export const ScrollHandle = { new: () => ({ scroll_to_item() {}, release() {} }) };
     export const div = v_flex, h_flex = v_flex, svg = v_flex, image = null, Input = null;
   `);
   const paths = { herdr: hostModule, "gpui-kit": ui, "gpui-base": ui,
-    "./scroller.js": data("export class Scroller {}"), "./viewer.js": data(`export class Viewer {
+    "./scroller.js": data("export class Scroller {} export const unzoom = x => x;"), "./viewer.js": data(`export class Viewer {
       constructor(row) { this.row = row; }
       attach(_cx, content) { this.content = content; }
       release() { this.released = true; }
@@ -442,16 +443,20 @@ test("the report button updates Dock and toasts while hidden and keeps decision 
   state.shared.clear();
 });
 
-test("a direct open uses the grid's init-owned document even when config finishes before the first layout", async (t) => {
-  const { Grid, state } = await gridHarness();
-  state.props = { store: "/fixture", open: "first" };
+function stubLocalStorage(t) {
   const priorStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   Object.defineProperty(globalThis, "localStorage", { value: { getItem: () => null }, configurable: true });
   t.after(() => {
-    delete state.props;
     if (priorStorage) Object.defineProperty(globalThis, "localStorage", priorStorage);
     else delete globalThis.localStorage;
   });
+}
+
+test("a direct open uses the grid's init-owned document even when config finishes before the first layout", async (t) => {
+  const { Grid, state } = await gridHarness();
+  state.props = { store: "/fixture", open: "first" };
+  stubLocalStorage(t);
+  t.after(() => { delete state.props; });
   const mounts = [], tasks = [];
   let initializing = true;
   const cx = {
@@ -650,6 +655,81 @@ test("watch refreshes same-version history and comments only for the open report
   assert.deepEqual(checks.at(-1), [location, true]);
   grid.stopWatch();
   await tasks[1];
+});
+
+test("a confirmed card follows older unconfirmed reports even while its author is live", () => {
+  const checked = { ...all[0], confirmed: true };
+  assert.deepEqual(splitRows([checked, all[1], all[3]], live), {
+    live: [all[1]], ended: [all[3], checked],
+  });
+});
+
+async function cardActions(t) {
+  stubLocalStorage(t);
+  const { Grid, state } = await gridHarness();
+  const row = all[1];
+  const calls = [], tasks = [];
+  const { space, exec } = state;
+  t.after(() => Object.assign(state, { space, exec }));
+  state.space = { active: true, tabs: [] };
+  state.exec = (cli, args) => { calls.push([cli, ...args]); return { code: 0 }; };
+  const cx = { notify() {}, stop_propagation() {}, spawn(fn) { tasks.push(fn(cx)); } };
+  const grid = Object.assign(new Grid(), {
+    role: "grid", p: {}, onPane: false, live, metrics: gridMetrics(960), scroller: { width: 960 },
+    location: { store: "/reports", cli: "/tools/ade" }, pages: loaded(),
+    syncConfig() {}, syncWatch() {}, focusGrid() {}, header() {},
+    body(theme) { return this.card(theme, this.pages.rows.get(row.id)); },
+  });
+  function find(node, id) {
+    if (!node?.recording) return;
+    const { calls, children } = node.recording;
+    if (calls.some(([key, value]) => key === "id" && value === id)) return calls;
+    for (const child of children) {
+      const match = find(child, id);
+      if (match) return match;
+    }
+  }
+  const lookup = id => find(grid.render(cx), id);
+  async function click(id) {
+    const handler = lookup(id)?.find(([key]) => key === "on_click")?.[1];
+    assert.ok(handler, `expected a clickable ${id}`);
+    handler({}, cx);
+    await Promise.all(tasks.splice(0));
+  }
+  function choose(action) {
+    const card = lookup(`artifact-card-${row.id}`);
+    const right = card.find(([key, button]) => key === "on_mouse_down" && button === "right")?.[2];
+    assert.ok(right, "card accepts a right click");
+    right({ local_position: { x: 20, y: 32 } }, cx);
+    return click(`artifact-menu-${action}`);
+  }
+  return { calls, choose, click, lookup, row, rows: grid.pages.rows };
+}
+
+test("the card menu confirms the selected version and undoes a confirmed report", async t => {
+  const { calls, choose, row, rows } = await cardActions(t);
+  await choose("confirm");
+  rows.set(row.id, { ...row, confirmed: true });
+  await choose("confirm");
+  assert.deepEqual(calls, [
+    ["/tools/ade", "--store", "/reports", "confirm", "--version", String(row.version), "--", row.id],
+    ["/tools/ade", "--store", "/reports", "confirm", "--version", String(row.version), "--undo", "--", row.id],
+  ]);
+});
+
+test("card deletion waits for confirmation, cancels cleanly and never targets a newer publication", async t => {
+  const { calls, choose, click, lookup, row, rows } = await cardActions(t);
+  await choose("delete");
+  assert.deepEqual(calls, []);
+  await click("artifact-delete-cancel");
+  assert.equal(lookup("artifact-delete-dialog"), undefined);
+  assert.deepEqual(calls, []);
+
+  await choose("delete");
+  assert.deepEqual(calls, []);
+  rows.set(row.id, { ...row, version: row.version + 1 });
+  await click("artifact-delete-confirm");
+  assert.deepEqual(calls, [["/tools/ade", "--store", "/reports", "delete", "--version", String(row.version), "--yes", "--", row.id]]);
 });
 
 test("M3: a face-less card keeps the row ask", async () => {
