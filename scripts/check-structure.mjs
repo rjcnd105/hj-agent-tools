@@ -207,8 +207,25 @@ function checkMarkdownPointers(relPath, violations) {
   return lines;
 }
 
+// Claude Code always loads these files from a plugin's root, and no manifest field turns that off.
+const PLUGIN_ROOT_AUTOLOADS = ['.mcp.json', '.lsp.json'];
+
+function checkPluginRootLeaks(violations) {
+  const marketplace = JSON.parse(readFileSync(resolve(ROOT, '.claude-plugin/marketplace.json'), 'utf8'));
+  if (!marketplace.plugins.some(plugin => resolve(ROOT, plugin.source) === ROOT)) return;
+  for (const file of PLUGIN_ROOT_AUTOLOADS) {
+    if (!existsSync(resolve(ROOT, file))) continue;
+    violations.push({
+      kind: 'plugin-root-leak',
+      file,
+      message: `${file} at the repository root ships with the Claude plugin to every project; keep it in the project it serves`,
+    });
+  }
+}
+
 function run() {
   const violations = [];
+  checkPluginRootLeaks(violations);
   const rgFiles = execFileSync('rg', ['--files'], { cwd: ROOT, encoding: 'utf8' })
     .split('\n')
     .filter(Boolean);

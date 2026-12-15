@@ -90,6 +90,7 @@ For a gpui-kit API, read its source under `~/.cache/hj-desk/gpui-kit`. UI spacin
 
 - `--demo` (or `HJ_DESK_DEMO=1`) opens the app on in-memory Trackers, Forges and a sandbox git repository. It calls no live service.
 - `sh crates/hj-desk/e2e/bundle.sh` builds `crates/hj-desk/e2e/build/HjDesk.app` with its own bundle id, apart from the installed app. `npm test` in `crates/hj-desk/e2e` builds it and runs `tests/*.e2e.ts` against `--demo`.
+- The e2e MCP server is opt-in. From the repository root, start `claude --mcp-config crates/hj-desk/e2e/mcp.json`. Do not register it in a root `.mcp.json`: the repository root is also the Claude plugin root, so that file ships to every project.
 - To try real settings safely, pass a throwaway file: `--config <path>` or `HJ_DESK_CONFIG=<path>`.
 - The installed app in `~/Applications` and `~/.config/hj-desk/config.json` belong to the owner. Leave both alone; build and run only the e2e bundle.
 
