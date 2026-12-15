@@ -57,8 +57,8 @@ export function typed(value, id, t, { size = 13, color = t.foreground, weight = 
 const identify = (node, ctx, id) => ctx.face ? node : node.id(id);
 const rowId = (ctx, index) => `${ctx.id}-row-${index}`;
 const rowPanel = (ctx, index) => identify(h_flex(), ctx, rowId(ctx, index)).items_start().min_w(0);
-const ruler = (ctx, node) => node.when(ctx.ruler === true && !ctx.overview && !ctx.face,
-  (e) => e.hover((s) => s.bg(ctx.t.raised)));
+const ruler = (ctx, node) => node.when((ctx.ruler || ctx.decorateBlock) && !ctx.overview && !ctx.face,
+  (e) => e.hover((s) => s.bg(ctx.ruler ? ctx.t.raised : highlightFill(ctx.t.foreground, ctx.t.hover, "0b"))));
 const pinRow = (ctx, index, node) => ctx.decorateRow && !ctx.overview && !ctx.face
   ? ctx.decorateRow(ctx.blockId, index, ruler(ctx, node)) : ruler(ctx, node);
 const text = (ctx, value, part, style) => typed(value, `${ctx.id}-${part}`, ctx.t,

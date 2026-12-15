@@ -55,7 +55,7 @@ export function element(type = 'div', source) {
     return (...args) => {
       if (spec.attached) throw Error('cannot change attached element: ' + spec.id);
       if (method === 'id') spec.id = args[0];
-      else if (method === 'child') append(args[0]);
+      else if (method === 'child' || method === 'content') append(args[0]);
       else if (method === 'children') args[0].forEach(append);
       else if (method === 'when' && args[0]) return args[1](node);
       else if (method.startsWith('on_')) spec.events.set(method, args.at(-1));
@@ -67,6 +67,7 @@ export function element(type = 'div', source) {
 }
 export const div = () => element(), h_flex = div, v_flex = div, image = div, Button = { new: (id) => element('button').id(id) }, PathBuilder = { stroke: div, fill: div };
 export const TextView = { markdown: (id, text) => element('markdown', text).id(id) };
+export const Popup = { new: (id, trigger) => element('popup').id(id).child(trigger) };
 export const Textarea = { new: () => element('textarea') };
 export const TextareaState = { new: ({ value }) => {
   const box = { handlers: {}, value: () => value, set_value: (s) => { value = s; },
@@ -93,6 +94,45 @@ const t = new Proxy({}, { get: (_, token) => String(token) });
 const id = (key) => `sample.${key.toString(16).padStart(32, "0")}`;
 const [first, other, question, issued, revision, ask, qaAsk, oldPin, loose, anchored, orphan] =
   Array.from({ length: 11 }, (_, i) => id(i + 1));
+
+test("report quick questions stay out of flow and right-click sends only to the targeted decision row", async () => {
+  const h = harness(withDecision());
+  const block = h.model.decisions[0].report.block;
+  const draw = () => h.c.decorate(t, block, null, div().id("card")
+    .child(h.c.decorate(t, block, 0, div().id("option"))));
+  let ui = draw();
+  assert.ok(!texts(ui).includes("근거"));
+  const press = (id) => find(draw(), id).events.get("on_mouse_down")({ local_position: { x: 75, y: 22 } }, h.cx);
+  press("option");
+  ui = draw();
+  assert.deepEqual(texts(ui).filter(s => s !== "+" && !s.startsWith("◆")),
+    ["질문·의견 남기기", "이해 안 됨", "더 깊게 설명", "예시 보여줘", "근거 확인"]);
+  const popup = nodes(ui).find(n => n.type === "popup");
+  assert.deepEqual(popup.styles.get("left"), [75]);
+  assert.deepEqual(popup.styles.get("top"), [22]);
+  assert.ok(popup.styles.has("absolute"));
+  assert.equal(h.calls.length, 0);
+  assert.equal(h.c.escape(h.cx), true);
+  assert.ok(!find(draw(), "pin-menu"));
+  press("card");
+  find(draw(), "pin-menu").events.get("on_mouse_down_out")({}, h.cx);
+  assert.ok(!find(draw(), "pin-menu"));
+  press("card");
+  const outside = find(draw(), "pin-menu").events.get("on_mouse_down_out");
+  press("option");
+  outside({}, h.cx); // A late outside event from the old menu must not dismiss the new one.
+  hit(draw(), "pin-menu-3", h.cx);
+  await h.settle();
+  assert.equal(h.calls.length, 1);
+  assert.ok(h.calls[0].argv.includes("--block=" + block));
+  assert.ok(h.calls[0].argv.includes("--row=0"));
+  assert.ok(h.calls[0].argv.includes("--prompt=근거"));
+  assert.ok(!find(draw(), "pin-menu"));
+  press("card");
+  hit(draw(), "pin-menu-compose", h.cx);
+  assert.deepEqual(h.c.editor.target.anchor, { block });
+  assert.equal(h.calls.length, 1);
+});
 
 function fixture() {
   const model = golden("history");

@@ -48,6 +48,7 @@ export function element(type = "div", source) {
 }
 export const div = () => element(), h_flex = div, v_flex = div, image = div;
 export const Button = { new: (id) => element("button").id(id) };
+export const Popup = { new: (id, trigger) => element("popup").id(id).child(trigger) };
 export const PathBuilder = { stroke: div, fill: div };
 export const TextView = { markdown: (id, text) => element("markdown", text).id(id) };
 export const Textarea = { new: () => element("textarea") };

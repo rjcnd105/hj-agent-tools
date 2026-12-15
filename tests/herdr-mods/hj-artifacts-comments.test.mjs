@@ -79,7 +79,7 @@ async function commentsHarness() {
       return {code: 0, stdout: JSON.stringify(state.report)};
     };
     export class View {}
-    export const div = null, h_flex = null, v_flex = null, Textarea = null;
+    export const div = null, h_flex = null, v_flex = null, Textarea = null, Popup = null;
     export const TextareaState = { new: ({value}) => ({
       value: () => value, set_value: (text) => { value = text; },
       set_auto_grow() {}, on() {}, blur() {}, release() {},

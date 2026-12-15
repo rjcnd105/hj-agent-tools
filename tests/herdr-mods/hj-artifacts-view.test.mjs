@@ -645,11 +645,12 @@ test("replacing a report must not release the tab's retained document while an o
 
 test("an open pin is marked in the margin and its thread card stays beside the text it belongs to", async () => {
   const base = new URL("../../herdr/hj-artifacts/", import.meta.url);
-  const ui = data(`export * from "${host}"; export const Textarea = null, TextareaState = null;`);
+  const ui = data(`export * from "${host}"; export const Textarea = null, TextareaState = null, Popup = null;`);
   const { Comments } = await import(data(readFileSync(new URL("comments.js", base), "utf8")
     .replace(/from "gpui-(kit|base)"/g, `from "${ui}"`)
     .replace('from "herdr"', `from "${data("export const exec = null, terminals = () => [];")}"`)
     .replace('from "./agent-delivery.js"', `from "${new URL("../lib/agent-delivery.js", base).href}"`)
+    .replace('from "./scroller.js"', `from "${data("export const unzoom = n => n;")}"`)
     .replace('from "./blocks.js"', `from "${blocksModule}"`)
     .replace('from "./comment-delivery.js"', `from "${data("export const canRetryDelivery = () => false, deliveryRecoveryAt = () => null, needsDeliveryStatus = () => false;")}"`)
     .replace('from "./history-model.js"', `from "${new URL("history-model.js", base).href}"`)

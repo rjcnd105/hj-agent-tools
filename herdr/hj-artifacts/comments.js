@@ -1,5 +1,6 @@
 import { div } from "gpui-kit";
-import { h_flex, Textarea, TextareaState, v_flex } from "gpui-base";
+import { h_flex, Popup, Textarea, TextareaState, v_flex } from "gpui-base";
+import { unzoom } from "./scroller.js";
 import { exec, terminals } from "herdr";
 import { deliveryActionState } from "./agent-delivery.js";
 import { label, markdown, tone } from "./blocks.js";
@@ -15,6 +16,7 @@ const firstLine = (error) => String(error?.message ?? error).trim().split(/\r?\n
 const sendLabel = "보내기 ⌘↵";
 const filters = { All: "전체", Feedback: "의견", Pins: "핀", Choices: "선택", Questions: "질문" };
 const historyPrompt = { choice: "왜", qa: "더 쉽게" };
+const menuLabels = { "더 깊게": "더 깊게 설명", "예시": "예시 보여줘", "근거": "근거 확인" };
 const lineClamp = (node, size, lines) => node.max_h((size + 5) * lines).overflow_hidden();
 const clock = (ms) => {
   const date = new Date(ms), two = (n) => String(n).padStart(2, "0");
@@ -145,6 +147,7 @@ export class Comments {
   }
   syncModel(model) {
     if (this.model === model) return;
+    if (this.model?.version !== model.version) this.pinMenu = null;
     this.model = model;
     this.projection = pinModel(model);
     this.history = historyModel(model, this.projection);
@@ -333,6 +336,7 @@ export class Comments {
     this.notify(cx);
   }
   escape(cx) {
+    if (this.pinMenu) { this.pinMenu = null; this.notify(cx); return true; }
     if (this.direct) { this.closeDirect(cx); return true; }
     if (this.historyArmed) { this.clearHistoryArm(cx); return true; }
     if (this.editor) { this.endEdit(cx); return true; }
@@ -342,6 +346,7 @@ export class Comments {
     return false;
   }
   limitCursor(blocks) {
+    this.pinMenu = null;
     if (!blocks.some((block) => block.id === this.cursor)) this.cursor = null;
     if (this.selection && !blocks.some((block) => block.id === this.selection.anchor.block)) this.selection = null;
   }
@@ -742,6 +747,31 @@ export class Comments {
     if (this.editor?.target.id === thread.id && this.editorSide === sidebar) entry.child(this.boxView(this.editor, t, `${scope}-${thread.id}`, (cx) => this.endEdit(cx)));
     return entry;
   }
+  pinMenuView(t, menu) {
+    const { target, x, y } = menu;
+    const dismiss = (cx) => {
+      if (this.pinMenu !== menu) return;
+      this.pinMenu = null;
+      this.notify(cx);
+    };
+    const item = (id, text, act) => h_flex().id(`pin-menu-${id}`).w_full().h(29).px(9).items_center()
+      .role("button").accessibility_label(text).rounded(5).cursor_pointer().hover(s => s.bg(t.hover))
+      .on_click((_ev, cx) => {
+        cx.stop_propagation();
+        if (this.pinMenu !== menu) return;
+        dismiss(cx);
+        if (!this.busy) act(cx);
+      }).child(text);
+    const list = v_flex().id("pin-menu").w(166).p(5).gap(2).rounded(8).bg(t.popover)
+      .border_1().border_color(t.border).shadow_lg().text_size(12).text_color(t.foreground)
+      .on_mouse_down("left", stop).on_mouse_down("right", stop)
+      .on_mouse_down_out((_ev, cx) => dismiss(cx))
+      .child(item("compose", "질문·의견 남기기", cx => this.addPin(target.block, target.row, cx, target)))
+      .child(div().h(1).mx(6).my(2).bg(t.border))
+      .children(PROMPTS.map((prompt, i) => item(i, menuLabels[prompt] ?? prompt,
+        cx => this.pinPrompt(target.block, prompt, cx, target))));
+    return Popup.new("pin-menu-popup", div().size(1)).absolute().left(x).top(y).anchor("top_left").content(list);
+  }
   decorate(t, block, row, content, { hidePrompts = false } = {}) {
     const anchor = { block, row }, slot = anchorSlot(anchor), target = this.anchor(block, row);
     const locationId = `${block}${row == null ? "" : `-row-${row}`}`;
@@ -764,6 +794,17 @@ export class Comments {
           tooltip: pin.kind === "highlight" ? "형광펜 표시 열기·닫기" : pin.resolved ? "해결된 핀" : "핀 열기·닫기" })))
       .when(logCount > 0, (e) => e.child(commentControl(t, `history-block-${block}`, logCount === 1 ? "◆" : `◆${logCount}`,
         (cx) => this.filterHistoryBlock(block, cx), { active: this.historyBlockFilter === block, color: t.accent, tooltip: "이 블록의 히스토리" })));
+    if (!hidePrompts) {
+      // Stop at the innermost row. Its parent block must not replace the wire row with a block pin.
+      content.on_mouse_down("right", (ev, cx) => {
+        cx.stop_propagation();
+        if (this.busy) return;
+        const point = ev.local_position;
+        this.pinMenu = { slot, target, x: unzoom(point?.x ?? 0), y: unzoom(point?.y ?? 0) };
+        this.notify(cx);
+      });
+      if (this.pinMenu?.slot === slot) content.relative().child(this.pinMenuView(t, this.pinMenu));
+    }
     const body = v_flex().flex_1().min_w(0).gap(4).child(content)
       .when(Boolean(selected), (e) => {
         const preview = target.quote.length > 36 ? `${target.quote.slice(0, 36)}…` : target.quote;
@@ -783,10 +824,6 @@ export class Comments {
       })
       .children(expanded.map((pin) => this.threadView(pin, t, "inline")))
       .when(Boolean(editor), (e) => e.child(this.boxView(this.editor, t, locationId, (cx) => this.endEdit(cx))));
-    if (row == null && !hidePrompts && !selected) body.child(h_flex().flex_wrap().gap(2)
-      .children(PROMPTS.map((prompt, i) =>
-        commentControl(t, `pin-prompt-${block}-${i}`, prompt, !this.busy ? (cx) => this.pinPrompt(block, prompt, cx) : null,
-          { tooltip: "이 요청을 핀으로 남기기", color: t.dim, size: 20 }))));
     return h_flex().id(`comment-anchor-${locationId}`).w_full().min_w(0).flex_none().items_stretch().child(rail).child(body);
   }
   recipientView(t) {
