@@ -204,8 +204,50 @@ test("keyboard and pointer share a preview; Enter answers once and advances with
   assert.deepEqual(ui.closed, ["win"]);
 });
 
+for (const activate of ["button", "r"]) {
+  test("direct reply " + activate + " focuses only the matching live chat with no send or submission", async () => {
+    const recipient = { ...ade.recipient, machine: "remote" };
+    const card = { ...ade, recipient };
+    const ui = await windowFor([card]);
+    ui.agents.push({ ...ui.agents[0], ...recipient, status: "done" });
+    const before = ui.calls.length;
+    if (activate === "button") ui.click(`full-${card.key}-reply`);
+    else ui.key("r");
+    await ui.flush();
+    assert.deepEqual(ui.runs, [["agent.focus", { terminal: "remote/" + recipient.address }]]);
+    assert.ok(!ui.nodes.has(`full-${card.key}-reply-popup`));
+    assert.ok(!ui.inbox.view.draft);
+    assert.ok(ui.inbox.focusTimer.canceled, "deferred focus cannot steal the cursor back");
+    assert.equal(ui.calls.length, before);
+    assert.equal(ui.outputs.length, 0);
+    assert.equal(ui.inbox.view.snapshot.counts.open, 1);
+  });
+}
+
+test("an ended, recycled, offline or shell terminal leaves a local answer editor", async () => {
+  for (const change of [{ state: "finished" }, { created_ms: 42 }, { machine: "off" }, { program: { shell: true } }]) {
+    const card = change.machine ? { ...ade, recipient: { ...ade.recipient, machine: "off" } } : ade;
+    const ui = await windowFor([card]);
+    Object.assign(ui.agents[0], change);
+    ui.click(`full-${card.key}-reply`);
+    assert.ok(ui.nodes.has(`full-${card.key}-reply-popup`));
+    assert.ok(ui.nodes.has("text:에이전트 연결 없음 · 답변 저장"));
+    assert.equal(ui.runs.length, 0);
+    assert.equal(ui.outputs.length, 0);
+  }
+  const ui = await windowFor([ade]);
+  ui.agents.length = 0;
+  ui.key("r");
+  ui.inbox.view.draft.input.text = "나중에 전달";
+  ui.click(`full-${ade.key}-submit`);
+  await ui.flush();
+  assert.ok(ui.calls.some(args => args.includes("answer") && args.includes("--text=나중에 전달")));
+  assert.equal(ui.outputs.length, 0);
+});
+
 test("failed save preserves input, revised question cancels stale preview; snooze never writes an answer", async () => {
   const ui = await windowFor([ade, proceed, action]);
+  ui.agents.length = 0;
   ui.key("r");
   const input = ui.inbox.view.draft.input;
   input.text = "직접 입력";
@@ -557,6 +599,7 @@ test("extra actions open at the pointer in a floating layer and leave the action
   const buttons = () => [...ui.nodes.keys()].filter(k => k.startsWith(prefix + "-") &&
     /-(choose|reply|snooze|dismiss|explain|terminal|report)$/.test(k));
   const original = buttons();
+  ui.agents.length = 0;
   const open = id => {
     ui.nodes.get(id).press({ local_position: { x: 23, y: 9 } }, ui.cx);
     ui.click(id);
@@ -603,6 +646,7 @@ test("panel mouse back and ⌘[ unwind the picker or editor, then restore the sa
   const scroll = ui.inbox.scroll;
   ui.inbox.project = ade.source.project_root;
   ui.click(`item-${ade.key}`);
+  ui.agents.length = 0;
   ui.key("r");
   back();
   assert.equal(ui.inbox.view.draft, null);

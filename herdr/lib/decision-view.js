@@ -72,7 +72,7 @@ export function renderDecisionCard(card, opts = {}) {
   } else if (open && card.kind === "action" && onConfirm) {
     action("done", "해결", (_card, cx) => onConfirm(null, cx), true);
   }
-  if (editable) action("reply", "직접 답변", onReply);
+  if (editable) action("reply", open ? "직접 답변" : "답변 수정", onReply);
   if (open && !card.missing) action("snooze", "미루기", onSnooze);
   if (open && editable) action("dismiss", "제외", onDismiss);
   if (card.state === "answered" && answer?.delivery) {

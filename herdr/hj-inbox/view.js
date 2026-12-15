@@ -7,7 +7,7 @@ import { createModConfig, normalizeDir, SETTINGS_REV } from "./mod-config.js";
 import declaration from "./artifacts-settings.js";
 import { addressOf, recipientKey } from "./agent-delivery.js";
 import { createDecisionDeliveries } from "./comment-delivery.js";
-import { cardsForParent } from "./decision-card.js";
+import { cardsForParent, recipientFor } from "./decision-card.js";
 import { createDecisionInbox } from "./decision-inbox.js";
 import { renderDecisionCard } from "./decision-view.js";
 
@@ -78,7 +78,8 @@ function control(t, id, text, click, primary = false) {
 }
 
 export class InboxView {
-  constructor({ focus, onDone, onChange } = {}) {
+  constructor({ focus, onDone, onChange, onChat } = {}) {
+    this.onChat = onChat;
     this.onChange = onChange;
     this.focus = focus;
     this.onDone = onDone;
@@ -163,6 +164,16 @@ export class InboxView {
     if (this.busy || checking()) return;
     this.clear();
     if (card.state === "open") this.client.markSeen(card, cx);
+    // A chat handoff is navigation, not a submitted answer. Re-check the
+    // session at activation; a recycled address must never receive focus.
+    if (type === "reply" && card.state === "open" && !sameQuestion(this.pausedReply?.card, card)) {
+      const target = recipientFor(card, liveAgents(card))?.recipient;
+      if (target) {
+        this.onChat?.();
+        run("agent.focus", { terminal: addressOf(target) });
+        return;
+      }
+    }
     const draft = this.draft = { card, type, choice };
     if (type === "reply") {
       draft.input = InputState.new({ placeholder: "답변을 입력하세요" });
@@ -340,7 +351,9 @@ export class InboxView {
     const { type, input } = draft;
     const recipients = picker || type === "retry";
     const heading = picker ? (picker.error || "질문을 보낼 에이전트") :
-      { retry: "답변을 받을 에이전트", dismiss: "결정함에서 제외할까요?", action: "해결했나요?", reply: "직접 답변", snooze: "언제 다시 볼까요?" }[type];
+      { retry: "답변을 받을 에이전트", dismiss: "결정함에서 제외할까요?", action: "해결했나요?",
+        reply: draft.card.state !== "open" ? "답변 수정" : recipientFor(draft.card, liveAgents(draft.card))
+          ? "직접 답변" : "에이전트 연결 없음 · 답변 저장", snooze: "언제 다시 볼까요?" }[type];
     const row = v_flex().id(prefix + "-menu").w(recipients || input ? 278 : 198).p(5).gap(2)
       .rounded(8).border_1().border_color(t.border).bg(t.popover).shadow_lg()
       .text_color(t.foreground).text_size(12).on_mouse_down("left", (_e, cx) => cx.stop_propagation())

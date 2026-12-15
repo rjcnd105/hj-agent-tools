@@ -54,6 +54,7 @@ export default class Inbox extends View {
         } else if (!current && snapshot.historyLoaded) this.view.clear();
       },
       focus: () => this.handle?.focus(),
+      onChat: () => this.focusTimer?.cancel(),
       onDone: (card, cx) => {
         this.detail = false;
         if (card.state !== "open") {

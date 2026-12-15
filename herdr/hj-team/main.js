@@ -237,7 +237,10 @@ export default class Team extends View {
     this.error = null;
     const p = props();
     if (!p?.dialog || p.dialog === "run-flow") {
-      this.inbox = new InboxView({ focus: () => this.focusHandle?.focus() });
+      this.inbox = new InboxView({
+        focus: () => this.focusHandle?.focus(),
+        onChat: () => this.focusTimer?.cancel(),
+      });
       this.sliceBoards = new Map();
       this.runPresets = new Map();
       this.runMetas = new Map();

@@ -1139,7 +1139,7 @@ async function mockTeamView() {
         calls.push({ bin, args });
         return responder(args);
       },
-      focused: () => null, hc: async () => ({ code: 0 }), home: () => "/Users/test", layout: () => ({}),
+      focused: () => null, hc: async () => ({ code: 0 }), home: () => "/Users/test", layout: () => ({}), machines: () => [],
       openOverlay: value => opened.push(value), panes: () => [], props: () => currentProps,
       readTextFile: async () => null, run: (command, args) => calls.push({ command, args }), setShared: (key, value) => store.set(key, value),
       settings: () => ({ font_family: "mono" }), shared: key => store.get(key), spaces: () => [], terminals: () => currentTerminals,

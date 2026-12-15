@@ -59,7 +59,9 @@ The inbox has three tabs:
 
 Open a card to see the question, its background, the recommendation, the source and what each option gains, costs and changes. In the side panel, **‹ 목록** returns to the filtered list.
 
-Follow-up actions (including snooze, dismiss, reply and recipient selection) and scope filters open above the card at the pointer, or next to their button when using the keyboard. Click outside to close without submitting. Reopening a reply on the same question restores text put aside this way during the session.
+**직접 답변** (R) focuses the original live agent’s chat without pasting text or submitting an answer. The card stays open until the answer is recorded. If that session ended or is disconnected, write your answer in the popup instead. It stays in **전달 대기** until delivered. A saved draft reopens in the popup, as does **답변 수정** for an existing answer.
+
+Follow-up actions (including snooze, dismiss, offline reply and recipient selection) and scope filters open above the card at the pointer, or next to their button when using the keyboard. Click outside to close without submitting. Reopening a reply on the same question restores text put aside this way during the session.
 
 **추가 설명** asks the agent to explain the tradeoffs and its recommendation in the terminal. **터미널에서 대화** sends the question and options first so you can ask a follow-up without repeating them. Both open the conversation after sending, without recording a decision or submitting your preview. If the original agent is unavailable, pick a live agent or press Esc to cancel.
 
@@ -69,7 +71,7 @@ Follow-up actions (including snooze, dismiss, reply and recipient selection) and
 | `A` | Preview the recommended option |
 | `1`–`9` | Preview an option |
 | `Enter` | Confirm the preview and go to the next card. On an action without options, press it twice: once to preview, once to confirm. On a form, open the report |
-| `R` | Write your own answer |
+| `R` | Focus the live chat, write an offline reply, or edit an existing answer |
 | `S`, then `1` or `2` | Snooze for an hour, or until 9:00 tomorrow |
 | `X`, then `Enter` | Dismiss |
 | `O` | Open the report at the block |
