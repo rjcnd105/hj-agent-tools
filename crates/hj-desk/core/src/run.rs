@@ -107,7 +107,7 @@ impl Cmd {
                 format!("'{}'", part.replace('\'', "'\\''"))
             }
         };
-        let env = self.env.iter().map(|(name, value)| format!("{name}={}", quote(value)));
+        let env = self.env.iter().filter(|(name, _)| name != "GIT_TRACE2_EVENT").map(|(name, value)| format!("{name}={}", quote(value)));
         env.chain(self.argv().into_iter().map(quote)).collect::<Vec<_>>().join(" ")
     }
 }
@@ -159,6 +159,12 @@ pub trait Runner: Send + Sync {
     /// Run a command as part of executing a user action rather than a background read.
     fn run_action(&self, cmd: &Cmd) -> Result<Output> {
         self.run(cmd)
+    }
+
+    /// Only live process runners can deliver Git Trace2 events during a command.
+    /// Canned and sandbox runners should receive the original command unchanged.
+    fn supports_hook_trace(&self) -> bool {
+        false
     }
 
     /// Observe raw chunks without changing the returned output. Streams may emit
@@ -228,6 +234,10 @@ pub struct System;
 pub(crate) const DEADLINE: Duration = Duration::from_secs(300);
 
 impl Runner for System {
+    fn supports_hook_trace(&self) -> bool {
+        true
+    }
+
     fn run(&self, cmd: &Cmd) -> Result<Output> {
         run_within(&with_login_path(cmd), DEADLINE)
     }

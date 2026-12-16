@@ -307,7 +307,6 @@ impl GitLogs {
         self.state.lock().unwrap().live.clone()
     }
 
-    #[cfg(test)]
     pub(crate) fn set_hook(&self, seq: u64, id: RunId, hook: Option<Arc<str>>) {
         let mut state = self.state.lock().unwrap();
         if let Some(run) = Arc::make_mut(&mut state.live.0).get_mut(&(seq, id)) {

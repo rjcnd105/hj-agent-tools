@@ -3,6 +3,7 @@
 pub mod feed;
 pub mod git_logs;
 pub(crate) mod git_runner;
+mod hook_trace;
 
 use anyhow::{Result, anyhow};
 use hj_desk_core::action::{Env, RefTarget, RepoEnv, Step, Target, Tracking, ViewOp};

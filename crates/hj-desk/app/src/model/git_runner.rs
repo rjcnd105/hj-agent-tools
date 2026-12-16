@@ -3,6 +3,7 @@
 use super::{
     Snapshot,
     git_logs::{GitLogs, GitStatus, RunId, RunScope},
+    hook_trace::HookTrace,
 };
 use anyhow::Result;
 use hj_desk_core::{
@@ -154,11 +155,17 @@ impl Runner for GitRunner {
     }
 
     fn run_action(&self, cmd: &Cmd) -> Result<Output> {
-        self.begin(cmd, true).map_or_else(|| self.inner.run_action(cmd), |recording| self.run_recorded(cmd, recording, &|_, _| {}))
+        let Some(recording) = self.begin(cmd, true) else { return self.inner.run_action(cmd) };
+        let trace = self.action.as_ref().filter(|_| self.supports_hook_trace()).and_then(|(_, seq)| HookTrace::start(cmd, &self.logs, *seq, recording.id));
+        self.run_recorded(trace.as_ref().map_or(cmd, |trace| &trace.cmd), recording, &|_, _| {})
     }
 
     fn run_streaming(&self, cmd: &Cmd, emit: &(dyn Fn(GitStream, &[u8]) + Sync)) -> Result<Output> {
         self.begin(cmd, false).map_or_else(|| self.inner.run_streaming(cmd, emit), |recording| self.run_recorded(cmd, recording, emit))
+    }
+
+    fn supports_hook_trace(&self) -> bool {
+        self.inner.supports_hook_trace()
     }
 
     fn herdr_shell(&self) -> Option<Vec<String>> {
