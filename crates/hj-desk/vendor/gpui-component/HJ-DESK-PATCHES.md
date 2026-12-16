@@ -9,6 +9,7 @@ Dropped on 1.0.0 upgrade (absorbed upstream): S94 `theme/mono_font.rs`, S94 `the
 
 | Slice | File | Function | What | Why |
 | --- | --- | --- | --- | --- |
+| S11 / F3 | `src/spinner.rs` | `Spinner::render` | Cap animation wakes at 15 fps (12 per 0.8 s turn) with `with_max_fps`; retain easing and reduced motion. | Loading buttons invalidate the Desk. With Detail open during a 15 s pre-commit hook, median Desk renders fell from 775 to 201 and app CPU time from 6.38 s to 3.16 s (five alternating release demo runs per side, offscreen, on-demand frame delivery capped at 60 Hz). |
 | S97 / R90 | `src/sizing.rs` | `input_text_size`, `button_text_size`, `table_cell_size` | Named sizes share a 10 / 11 / 12 / 13 px type scale at the 16 px base rem (`rems(n / 16.)`). | Keep control typography compact while scaling uniformly with window rem zoom. |
 | S97 | `src/menu/menu_item.rs`, `src/menu/popup_menu.rs` | `MenuItemElement::render`, `PopupMenu::new`, `render_item`, `render_key_binding`, `PopupMenu::render`, `item_icon` | 22 px rows, 11 px labels, 10 px shortcut and section styles, 14 px icon/check, 12 px chevron, 1 px separators, scrolling capped by viewport minus 16 px. | Apply the same compact scale to popup and context menu rows, including custom items. |
 | S97 | `src/tooltip.rs` | `Tooltip::render` | 11 px text with a 12 px line box, 8 × 4 px padding, a 1 px border, and maximum width 280 px; shortcuts at 10 px. | Keep tooltip type on the Desk scale and wrap long labels. |

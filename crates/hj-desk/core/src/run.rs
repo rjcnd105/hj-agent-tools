@@ -153,12 +153,74 @@ pub enum GitStream {
     Stderr,
 }
 
+/// One cancellation signal for every command in an action. Closing the channel
+/// wakes all current watchdogs and prevents later commands from starting.
+#[derive(Clone)]
+pub struct CancelToken {
+    signal: async_channel::Sender<()>,
+    stopped: async_channel::Receiver<()>,
+}
+
+impl PartialEq for CancelToken {
+    fn eq(&self, other: &Self) -> bool {
+        self.stopped.same_channel(&other.stopped)
+    }
+}
+
+impl Eq for CancelToken {}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        let (signal, stopped) = async_channel::bounded(1);
+        Self { signal, stopped }
+    }
+}
+
+impl CancelToken {
+    pub fn cancel(&self) {
+        self.signal.close();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.stopped.is_closed()
+    }
+
+    pub fn check(&self) -> Result<()> {
+        if self.is_cancelled() {
+            return Err(Cancelled.into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
 pub trait Runner: Send + Sync {
     fn run(&self, cmd: &Cmd) -> Result<Output>;
 
     /// Run a command as part of executing a user action rather than a background read.
     fn run_action(&self, cmd: &Cmd) -> Result<Output> {
         self.run(cmd)
+    }
+
+    /// The action this runner is executing, if a person can stop it.
+    fn cancellation(&self) -> Option<&CancelToken> {
+        None
+    }
+
+    /// Like run_streaming, but a person controls the lifetime of this command.
+    fn run_cancellable(&self, cmd: &Cmd, stop: &CancelToken, emit: &(dyn Fn(GitStream, &[u8]) + Sync)) -> Result<Output> {
+        stop.check()?;
+        self.run_streaming(cmd, emit)
     }
 
     /// Only live process runners can deliver Git Trace2 events during a command.
@@ -229,9 +291,14 @@ pub trait Runner: Send + Sync {
 /// Runs commands on this machine.
 pub struct System;
 
-/// How long one command may take. A fetch on a dead network would otherwise
-/// hold its repository, and every refresh behind it, forever.
+/// Limit background reads; user-controlled actions wait for their cancellation signal.
 pub(crate) const DEADLINE: Duration = Duration::from_secs(300);
+const GRACE: Duration = Duration::from_secs(5);
+
+enum Limit<'a> {
+    Deadline(Duration),
+    Action(&'a CancelToken),
+}
 
 impl Runner for System {
     fn supports_hook_trace(&self) -> bool {
@@ -243,7 +310,11 @@ impl Runner for System {
     }
 
     fn run_streaming(&self, cmd: &Cmd, emit: &(dyn Fn(GitStream, &[u8]) + Sync)) -> Result<Output> {
-        run_process(&with_login_path(cmd), DEADLINE, None, Some(emit))
+        run_process(&with_login_path(cmd), Limit::Deadline(DEADLINE), GRACE, None, Some(emit))
+    }
+
+    fn run_cancellable(&self, cmd: &Cmd, stop: &CancelToken, emit: &(dyn Fn(GitStream, &[u8]) + Sync)) -> Result<Output> {
+        run_process(&with_login_path(cmd), Limit::Action(stop), GRACE, None, Some(emit))
     }
 
     fn herdr_shell(&self) -> Option<Vec<String>> {
@@ -403,19 +474,65 @@ fn path_after_mark(stdout: &str) -> Option<String> {
 }
 
 fn run_within(cmd: &Cmd, deadline: Duration) -> Result<Output> {
-    run_process(cmd, deadline, None, None)
+    run_process(cmd, Limit::Deadline(deadline), GRACE, None, None)
 }
 
 type ChunkObserver<'a> = dyn Fn(GitStream, &[u8]) + Sync + 'a;
 
 fn run_bounded_process(cmd: &Cmd, limit: StdoutLimit, emit: Option<&ChunkObserver<'_>>) -> Result<BoundedOutput> {
     let mut capture = Capture::new(limit);
-    let output = run_process(cmd, DEADLINE, Some(&mut capture), emit)?;
+    let output = run_process(cmd, Limit::Deadline(DEADLINE), GRACE, Some(&mut capture), emit)?;
     Ok(capture.finish(output))
 }
 
-fn run_process(cmd: &Cmd, deadline: Duration, capture: Option<&mut Capture>, emit: Option<&ChunkObserver<'_>>) -> Result<Output> {
+fn signal_group(group: u32, signal: &str) -> bool {
+    Command::new("/bin/kill").args([signal, "--", &format!("-{group}")]).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
+}
+
+fn watchdog(group: u32, limit: &Limit<'_>, grace: Duration, finished: async_channel::Receiver<()>) -> bool {
+    let done = || async {
+        let _ = finished.recv().await;
+        false
+    };
+    let stop = async {
+        match limit {
+            Limit::Deadline(after) => {
+                smol::Timer::after(*after).await;
+            }
+            Limit::Action(token) => {
+                let _ = token.stopped.recv().await;
+            }
+        }
+        true
+    };
+    if !smol::block_on(smol::future::or(done(), stop)) {
+        return false;
+    }
+    // Git removes index.lock on TERM. A hook can outlive Git even after
+    // closing both pipes, so the leader's exit alone does not end the grace.
+    if signal_group(group, "-TERM") {
+        let until = std::time::Instant::now() + grace;
+        let grace_expired = smol::block_on(smol::future::or(done(), async {
+            smol::Timer::at(until).await;
+            true
+        }));
+        // The last descendant may still be exiting when the pipes close.
+        while !grace_expired && std::time::Instant::now() < until {
+            if !signal_group(group, "-0") {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50).min(until.saturating_duration_since(std::time::Instant::now())));
+        }
+        signal_group(group, "-KILL");
+    }
+    true
+}
+
+fn run_process(cmd: &Cmd, limit: Limit<'_>, grace: Duration, capture: Option<&mut Capture>, emit: Option<&ChunkObserver<'_>>) -> Result<Output> {
     use std::os::unix::process::CommandExt;
+    if let Limit::Action(token) = limit {
+        token.check()?;
+    }
     let mut command = Command::new(&cmd.program);
     command.args(&cmd.args).stdout(Stdio::piped()).stderr(Stdio::piped());
     if cmd.clean_env {
@@ -430,32 +547,25 @@ fn run_process(cmd: &Cmd, deadline: Duration, capture: Option<&mut Capture>, emi
         command.current_dir(cwd);
     }
     command.stdin(if cmd.stdin.is_some() { Stdio::piped() } else { Stdio::null() });
-    let mut child = command.spawn().map_err(|err| anyhow::anyhow!("could not start {}: {err}", cmd.program))?;
+    let child = command.spawn().map_err(|err| anyhow::anyhow!("could not start {}: {err}", cmd.program))?;
     let group = child.id();
-    // Dropping `finished` wakes the watchdog early; only a real timeout kills.
-    let (finished, wait) = std::sync::mpsc::channel::<()>();
-    let watchdog = std::thread::spawn(move || {
-        let late = wait.recv_timeout(deadline) == Err(std::sync::mpsc::RecvTimeoutError::Timeout);
-        if late {
-            let _ = Command::new("kill").args(["-KILL", "--", &format!("-{group}")]).status();
+    let out = std::thread::scope(|threads| -> Result<_> {
+        let (finished, wait) = async_channel::bounded(1);
+        let monitor = threads.spawn(|| watchdog(group, &limit, grace, wait));
+        let out = if capture.is_some() || emit.is_some() || cmd.stdin.is_some() {
+            collect_pipes(child, cmd.stdin.as_deref(), capture, emit)
+        } else {
+            child.wait_with_output()
+        };
+        drop(finished);
+        if monitor.join().expect("command watchdog") {
+            match limit {
+                Limit::Action(_) => return Err(Cancelled.into()),
+                Limit::Deadline(deadline) => bail!("{} did not finish within {} seconds and was stopped", cmd.display(), deadline.as_secs_f32()),
+            }
         }
-        late
-    });
-    let out = if capture.is_some() || emit.is_some() {
-        collect_pipes(child, cmd.stdin.as_deref(), capture, emit)
-    } else {
-        if let Some(text) = &cmd.stdin
-            && let Some(mut pipe) = child.stdin.take()
-        {
-            pipe.write_all(text.as_bytes())?;
-        }
-        child.wait_with_output()
-    };
-    drop(finished);
-    if watchdog.join().unwrap_or(false) {
-        bail!("{} did not finish within {} seconds and was stopped", cmd.display(), deadline.as_secs_f32());
-    }
-    let out = out?;
+        Ok(out?)
+    })?;
     Ok(Output {
         code: out.status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -571,6 +681,10 @@ impl Capture {
 }
 
 #[cfg(test)]
+#[path = "run_tests.rs"]
+mod stop_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -652,7 +766,7 @@ mod tests {
             };
             bytes.lock().unwrap().extend_from_slice(chunk);
         };
-        let output = run_process(&cmd, Duration::from_secs(10), None, Some(&emit)).unwrap();
+        let output = run_process(&cmd, Limit::Deadline(Duration::from_secs(10)), GRACE, None, Some(&emit)).unwrap();
         let mut expected = vec![0; 1024 * 1024];
         expected.push(255);
         expected.extend(input.as_bytes());
@@ -872,7 +986,7 @@ mod tests {
         let discard = |_, _: &[u8]| {};
         for emit in [None, Some(&discard as &ChunkObserver<'_>)] {
             let started = std::time::Instant::now();
-            let err = run_process(&cmd, Duration::from_millis(200), None, emit).unwrap_err().to_string();
+            let err = run_process(&cmd, Limit::Deadline(Duration::from_millis(200)), GRACE, None, emit).unwrap_err().to_string();
             assert!(err.contains("did not finish within 0.2 seconds"), "{err}");
             assert!(started.elapsed() < Duration::from_secs(5), "the grandchild kept the pipes open");
         }

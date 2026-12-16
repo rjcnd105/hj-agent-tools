@@ -8,7 +8,7 @@ use hj_desk_core::feed::{PrActivity, PrActivityKind};
 use hj_desk_core::fixture::{self, demo_keys};
 use hj_desk_core::forge::{BuildState, Forge, ForgeRef, PrState, PullRequest, ReviewState, Reviewer};
 use hj_desk_core::herdr;
-use hj_desk_core::run::{Cmd, Lines, Output, Runner, System};
+use hj_desk_core::run::{CancelToken, Cmd, GitStream, Lines, Output, Runner, System};
 use hj_desk_core::ticket::{GroupBy, TicketProvider, Trackers};
 use hj_desk_providers::http::{Http, Request};
 use serde_json::{Value, json};
@@ -367,6 +367,21 @@ impl DemoRunner {
 }
 
 impl Runner for DemoRunner {
+    fn run_cancellable(&self, cmd: &Cmd, stop: &CancelToken, emit: &(dyn Fn(GitStream, &[u8]) + Sync)) -> Result<Output> {
+        stop.check()?;
+        // Delay only an explicit Fetch, never seeding, background reads or review setup.
+        // The desktop engine filters the environment, so it passes milliseconds as a launch default.
+        if !cfg!(test) && matches!(cmd.argv().as_slice(), ["git", "-C", _, "fetch", "--all", ..]) {
+            let delay = std::env::var("HJ_DESK_DEMO_ACTION_DELAY").ok().or_else(|| std::env::args().skip_while(|arg| arg != "-HJDeskDemoActionDelay").nth(1));
+            if let Some(ms) = delay.and_then(|value| value.parse::<u64>().ok()).filter(|ms| *ms > 0) {
+                let wait = Cmd::new("/bin/sleep").arg(std::time::Duration::from_millis(ms).as_secs_f64().to_string());
+                System.run_cancellable(&self.sandbox.command(&wait), stop, emit)?.ok()?;
+                stop.check()?;
+            }
+        }
+        self.run_streaming(cmd, emit)
+    }
+
     fn run(&self, cmd: &Cmd) -> Result<Output> {
         if matches!(cmd.program.as_str(), "git" | "sh" | "rm") {
             let in_sandbox = |path: &str| self.sandbox.contains(Path::new(path));

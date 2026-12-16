@@ -34,7 +34,7 @@ use hj_desk_core::{
     config::{Config, Desk},
     git,
     herdr::{TeamPreset, team_presets},
-    run::Runner,
+    run::{Cancelled, Runner},
     ticket::{Comment, StatusCategory, Ticket, TicketKey},
 };
 use hj_desk_providers::time;
@@ -735,7 +735,7 @@ impl HjDesk {
                     let _ = owner.update(cx, |desk, cx| {
                         desk.show_activity(cx);
                         if let Some(ix) = desk.menus.activity.iter().position(|line| line.failure.as_ref().is_some_and(|(id, _)| *id == seq)) {
-                            desk.menus.activity_scroll.scroll_to_item(ix, ScrollStrategy::Top);
+                            desk.menus.activity_scroll.scroll_to_item_strict(desk.activity_count() + ix, ScrollStrategy::Top);
                         }
                     });
                 }))
@@ -954,8 +954,12 @@ impl HjDesk {
                         let _ = release.recv().await;
                     }
                     let _ = desk.update_in(cx, |desk, window, cx| {
-                        desk.menus.running.remove(&seq);
-                        complete(desk, result, window, cx);
+                        let Some(job) = desk.menus.running.remove(&seq) else { return };
+                        if result.as_ref().is_err_and(|err| err.is::<Cancelled>()) {
+                            desk.record_cancelled(job.label);
+                        } else {
+                            complete(desk, result, window, cx);
+                        }
                         desk.start_ready_actions(window, cx);
                         desk.start_queued_fetches(window, cx);
                         cx.notify();
@@ -1020,6 +1024,7 @@ impl HjDesk {
             let origin = job.prepared.desk;
             let git = origin.clone().map(|name| session.backend.git.for_action(name, seq));
             let operation = sync::Operation::capture(&item.id, &checked.target, &self.snapshot);
+            let commit = item.id == "changes.commit";
             let repo = view_repo.clone();
             let show_steps = steps.len() > 1;
             let phases: Arc<[SharedString]> = if show_steps { steps.iter().map(|step| exec::phase(step).into()).collect() } else { Arc::default() };
@@ -1038,13 +1043,15 @@ impl HjDesk {
                         Err(error) => Report { failed: Some(("Check stash identity".into(), format!("{error:#}"))), ..Report::default() },
                     };
                     let sync = operation.and_then(|op| op.failure(&mut report, &steps, &session, origin.as_deref(), seq, repo.as_deref()));
-                    let mut result = report.done.join("; ");
-                    if let Some((step, error)) = &report.failed {
-                        if !result.is_empty() {
-                            result.push_str("; ");
-                        }
-                        result.push_str(&format!("Failed: {step}: {error}"));
+                    if report.cancelled && commit && !report.done.is_empty() {
+                        report.done[0] = "Committed locally".into();
                     }
+                    let outcome = if report.cancelled {
+                        Some("Cancelled".to_owned())
+                    } else {
+                        report.failed.as_ref().map(|(step, error)| format!("Failed: {step}: {error}"))
+                    };
+                    let result = report.done.iter().chain(&outcome).map(String::as_str).collect::<Vec<_>>().join("; ");
                     session.backend.audit.record("action", &audit_label, &result);
                     (report, sync)
                 });
@@ -1060,7 +1067,7 @@ impl HjDesk {
                 let (report, sync) = worker.await;
                 let completion = ActionCompletion { fetch_forge, view_repo, success_toast, sync, on_done: job.on_done };
                 let _ = desk.update_in(cx, |desk, window, cx| {
-                    if report.failed.is_none() {
+                    if report.ok() {
                         desk.mark_needs_you_agents_seen(&seen_after, window, cx);
                         if let Some(running) = desk.menus.running.get(&seq)
                             && running.action.starts_with("pr.merge:")
@@ -1124,6 +1131,13 @@ impl HjDesk {
         own.into_iter().chain(desk).find(has).or(own).map(str::to_owned)
     }
 
+    pub(super) fn record_cancelled(&mut self, label: SharedString) {
+        let time = time::local_clock(time::now()).into();
+        self.menus.message = Some(Status::Note(format!("{label} — cancelled").into()));
+        self.menus.activity.push_front(ActivityLine { time, label, step: "Cancelled".into(), failure: None });
+        self.menus.activity.truncate(500);
+    }
+
     fn finish_action(&mut self, seq: u64, report: Report, completion: ActionCompletion, window: &mut Window, cx: &mut Context<Self>) {
         let ActionCompletion { fetch_forge, view_repo, success_toast, sync, on_done } = completion;
         let Some(running) = self.menus.running.remove(&seq) else {
@@ -1139,7 +1153,10 @@ impl HjDesk {
         for warning in &report.warnings {
             log(format!("Warning: {warning}").into(), None);
         }
-        let message = if let Some((step, error)) = &report.failed {
+        let message = if report.cancelled {
+            log("Cancelled".into(), None);
+            Status::Note(format!("{} — cancelled", running.label).into())
+        } else if let Some((step, error)) = &report.failed {
             let line = sync.as_ref().map_or_else(|| headline(error), |failure| failure.message.as_str());
             log(line.to_owned().into(), Some((seq, format!("{step}\n\n{error}").into())));
             let message: SharedString = if sync.is_some() {
@@ -1362,60 +1379,6 @@ impl HjDesk {
                 .child(content)
                 .into_any_element(),
         )
-    }
-
-    fn render_activity_lines(&self, cx: &Context<Self>) -> AnyElement {
-        let owner = cx.entity().downgrade();
-        let list = uniform_list("menu-activity-rows", self.menus.activity.len(), move |range, _, cx| {
-            let Some(owner) = owner.upgrade() else {
-                return Vec::new();
-            };
-            let theme = cx.theme();
-            let log = &owner.read(cx).menus.activity;
-            range
-                .filter_map(|ix| log.get(ix).map(|line| (ix, line)))
-                .map(|(ix, line)| {
-                    let failure = line.failure.clone();
-                    h_flex()
-                        .id(ix)
-                        .h_6()
-                        .px_3()
-                        .gap_2()
-                        .text_size(ROW_META_FONT)
-                        .text_color(theme.muted_foreground)
-                        .child(div().id("activity-time").test_support().flex_shrink_0().font_family(theme.mono_font_family.clone()).child(line.time.clone()))
-                        .child(div().child("·"))
-                        .child(div().flex_shrink_0().child(line.label.clone()))
-                        .child(div().child("·"))
-                        .child(
-                            div()
-                                .id("activity-step")
-                                .test_support()
-                                .min_w_0()
-                                .truncate()
-                                .role(Role::Label)
-                                .aria_label(line.step.clone())
-                                .when(failure.is_some(), |line| line.text_color(theme.danger))
-                                .child(line.step.clone()),
-                        )
-                        .when_some(failure, |row, (_, detail)| row.tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx)))
-                        .into_any_element()
-                })
-                .collect()
-        })
-        .size_full()
-        .track_scroll(&self.menus.activity_scroll);
-        div()
-            .id("menu-activity-log")
-            .test_support()
-            .w_full()
-            .flex_1()
-            .min_h_0()
-            .when(self.menus.activity.is_empty(), |panel| {
-                panel.child(div().px_3().py_2().text_size(ROW_META_FONT).text_color(cx.theme().muted_foreground).child("No activity yet"))
-            })
-            .when(!self.menus.activity.is_empty(), |panel| panel.child(list))
-            .into_any_element()
     }
 
     fn open_deploy_automation(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -66,7 +66,11 @@ impl RenderOnce for Spinner {
                     .when_some(self.color, |this, color| this.text_color(color))
                     .with_animation(
                         "circle",
-                        Animation::new(self.speed).repeat().with_easing(self.easing),
+                        // hj-desk patch: cap whole-window redraws during long actions.
+                        Animation::new(self.speed)
+                            .repeat()
+                            .with_max_fps(15.)
+                            .with_easing(self.easing),
                         |this, delta| {
                             // Easing may overshoot `0..=1`; `percentage`
                             // accepts a fraction of one turn only.

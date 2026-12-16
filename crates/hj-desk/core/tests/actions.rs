@@ -298,6 +298,36 @@ fn observed_steps_start_in_order_and_stop_at_the_first_failure() {
 }
 
 #[test]
+fn cancellation_during_or_between_steps_prevents_the_next_step() {
+    use hj_desk_core::run::CancelToken;
+
+    struct StopAfterCommand(CancelToken, bool);
+    impl Runner for StopAfterCommand {
+        fn cancellation(&self) -> Option<&CancelToken> {
+            Some(&self.0)
+        }
+
+        fn run(&self, _: &Cmd) -> anyhow::Result<Output> {
+            self.0.cancel();
+            if self.1 {
+                self.0.check()?;
+            }
+            Ok(Output { code: 0, stdout: String::new(), stderr: String::new() })
+        }
+    }
+
+    for interrupted in [true, false] {
+        let runner = StopAfterCommand(CancelToken::default(), interrupted);
+        let services = Services { runner: &runner, tickets: &Trackers::default(), forges: &BTreeMap::new() };
+        let steps = [Step::Run(Cmd::new("git").arg("commit")), Step::View(ViewOp::Reveal("main".into()))];
+        let report = exec::run_observed(&steps, &services, &|index| assert_eq!(index, 0));
+        assert!(report.cancelled && !report.ok() && report.failed.is_none());
+        assert!(report.views.is_empty());
+        assert_eq!(report.done.len(), usize::from(!interrupted));
+    }
+}
+
+#[test]
 fn action_phases_name_the_work_without_echoing_inputs() {
     use hj_desk_core::{action::ForgeOp, git::operation::IndexEdit};
     let private = "SENTINEL";

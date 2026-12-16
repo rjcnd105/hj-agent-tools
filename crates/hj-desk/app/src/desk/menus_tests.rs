@@ -1608,6 +1608,11 @@ fn action_notifications_replace_repeated_and_distinct_persistent_failures(cx: &m
                 desk.action_error(error, window, cx);
                 assert_eq!(window.notifications(cx).len(), 2, "{error}");
             }
+            desk.seed_activity_rows(cx.background_executor().now());
+            // Leave enough history below the failure to align it at the top.
+            for _ in 0..10 {
+                desk.menus.activity.push_back(ActivityLine { time: "".into(), label: "Earlier".into(), step: "Done".into(), failure: None });
+            }
             // Put more recent Activity above the failure. Its link should still
             // land on the failure rather than the current top of the log.
             for ix in 0..100 {
@@ -1630,7 +1635,9 @@ fn action_notifications_replace_repeated_and_distinct_persistent_failures(cx: &m
         assert_eq!(window.find("action-toast-message").label(), Some("latest error"));
         window.click("action-toast-activity", cx);
         window.render_frame(cx);
-        window.within("menu-activity-log").find_by_label("latest error");
+        let log = window.find("menu-activity-log");
+        let error = window.within("menu-activity-log").find_by_label("latest error");
+        assert!(error.visible() && error.bounds().top() - log.bounds().top() < px(24.));
     })
     .unwrap();
 }

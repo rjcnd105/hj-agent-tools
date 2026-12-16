@@ -255,12 +255,14 @@ impl HjDesk {
             cx.notify();
             return;
         };
+        // The UI reserves a running slot now. The worker's record stays
+        // queued (and cancellable) until launch_review starts the Agent.
+        let mut launch = entry.record.clone();
         review::apply_event(&mut entry.record, Event::Starting, time::now());
         let (origin, seq) = git_action;
         let label = format!("Starting review · {}", entry.record.subject.repo).into();
         let activity = ReviewActivity { seq, started: cx.background_executor().now(), label };
         self.reviews.launching.insert(id.to_owned(), Launch { activity, removed: HashSet::new() });
-        let mut launch = entry.record.clone();
         let previous = self
             .reviews
             .order
@@ -294,8 +296,12 @@ impl HjDesk {
                     let warning = match exec::launch_review(runner, &mut launch, request) {
                         Ok(warning) => warning,
                         Err(error) => {
-                            review::apply_event(&mut launch, Event::StartFailed(&format!("{error:#}")), time::now());
-                            launch.save(&work_dir).err().map(|error| format!("Could not save the failed review: {error:#}"))
+                            if error.is::<hj_desk_core::run::Cancelled>() {
+                                review::apply_event(&mut launch, Event::Cancel, time::now());
+                            } else {
+                                review::apply_event(&mut launch, Event::StartFailed(&format!("{error:#}")), time::now());
+                            }
+                            launch.save(&work_dir).err().map(|error| format!("Could not save the review: {error:#}"))
                         }
                     };
                     (launch, warning)
@@ -309,7 +315,10 @@ impl HjDesk {
                 if desk.reviews.dir.as_ref() != Some(&dir) || !desk.reviews.entries.contains_key(&starting_id) {
                     return;
                 }
-                let Some(Launch { removed, .. }) = desk.reviews.launching.remove(&starting_id) else { return };
+                let Some(Launch { removed, activity }) = desk.reviews.launching.remove(&starting_id) else { return };
+                if record.state == State::Cancelled {
+                    desk.record_cancelled(activity.label);
+                }
                 let started = matches!(record.state, State::Running { .. });
                 if let Some(address) = &record.terminal {
                     desk.reviews.address.insert(address.clone(), record.id.clone());

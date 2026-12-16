@@ -1257,6 +1257,59 @@ fn toolbar_current_returns_from_changes_and_reveals_the_checkout_despite_an_auth
 }
 
 #[gpui_kit::test]
+fn graph_page_loading_tracks_only_the_requested_page(cx: &mut TestAppContext) {
+    let (config, backend, path) = paged_graph_demo();
+    let runner = backend.runner.clone();
+    let (handle, desk) = super::super::cache_tests::open_with(cx, config, backend, Duration::ZERO);
+    crate::tests::wait_for_first_snapshot(cx, &desk);
+    cx.run_until_parked();
+    let request = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let button = window.find("graph-load-more");
+            assert_eq!(button.label(), Some("Load 500 more"));
+            assert_ne!(button.disabled(), Some(true));
+            window.click("graph-load-more", cx);
+            window.render_frame(cx);
+            let button = window.find("graph-load-more");
+            assert_eq!(button.label(), Some("Loading…"));
+            assert_eq!(button.disabled(), Some(true));
+        })
+        .unwrap();
+    };
+    request(cx);
+    cx.run_until_parked();
+    request(cx);
+    cx.update_window(handle, |_, window, cx| {
+        desk.update(cx, |desk, cx| desk.change_graph_authors("shop", Some(("walk@example.test", true)), cx));
+        window.render_frame(cx);
+        let button = window.find("graph-load-more");
+        assert_eq!(button.label(), Some("Load 500 more"));
+        assert_eq!(button.disabled(), Some(true));
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Git cannot use a regular file as its working directory.
+    let walk = git::GraphWalk::start(&*runner, &path.join(".git/HEAD"), &[], &git::GraphRoots::default()).unwrap();
+    desk.update(cx, |desk, _| desk.graph.history.as_mut().unwrap().walk = Some(walk));
+    request(cx);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("graph-load-more").is_none());
+        window.click("graph-retry", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("graph-load-more").label(), Some("Load 500 more"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn graph_only_loads_more_on_request_and_reveals_old_branch_with_the_same_walk(cx: &mut TestAppContext) {
     use hj_desk_core::run::Runner as _;
 

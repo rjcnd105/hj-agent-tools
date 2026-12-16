@@ -2203,9 +2203,12 @@ impl HjDesk {
                         .accessibility_id("graph-load-more")
                         .small()
                         .ghost()
-                        .desk_label("Load 500 more")
+                        .desk_label(if history.task.is_some() && !history.stale { "Loading…" } else { "Load 500 more" })
                         .disabled(history.task.is_some() || history.stale)
-                        .on_click(cx.listener(|desk, _, _, cx| desk.load_graph_page(cx))),
+                        .on_click(cx.listener(|desk, _, _, cx| {
+                            desk.load_graph_page(cx);
+                            cx.notify();
+                        })),
                 )
         });
         let waiting = if count == 0 && !history.more && history.error.is_none() {

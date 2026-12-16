@@ -83,12 +83,20 @@ fn connecting_turns_into_refreshing_then_restores_the_cached_warning(cx: &mut Te
     })
     .unwrap();
     advance(cx, 1);
-    cx.update_window(handle, |_, window, cx| {
-        for expected in ["Connecting…", "Refreshing…"] {
+    for expected in ["Connecting…", "Refreshing…"] {
+        cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             assert_eq!(window.find("desk-updated").label(), Some(expected));
             assert_eq!(window.find("desk-refresh").disabled(), Some(true));
-            assert!(window.simulate_next_frame(cx) > 0, "the toolbar spinner should animate");
+            assert_eq!(window.simulate_next_frame(cx), 0, "the toolbar spinner must not request every frame");
+        })
+        .unwrap();
+        let renders = cx.read(|cx| desk.read(cx).activity_renders());
+        advance(cx, 40);
+        assert_eq!(cx.read(|cx| desk.read(cx).activity_renders()), renders);
+        advance(cx, 40);
+        assert_eq!(cx.read(|cx| desk.read(cx).activity_renders()), renders + 1, "the spinner should animate on its timer");
+        cx.update_window(handle, |_, _, cx| {
             desk.update(cx, |desk, cx| {
                 let now = cx.background_executor().now();
                 if expected == "Connecting…" {
@@ -97,7 +105,10 @@ fn connecting_turns_into_refreshing_then_restores_the_cached_warning(cx: &mut Te
                 desk.refresh_queue.complete(now);
                 cx.notify();
             });
-        }
+        })
+        .unwrap();
+    }
+    cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(window.find("desk-updated").label(), Some(cached.as_str()));
         assert_ne!(window.find("desk-refresh").disabled(), Some(true));

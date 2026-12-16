@@ -115,6 +115,13 @@ Repository fetches awaiting a slot. Never open the drawer automatically.
 Running Git log rows use the same static icon; action rows show elapsed seconds
 from 5 s. Neither surface requests animation frames.
 
+While a user-started Git, wt or shell command runs, place a separate compact,
+muted `Stop` button next to the Footer label and at the end of its Activity row.
+Tab reaches each button; Enter or Space stops only that action. The label still
+opens its log. Change both buttons to disabled `Stopping…` immediately and keep
+the lane occupied until the command exits. Record `Cancelled` without a failure
+toast. Queued actions and background reads have no Stop button.
+
 ## Motion
 
 Motion is felt, not watched. High-frequency workbench actions stay instant.
@@ -652,6 +659,21 @@ No pane derives its own colour.
 - Tab bar: underline Small, 28 high (`h_7`), `px_3`, `border_b_1`.
 - Content starts 8 below the tab bar (`pt_2`), rows 24, `px_3`, `gap_2`, 10 px text.
 - Empty text: 10 / muted, `px_3 py_2`.
+
+**Activity tab.** Use one virtualized list of 24 px rows. Put running actions
+(oldest start first) above queued actions in queue order, then completed entries
+(newest first). A running row shows a static 12 px Loader in muted foreground,
+the action and Repository, and the hook name or current step. Align tabular
+seconds at the right from 5 s, sharing the Footer clock. Keep elapsed time out
+of the accessible name. A queued row reserves the icon space and reads
+`Queued` instead of showing a step or time.
+
+Tab and Shift-Tab reach the Footer `+N` and the live row buttons, scrolling
+in either direction to reveal the next row. Enter or Space activates them.
+`+N` shows the top of Activity. Running rows open the same Git logs, Reviews
+or Activity destination as the Footer. When a row opens Reviews, keep focus
+in the panel so ⌘L still closes it. A failure link reveals its completed
+entry below the live rows. Never open the panel on its own.
 
 ## Dialogs
 

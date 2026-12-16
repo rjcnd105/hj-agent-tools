@@ -72,6 +72,114 @@ fn core_landmarks_and_commands_are_uniquely_named(cx: &mut TestAppContext) {
     frame(cx, handle, |window, _| assert!(window.try_find("detail-pane").is_none()));
 }
 
+fn tab_to(window: &mut Window, cx: &mut App, key: &str, id: &'static str) {
+    for _ in 0..100 {
+        if window.find(id).focused() == Some(true) {
+            return;
+        }
+        window.press(key, cx);
+    }
+    panic!("could not reach {id} using {key}");
+}
+
+#[gpui_kit::test]
+fn activity_rows_and_more_are_keyboard_accessible_without_elapsed_labels(cx: &mut TestAppContext) {
+    let (handle, desk) = open_demo(cx);
+    wait_for_first_snapshot(cx, &desk);
+    frame(cx, handle, |_, cx| {
+        desk.update(cx, |desk, cx| {
+            desk.seed_activity_rows(cx.background_executor().now());
+            cx.notify();
+        });
+    });
+    frame(cx, handle, |window, cx| {
+        assert_eq!(semantic(window, "footer-more-activity", Role::Button).label(), Some("+4"));
+        tab_to(window, cx, "shift-tab", "footer-more-activity");
+        window.press("enter", cx);
+    });
+    frame(cx, handle, |window, cx| {
+        for (id, name) in [("activity-running-7", "Commit · shop"), ("activity-running-3", "Review · shop"), ("activity-queued-0", "Push · shop")] {
+            assert_eq!(semantic(window, id, Role::Button).label(), Some(name));
+        }
+        tab_to(window, cx, "shift-tab", "activity-queued-0");
+        window.press("space", cx);
+        window.find("menu-activity-log");
+        tab_to(window, cx, "shift-tab", "activity-running-3");
+        window.press("enter", cx);
+    });
+    frame(cx, handle, |window, cx| {
+        semantic(window, "menu-reviews-log", Role::Group);
+        window.press("cmd-l", cx);
+    });
+    frame(cx, handle, |window, _| assert!(window.try_find("desk-activity").is_none()));
+}
+
+#[gpui_kit::test]
+fn stop_buttons_are_separate_keyboard_targets(cx: &mut TestAppContext) {
+    use crate::model::git_logs::{GitStatus, RunScope};
+    use hj_desk_core::run::{CancelToken, Cmd};
+
+    let (handle, desk) = open_demo(cx);
+    wait_for_first_snapshot(cx, &desk);
+    desk.update(cx, |desk, cx| {
+        desk.seed_activity_rows(cx.background_executor().now());
+        desk.show_activity(cx);
+    });
+    let logs = cx.read(|cx| desk.read(cx).session.as_ref().unwrap().backend.git.logs.clone());
+    for (id, key) in [("activity-stop-7", "space"), ("footer-stop-activity", "enter")] {
+        let stop = CancelToken::default();
+        let scope = RunScope { desks: vec![crate::demo::SHOP.into()], repo: "shop".into(), cwd: ".".into(), action: Some(7) };
+        let run = logs.begin_action(scope, &Cmd::new("git").arg("commit"), stop.clone());
+        frame(cx, handle, |window, cx| {
+            assert_eq!(semantic(window, id, Role::Button).label(), Some("Stop"));
+            tab_to(window, cx, "shift-tab", id);
+            assert!(!stop.is_cancelled());
+            window.press(key, cx);
+            assert!(stop.is_cancelled());
+        });
+        logs.finish(run, GitStatus::Cancelled);
+    }
+}
+
+#[gpui_kit::test]
+fn activity_rows_tab_both_ways_across_the_virtual_viewport(cx: &mut TestAppContext) {
+    let (handle, desk) = open_demo(cx);
+    wait_for_first_snapshot(cx, &desk);
+    frame(cx, handle, |window, cx| {
+        // GPUI dispatches focus changes only to the active window.
+        window.activate_window();
+        desk.update(cx, |desk, cx| {
+            desk.seed_activity_rows(cx.background_executor().now());
+            for ix in 0..12 {
+                desk.enqueue_local_task(
+                    menus::LocalAction::new(Target::Repo { repo: "shop".into() }, model::Lane::Repo("shop".into()), "test.local", format!("Waiting {ix}")),
+                    |_, _| Ok(|| Ok(())),
+                    |_, _, _, _| {},
+                    window,
+                    cx,
+                );
+            }
+            desk.show_activity(cx);
+        });
+    });
+    frame(cx, handle, |window, cx| {
+        assert!(window.try_find("activity-queued-14").is_none());
+        tab_to(window, cx, "tab", "activity-queued-0");
+    });
+    for (key, ix) in (1..=14).map(|ix| ("tab", ix)).chain((0..14).rev().map(|ix| ("shift-tab", ix))) {
+        frame(cx, handle, |window, cx| {
+            window.press(key, cx);
+            window.render_frame(cx);
+            let id = format!("activity-queued-{ix}");
+            assert!(window.try_find(id.clone()).is_some_and(|row| row.focused() == Some(true) && row.visible()), "{key} to {id}");
+        });
+    }
+    frame(cx, handle, |window, cx| {
+        window.press("shift-tab", cx);
+        assert_eq!(window.find("activity-running-3").focused(), Some(true));
+    });
+}
+
 #[gpui_kit::test]
 fn summary_rules_exposes_sources_events_and_save(cx: &mut TestAppContext) {
     let (handle, desk) = open_demo(cx);

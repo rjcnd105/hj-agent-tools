@@ -1,6 +1,6 @@
 //! In-memory Git Logs. Only sanitized display data leaves this store.
 
-use hj_desk_core::run::{Cmd, GitStream};
+use hj_desk_core::run::{CancelToken, Cmd, GitStream};
 use smol::channel::{self, Receiver, Sender};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
@@ -21,6 +21,7 @@ pub struct RunId(pub u64);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitStatus {
     Running,
+    Cancelled,
     Exit(i32),
     Failed(String),
 }
@@ -100,6 +101,7 @@ pub(crate) struct GitLive(Arc<BTreeMap<(u64, RunId), LiveRun>>);
 pub(crate) struct LiveRun {
     desks: Arc<Vec<String>>,
     pub hook: Option<Arc<str>>,
+    pub stop: Option<CancelToken>,
 }
 
 impl LiveRun {
@@ -153,10 +155,26 @@ impl GitLogs {
     }
 
     pub fn begin(&self, scope: RunScope, cmd: &Cmd) -> RunId {
-        self.begin_run(scope, command_summary(cmd), cmd.is_private(), cmd.program == "wt")
+        self.begin_run(scope, command_summary(cmd), cmd.is_private(), cmd.program == "wt", None)
     }
 
-    fn begin_run(&self, scope: RunScope, (command, mut truncated): (String, bool), private: bool, hide_paths: bool) -> RunId {
+    pub(crate) fn begin_action(&self, scope: RunScope, cmd: &Cmd, stop: CancelToken) -> RunId {
+        self.begin_run(scope, command_summary(cmd), cmd.is_private(), cmd.program == "wt", Some(stop))
+    }
+
+    /// Shell actions may carry private script arguments. Only their Stop
+    /// handle is live; no Desk can open a Git log for them.
+    pub(crate) fn track_only(&self, seq: u64, stop: CancelToken) -> RunId {
+        let mut state = self.state.lock().unwrap();
+        state.next += 1;
+        let id = RunId(state.next);
+        Arc::make_mut(&mut state.live.0).insert((seq, id), LiveRun { desks: Arc::default(), hook: None, stop: Some(stop) });
+        drop(state);
+        self.notify();
+        id
+    }
+
+    fn begin_run(&self, scope: RunScope, (command, mut truncated): (String, bool), private: bool, hide_paths: bool, stop: Option<CancelToken>) -> RunId {
         let mut state = self.state.lock().unwrap();
         state.next += 1;
         let id = RunId(state.next);
@@ -164,9 +182,10 @@ impl GitLogs {
             let mut completed = state.runs.iter().filter(|(_, run)| !run.running());
             let evict = completed.clone().find(|(_, run)| run.header.action.is_none()).or_else(|| completed.next());
             let Some((&evict, _)) = evict else {
-                // Do not lose tracking of an already-running command. If all
-                // slots are active, this command still runs, without a log.
-                return id;
+                // The log cap must never hide Stop. No Desk can open a log
+                // for this command, but retain its handle until it finishes.
+                drop(state);
+                return scope.action.zip(stop).map_or(id, |(seq, stop)| self.track_only(seq, stop));
             };
             state.runs.remove(&evict);
         }
@@ -186,7 +205,7 @@ impl GitLogs {
         let cwd = sanitize_metadata(&scope.cwd, &mut truncated);
         let desks = Arc::new(desks);
         if let Some(seq) = scope.action {
-            Arc::make_mut(&mut state.live.0).insert((seq, id), LiveRun { desks: desks.clone(), hook: None });
+            Arc::make_mut(&mut state.live.0).insert((seq, id), LiveRun { desks: desks.clone(), hook: None, stop });
         }
         state.runs.insert(
             id,
@@ -231,6 +250,11 @@ impl GitLogs {
         }
         let mut state = self.state.lock().unwrap();
         let Some(run) = state.runs.get_mut(&id).filter(|run| run.running()) else {
+            if let Some(key) = state.live.0.keys().find(|(_, live)| *live == id).copied() {
+                Arc::make_mut(&mut state.live.0).remove(&key);
+                drop(state);
+                self.notify();
+            }
             return;
         };
         run.capture.finish();
@@ -914,7 +938,7 @@ mod tests {
     #[test]
     fn private_runs_suppress_both_pipes_and_failure_details() {
         let logs = GitLogs::default();
-        let id = logs.begin_run(scope(&["A"], Some(1)), ("safe label".into(), false), true, false);
+        let id = logs.begin_run(scope(&["A"], Some(1)), ("safe label".into(), false), true, false, None);
         let changes = logs.changes();
         assert_eq!(changes.try_recv(), Ok(()));
         logs.append(id, Stdout, b"private stdout");

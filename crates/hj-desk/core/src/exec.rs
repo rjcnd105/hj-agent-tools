@@ -4,7 +4,7 @@
 use crate::action::{AutoWork, AutoWorkLaunch, ForgeOp, StartAgent, Step, TicketOp, ViewOp, WORKTREE, starts_with_commit_prefix};
 use crate::auto_work::WorkMode;
 use crate::forge::{Forge, PullRequest};
-use crate::run::{Cmd, Runner};
+use crate::run::{Cancelled, Cmd, Runner};
 use crate::ticket::{TrackerSource, Trackers};
 use crate::workitem::WorkItem;
 use crate::{diff, git, herdr, packet, review, time};
@@ -27,6 +27,8 @@ pub struct Report {
     pub done: Vec<String>,
     /// The step that failed and why. Steps after it did not run.
     pub failed: Option<(String, String)>,
+    /// A user stop is not a failed step and must not trigger failure recovery.
+    pub cancelled: bool,
     /// Nonfatal problems after a step has already made progress.
     pub warnings: Vec<String>,
     /// Tracker connections written to, even if a later step failed.
@@ -41,7 +43,7 @@ pub struct Report {
 
 impl Report {
     pub fn ok(&self) -> bool {
-        self.failed.is_none()
+        !self.cancelled && self.failed.is_none()
     }
 }
 
@@ -185,6 +187,10 @@ pub fn run_observed(steps: &[Step], services: &Services, on_step: &dyn Fn(usize)
     let mut report = Report::default();
     let mut worktrees = StartWorktrees::default();
     for (index, step) in steps.iter().enumerate() {
+        if services.runner.cancellation().is_some_and(|stop| stop.is_cancelled()) {
+            report.cancelled = true;
+            break;
+        }
         // Share listings only across the uninterrupted Server/Agent phase. An earlier
         // or intervening step may create, move, or remove a Worktree.
         if !matches!(step, Step::InWorktree { .. } | Step::StartInHerdr(_)) {
@@ -193,6 +199,10 @@ pub fn run_observed(steps: &[Step], services: &Services, on_step: &dyn Fn(usize)
         on_step(index);
         match run_one(step, services, &mut report, &mut worktrees) {
             Ok(()) => report.done.push(describe(step)),
+            Err(err) if err.is::<Cancelled>() || services.runner.cancellation().is_some_and(|stop| stop.is_cancelled()) => {
+                report.cancelled = true;
+                break;
+            }
             Err(err) => {
                 report.failed = Some((describe(step), format!("{err:#}")));
                 break;
@@ -228,7 +238,7 @@ fn run_one<'step>(step: &'step Step, services: &Services, report: &mut Report, w
             report.output = cmd.run_for_report(services.runner)?;
         }
         Step::GenerateMessage { cmd, key_prefix } => {
-            let output = services.runner.run(cmd)?.ok()?;
+            let output = services.runner.run_action(cmd)?.ok()?;
             let message = output.trim();
             report.output = if key_prefix.is_empty() || message.is_empty() || starts_with_commit_prefix(message, key_prefix) {
                 output
@@ -354,6 +364,28 @@ fn run_one<'step>(step: &'step Step, services: &Services, report: &mut Report, w
         Step::View(op) => report.views.push(op.clone()),
     }
     Ok(())
+}
+
+/// Removal is irreversible even when the following prune is stopped. Save
+/// ownership before cleanup so retry cannot remove a replacement at this path.
+pub fn dismiss_review(runner: &dyn Runner, root: Option<&Path>, state_dir: &Path, record: &mut review::Review, others: &[review::Review]) -> Result<()> {
+    if let Some(root) = root {
+        let commands = review::remove_worktree_cmds(root, state_dir, record, others);
+        if let Some((remove, cleanup)) = commands.split_first() {
+            runner.run_action(remove)?.ok()?;
+            record.owns_worktree = false;
+            record.folder = None;
+            record.save(state_dir)?;
+            for command in cleanup {
+                runner.run_action(command)?.ok()?;
+            }
+        }
+    }
+    match fs::remove_dir_all(review::record_dir(state_dir, &record.id)?) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// A resolved Repository and a user-selected scope. Execution takes only a
@@ -522,6 +554,7 @@ fn start_auto(runner: &dyn Runner, work: &AutoWork, report: &mut Report) -> Resu
                 report.output = output;
                 started += 1;
             }
+            Err(error) if error.is::<Cancelled>() => return Err(error),
             Err(error) if work.mode == WorkMode::Parallel => failures.push(format!("{}: {error:#}", launch.item.branch)),
             Err(error) => return Err(error),
         }

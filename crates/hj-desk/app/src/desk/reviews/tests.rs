@@ -338,6 +338,100 @@ fn a_failed_review_launch_leaves_no_activity(cx: &mut TestAppContext) {
     });
 }
 
+fn stop_review_git(desk: &mut HjDesk, stop: fn(&hj_desk_core::run::Cmd) -> bool) {
+    use crate::model::git_runner::GitRunner;
+    use hj_desk_core::run::{CancelToken, Cmd, GitStream, Output, Runner};
+
+    struct StopGit(Arc<DemoRunner>, fn(&Cmd) -> bool);
+    impl Runner for StopGit {
+        fn run(&self, cmd: &Cmd) -> anyhow::Result<Output> {
+            self.0.run(cmd)
+        }
+
+        fn run_cancellable(&self, cmd: &Cmd, token: &CancelToken, _: &(dyn Fn(GitStream, &[u8]) + Sync)) -> anyhow::Result<Output> {
+            if (self.1)(cmd) {
+                token.cancel();
+            }
+            token.check()?;
+            self.run(cmd)
+        }
+    }
+    let session = desk.session.as_mut().unwrap();
+    let mut backend = (session.backend.reconnect)(&session.config);
+    let runner = StopGit(backend.demo_runner.clone().unwrap(), stop);
+    backend.git = Arc::new(GitRunner::new(Arc::new(runner), &session.config, backend.git.logs.clone()));
+    session.backend = Arc::new(backend);
+}
+
+#[gpui_kit::test]
+fn stopped_review_commands_leave_no_running_activity_or_failure_toast(cx: &mut TestAppContext) {
+    use crate::model::git_logs::GitStatus;
+
+    let (handle, desk, runner) = demo(cx);
+    let review = review_commit(cx, handle, &desk);
+    runner.emit(json!({"method":"event", "params":{"type":"removed", "terminal":review.terminal.unwrap()}}));
+    cx.run_until_parked();
+    frame(cx, handle, |window, cx| {
+        desk.update(cx, |desk, cx| {
+            stop_review_git(desk, |_| true);
+            desk.dismiss_review(&review.id, window, cx);
+        });
+    });
+    frame(cx, handle, |window, cx| {
+        let state = desk.read(cx);
+        assert!(state.activities().next().is_none());
+        assert!(state.reviews.entries.contains_key(&review.id) && review.folder.as_ref().unwrap().exists());
+        assert!(window.try_find("menu-action-failed").is_none());
+        assert_eq!(window.find("desk-status-message").label(), Some("Removing review · shop — cancelled"));
+        desk.update(cx, |desk, cx| {
+            let subject = Subject { repo: "shop".into(), scope: ScopeKey::Pr(7) };
+            let data = Arc::make_mut(&mut desk.snapshot).repos.iter_mut().find(|repo| repo.id == "shop").unwrap();
+            data.prs.iter_mut().find(|pr| pr.id == 7).unwrap().source = "missing-review-branch".into();
+            let agent = desk.session.as_ref().unwrap().config.agents[0].clone();
+            desk.launch_agent_review(subject, agent, None, window, cx).unwrap();
+        });
+    });
+    frame(cx, handle, |window, cx| {
+        let state = desk.read(cx);
+        assert!(state.activities().next().is_none());
+        let backend = &state.session.as_ref().unwrap().backend;
+        assert_eq!(backend.git.logs.list(crate::demo::SHOP, false).visible.iter().filter(|run| run.status == GitStatus::Cancelled).count(), 2);
+        assert!(review::load(&backend.state_dir).unwrap().iter().any(|r| r.state == State::Cancelled && r.terminal.is_none()));
+        assert!(window.try_find("menu-action-failed").is_none());
+        assert_eq!(window.find("desk-status-message").label(), Some("Starting review · shop — cancelled"));
+    });
+}
+
+#[gpui_kit::test]
+fn stopping_prune_after_worktree_removal_allows_dismiss_retry(cx: &mut TestAppContext) {
+    let (handle, desk, runner) = demo(cx);
+    let review = review_commit(cx, handle, &desk);
+    runner.emit(json!({"method":"event", "params":{"type":"removed", "terminal":review.terminal.unwrap()}}));
+    cx.run_until_parked();
+    frame(cx, handle, |window, cx| {
+        desk.update(cx, |desk, cx| {
+            stop_review_git(desk, |cmd| cmd.argv().ends_with(&["worktree", "prune"]));
+            desk.dismiss_review(&review.id, window, cx);
+        });
+    });
+    let dir = cx.read(|cx| desk.read(cx).session.as_ref().unwrap().backend.state_dir.clone());
+    assert!(!review.folder.as_ref().unwrap().exists());
+    frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("desk-status-message").label(), Some("Removing review · shop — cancelled"));
+        let saved = review::load(&dir).unwrap().into_iter().find(|item| item.id == review.id).unwrap();
+        let current = &desk.read(cx).reviews.entries[&review.id].record;
+        for record in [current, &saved] {
+            assert!(!record.owns_worktree && record.folder.is_none());
+        }
+        desk.update(cx, |desk, cx| desk.dismiss_review(&review.id, window, cx));
+    });
+    frame(cx, handle, |window, cx| {
+        assert!(window.try_find("menu-action-failed").is_none());
+        assert!(!desk.read(cx).reviews.entries.contains_key(&review.id));
+        assert!(!review::record_dir(&dir, &review.id).unwrap().exists());
+    });
+}
+
 #[gpui_kit::test]
 fn review_removal_releases_activity_after_failure_and_retry(cx: &mut TestAppContext) {
     use hj_desk_core::{git, run::Runner as _};
@@ -372,6 +466,10 @@ fn review_removal_releases_activity_after_failure_and_retry(cx: &mut TestAppCont
             assert!(window.try_find("footer-open-reviews").is_none());
             assert_eq!(desk.reviews.entries.contains_key(&review.id), should_fail);
             assert_eq!(folder.exists(), should_fail);
+            if should_fail {
+                let record = &desk.reviews.entries[&review.id].record;
+                assert!(record.owns_worktree && record.folder.as_ref() == Some(&folder));
+            }
         });
     }
 }

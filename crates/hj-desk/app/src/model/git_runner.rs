@@ -8,7 +8,7 @@ use super::{
 use anyhow::Result;
 use hj_desk_core::{
     config::Config,
-    run::{BoundedOutput, Cmd, GitStream, Lines, Output, Runner, StdoutLimit},
+    run::{BoundedOutput, CancelToken, Cancelled, Cmd, GitStream, Lines, Output, Runner, StdoutLimit},
 };
 use smol::stream::{self, StreamExt as _};
 use std::{
@@ -32,7 +32,7 @@ pub(crate) struct GitRunner {
     pub(crate) logs: GitLogs,
     roots: Arc<[Checkout]>,
     worktrees: Arc<RwLock<Vec<Checkout>>>,
-    action: Option<(String, u64)>,
+    action: Option<(String, u64, CancelToken)>,
 }
 
 impl GitRunner {
@@ -51,7 +51,13 @@ impl GitRunner {
     }
 
     pub(crate) fn for_action(&self, desk: String, job: u64) -> Self {
-        Self { inner: self.inner.clone(), logs: self.logs.clone(), roots: self.roots.clone(), worktrees: self.worktrees.clone(), action: Some((desk, job)) }
+        Self {
+            inner: self.inner.clone(),
+            logs: self.logs.clone(),
+            roots: self.roots.clone(),
+            worktrees: self.worktrees.clone(),
+            action: Some((desk, job, CancelToken::default())),
+        }
     }
 
     pub(crate) fn update_worktrees(&self, snapshot: &Snapshot) {
@@ -81,8 +87,11 @@ impl GitRunner {
         let checkout = path.and_then(|path| {
             self.roots.iter().chain(worktrees.iter()).filter(|root| path.starts_with(&root.path)).max_by_key(|root| root.path.as_os_str().len())
         });
-        let (desks, action) =
-            if let Some((desk, job)) = self.action.as_ref().filter(|_| action) { (vec![desk.clone()], Some(*job)) } else { (checkout?.desks.to_vec(), None) };
+        let (desks, action) = if let Some((desk, job, _)) = self.action.as_ref().filter(|_| action) {
+            (vec![desk.clone()], Some(*job))
+        } else {
+            (checkout?.desks.to_vec(), None)
+        };
         if desks.is_empty() {
             return None;
         }
@@ -100,14 +109,22 @@ impl GitRunner {
 
     fn begin(&self, cmd: &Cmd, action: bool) -> Option<Recording> {
         let scope = self.scope(cmd, action)?;
-        Some(Recording { id: self.logs.begin(scope, cmd), logs: self.logs.clone(), finished: false })
+        let id = match self.cancellation().filter(|_| action) {
+            Some(stop) => self.logs.begin_action(scope, cmd, stop.clone()),
+            None => self.logs.begin(scope, cmd),
+        };
+        Some(Recording { id, logs: self.logs.clone(), finished: false })
     }
 
-    fn run_recorded(&self, cmd: &Cmd, recording: Recording, emit: &(dyn Fn(GitStream, &[u8]) + Sync)) -> Result<Output> {
-        let result = self.inner.run_streaming(cmd, &|source, bytes| {
+    fn run_recorded(&self, cmd: &Cmd, recording: Recording, emit: &(dyn Fn(GitStream, &[u8]) + Sync), stop: Option<&CancelToken>) -> Result<Output> {
+        let observe = |source, bytes: &[u8]| {
             recording.logs.append(recording.id, source, bytes);
             emit(source, bytes);
-        });
+        };
+        let result = match stop {
+            Some(stop) => self.inner.run_cancellable(cmd, stop, &observe),
+            None => self.inner.run_streaming(cmd, &observe),
+        };
         recording.finish(status(result.as_ref().map(|output| output.code)));
         result
     }
@@ -125,7 +142,11 @@ impl GitRunner {
 
 fn status(result: Result<i32, &anyhow::Error>) -> GitStatus {
     // Errors from a runner can include raw argv, output and absolute paths.
-    result.map_or_else(|_| GitStatus::Failed("Git could not finish".into()), GitStatus::Exit)
+    match result {
+        Ok(code) => GitStatus::Exit(code),
+        Err(err) if err.is::<Cancelled>() => GitStatus::Cancelled,
+        Err(_) => GitStatus::Failed("Git could not finish".into()),
+    }
 }
 
 struct Recording {
@@ -151,17 +172,32 @@ impl Drop for Recording {
 
 impl Runner for GitRunner {
     fn run(&self, cmd: &Cmd) -> Result<Output> {
-        self.begin(cmd, false).map_or_else(|| self.inner.run(cmd), |recording| self.run_recorded(cmd, recording, &|_, _| {}))
+        self.begin(cmd, false).map_or_else(|| self.inner.run(cmd), |recording| self.run_recorded(cmd, recording, &|_, _| {}, None))
+    }
+
+    fn cancellation(&self) -> Option<&CancelToken> {
+        self.action.as_ref().map(|(_, _, stop)| stop)
     }
 
     fn run_action(&self, cmd: &Cmd) -> Result<Output> {
+        if let Some(stop) = self.cancellation() {
+            stop.check()?;
+        }
+        if cmd.program == "sh"
+            && let Some((_, seq, stop)) = &self.action
+        {
+            let recording = Recording { id: self.logs.track_only(*seq, stop.clone()), logs: self.logs.clone(), finished: false };
+            let result = self.inner.run_cancellable(cmd, stop, &|_, _| {});
+            recording.finish(status(result.as_ref().map(|output| output.code)));
+            return result;
+        }
         let Some(recording) = self.begin(cmd, true) else { return self.inner.run_action(cmd) };
-        let trace = self.action.as_ref().filter(|_| self.supports_hook_trace()).and_then(|(_, seq)| HookTrace::start(cmd, &self.logs, *seq, recording.id));
-        self.run_recorded(trace.as_ref().map_or(cmd, |trace| &trace.cmd), recording, &|_, _| {})
+        let trace = self.action.as_ref().filter(|_| self.supports_hook_trace()).and_then(|(_, seq, _)| HookTrace::start(cmd, &self.logs, *seq, recording.id));
+        self.run_recorded(trace.as_ref().map_or(cmd, |trace| &trace.cmd), recording, &|_, _| {}, self.cancellation())
     }
 
     fn run_streaming(&self, cmd: &Cmd, emit: &(dyn Fn(GitStream, &[u8]) + Sync)) -> Result<Output> {
-        self.begin(cmd, false).map_or_else(|| self.inner.run_streaming(cmd, emit), |recording| self.run_recorded(cmd, recording, emit))
+        self.begin(cmd, false).map_or_else(|| self.inner.run_streaming(cmd, emit), |recording| self.run_recorded(cmd, recording, emit, None))
     }
 
     fn supports_hook_trace(&self) -> bool {

@@ -411,6 +411,7 @@ fn visible_status(run: &GitRun) -> String {
 fn status_text(run: &GitRun) -> String {
     let code = match run.status {
         GitStatus::Running => return "Running".into(),
+        GitStatus::Cancelled => "Cancelled".into(),
         GitStatus::Exit(code) => format!("Exit {code}"),
         GitStatus::Failed(_) => "Failed".into(),
     };

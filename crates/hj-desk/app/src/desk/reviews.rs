@@ -404,23 +404,16 @@ impl HjDesk {
             if let Some(previous) = previous {
                 previous.await;
             }
-            let result: anyhow::Result<()> = cx
+            let (result, record) = cx
                 .background_spawn(async move {
-                    if let Some(root) = root {
-                        let runner = git.as_ref().map_or(session.backend.runner.as_ref(), |git| git as &dyn hj_desk_core::run::Runner);
-                        for command in review::remove_worktree_cmds(&root, &dir, &record, &others) {
-                            runner.run_action(&command)?.ok()?;
-                        }
-                    }
-                    match fs::remove_dir_all(review::record_dir(&dir, &record.id)?) {
-                        Ok(()) => Ok(()),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                        Err(error) => Err(error.into()),
-                    }
+                    let mut record = record;
+                    let runner = git.as_ref().map_or(session.backend.runner.as_ref(), |git| git as &dyn hj_desk_core::run::Runner);
+                    let result = hj_desk_core::exec::dismiss_review(runner, root.as_deref(), &dir, &mut record, &others);
+                    (result, record)
                 })
                 .await;
             let _ = desk.update_in(cx, |desk, window, cx| {
-                desk.reviews.removing.remove(&owned);
+                let activity = desk.reviews.removing.remove(&owned);
                 match result {
                     Ok(()) => {
                         if let Some(entry) = desk.reviews.entries.remove(&owned) {
@@ -442,9 +435,17 @@ impl HjDesk {
                     }
                     Err(error) => {
                         if let Some(entry) = desk.reviews.entries.get_mut(&owned) {
+                            entry.record.owns_worktree = record.owns_worktree;
+                            entry.record.folder = record.folder;
                             entry.task = None;
                         }
-                        desk.action_error(error, window, cx);
+                        if error.is::<hj_desk_core::run::Cancelled>() {
+                            if let Some(activity) = activity {
+                                desk.record_cancelled(activity.label);
+                            }
+                        } else {
+                            desk.action_error(error, window, cx);
+                        }
                     }
                 }
                 desk.drain_review_queue(window, cx);

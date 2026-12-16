@@ -9,7 +9,11 @@ export default {
     {
       name: 'mac',
       engine: desktop(),
-      app: { appPath: 'build/HjDesk.app', launchArguments: ['--demo'] },
+      app: {
+        appPath: 'build/HjDesk.app',
+        // The desktop engine strips custom env vars. Only the toolbar Fetch uses this delay.
+        launchArguments: ['--demo', '-HJDeskDemoActionDelay', process.env.HJ_DESK_DEMO_ACTION_DELAY ?? '8000'],
+      },
     },
   ],
 } satisfies E2EConfig;

@@ -144,6 +144,32 @@ fn git_running_seconds_are_visual_only_and_only_for_slow_actions() {
 }
 
 #[test]
+fn cancelled_runs_are_not_failures_and_the_log_cap_cannot_hide_stop() {
+    use hj_desk_core::run::CancelToken;
+
+    let logs = GitLogs::default();
+    let cmd = Cmd::new("git").arg("fetch");
+    let first = begin(&logs, SHOP, Some(1), &cmd);
+    for _ in 1..MAX_RUNS {
+        begin(&logs, SHOP, None, &cmd);
+    }
+    let scope = RunScope { desks: vec![SHOP.into()], repo: "shop".into(), cwd: ".".into(), action: Some(2) };
+    let stop = CancelToken::default();
+    let extra = logs.begin_action(scope, &cmd, stop.clone());
+    let live = logs.live();
+    let (_, run) = live.latest(2).unwrap();
+    assert!(!run.visible(SHOP));
+    run.stop.as_ref().unwrap().cancel();
+    assert!(stop.is_cancelled());
+    logs.finish(extra, GitStatus::Cancelled);
+    assert!(logs.live().latest(2).is_none());
+    logs.finish(first, GitStatus::Cancelled);
+    let run = logs.list(SHOP, false).visible.remove(0);
+    assert!(!failed(&run.status));
+    assert!(visible_status(&run).starts_with("Cancelled · "));
+}
+
+#[test]
 fn git_live_keeps_only_active_actions_and_restores_an_overlapping_run() {
     let logs = GitLogs::default();
     let git = Cmd::new("git").arg("status");

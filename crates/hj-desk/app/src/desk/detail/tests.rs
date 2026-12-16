@@ -859,6 +859,87 @@ fn selected_agent_detail_shows_its_task_title_and_address_once(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn selected_pr_comment_loading_follows_the_summary_target(cx: &mut TestAppContext) {
+    use hj_desk_providers::{
+        bitbucket::Bitbucket,
+        http::{Http, Request},
+    };
+
+    struct Comments;
+    impl Http for Comments {
+        fn send(&self, request: &Request) -> anyhow::Result<serde_json::Value> {
+            if request.url.ends_with("/comments/42") {
+                Ok(serde_json::json!({"id":42,"created_on":"2025-01-01T00:00:00Z","content":{"raw":"Older comment"}}))
+            } else {
+                anyhow::bail!("Comment read failed")
+            }
+        }
+    }
+
+    const LOADING: &str = "Loading the selected comment…";
+    let (handle, desk) = open(cx);
+    select(cx, handle, &desk, Selection::pull_request("shop".into(), 7));
+    desk.update(cx, |desk, _| {
+        let session = desk.session.as_mut().unwrap();
+        let mut backend = (session.backend.reconnect)(&session.config);
+        backend.forges.insert("shop".into(), Box::new(Bitbucket::new(Arc::new(Comments), "demo", "shop", "demo@example.test", "fake")));
+        session.backend = Arc::new(backend);
+    });
+    let request = |cx: &mut TestAppContext, id: &str| {
+        cx.update_window(handle, |_, window, cx| {
+            desk.update(cx, |desk, cx| desk.reveal_detail_pr_comment(id.into(), false, window, cx));
+            window.render_frame(cx);
+            assert!(window.within("detail-pane").find_by_label(LOADING).visible());
+        })
+        .unwrap();
+    };
+    request(cx, "42");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.within("detail-pane").try_find_by_label(LOADING).is_none());
+        window.find("detail-pr-comment-42");
+    })
+    .unwrap();
+
+    request(cx, "43");
+    cx.update_window(handle, |_, window, cx| {
+        desk.update(cx, |desk, cx| desk.reveal_detail_pr_comment("42".into(), false, window, cx));
+        window.render_frame(cx);
+        assert!(window.within("detail-pane").try_find_by_label(LOADING).is_none());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| assert_eq!(desk.read(cx).detail.summary_active_comment(), Some("42")));
+
+    request(cx, "43");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.within("detail-pane").try_find_by_label(LOADING).is_none());
+        assert_eq!(window.find("desk-status-message").label(), Some(PR_COMMENT_RETRY));
+    })
+    .unwrap();
+
+    request(cx, "43");
+    cx.update_window(handle, |_, window, cx| {
+        desk.update(cx, |desk, cx| {
+            desk.ui.selected = Some(ticket("ABC-136"));
+            desk.ensure_detail(window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.within("detail-pane").try_find_by_label(LOADING).is_none());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_ne!(window.find("desk-status-message").label(), Some(PR_COMMENT_RETRY));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn selecting_a_pull_request_shows_its_snapshot_details(cx: &mut TestAppContext) {
     let (handle, desk) = open(cx);
     let worktree = cx
