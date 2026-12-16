@@ -116,6 +116,10 @@ _Avoid_: Start in Herdr, git assistant, git packet
 
 ### Keeping it true
 
+**Activity**:
+One action hj-desk carries out for a person, including its wait in the queue. Starting or removing a review is an Activity; the **Agent**'s own work and a **Refresh** are not.
+_Avoid_: Job, task, operation, process, progress
+
 **Automation**:
 A **Status** move hj-desk makes on its own when work on a **Ticket** reaches a known point: work starts, its pull request opens, or its merge is deployed. Each **Project** names the **Status** for each point.
 _Avoid_: Workflow, trigger, hook, bot

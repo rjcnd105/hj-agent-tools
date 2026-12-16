@@ -17,7 +17,6 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     notification::{Notification, NotificationType},
-    spinner::Spinner,
     tab::TabBar,
     tag::Tag,
     tooltip::Tooltip,
@@ -42,7 +41,10 @@ use hj_desk_providers::time;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
+mod activity;
+pub(super) use activity::ELAPSED_AFTER;
 mod history;
 mod sync;
 
@@ -154,6 +156,11 @@ fn fetch_repository<'a>(target: &'a Target, action: &str) -> Option<&'a str> {
 }
 
 struct Running {
+    started: Instant,
+    phases: Arc<[SharedString]>,
+    phase: Option<usize>,
+    footer_label: SharedString,
+    git_label: SharedString,
     target: Target,
     action: String,
     label: SharedString,
@@ -217,7 +224,7 @@ struct WaitingLine {
     from: SharedString,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum LogTab {
     #[default]
     Activity,
@@ -241,6 +248,11 @@ pub(super) struct Menus {
     sequence: u64,
     pending: VecDeque<QueuedAction>,
     running: BTreeMap<u64, Running>,
+    activity_clock: Option<(Instant, Task<()>)>,
+    #[cfg(test)]
+    activity_renders: usize,
+    #[cfg(test)]
+    activity_wakes: usize,
     queued_fetches: VecDeque<String>,
     show_activity: bool,
     log_focus: Option<FocusHandle>,
@@ -915,7 +927,7 @@ impl HjDesk {
                         cx.notify();
                     });
                 });
-                desk.menus.running.insert(seq, Running { target, action: id.into(), label: label.into(), push_message: None, lane, _task: task });
+                desk.menus.running.insert(seq, Running::new(target, id.into(), label.into(), lane, task, cx.background_executor().now()));
             }),
         });
         self.start_ready_actions(window, cx);
@@ -1017,7 +1029,9 @@ impl HjDesk {
                     desk.finish_action(seq, report, completion, window, cx);
                 });
             });
-            self.menus.running.insert(seq, Running { target: job.target.target, action: item.id, label, push_message, lane, _task: task });
+            let mut running = Running::new(job.target.target, item.id, label, lane, task, cx.background_executor().now());
+            running.push_message = push_message;
+            self.menus.running.insert(seq, running);
         }
     }
 
@@ -1230,8 +1244,7 @@ impl HjDesk {
     pub(super) fn toggle_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.menus.show_activity && self.menus.log_focus.as_ref().is_some_and(|focus| focus.contains_focused(window, cx)) {
             if self.git_tab_visible()
-                && self.git_action_footer().1.is_some()
-                && let Some(focus) = &self.git_log_view.footer
+                && let Some(focus) = self.git_footer_focus(cx)
             {
                 focus.focus(window, cx);
             } else {
@@ -1252,68 +1265,6 @@ impl HjDesk {
         self.menus.show_activity = true;
         self.menus.log_tab = LogTab::Reviews;
         cx.notify();
-    }
-
-    pub(super) fn render_activity_toggle(&self, cx: &Context<Self>) -> Button {
-        Button::new("menu-activity-toggle")
-            .accessibility_id("menu-activity-toggle")
-            .ghost()
-            .small()
-            .icon(IconName::PanelBottom)
-            .selected(self.menus.show_activity)
-            .tooltip("Activity log (⌘L)")
-            .accessibility_label("Activity log")
-            .on_click(cx.listener(|desk, _, window, cx| desk.toggle_activity(window, cx)))
-    }
-
-    pub(super) fn git_tab_visible(&self) -> bool {
-        self.menus.show_activity && self.menus.log_tab == LogTab::Git
-    }
-
-    pub(super) fn git_action_footer(&self) -> (usize, Option<model::git_logs::RunId>) {
-        self.session
-            .as_ref()
-            .zip(self.desk())
-            .map_or((0, None), |(session, desk)| session.backend.git.logs.action_footer(&desk.name, self.menus.running.first_key_value().map(|(&id, _)| id)))
-    }
-
-    pub(super) fn render_action_status(&mut self, cx: &Context<Self>) -> Option<AnyElement> {
-        let (_, job) = self.menus.running.first_key_value()?;
-        let remaining = self.menus.running.len() + self.menus.pending.len() - 1;
-        let row = h_flex()
-            .gap_2()
-            .min_w_0()
-            .child(Spinner::new().small())
-            .child(div().truncate().child(job.label.clone()))
-            .when(remaining > 0, |row| row.child(div().text_color(cx.theme().muted_foreground).child(format!("+{remaining}"))));
-        let Some(run) = self.git_action_footer().1 else { return Some(row.into_any_element()) };
-        let aria = match &job.lane {
-            Lane::Repo(repo) if !job.label.ends_with(&format!(" · {repo}")) => format!("Show Git logs for {} in {repo}", job.label.trim_end_matches('…')),
-            _ => format!("Show Git logs for {}", job.label.trim_end_matches('…')),
-        };
-        let focus = self.git_log_view.footer.get_or_insert_with(|| cx.focus_handle());
-        Some(
-            Button::new("footer-open-git-log")
-                .accessibility_id("footer-open-git-log")
-                .accessibility_label(aria.clone())
-                .ghost()
-                .compact()
-                .small()
-                .h(super::FOOTER_ICON_BUTTON_H)
-                .max_w_full()
-                .track_focus(focus)
-                .tooltip(aria)
-                .child(row)
-                .on_click(cx.listener(move |desk, _, window, cx| {
-                    if let Some(name) = desk.desk().map(|desk| desk.name.clone()) {
-                        desk.menus.show_activity = true;
-                        desk.menus.log_tab = LogTab::Git;
-                        desk.git_log_view.open(&name, run, window, cx);
-                        cx.notify();
-                    }
-                }))
-                .into_any_element(),
-        )
     }
 
     pub(super) fn render_activity(&mut self, cx: &Context<Self>) -> Option<AnyElement> {

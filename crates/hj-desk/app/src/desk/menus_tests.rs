@@ -23,17 +23,17 @@ fn git_logs_footer_opens_the_displayed_job_and_restores_focus(cx: &mut TestAppCo
     crate::tests::wait_for_first_snapshot(cx, &desk);
     cx.update_window(handle, |_, window, cx| {
         let (logs, repo) = desk.update(cx, |desk, cx| {
-            for (seq, repo) in [(20, "shop"), (21, "pay")] {
+            for (seq, repo, age_ms) in [(20, "shop", 300), (21, "pay", 299)] {
                 desk.menus.running.insert(
                     seq,
-                    Running {
-                        target: Target::Repo { repo: repo.into() },
-                        action: "changes.commit".into(),
-                        label: "Commit…".into(),
-                        push_message: None,
-                        lane: Lane::Repo(repo.into()),
-                        _task: Task::ready(()),
-                    },
+                    Running::new(
+                        Target::Repo { repo: repo.into() },
+                        "changes.commit".into(),
+                        "Commit…".into(),
+                        Lane::Repo(repo.into()),
+                        Task::ready(()),
+                        cx.background_executor().now() - Duration::from_millis(age_ms),
+                    ),
                 );
             }
             cx.notify();
@@ -62,6 +62,13 @@ fn git_logs_footer_opens_the_displayed_job_and_restores_focus(cx: &mut TestAppCo
         window.find(format!("git-log-output-{}", matching.0));
         logs.finish(matching, GitStatus::Exit(0));
         // A different running Git command must not take over this button.
+        window.render_frame(cx);
+        assert!(window.try_find("footer-open-git-log").is_none());
+        // The next Git action is now first but its button is still hidden.
+        desk.update(cx, |desk, cx| {
+            desk.menus.running.remove(&20);
+            cx.notify();
+        });
         window.render_frame(cx);
         assert!(window.try_find("footer-open-git-log").is_none());
         window.press("cmd-l", cx);
@@ -1849,14 +1856,14 @@ fn action_notifications_distinguish_a_created_pr_from_a_failed_ticket_move(cx: &
             desk.menus.sequence += 1;
             desk.menus.running.insert(
                 seq,
-                Running {
-                    target: Target::Repo { repo: "shop".into() },
-                    action: "pr.start".into(),
-                    label: "Create pull request".into(),
-                    push_message: None,
-                    lane: Lane::Repo("shop".into()),
-                    _task: Task::ready(()),
-                },
+                Running::new(
+                    Target::Repo { repo: "shop".into() },
+                    "pr.start".into(),
+                    "Create pull request".into(),
+                    Lane::Repo("shop".into()),
+                    Task::ready(()),
+                    cx.background_executor().now(),
+                ),
             );
             let report = Report {
                 done: vec!["open a pull request in shop".into()],

@@ -129,6 +129,41 @@ fn git_logs_filters_and_clear_are_scoped_and_reviews_direct_open_keeps_working(c
     assert!(logs.snapshot("Other", false).iter().any(|entry| entry.run.id == other));
 }
 
+#[test]
+fn git_running_seconds_are_visual_only_and_only_for_slow_actions() {
+    let logs = GitLogs::default();
+    begin(&logs, SHOP, Some(7), &Cmd::new("git").arg("commit"));
+    let mut run = logs.list(SHOP, false).visible.pop().unwrap();
+    run.elapsed = Duration::from_millis(4999);
+    assert_eq!(visible_status(&run), "Running");
+    run.elapsed = Duration::from_secs(5);
+    assert_eq!(visible_status(&run), "Running · 5s");
+    assert_eq!(status_text(&run), "Running");
+    run.action = None;
+    assert_eq!(visible_status(&run), "Running");
+}
+
+#[test]
+fn git_live_keeps_only_active_actions_and_restores_an_overlapping_run() {
+    let logs = GitLogs::default();
+    let git = Cmd::new("git").arg("status");
+    for seq in 0..MAX_RUNS as u64 {
+        logs.finish(begin(&logs, SHOP, Some(seq), &git), GitStatus::Exit(0));
+    }
+    assert_eq!(logs.list(SHOP, false).visible.len(), MAX_RUNS);
+    assert!(logs.live() == Default::default());
+    let first = begin(&logs, SHOP, Some(7), &git);
+    let second = begin(&logs, SHOP, Some(7), &git);
+    let before = logs.live();
+    logs.set_hook(7, second, Some("pre-commit".into()));
+    assert!(before.latest(7).unwrap().1.hook.is_none());
+    assert_eq!(logs.live().latest(7).unwrap().1.hook.as_deref(), Some("pre-commit"));
+    logs.finish(second, GitStatus::Exit(1));
+    assert_eq!(logs.live().latest(7).unwrap().0, first);
+    logs.finish(first, GitStatus::Exit(0));
+    assert!(logs.live() == Default::default());
+}
+
 #[gpui_kit::test]
 fn git_logs_prunes_evicted_state_and_keeps_filter_hidden_runs(cx: &mut TestAppContext) {
     let (_, desk, logs) = demo(cx);

@@ -104,6 +104,17 @@ tail remain identifiable.
   action partially succeeds (e.g., PR created, Ticket status move skipped),
   report what succeeded and what was skipped rather than a blanket failure.
 
+**Running Activity.** Keep the 22 px Footer in place. After 300 ms the oldest
+running action takes the left slot: a static 12 px Loader in muted foreground,
+the 11 px action and Repository, then the hook or step. Truncate the action
+before the detail; keep the right-side fetch time visible. Show tabular elapsed
+seconds from 5 s, once per second, outside the accessible name. The action
+opens its Git logs in the same Desk, Reviews for a review, or Activity otherwise.
+A separate `+N` opens Activity; count other running and queued actions, including
+Repository fetches awaiting a slot. Never open the drawer automatically.
+Running Git log rows use the same static icon; action rows show elapsed seconds
+from 5 s. Neither surface requests animation frames.
+
 ## Motion
 
 Motion is felt, not watched. High-frequency workbench actions stay instant.

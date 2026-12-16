@@ -88,12 +88,36 @@ impl Default for GitLogs {
 struct State {
     next: u64,
     runs: BTreeMap<RunId, Run>,
+    live: GitLive,
+}
+
+/// Cheap snapshot for the watcher and Footer. A job can have overlapping
+/// commands: finishing its newest run must reveal the previous one.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct GitLive(Arc<BTreeMap<(u64, RunId), LiveRun>>);
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct LiveRun {
+    desks: Arc<Vec<String>>,
+    pub hook: Option<Arc<str>>,
+}
+
+impl LiveRun {
+    pub fn visible(&self, desk: &str) -> bool {
+        self.desks.iter().any(|name| name == desk)
+    }
+}
+
+impl GitLive {
+    pub fn latest(&self, seq: u64) -> Option<(RunId, &LiveRun)> {
+        self.0.range((seq, RunId(0))..=(seq, RunId(u64::MAX))).next_back().map(|((_, id), run)| (*id, run))
+    }
 }
 
 struct Run {
     header: GitRun,
     metadata_truncated: bool,
-    desks: Vec<String>,
+    desks: Arc<Vec<String>>,
     clock: Instant,
     private: bool,
     capture: Capture,
@@ -160,6 +184,10 @@ impl GitLogs {
         }
         let repo = sanitize_metadata(&scope.repo, &mut truncated);
         let cwd = sanitize_metadata(&scope.cwd, &mut truncated);
+        let desks = Arc::new(desks);
+        if let Some(seq) = scope.action {
+            Arc::make_mut(&mut state.live.0).insert((seq, id), LiveRun { desks: desks.clone(), hook: None });
+        }
         state.runs.insert(
             id,
             Run {
@@ -212,6 +240,9 @@ impl GitLogs {
             GitStatus::Failed(message) => GitStatus::Failed(sanitize_metadata(&message, &mut run.metadata_truncated)),
             status => status,
         };
+        if let Some(seq) = run.header.action {
+            Arc::make_mut(&mut state.live.0).remove(&(seq, id));
+        }
         drop(state);
         self.notify();
     }
@@ -263,7 +294,7 @@ impl GitLogs {
                 return true;
             }
             changed = true;
-            run.desks.retain(|name| name != desk);
+            Arc::make_mut(&mut run.desks).retain(|name| name != desk);
             !run.desks.is_empty()
         });
         drop(state);
@@ -272,13 +303,27 @@ impl GitLogs {
         }
     }
 
+    pub fn live(&self) -> GitLive {
+        self.state.lock().unwrap().live.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_hook(&self, seq: u64, id: RunId, hook: Option<Arc<str>>) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(run) = Arc::make_mut(&mut state.live.0).get_mut(&(seq, id)) {
+            run.hook = hook;
+            drop(state);
+            self.notify();
+        }
+    }
+
     pub fn action_footer(&self, desk: &str, job: Option<u64>) -> (usize, Option<RunId>) {
         let mut count = 0;
         let mut latest = None;
-        for (&id, run) in &self.state.lock().unwrap().runs {
-            if let Some(action) = run.header.action.filter(|_| run.running() && run.visible(desk, false)) {
+        for (&(seq, id), run) in self.live().0.iter() {
+            if run.visible(desk) {
                 count += 1;
-                if Some(action) == job {
+                if Some(seq) == job {
                     latest = Some(id);
                 }
             }

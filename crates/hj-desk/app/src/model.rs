@@ -913,6 +913,11 @@ pub struct RefreshQueue {
 }
 
 impl RefreshQueue {
+    /// The Footer owns the single wakeup shared by Activity and Refresh.
+    pub fn next_boundary(&self, _now: std::time::Instant) -> Option<std::time::Instant> {
+        None
+    }
+
     pub fn request(&mut self, request: impl Into<RefreshRequest>) -> Option<RefreshRequest> {
         use RefreshRequest::{Full, Git};
         let request = request.into();

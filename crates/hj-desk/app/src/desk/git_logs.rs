@@ -6,9 +6,7 @@ use crate::model::git_logs::{GitLogs, GitOutput, GitRun, GitStatus, RunId, RunLi
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
-    h_flex,
-    spinner::Spinner,
-    v_flex,
+    h_flex, v_flex,
 };
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, Role, ScrollHandle,
@@ -72,8 +70,8 @@ impl LogView {
 impl HjDesk {
     pub(super) fn watch_git_logs(&mut self, logs: GitLogs, window: &Window, cx: &mut Context<Self>) {
         let events = logs.changes();
+        let mut last = logs.live();
         self.git_log_watch = Some(cx.spawn_in(window, async move |desk, cx| {
-            let mut last = (0, None);
             loop {
                 #[cfg(not(test))]
                 if events.recv().await.is_err() {
@@ -88,7 +86,7 @@ impl HjDesk {
                 }
                 if desk
                     .update_in(cx, |desk, _, cx| {
-                        let current = desk.git_action_footer();
+                        let current = logs.live();
                         if current != last || desk.git_tab_visible() {
                             cx.notify();
                         }
@@ -340,8 +338,9 @@ fn run_heading(run: &GitRun, expanded: bool, cx: &Context<HjDesk>) -> impl IntoE
                 .gap_1()
                 .items_center()
                 .text_color(if failed(&run.status) { theme.danger } else { theme.muted_foreground })
-                .when(run.status == GitStatus::Running, |row| row.child(Spinner::new().small()))
-                .child(status_text(run)),
+                .font_features(super::tabular_numbers())
+                .when(run.status == GitStatus::Running, |row| row.child(Icon::new(IconName::Loader).size(px(12.))))
+                .child(visible_status(run)),
         )
 }
 
@@ -398,6 +397,15 @@ fn run_row(run: &GitRun, selected: bool, expanded: bool, output: Option<GitOutpu
 
 fn failed(status: &GitStatus) -> bool {
     matches!(status, GitStatus::Failed(_)) || matches!(status, GitStatus::Exit(code) if *code != 0)
+}
+
+// Keep changing seconds out of the row's accessible name and copied output.
+fn visible_status(run: &GitRun) -> String {
+    if run.status == GitStatus::Running && run.action.is_some() && run.elapsed >= super::menus::ELAPSED_AFTER {
+        format!("Running · {}s", run.elapsed.as_secs())
+    } else {
+        status_text(run)
+    }
 }
 
 fn status_text(run: &GitRun) -> String {
