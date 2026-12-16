@@ -129,12 +129,13 @@ function hoverTip(t, id, trigger, tip) {
       .text_size(11).line_height("15px").text_color(t.foreground).child(tip));
 }
 
-function checkbox(t, id, label, checked, onClick, tip = null, disabled = false) {
-  const control = Button.new(id).flex().flex_none().h(24).px(6).gap(6).items_center().rounded(5)
+const MODEL_CHECKBOX = { height: 28, spacing: 8, box: 15 };
+function checkbox(t, id, label, checked, onClick, tip = null, disabled = false, { height = 24, spacing = 6, box = 13 } = {}) {
+  const control = Button.new(id).flex().flex_none().h(height).px(spacing).gap(spacing).items_center().rounded(5)
     .bg(checked ? t.selected : t.background).border_1().border_color(checked ? t.input : t.border).disabled(disabled)
     .when(!disabled, el => el.cursor_pointer().hover(s => s.bg(checked ? t.selected : t.hover)).on_click(onClick))
     .when(disabled, el => el.opacity(0.65))
-    .child(div().size(13).flex().flex_none().items_center().justify_center().rounded(3)
+    .child(div().size(box).flex().flex_none().items_center().justify_center().rounded(3)
       .border_1().border_color(checked ? t.solid : t.input).bg(checked ? t.solid : t.background)
       .text_size(9.5).font_bold().text_color(t.solid_foreground).child(checked ? "✓" : ""))
     .child(div().text_size(11.5).text_color(checked && !disabled ? t.foreground : t.muted).child(label));
@@ -2601,22 +2602,24 @@ export default class Team extends View {
           .child(caption(t, "Models"))
           .child(launchList("launch-models-list", harnesses.map(h => {
             const hOn = enabledH.has(h.id);
-            return h_flex().gap(6).items_center().flex_wrap()
-              .child(div().w(68).flex_none().text_size(10.5).text_color(hOn ? t.muted : t.dim).truncate().child(h.label))
-              .children(h.models.map(m => {
-                const checked = hOn && (enabledM.has(m.key) || enabledM.has(m.id));
-                return checkbox(t, `launch-model-${h.id}-${m.id}`, m.id, checked, (_e, cx) => {
-                  if (!hOn) return;
-                  if (enabledM.has(m.key) || enabledM.has(m.id)) {
-                    enabledM.delete(m.key);
-                    enabledM.delete(m.id);
-                  } else {
-                    enabledM.add(m.key);
-                  }
-                  this.error = null;
-                  cx.notify();
-                }, null, Boolean(this.busy || !hOn));
-              }));
+            return h_flex().gap(6).items_start()
+              .child(div().flex_none().w(36).h(MODEL_CHECKBOX.height).flex().items_center()
+                .text_size(9.5).text_color(hOn ? t.muted : t.dim).truncate().child(h.id === "agy" ? h.id : h.label))
+              .child(chips().flex_1().min_w(0).gap(6)
+                .children(h.models.map(m => {
+                  const checked = hOn && (enabledM.has(m.key) || enabledM.has(m.id));
+                  return checkbox(t, `launch-model-${h.id}-${m.id}`, m.id, checked, (_e, cx) => {
+                    if (!hOn) return;
+                    if (enabledM.has(m.key) || enabledM.has(m.id)) {
+                      enabledM.delete(m.key);
+                      enabledM.delete(m.id);
+                    } else {
+                      enabledM.add(m.key);
+                    }
+                    this.error = null;
+                    cx.notify();
+                  }, null, Boolean(this.busy || !hOn), MODEL_CHECKBOX);
+                })));
           })))
           .when(!preview.hasValidPool, el => el.child(div().text_size(11).text_color(t.ansi1).child("최소 1개 이상의 Runner와 Model을 선택하세요.")))))
       .child(h_flex().flex_none().px(10).py(7).rounded(8).bg(t.chrome).border_1().border_color(t.border).items_center().gap(6)

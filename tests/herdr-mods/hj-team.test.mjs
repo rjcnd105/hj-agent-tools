@@ -1106,13 +1106,14 @@ async function mockTeamView() {
     const state = { id, children: [], disabled: false, click: null };
     nodes.push(state);
     const proxy = new Proxy(state, { get(_target, key) {
+      if (key === "nodeState") return state;
       if (key === "id") return value => { state.id = value; return proxy; };
       if (key === "when") return (condition, callback) => { if (condition) callback(proxy); return proxy; };
       if (key === "child") return value => { state.children.push(value); return proxy; };
       if (key === "children") return values => { state.children.push(...values); return proxy; };
       if (key === "w") return value => { state.width = value; return proxy; };
-      if (key === "h" || key === "min_h") return value => { state[key] = value; return proxy; };
-      if (key === "overflow_y_scroll" || key === "flex_none") return () => { state[key] = true; return proxy; };
+      if (["h", "min_h", "size", "gap", "text_size"].includes(key)) return value => { state[key] = value; return proxy; };
+      if (["overflow_y_scroll", "flex_none", "flex_wrap"].includes(key)) return () => { state[key] = true; return proxy; };
       if (key === "on_mouse_down") return (button, fn) => { state[button] = fn; return proxy; };
       if (key === "border_1") return () => { state.border = true; return proxy; };
       if (key === "disabled") return value => { state.disabled = value; return proxy; };
@@ -1677,7 +1678,19 @@ test("Launch modal filters models by checked providers, previews role fallbacks,
   for (const id of ["launch-models-list", "launch-role-preview"]) {
     const list = ui.nodes.find(n => n.id === id);
     assert.equal(list.overflow_y_scroll, true);
-    assert.ok(list.children.every(row => row.flex_none), "overflow rows must not shrink to fit the viewport");
+    assert.ok(list.children.every(row => row.nodeState.flex_none), "overflow rows must not shrink to fit the viewport");
+  }
+  const rows = ui.nodes.find(n => n.id === "launch-models-list").children;
+  for (const [i, row] of rows.entries()) {
+    const [label, choices] = row.nodeState.children.map(child => child.nodeState);
+    assert.equal(label.children[0], ["Claude", "Pi", "agy"][i]);
+    assert.ok(label.width <= 40 && label.text_size < 10);
+    assert.ok(label.flex_none && choices.flex_wrap && !row.nodeState.flex_wrap, "only choices wrap, not the harness column");
+    for (const { nodeState: button } of choices.children) {
+      const [box, name] = button.children.map(child => child.nodeState);
+      assert.ok(button.h >= 28 && box.size >= 15 && box.flex_none && button.gap >= 8);
+      assert.equal(name.text_size, 11.5);
+    }
   }
   assert.ok(ui.nodes.find(n => n.id === "launch-role-area").min_h >= 150);
   assert.equal(ui.nodes.find(n => n.id === "launch-dynamic-models").disabled, false);

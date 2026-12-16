@@ -72,12 +72,11 @@ hc-team:
     chmod +x "$PWD/skills/hc-team/scripts/hc-team.mjs"
     NODE_BIN="$(command -v node || true)"
     if [ -z "$NODE_BIN" ]; then echo "node (>= 22) is required to install hc-team" >&2; exit 1; fi
-    # Prefer stable mise shim path over version-pinned mise/installs/node/<ver>/bin/node
-    if [ -x "$HOME/.local/share/mise/shims/node" ]; then
-      FALLBACK_NODE_BIN="$HOME/.local/share/mise/shims/node"
-    else
-      FALLBACK_NODE_BIN="$NODE_BIN"
-    fi
+    # Ask mise once here: its shim resolves the whole environment again on every call (about 30-60 ms).
+    # The answer is the per-major path (installs/node/26/bin/node), so minor updates need no reinstall.
+    # If that major is removed, hc-team falls back to the shim at run time.
+    FALLBACK_NODE_BIN="$(mise -C "$HOME" which node 2>/dev/null || true)"
+    if [ ! -x "$FALLBACK_NODE_BIN" ]; then FALLBACK_NODE_BIN="$NODE_BIN"; fi
     if [ "$(uname -s)" = "Darwin" ]; then
       if ! command -v rustc >/dev/null 2>&1; then
         echo "hc-team: rustc is required on Darwin to keep hc-teamd, hc-team-fast, and hc-team at the same revision" >&2
