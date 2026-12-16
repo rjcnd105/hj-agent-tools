@@ -153,10 +153,10 @@ impl GitLogs {
     }
 
     pub fn begin(&self, scope: RunScope, cmd: &Cmd) -> RunId {
-        self.begin_run(scope, command_summary(cmd), cmd.is_private())
+        self.begin_run(scope, command_summary(cmd), cmd.is_private(), cmd.program == "wt")
     }
 
-    fn begin_run(&self, scope: RunScope, (command, mut truncated): (String, bool), private: bool) -> RunId {
+    fn begin_run(&self, scope: RunScope, (command, mut truncated): (String, bool), private: bool, hide_paths: bool) -> RunId {
         let mut state = self.state.lock().unwrap();
         state.next += 1;
         let id = RunId(state.next);
@@ -205,7 +205,7 @@ impl GitLogs {
                 desks,
                 clock: Instant::now(),
                 private,
-                capture: Capture::default(),
+                capture: Capture { pending: std::array::from_fn(|_| Pending { hide_paths, ..Pending::default() }), ..Capture::default() },
             },
         );
         drop(state);
@@ -369,6 +369,7 @@ struct Capture {
 
 #[derive(Default)]
 struct Pending {
+    hide_paths: bool,
     ansi: Ansi,
     row: Option<u64>,
     raw: Vec<u8>,
@@ -480,7 +481,7 @@ impl Pending {
             return (CUT.into(), true);
         }
         let text: String = String::from_utf8_lossy(&self.raw).chars().filter(|&c| !is_display_control(c)).collect();
-        let safe = redact(&text, provisional);
+        let safe = redact(&text, provisional, self.hide_paths);
         if safe.len() > MAX_LINE_BYTES { (CUT.into(), true) } else { (safe, false) }
     }
 }
@@ -615,7 +616,7 @@ fn command_summary(cmd: &Cmd) -> (String, bool) {
     }
     let mut display = Cmd::new(&cmd.program);
     let mut args = cmd.args.iter().peekable();
-    let mut globals = Path::new(&cmd.program).file_name().is_some_and(|name| name == "git");
+    let mut globals = Path::new(&cmd.program).file_name().is_some_and(|name| name == "git" || name == "wt");
     let mut option_value = false;
     let mut size = cmd.program.len();
     while let Some(arg) = args.next() {
@@ -636,7 +637,7 @@ fn command_summary(cmd: &Cmd) -> (String, bool) {
     (sanitize_metadata(&display.display(), &mut truncated), truncated)
 }
 
-fn redact(text: &str, provisional: bool) -> String {
+fn redact(text: &str, provisional: bool, hide_paths: bool) -> String {
     let bytes = text.as_bytes();
     let mut safe = String::new();
     let mut from = 0;
@@ -657,6 +658,12 @@ fn redact(text: &str, provisional: bool) -> String {
                 safe.push_str(MASK);
                 from = end;
             }
+        } else if hide_paths && bytes[at] == b'/' && (at == 0 || !bytes[at - 1].is_ascii_alphanumeric()) {
+            // Treat any separator as a possible path boundary, including the end of file://.
+            // Worktrunk can echo checkout paths with spaces, so mask through the end of the line.
+            safe.push_str(&text[from..at]);
+            safe.push_str(MASK);
+            return safe;
         } else if key_byte(bytes[at]) {
             let start = at;
             while at < bytes.len() && key_byte(bytes[at]) {
@@ -908,7 +915,7 @@ mod tests {
     #[test]
     fn private_runs_suppress_both_pipes_and_failure_details() {
         let logs = GitLogs::default();
-        let id = logs.begin_run(scope(&["A"], Some(1)), ("safe label".into(), false), true);
+        let id = logs.begin_run(scope(&["A"], Some(1)), ("safe label".into(), false), true, false);
         let changes = logs.changes();
         assert_eq!(changes.try_recv(), Ok(()));
         logs.append(id, Stdout, b"private stdout");

@@ -15,6 +15,10 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+#[cfg(test)]
+#[path = "git_runner_tests.rs"]
+mod tests;
+
 struct Checkout {
     path: PathBuf,
     repo: String,
@@ -65,7 +69,7 @@ impl GitRunner {
     }
 
     fn scope(&self, cmd: &Cmd, action: bool) -> Option<RunScope> {
-        if cmd.program != "git" {
+        if cmd.program != "git" && !(action && cmd.program == "wt") {
             return None;
         }
         let path = match cmd.args.as_slice() {
