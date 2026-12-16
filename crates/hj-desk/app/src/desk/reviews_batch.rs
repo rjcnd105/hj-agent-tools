@@ -1,6 +1,6 @@
 //! Enqueue owner-local reviews and hand each reserved slot to the existing runner.
 
-use super::{CommitFlow, Entry, HjDesk, review_id};
+use super::{CommitFlow, Entry, HjDesk, Launch, ReviewActivity, review_id};
 use crate::{
     desk::changes::ViewScope,
     model::{Selection, SelectionKind},
@@ -28,7 +28,7 @@ pub(super) struct PendingReview {
     item: Option<WorkItem>,
     tickets: Vec<Ticket>,
     context: RepoContext,
-    git_action: Option<(String, u64)>,
+    git_action: (Option<String>, u64),
     persisted: bool,
 }
 
@@ -188,13 +188,8 @@ impl HjDesk {
 
     pub(super) fn drain_review_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         loop {
-            let busy: HashSet<_> = self
-                .reviews
-                .entries
-                .values()
-                .filter(|entry| entry.removing || self.reviews.launching.contains_key(&entry.record.id))
-                .map(|entry| entry.record.subject.repo.as_str())
-                .collect();
+            let busy: HashSet<_> =
+                self.reviews.entries.values().filter(|entry| self.reviews.busy(&entry.record.id)).map(|entry| entry.record.subject.repo.as_str()).collect();
             let candidates: Vec<_> = self
                 .reviews
                 .order
@@ -203,7 +198,7 @@ impl HjDesk {
                 .filter_map(|id| self.reviews.entries.get(id))
                 .filter(|entry| {
                     matches!(entry.record.state, State::Running { .. })
-                        || (!entry.removing
+                        || (!self.reviews.removing.contains_key(&entry.record.id)
                             && entry.pending.as_ref().is_some_and(|pending| pending.persisted)
                             && !busy.contains(entry.record.subject.repo.as_str()))
                 })
@@ -261,7 +256,10 @@ impl HjDesk {
             return;
         };
         review::apply_event(&mut entry.record, Event::Starting, time::now());
-        self.reviews.launching.insert(id.to_owned(), HashSet::new());
+        let (origin, seq) = git_action;
+        let label = format!("Starting review · {}", entry.record.subject.repo).into();
+        let activity = ReviewActivity { seq, started: cx.background_executor().now(), label };
+        self.reviews.launching.insert(id.to_owned(), Launch { activity, removed: HashSet::new() });
         let mut launch = entry.record.clone();
         let previous = self
             .reviews
@@ -269,11 +267,11 @@ impl HjDesk {
             .iter()
             .filter(|other| other.as_str() != id)
             .filter_map(|other| self.reviews.entries.get(other))
-            .find(|other| other.record.subject == launch.subject && !other.removing)
+            .find(|other| other.record.subject == launch.subject && !self.reviews.removing.contains_key(&other.record.id))
             .map(|entry| entry.record.clone());
         let dir = session.backend.state_dir.clone();
         let starting_id = id.to_owned();
-        let git = git_action.map(|(desk, job)| session.backend.git.for_action(desk, job));
+        let git = origin.map(|desk| session.backend.git.for_action(desk, seq));
         #[cfg(test)]
         let pause = self.reviews.pause_launch_reply.take_if(|(scope, _)| scope == &launch.subject.scope);
         let task = cx.spawn_in(window, async move |desk, cx| {
@@ -311,7 +309,7 @@ impl HjDesk {
                 if desk.reviews.dir.as_ref() != Some(&dir) || !desk.reviews.entries.contains_key(&starting_id) {
                     return;
                 }
-                let removed = desk.reviews.launching.remove(&starting_id).unwrap_or_default();
+                let Some(Launch { removed, .. }) = desk.reviews.launching.remove(&starting_id) else { return };
                 let started = matches!(record.state, State::Running { .. });
                 if let Some(address) = &record.terminal {
                     desk.reviews.address.insert(address.clone(), record.id.clone());

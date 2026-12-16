@@ -360,9 +360,8 @@ impl StartAutoForm {
             window.defer(cx, move |window, cx| {
                 desk.update(cx, |desk, cx| {
                     desk.enqueue_local_task(
-                        (Target::Agent { terminal: terminal.clone() }, model::Lane::Free),
-                        ("herdr.ticket-handoff", "Send to Herdr"),
-                        move |desk| {
+                        menus::LocalAction::new(Target::Agent { terminal: terminal.clone() }, model::Lane::Free, "herdr.ticket-handoff", "Send to Herdr"),
+                        move |desk, _| {
                             const CHANGED: &str = "That Agent changed. Reopen Start with Agent to choose a destination.";
                             ensure!(desk.session.as_ref().is_some_and(|session| Arc::ptr_eq(&session.backend, &backend)), CHANGED);
                             let terminal = running_agents::current_target(&desk.snapshot, &terminal).context(CHANGED)?.clone();

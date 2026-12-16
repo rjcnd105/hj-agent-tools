@@ -11,6 +11,14 @@ mod tests;
 const SHOW_AFTER: Duration = Duration::from_millis(300);
 pub(in crate::desk) const ELAPSED_AFTER: Duration = Duration::from_secs(5);
 
+// Reflog menu labels include commit titles. Only use the toolbar verb in live rows.
+pub(super) fn progress_label(target: &Target, item: &MenuItem) -> SharedString {
+    if let Some(repo) = fetch_repository(target, &item.id) {
+        return format!("{} · {repo}", item.label).into();
+    }
+    crate::desk::TOOLBAR_HISTORY.iter().find(|cmd| cmd.action == item.id).map_or_else(|| item.label.clone().into(), |cmd| cmd.label.into())
+}
+
 impl Running {
     pub(super) fn new(target: Target, action: String, label: SharedString, lane: Lane, task: Task<()>, started: Instant) -> Self {
         let verb = label.trim_end_matches('…');
@@ -20,34 +28,59 @@ impl Running {
             }
             _ => (label.clone(), format!("Show Git logs for {verb}").into()),
         };
-        Self { started, phases: Arc::default(), phase: None, footer_label, git_label, target, action, label, lane, push_message: None, _task: task }
-    }
-
-    fn next_boundary(&self, now: Instant) -> Instant {
-        let age = now.saturating_duration_since(self.started);
-        self.started
-            + if age < SHOW_AFTER {
-                SHOW_AFTER
-            } else if age < ELAPSED_AFTER {
-                ELAPSED_AFTER
-            } else {
-                Duration::from_secs(age.as_secs() + 1)
-            }
+        Self {
+            started,
+            phases: Arc::default(),
+            phase: None,
+            footer_label,
+            git_label,
+            target,
+            action,
+            label,
+            lane,
+            push_message: None,
+            fetch: None,
+            _task: task,
+        }
     }
 }
 
-#[derive(Clone, Copy)]
+fn next_boundary(started: Instant, now: Instant) -> Instant {
+    let age = now.saturating_duration_since(started);
+    started
+        + if age < SHOW_AFTER {
+            SHOW_AFTER
+        } else if age < ELAPSED_AFTER {
+            ELAPSED_AFTER
+        } else {
+            Duration::from_secs(age.as_secs() + 1)
+        }
+}
+
 enum Opens {
-    Git(RunId),
+    Git(RunId, SharedString),
     Reviews,
     Activity,
 }
 
-struct Activity<'a> {
-    job: &'a Running,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::desk) enum ActivityState {
+    Running { seq: u64, started: Instant },
+    Queued,
+}
+
+pub(in crate::desk) struct Activity {
+    pub state: ActivityState,
+    pub label: SharedString,
     detail: Option<SharedString>,
     hook: bool,
     opens: Opens,
+}
+
+impl Activity {
+    fn queued(label: &SharedString) -> Self {
+        Self { label: label.clone(), state: ActivityState::Queued, detail: None, hook: false, opens: Opens::Activity }
+    }
 }
 
 impl HjDesk {
@@ -74,42 +107,64 @@ impl HjDesk {
             .map_or((0, None), |(session, desk)| session.backend.git.logs.action_footer(&desk.name, self.menus.running.first_key_value().map(|(&id, _)| id)))
     }
 
-    // Sequence numbers are assigned as actions start, not when they queue.
-    fn activities(&self) -> impl ExactSizeIterator<Item = Activity<'_>> {
-        let live = self.session.as_ref().filter(|_| !self.menus.running.is_empty()).map(|s| s.backend.git.logs.live());
-        self.menus.running.iter().map(move |(&seq, job)| {
-            let git = live.as_ref().and_then(|index| index.latest(seq));
+    pub(in crate::desk) fn activities(&self) -> impl Iterator<Item = Activity> + '_ {
+        let actions = self.menus.running.iter().map(|(&seq, job)| (job.started, seq, &job.footer_label, Some(job)));
+        let reviews = self.reviews.activities().map(|review| (review.started, review.seq, &review.label, None));
+        // Reviews reserve their sequence before waiting for a launch slot.
+        let mut running: Vec<_> = actions.chain(reviews).collect();
+        running.sort_unstable_by_key(|&(started, seq, ..)| (started, seq));
+        let live = self.session.as_ref().filter(|_| !running.is_empty()).map(|session| session.backend.git.logs.live());
+        let running = running.into_iter().map(move |(started, seq, label, job)| {
+            let git = live.as_ref().and_then(|live| live.latest(seq));
             let hook = git.and_then(|(_, run)| run.hook.clone());
-            let opens = match git {
-                Some((id, run)) if self.desk().is_some_and(|desk| run.visible(&desk.name)) => Opens::Git(id),
-                None if matches!(job.target, Target::Review { .. } | Target::ReviewScope { .. }) => Opens::Reviews,
+            let opens = match (job, git) {
+                (None, _) | (Some(Running { target: Target::Review { .. } | Target::ReviewScope { .. }, .. }), _) => Opens::Reviews,
+                (Some(job), Some((id, run))) if self.desk().is_some_and(|desk| run.visible(&desk.name)) => Opens::Git(id, job.git_label.clone()),
                 _ => Opens::Activity,
             };
-            Activity { job, hook: hook.is_some(), detail: hook.map(SharedString::from).or_else(|| job.phase.and_then(|ix| job.phases.get(ix).cloned())), opens }
+            Activity {
+                state: ActivityState::Running { seq, started },
+                label: label.clone(),
+                hook: hook.is_some(),
+                detail: hook.map(SharedString::from).or_else(|| job.and_then(|job| job.phases.get(job.phase?).cloned())),
+                opens,
+            }
+        });
+        let pending = self.menus.pending.iter().map(|job| {
+            Activity::queued(match job {
+                QueuedAction::Menu(_, label) => label,
+                QueuedAction::Local { job, .. } => &job.label,
+            })
+        });
+        running.chain(pending).chain(self.menus.queued_fetches.iter().map(|(_, label)| Activity::queued(label)))
+    }
+
+    fn footer_activity(&self, now: Instant) -> Option<(Activity, Duration, usize)> {
+        let mut activities = self.activities();
+        let first = activities.next()?;
+        let ActivityState::Running { started, .. } = first.state else { return None };
+        let elapsed = now.saturating_duration_since(started);
+        (elapsed >= SHOW_AFTER).then(|| {
+            // Count the remaining queue without constructing every offscreen row.
+            let (min, max) = activities.size_hint();
+            let remaining = if max == Some(min) { min } else { activities.count() };
+            (first, elapsed, remaining)
         })
     }
 
-    // Focus restoration must target the same button as rendering, including
-    // the gap while the next action is still below the display threshold.
-    fn footer_activity(&self, now: Instant) -> Option<(Activity<'_>, usize)> {
-        let mut activities = self.activities();
-        let first = activities.next()?;
-        let remaining = activities.len() + self.menus.pending.len() + self.menus.queued_fetches.len();
-        (now.saturating_duration_since(first.job.started) >= SHOW_AFTER).then_some((first, remaining))
-    }
-
     pub(super) fn git_footer_focus(&self, cx: &Context<Self>) -> Option<&FocusHandle> {
-        let (activity, _) = self.footer_activity(cx.background_executor().now())?;
+        let (activity, _, _) = self.footer_activity(cx.background_executor().now())?;
         match activity.opens {
-            Opens::Git(_) => self.git_log_view.footer.as_ref(),
+            Opens::Git(..) => self.git_log_view.footer.as_ref(),
             _ => None,
         }
     }
 
     fn sync_activity_clock(&mut self, now: Instant, cx: &Context<Self>) {
-        let mut running = self.menus.running.values();
+        let starts = self.menus.running.values().map(|job| job.started).chain(self.reviews.activities().map(|review| review.started));
         // Only the oldest is visible with the drawer closed.
-        let next = if self.git_tab_visible() { running.map(|job| job.next_boundary(now)).min() } else { running.next().map(|job| job.next_boundary(now)) };
+        let next =
+            if self.git_tab_visible() { starts.map(|start| next_boundary(start, now)).min() } else { starts.min().map(|start| next_boundary(start, now)) };
         let next = next.into_iter().chain(self.refresh_queue.next_boundary(now)).min();
         if self.menus.activity_clock.as_ref().map(|(at, _)| *at) == next {
             return;
@@ -137,12 +192,12 @@ impl HjDesk {
         }
         let now = cx.background_executor().now();
         self.sync_activity_clock(now, cx);
-        let (Activity { job, detail, hook, opens }, remaining) = self.footer_activity(now)?;
-        let elapsed = now.saturating_duration_since(job.started);
-        let (id, aria) = match opens {
-            Opens::Git(_) => ("footer-open-git-log", job.git_label.clone()),
+        let (Activity { label, detail, hook, opens, .. }, elapsed, remaining) = self.footer_activity(now)?;
+        let is_git = matches!(opens, Opens::Git(..));
+        let (id, aria) = match &opens {
+            Opens::Git(_, git_label) => ("footer-open-git-log", git_label.clone()),
             Opens::Reviews => ("footer-open-reviews", "Show reviews".into()),
-            Opens::Activity => ("footer-open-activity", job.footer_label.clone()),
+            Opens::Activity => ("footer-open-activity", label.clone()),
         };
         let muted = cx.theme().muted_foreground;
         let row = h_flex()
@@ -150,7 +205,7 @@ impl HjDesk {
             .min_w_0()
             .text_size(UI_FONT)
             .child(Icon::new(IconName::Loader).size(px(12.)).text_color(muted))
-            .child(div().min_w_0().truncate().child(job.footer_label.clone()))
+            .child(div().min_w_0().truncate().child(label))
             .when_some(detail, |row, name| {
                 row.child(div().flex_none().text_color(muted).child("—"))
                     .child(
@@ -187,7 +242,7 @@ impl HjDesk {
             .tooltip(aria)
             .child(row)
             .on_click(cx.listener(move |desk, _, window, cx| match opens {
-                Opens::Git(run) => {
+                Opens::Git(run, _) => {
                     if let Some(name) = desk.desk().map(|desk| desk.name.clone()) {
                         desk.menus.show_activity = true;
                         desk.menus.log_tab = LogTab::Git;
@@ -198,7 +253,7 @@ impl HjDesk {
                 Opens::Reviews => desk.show_reviews_log(cx),
                 Opens::Activity => desk.show_activity(cx),
             }));
-        if matches!(opens, Opens::Git(_)) {
+        if is_git {
             button = button.track_focus(self.git_log_view.footer.get_or_insert_with(|| cx.focus_handle()));
         }
         Some(

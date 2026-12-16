@@ -251,6 +251,132 @@ fn dismiss_is_disabled_while_the_agent_runs_and_removes_the_worktree_after(cx: &
 }
 
 #[gpui_kit::test]
+fn review_activity_follows_launch_time_and_stops_before_the_agent_finishes(cx: &mut TestAppContext) {
+    use crate::model::Lane;
+    use std::time::Duration;
+    let (handle, desk, _) = demo(cx);
+    let (start, wait) = smol::channel::bounded(1);
+    let (reply, pause) = smol::channel::bounded(1);
+    let (finish_local, local) = smol::channel::bounded(1);
+    frame(cx, handle, |window, cx| {
+        desk.update(cx, |desk, cx| {
+            let sha = desk.snapshot.item("shop", PAGING).unwrap().local.as_ref().unwrap().sha.clone();
+            let subject = Subject { repo: "shop".into(), scope: ScopeKey::Commit(sha) };
+            let agent = desk.session.as_ref().unwrap().config.agents[0].clone();
+            desk.reviews.pause_launch_reply = Some((subject.scope.clone(), pause));
+            desk.reviews.persist = Some(cx.spawn(async move |_, _| {
+                wait.recv().await.unwrap();
+            }));
+            desk.launch_agent_review(subject, agent, None, window, cx).unwrap();
+            // Reserve a higher seq, but actually start this action before the review.
+            desk.menus.pause_local_reply = Some(local);
+            desk.enqueue_local_task(
+                crate::desk::menus::LocalAction::new(Target::Repo { repo: "shop".into() }, Lane::Free, "test.local", "Earlier action"),
+                |_, _| Ok(|| Ok(())),
+                |_, _, _, _| {},
+                window,
+                cx,
+            );
+        })
+    });
+    cx.executor().advance_clock(Duration::from_millis(20));
+    start.try_send(()).unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    frame(cx, handle, |window, cx| {
+        let desk = desk.read(cx);
+        assert_eq!(window.find("footer-open-activity").label(), Some("Earlier action"));
+        assert_eq!(window.find("footer-more-activity").label(), Some("+1"));
+        assert_eq!(desk.activities().nth(1).unwrap().label, "Starting review · shop");
+        desk.check_git_activities();
+    });
+    finish_local.try_send(()).unwrap();
+    cx.run_until_parked();
+    frame(cx, handle, |window, cx| window.click("footer-open-reviews", cx));
+    frame(cx, handle, |window, _| {
+        window.find("menu-reviews-log");
+    });
+    reply.try_send(()).unwrap();
+    cx.run_until_parked();
+    frame(cx, handle, |window, cx| {
+        let desk = desk.read(cx);
+        let review = &desk.reviews.entries.values().next().unwrap().record;
+        assert!(matches!(review.state, State::Running { .. }) && review.terminal.is_some());
+        assert!(desk.activities().next().is_none());
+        assert!(window.try_find("footer-open-reviews").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn a_failed_review_launch_leaves_no_activity(cx: &mut TestAppContext) {
+    let (handle, desk, _) = demo(cx);
+    let (reply, pause) = smol::channel::bounded(1);
+    frame(cx, handle, |window, cx| {
+        desk.update(cx, |desk, cx| {
+            let subject = Subject { repo: "shop".into(), scope: ScopeKey::Pr(7) };
+            let data = Arc::make_mut(&mut desk.snapshot).repos.iter_mut().find(|repo| repo.id == "shop").unwrap();
+            data.prs.iter_mut().find(|pr| pr.id == 7).unwrap().source = "missing-review-branch".into();
+            let agent = desk.session.as_ref().unwrap().config.agents[0].clone();
+            desk.reviews.pause_launch_reply = Some((subject.scope.clone(), pause));
+            desk.launch_agent_review(subject, agent, None, window, cx).unwrap();
+        })
+    });
+    cx.executor().advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    frame(cx, handle, |window, cx| {
+        window.find("footer-open-reviews");
+        desk.read(cx).check_git_activities();
+    });
+    reply.try_send(()).unwrap();
+    cx.run_until_parked();
+    frame(cx, handle, |window, cx| {
+        let desk = desk.read(cx);
+        assert!(matches!(desk.reviews.entries.values().next().unwrap().record.state, State::Failed { .. }));
+        assert!(desk.activities().next().is_none());
+        assert!(window.try_find("footer-open-reviews").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn review_removal_releases_activity_after_failure_and_retry(cx: &mut TestAppContext) {
+    use hj_desk_core::{git, run::Runner as _};
+    let (handle, desk, runner) = demo(cx);
+    let review = review_commit(cx, handle, &desk);
+    runner.emit(json!({"method":"event", "params":{"type":"removed", "terminal":review.terminal.unwrap()}}));
+    cx.run_until_parked();
+    let root = cx.read(|cx| desk.read(cx).snapshot.repo_env("shop").unwrap().path.clone());
+    let folder = review.folder.unwrap();
+    for (command, should_fail) in [("lock", true), ("unlock", false)] {
+        runner.run(&git::git(&root).args(["worktree", command]).arg(folder.to_string_lossy())).unwrap().ok().unwrap();
+        let (release, wait) = smol::channel::bounded(1);
+        frame(cx, handle, |window, cx| {
+            desk.update(cx, |desk, cx| {
+                desk.reviews.persist = Some(cx.spawn(async move |_, _| {
+                    wait.recv().await.unwrap();
+                }));
+                desk.dismiss_review(&review.id, window, cx);
+            })
+        });
+        cx.executor().advance_clock(std::time::Duration::from_millis(300));
+        cx.run_until_parked();
+        frame(cx, handle, |window, cx| {
+            window.find("footer-open-reviews");
+            assert_eq!(desk.read(cx).activities().next().unwrap().label, "Removing review · shop");
+        });
+        release.try_send(()).unwrap();
+        cx.run_until_parked();
+        frame(cx, handle, |window, cx| {
+            let desk = desk.read(cx);
+            assert!(desk.activities().next().is_none());
+            assert!(window.try_find("footer-open-reviews").is_none());
+            assert_eq!(desk.reviews.entries.contains_key(&review.id), should_fail);
+            assert_eq!(folder.exists(), should_fail);
+        });
+    }
+}
+
+#[gpui_kit::test]
 fn commit_with_review_keeps_three_separate_steps(cx: &mut TestAppContext) {
     let (handle, desk, runner) = demo(cx);
     let dir = cx.read(|cx| worktree(desk.read(cx)));

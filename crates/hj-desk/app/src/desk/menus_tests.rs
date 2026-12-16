@@ -1750,7 +1750,7 @@ fn toolbar_fetch_all_repositories_submits_four_lanes_then_drains_the_rest_once(c
         let lanes: Vec<_> = menus.running.values().map(|job| job.lane.clone()).collect();
         assert_eq!(lanes, repos[..4].iter().cloned().map(Lane::Repo).collect::<Vec<_>>());
         assert!(menus.pending.is_empty(), "do not prepare the remaining jobs before a slot opens");
-        assert!(menus.queued_fetches.iter().eq(&repos[4..]));
+        assert!(menus.queued_fetches.iter().map(|(repo, _)| repo).eq(&repos[4..]));
     })
     .unwrap();
     while cx.read(|cx| desk.read(cx).menus.activity.is_empty()) {
@@ -1760,7 +1760,7 @@ fn toolbar_fetch_all_repositories_submits_four_lanes_then_drains_the_rest_once(c
         let menus = &desk.read(cx).menus;
         assert_eq!(menus.running.len(), 4);
         assert!(menus.running.values().any(|job| job.lane == Lane::Repo(repos[4].clone())));
-        assert!(menus.queued_fetches.iter().eq(&repos[5..]));
+        assert!(menus.queued_fetches.iter().map(|(repo, _)| repo).eq(&repos[5..]));
     });
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| assert!(window.notifications(cx).is_empty())).unwrap();

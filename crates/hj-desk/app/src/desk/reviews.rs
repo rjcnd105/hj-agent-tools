@@ -40,7 +40,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::SystemTime,
+    time::{Instant, SystemTime},
 };
 
 const RESULT_LIMIT: u64 = 1_000_000;
@@ -55,7 +55,8 @@ pub(super) struct Reviews {
     order: Vec<String>,
     address: HashMap<String, String>,
     // Each outstanding launch records explicit Remove edges until its address is known.
-    launching: HashMap<String, HashSet<String>>,
+    launching: HashMap<String, Launch>,
+    removing: HashMap<String, ReviewActivity>,
     worktrees: worktree::WorktreeChecks,
     panel: Option<ReviewPanel>,
     have_terminal_initial: bool,
@@ -66,6 +67,27 @@ pub(super) struct Reviews {
     pause_body_read: Option<smol::channel::Receiver<()>>,
     #[cfg(test)]
     pause_launch_reply: Option<(ScopeKey, smol::channel::Receiver<()>)>,
+}
+
+struct Launch {
+    activity: ReviewActivity,
+    removed: HashSet<String>,
+}
+
+pub(super) struct ReviewActivity {
+    pub seq: u64,
+    pub started: Instant,
+    pub label: SharedString,
+}
+
+impl Reviews {
+    pub(super) fn activities(&self) -> impl Iterator<Item = &ReviewActivity> {
+        self.launching.values().map(|launch| &launch.activity).chain(self.removing.values())
+    }
+
+    fn busy(&self, id: &str) -> bool {
+        self.launching.contains_key(id) || self.removing.contains_key(id)
+    }
 }
 
 struct ReviewPanel {
@@ -83,7 +105,6 @@ struct Entry {
     record: Review,
     status: Option<String>,
     task: Option<Task<()>>,
-    removing: bool,
     pending: Option<batch::PendingReview>,
 }
 
@@ -97,7 +118,7 @@ pub(super) struct CommitFlow {
 
 impl Entry {
     fn new(record: Review) -> Self {
-        Self { record, status: None, task: None, removing: false, pending: None }
+        Self { record, status: None, task: None, pending: None }
     }
 }
 
@@ -226,8 +247,7 @@ impl HjDesk {
             .entries
             .values()
             .filter(|entry| {
-                !self.reviews.launching.contains_key(&entry.record.id)
-                    && !entry.removing
+                !self.reviews.busy(&entry.record.id)
                     && entry.task.is_none()
                     && entry.record.terminal.is_none()
                     && matches!(entry.record.state, State::Running { .. })
@@ -257,8 +277,8 @@ impl HjDesk {
         // Herdr can deliver Removed before launch returns, even before it labels the terminal.
         // Only an explicit Remove is evidence; an address absent from the snapshot may still arrive.
         if !self.reviews.address.contains_key(address) {
-            for removed in self.reviews.launching.values_mut() {
-                removed.insert(address.to_owned());
+            for launch in self.reviews.launching.values_mut() {
+                launch.removed.insert(address.to_owned());
             }
         }
         self.review_terminal(address, None, window, cx);
@@ -268,10 +288,10 @@ impl HjDesk {
         let terminal = terminal.filter(|terminal| terminal.state == "live");
         let id = terminal.as_ref().and_then(|terminal| terminal.labels.get(herdr::REVIEW_LABEL)).or_else(|| self.reviews.address.get(address)).cloned();
         let Some(id) = id else { return };
-        if self.reviews.launching.contains_key(&id) {
+        if self.reviews.busy(&id) {
             return;
         }
-        let Some(entry) = self.reviews.entries.get_mut(&id).filter(|entry| !entry.removing) else { return };
+        let Some(entry) = self.reviews.entries.get_mut(&id) else { return };
         if let Some(terminal) = terminal {
             let address_changed = entry.record.terminal.as_deref() != Some(address) && matches!(entry.record.state, State::Running { .. });
             if address_changed {
@@ -362,17 +382,12 @@ impl HjDesk {
     }
 
     fn dismiss_review(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(entry) = self.reviews.entries.get(id).filter(|entry| !entry.removing) else { return };
+        let Some(entry) = self.reviews.entries.get(id).filter(|_| !self.reviews.removing.contains_key(id)) else { return };
         let record = entry.record.clone();
         if matches!(record.state, State::Running { .. }) || (record.owns_worktree && record.terminal.is_some()) {
             return self.action_error("The review agent has not left its Worktree", window, cx);
         }
-        if self
-            .reviews
-            .entries
-            .values()
-            .any(|entry| entry.record.subject.repo == record.subject.repo && (entry.removing || self.reviews.launching.contains_key(&entry.record.id)))
-        {
+        if self.reviews.entries.values().any(|entry| entry.record.subject.repo == record.subject.repo && self.reviews.busy(&entry.record.id)) {
             return self.action_error("Wait for the current review operation to finish", window, cx);
         }
         let Some(session) = self.session.clone() else { return };
@@ -380,7 +395,9 @@ impl HjDesk {
         let root = session.config.repo(&record.subject.repo).map(|repo| repo.path.clone());
         let others: Vec<_> =
             self.reviews.entries.values().filter(|entry| entry.record.subject.repo == record.subject.repo).map(|entry| entry.record.clone()).collect();
-        let git = self.standalone_git_action();
+        let (desk, seq) = self.reserve_git_action();
+        let git = desk.map(|desk| session.backend.git.for_action(desk, seq));
+        let label = format!("Removing review · {}", record.subject.repo).into();
         let previous = self.reviews.persist.take();
         let owned = id.to_string();
         let task = cx.spawn_in(window, async move |desk, cx| {
@@ -403,6 +420,7 @@ impl HjDesk {
                 })
                 .await;
             let _ = desk.update_in(cx, |desk, window, cx| {
+                desk.reviews.removing.remove(&owned);
                 match result {
                     Ok(()) => {
                         if let Some(entry) = desk.reviews.entries.remove(&owned) {
@@ -424,7 +442,6 @@ impl HjDesk {
                     }
                     Err(error) => {
                         if let Some(entry) = desk.reviews.entries.get_mut(&owned) {
-                            entry.removing = false;
                             entry.task = None;
                         }
                         desk.action_error(error, window, cx);
@@ -436,7 +453,7 @@ impl HjDesk {
         });
         if let Some(entry) = self.reviews.entries.get_mut(id) {
             entry.task = Some(task);
-            entry.removing = true;
+            self.reviews.removing.insert(id.to_owned(), ReviewActivity { seq, started: cx.background_executor().now(), label });
         }
         cx.notify();
     }
@@ -502,13 +519,17 @@ impl HjDesk {
     }
 
     fn latest_review(&self, subject: &Subject) -> Option<&Entry> {
-        self.reviews.order.iter().filter_map(|id| self.reviews.entries.get(id)).find(|entry| &entry.record.subject == subject && !entry.removing)
+        self.reviews
+            .order
+            .iter()
+            .filter_map(|id| self.reviews.entries.get(id))
+            .find(|entry| &entry.record.subject == subject && !self.reviews.removing.contains_key(&entry.record.id))
     }
 
     pub(super) fn work_review_chip(&self, item: &hj_desk_core::workitem::WorkItem) -> Option<AnyElement> {
         let entry = self.reviews.order.iter().filter_map(|id| self.reviews.entries.get(id)).find(|entry| {
             let subject = &entry.record.subject;
-            !entry.removing
+            !self.reviews.removing.contains_key(&entry.record.id)
                 && subject.repo == item.repo
                 && match &subject.scope {
                     ScopeKey::Draft(dir) => item.worktree_path() == Some(dir),
@@ -650,7 +671,9 @@ impl HjDesk {
                 .disabled(disabled)
                 .on_click(cx.listener(move |desk, _, window, cx| desk.invoke(target.clone(), id, window, cx)))
         };
-        let dismiss_disabled = entry.removing || matches!(record.state, State::Running { .. }) || (record.owns_worktree && record.terminal.is_some());
+        let dismiss_disabled = self.reviews.removing.contains_key(&record.id)
+            || matches!(record.state, State::Running { .. })
+            || (record.owns_worktree && record.terminal.is_some());
         Some(
             v_flex()
                 .id("diff-review-panel")

@@ -838,6 +838,170 @@ fn empty_error_and_unfetched_states_have_their_text_and_one_button(cx: &mut Test
     });
 }
 
+fn open_pr(desk: &mut HjDesk, id: u64, window: &mut Window, cx: &mut Context<HjDesk>) {
+    let scope = desk.changes_pr_scope(desk.snapshot.repo_env(REPO).unwrap(), desk.snapshot.pull_request(REPO, id).unwrap());
+    desk.open_changes(scope, None, window, cx);
+}
+
+#[gpui_kit::test]
+fn pr_fetch_survives_navigation_without_reloading_the_new_pull_request(cx: &mut TestAppContext) {
+    let (config, backend) = crate::demo::build_batch_fixture().unwrap();
+    let (handle, desk) = crate::desk::cache_tests::open_with(cx, config, backend, Duration::ZERO);
+    wait_for_first_snapshot(cx, &desk);
+    frame(cx, handle, |window, cx| desk.update(cx, |desk, cx| open_pr(desk, 5, window, cx)));
+    settle(cx, handle);
+    let (release, pause) = smol::channel::bounded(1);
+    frame(cx, handle, |window, cx| {
+        desk.update(cx, |desk, _| desk.menus.pause_local_reply = Some(pause));
+        window.click("diff-fetch", cx);
+        desk.update(cx, |desk, cx| {
+            assert!(desk.fetching_changes());
+            open_pr(desk, 7, window, cx);
+            assert!(!desk.fetching_changes());
+        });
+    });
+    settle(cx, handle);
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    let revision = frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("footer-open-activity").label(), Some("Fetch PR #5 · shop"));
+        let desk = desk.read(cx);
+        desk.check_git_activities();
+        desk.changes.revision
+    });
+    release.try_send(()).unwrap();
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| {
+        let desk = desk.read(cx);
+        assert_eq!(desk.changes.scope.as_ref().unwrap().pr_id, Some(7));
+        assert_eq!(desk.changes.revision, revision);
+        assert!(desk.activities().next().is_none());
+        assert!(window.try_find("footer-open-activity").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn fetched_refs_reload_the_pull_request_that_is_still_open(cx: &mut TestAppContext) {
+    let (config, backend) = crate::demo::build_batch_fixture().unwrap();
+    let (handle, desk) = crate::desk::cache_tests::open_with(cx, config, backend, Duration::ZERO);
+    wait_for_first_snapshot(cx, &desk);
+    frame(cx, handle, |window, cx| desk.update(cx, |desk, cx| open_pr(desk, 5, window, cx)));
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| window.click("diff-fetch", cx));
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| {
+        let desk = desk.read(cx);
+        let scope = desk.changes.scope.as_ref().unwrap();
+        assert_eq!(scope.pr_id, Some(5));
+        assert!(matches!(&scope.source, Scope::Pr {source, target} if source.starts_with("origin/") && target.starts_with("origin/")));
+        assert!(desk.changes.current.is_some());
+        assert!(window.try_find("diff-fetch").is_none());
+        assert!(desk.activities().next().is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn queued_pr_fetch_waits_for_the_repository_and_keeps_the_requesting_desk(cx: &mut TestAppContext) {
+    use crate::{
+        demo::{PAY, SHOP},
+        desk::menus::activity::ActivityState,
+        model::git_logs::GitStatus,
+    };
+    let (handle, desk, _, _) = demo(cx);
+    let (release, pause) = smol::channel::bounded(1);
+    frame(cx, handle, |window, cx| {
+        desk.update(cx, |desk, cx| {
+            open_pr(desk, 7, window, cx);
+            desk.menus.pause_local_reply = Some(pause);
+            desk.enqueue_local_task(
+                LocalAction::new(Target::Repo { repo: REPO.into() }, Lane::Repo(REPO.into()), "test.block", "Holding Repository"),
+                |_, _| Ok(|| Ok(())),
+                |_, _, _, _| {},
+                window,
+                cx,
+            );
+            desk.fetch_changes(window, cx);
+            desk.fetch_changes(window, cx);
+        })
+    });
+    settle(cx, handle);
+    frame(cx, handle, |window, cx| {
+        desk.update(cx, |desk, cx| {
+            let rows = desk.activities().collect::<Vec<_>>();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[1].state, ActivityState::Queued);
+            assert_eq!(rows[1].label, "Fetch PR #7");
+            assert!(desk.session.as_ref().unwrap().backend.git.logs.list(SHOP, false).visible.is_empty());
+            desk.switch_desk(PAY, window, cx);
+        })
+    });
+    release.try_send(()).unwrap();
+    settle(cx, handle);
+    cx.read(|cx| {
+        let desk = desk.read(cx);
+        let logs = &desk.session.as_ref().unwrap().backend.git.logs;
+        let runs = logs.list(SHOP, false).visible;
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0].command.starts_with("git fetch -- origin "));
+        assert_eq!(runs[0].status, GitStatus::Exit(0));
+        assert!(logs.list(PAY, false).visible.is_empty());
+        assert!(desk.activities().next().is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn pr_fetch_deduplicates_only_the_same_desk_and_scope(cx: &mut TestAppContext) {
+    use crate::{
+        demo::{PAY, SHOP},
+        desk::menus::activity::ActivityState,
+    };
+    let (mut config, backend) = crate::demo::build_batch_fixture().unwrap();
+    config.desks.iter_mut().find(|desk| desk.name == PAY).unwrap().repos.push(REPO.into());
+    let (handle, desk) = crate::desk::cache_tests::open_with(cx, config, backend, Duration::ZERO);
+    wait_for_first_snapshot(cx, &desk);
+    let (release, pause) = smol::channel::bounded(1);
+    frame(cx, handle, |window, cx| {
+        desk.update(cx, |desk, cx| {
+            open_pr(desk, 5, window, cx);
+            desk.menus.pause_local_reply = Some(pause);
+            desk.fetch_changes(window, cx);
+            desk.fetch_changes(window, cx);
+            assert_eq!(desk.activities().count(), 1);
+            let data = Arc::make_mut(&mut desk.snapshot).repos.iter_mut().find(|repo| repo.id == REPO).unwrap();
+            let pr = data.prs.iter_mut().find(|pr| pr.id == 5).unwrap();
+            pr.target = if pr.target == "dev" { "main" } else { "dev" }.into();
+            open_pr(desk, 5, window, cx);
+            assert!(!desk.fetching_changes(), "new target branch must allow a fetch");
+            desk.fetch_changes(window, cx);
+            desk.fetch_changes(window, cx);
+            assert!(desk.fetching_changes());
+            assert_eq!(desk.activities().count(), 2);
+            let scope = desk.changes.scope.clone().unwrap();
+            desk.switch_desk(PAY, window, cx);
+            desk.open_changes(scope, None, window, cx);
+            assert!(!desk.fetching_changes(), "same Repository in another Desk must allow a fetch");
+            desk.fetch_changes(window, cx);
+            desk.fetch_changes(window, cx);
+            let rows = desk.activities().collect::<Vec<_>>();
+            assert_eq!(rows.len(), 3);
+            assert!(rows[1..].iter().all(|row| row.state == ActivityState::Queued));
+        })
+    });
+    settle(cx, handle);
+    release.try_send(()).unwrap();
+    settle(cx, handle);
+    cx.read(|cx| {
+        let desk = desk.read(cx);
+        let logs = &desk.session.as_ref().unwrap().backend.git.logs;
+        let shop = logs.list(SHOP, false).visible;
+        assert_eq!(shop.len(), 2);
+        assert_ne!(shop[0].command, shop[1].command);
+        assert_eq!(logs.list(PAY, false).visible.len(), 1);
+        assert!(!desk.fetching_changes());
+        assert!(desk.changes.current.is_some());
+    });
+}
+
 #[gpui_kit::test]
 fn a_file_far_below_the_viewport_is_not_read(cx: &mut TestAppContext) {
     const FILE_COUNT: usize = 40;

@@ -43,7 +43,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-mod activity;
+pub(super) mod activity;
 pub(super) use activity::ELAPSED_AFTER;
 mod history;
 mod sync;
@@ -73,18 +73,32 @@ struct Pending {
     on_done: Option<OnDone>,
 }
 
-type StartLocalAction = Box<dyn FnOnce(&mut HjDesk, &mut Window, &mut Context<HjDesk>)>;
+type StartLocalAction = Box<dyn FnOnce(&mut HjDesk, LocalAction, &mut Window, &mut Context<HjDesk>)>;
+
+pub(super) struct LocalAction {
+    target: Target,
+    lane: Lane,
+    id: &'static str,
+    label: SharedString,
+    pub fetch: Option<Arc<super::changes::FetchRequest>>,
+}
+
+impl LocalAction {
+    pub(super) fn new(target: Target, lane: Lane, id: &'static str, label: impl Into<SharedString>) -> Self {
+        Self { target, lane, id, label: label.into(), fetch: None }
+    }
+}
 
 enum QueuedAction {
-    Menu(Box<Pending>),
-    Local { lane: Lane, start: StartLocalAction },
+    Menu(Box<Pending>, SharedString),
+    Local { job: Box<LocalAction>, start: StartLocalAction },
 }
 
 impl QueuedAction {
     fn lane(&self) -> &Lane {
         match self {
-            Self::Menu(job) => &job.prepared.lane,
-            Self::Local { lane, .. } => lane,
+            Self::Menu(job, _) => &job.prepared.lane,
+            Self::Local { job, .. } => &job.lane,
         }
     }
 }
@@ -165,6 +179,7 @@ struct Running {
     action: String,
     label: SharedString,
     push_message: Option<SharedString>,
+    fetch: Option<Arc<super::changes::FetchRequest>>,
     lane: Lane,
     _task: Task<()>,
 }
@@ -253,7 +268,7 @@ pub(super) struct Menus {
     activity_renders: usize,
     #[cfg(test)]
     activity_wakes: usize,
-    queued_fetches: VecDeque<String>,
+    queued_fetches: VecDeque<(String, SharedString)>,
     show_activity: bool,
     log_focus: Option<FocusHandle>,
     log_tab: LogTab,
@@ -273,6 +288,8 @@ pub(super) struct Menus {
     save_start_defaults: Option<Task<()>>,
     #[cfg(test)]
     pub(super) last_request: Option<ActionRequest>,
+    #[cfg(test)]
+    pub(super) pause_local_reply: Option<smol::channel::Receiver<()>>,
 }
 
 #[cfg(test)]
@@ -290,8 +307,16 @@ impl Menus {
     fn fetch_capacity(&self) -> usize {
         const FETCH_LIMIT: usize = 4;
         let running = self.running.values().filter(|job| job.action == "repo.fetch").count();
-        let pending = self.pending.iter().filter(|job| matches!(job, QueuedAction::Menu(job) if job.prepared.item.id == "repo.fetch")).count();
+        let pending = self.pending.iter().filter(|job| matches!(job, QueuedAction::Menu(job, _) if job.prepared.item.id == "repo.fetch")).count();
         FETCH_LIMIT.saturating_sub(running + pending)
+    }
+
+    pub(super) fn pr_fetches(&self) -> impl Iterator<Item = &super::changes::FetchRequest> {
+        let running = self.running.values().filter_map(|job| job.fetch.as_deref());
+        running.chain(self.pending.iter().filter_map(|entry| match entry {
+            QueuedAction::Local { job, .. } => job.fetch.as_deref(),
+            QueuedAction::Menu(..) => None,
+        }))
     }
 
     fn next_ready(&self) -> Option<usize> {
@@ -577,7 +602,10 @@ impl HjDesk {
     }
 
     pub(super) fn fetch_repositories(&mut self, repos: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.menus.queued_fetches.extend(repos);
+        self.menus.queued_fetches.extend(repos.into_iter().map(|repo| {
+            let label = format!("Fetch · {repo}").into();
+            (repo, label)
+        }));
         self.start_queued_fetches(window, cx);
     }
 
@@ -586,7 +614,7 @@ impl HjDesk {
             return;
         }
         for _ in 0..self.menus.fetch_capacity() {
-            let Some(repo) = self.menus.queued_fetches.pop_front() else { return };
+            let Some((repo, _)) = self.menus.queued_fetches.pop_front() else { return };
             // Each invocation still uses the Repository lane and ordinary error/Activity handling.
             self.invoke(Target::Repo { repo }, "repo.fetch", window, cx);
         }
@@ -889,18 +917,18 @@ impl HjDesk {
             }
             return;
         }
-        self.menus.pending.push_back(QueuedAction::Menu(Box::new(job)));
+        let label = activity::progress_label(&job.target.target, &job.prepared.item);
+        self.menus.pending.push_back(QueuedAction::Menu(Box::new(job), label));
         self.start_ready_actions(window, cx);
         cx.notify();
     }
 
-    /// Put a dialog-owned worker in the action queue. Prepare against the
+    /// Put a local worker in the action queue. Prepare against the
     /// current snapshot when dequeued, before any background I/O.
     pub(super) fn enqueue_local_task<T, Work>(
         &mut self,
-        (target, lane): (Target, Lane),
-        (id, label): (&'static str, &'static str),
-        prepare: impl FnOnce(&Self) -> Result<Work> + 'static,
+        job: LocalAction,
+        prepare: impl FnOnce(&Self, u64) -> Result<Work> + 'static,
         complete: impl FnOnce(&mut Self, Result<T>, &mut Window, &mut Context<Self>) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -909,16 +937,22 @@ impl HjDesk {
         Work: FnOnce() -> Result<T> + Send + 'static,
     {
         self.menus.pending.push_back(QueuedAction::Local {
-            lane: lane.clone(),
-            start: Box::new(move |desk, window, cx| {
-                let worker = prepare(desk);
+            job: Box::new(job),
+            start: Box::new(move |desk, LocalAction { target, lane, id, label, fetch }, window, cx| {
                 let seq = desk.menus.sequence;
                 desk.menus.sequence += 1;
+                let worker = prepare(desk, seq);
+                #[cfg(test)]
+                let pause = desk.menus.pause_local_reply.take();
                 let task = cx.spawn_in(window, async move |desk, cx| {
                     let result = match worker {
                         Ok(run) => cx.background_spawn(async move { run() }).await,
                         Err(error) => Err(error),
                     };
+                    #[cfg(test)]
+                    if let Some(release) = pause {
+                        let _ = release.recv().await;
+                    }
                     let _ = desk.update_in(cx, |desk, window, cx| {
                         desk.menus.running.remove(&seq);
                         complete(desk, result, window, cx);
@@ -927,31 +961,26 @@ impl HjDesk {
                         cx.notify();
                     });
                 });
-                desk.menus.running.insert(seq, Running::new(target, id.into(), label.into(), lane, task, cx.background_executor().now()));
+                let running = Running::new(target, id.into(), label, lane, task, cx.background_executor().now());
+                desk.menus.running.insert(seq, Running { fetch, ..running });
             }),
         });
         self.start_ready_actions(window, cx);
         cx.notify();
     }
 
-    pub(super) fn reserve_git_action(&mut self) -> Option<(String, u64)> {
-        let name = self.desk()?.name.clone();
+    pub(super) fn reserve_git_action(&mut self) -> (Option<String>, u64) {
         let seq = self.menus.sequence;
         self.menus.sequence += 1;
-        Some((name, seq))
-    }
-
-    pub(super) fn standalone_git_action(&mut self) -> Option<model::git_runner::GitRunner> {
-        let (name, seq) = self.reserve_git_action()?;
-        Some(self.session.as_ref()?.backend.git.for_action(name, seq))
+        (self.desk().map(|desk| desk.name.clone()), seq)
     }
 
     fn start_ready_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         while let Some(ix) = self.menus.next_ready() {
-            let job = match self.menus.pending.remove(ix).expect("ready index is valid") {
-                QueuedAction::Menu(job) => *job,
-                QueuedAction::Local { start, .. } => {
-                    start(self, window, cx);
+            let (job, progress) = match self.menus.pending.remove(ix).expect("ready index is valid") {
+                QueuedAction::Menu(job, label) => (*job, label),
+                QueuedAction::Local { job, start } => {
+                    start(self, *job, window, cx);
                     continue;
                 }
             };
@@ -974,7 +1003,7 @@ impl HjDesk {
             };
             let seq = self.menus.sequence;
             self.menus.sequence += 1;
-            let label: SharedString = fetch_repo.map_or_else(|| item.label.clone(), |repo| format!("{} · {repo}", item.label)).into();
+            let label: SharedString = if fetch_repo.is_some() { progress.clone() } else { item.label.clone().into() };
             // Qualify by the Desk that asked for the Push, not the one open when it finishes.
             let push_message = match &job.target.target {
                 Target::Repo { repo } if job.prepared.qualifies_push => self.snapshot.repo_env(repo).and_then(|env| match &env.tracking {
@@ -1044,9 +1073,6 @@ impl HjDesk {
                     desk.finish_action(seq, report, completion, window, cx);
                 });
             });
-            // Reflog menu labels can include the full commit title. Use the bare toolbar
-            // verb for both live labels, keeping the original for completion and history.
-            let progress = super::TOOLBAR_HISTORY.iter().find(|cmd| cmd.action == item.id).map_or_else(|| label.clone(), |cmd| cmd.label.into());
             let running = Running::new(job.target.target, item.id, progress, lane, task, cx.background_executor().now());
             self.menus.running.insert(seq, Running { label, phases, push_message, ..running });
         }

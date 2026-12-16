@@ -423,8 +423,8 @@ impl HjDesk {
                 frame.child(div().max_w_full().truncate().font_family(mono).text_size(CODE_SIZE).child(detail))
             })
             .when_some(action, |frame, (id, text)| {
-                frame.child(Button::new(id).accessibility_id(id).small().outline().desk_label(text).loading(self.changes.fetch.is_some()).on_click(
-                    cx.listener(move |desk, _, window, cx| {
+                frame.child(Button::new(id).accessibility_id(id).small().outline().desk_label(text).loading(self.fetching_changes()).on_click(cx.listener(
+                    move |desk, _, window, cx| {
                         if id == "diff-fetch" {
                             desk.fetch_changes(window, cx)
                         } else {
@@ -433,8 +433,8 @@ impl HjDesk {
                                 desk.load_changes(None, window, cx)
                             }
                         }
-                    }),
-                ))
+                    },
+                )))
             })
             .into_any_element()
     }

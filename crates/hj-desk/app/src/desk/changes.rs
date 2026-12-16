@@ -7,7 +7,7 @@ mod view;
 
 use self::scope::BranchUpdate;
 pub(super) use self::scope::ViewScope;
-use super::HjDesk;
+use super::{HjDesk, menus::LocalAction};
 use crate::model::Lane;
 use anyhow::{anyhow, bail};
 use gpui_kit::component::diff::{DiffFile, DiffLinePosition, DiffLineRange, DiffParseOptions, DiffSide, DiffState};
@@ -16,12 +16,24 @@ use hj_desk_core::{
     action::Target,
     diff::{self, Changes, FileText, Hunk, HunkAnchor, Note, Rev, Scope, StageSide},
     git::{self, Change},
+    run::Runner as _,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
     path::Path,
     sync::Arc,
 };
+
+pub(super) struct FetchRequest {
+    desk: String,
+    scope: ViewScope,
+}
+
+impl FetchRequest {
+    fn is_current(&self, desk: &HjDesk) -> bool {
+        desk.desk().is_some_and(|origin| origin.name == self.desk) && desk.changes.scope.as_ref() == Some(&self.scope)
+    }
+}
 
 const PATCH_CONCURRENCY: usize = 4;
 const CODE_LIMIT: usize = 2000;
@@ -114,7 +126,6 @@ pub(super) struct ChangesPane {
     current: Option<Current>,
     diff: Option<Entity<DiffState>>,
     load: Option<Task<()>>,
-    fetch: Option<Task<()>>,
     queue: VecDeque<usize>,
     patches: BTreeMap<usize, Task<()>>,
     viewers: BTreeMap<usize, Task<()>>,
@@ -144,7 +155,6 @@ impl ChangesPane {
             current: None,
             diff: None,
             load: None,
-            fetch: None,
             queue: VecDeque::new(),
             patches: BTreeMap::new(),
             viewers: BTreeMap::new(),
@@ -165,7 +175,6 @@ impl ChangesPane {
         self.load = None;
         self.pending_path = None;
         self.pending_viewer = None;
-        self.fetch = None;
         self.queue.clear();
         self.patches.clear();
         self.viewers.clear();
@@ -218,9 +227,8 @@ impl HjDesk {
             return;
         }
         self.enqueue_local_task(
-            (target, Lane::Free),
-            ("commit.diff-editor", "Opening comparison in editor"),
-            move |desk| {
+            LocalAction::new(target, Lane::Free, "commit.diff-editor", "Opening comparison in editor"),
+            move |desk, _| {
                 let session = desk.session.as_ref().ok_or_else(|| anyhow!("No repository open"))?;
                 if !session.config.repo(&repo).is_some_and(|r| r.path == diff.root) || !session.config.editors.contains(&diff.editor) {
                     bail!("The repository or editor changed. Reopen the comparison first.");
@@ -671,36 +679,43 @@ impl HjDesk {
         }
     }
 
+    fn fetching_changes(&self) -> bool {
+        self.menus.pr_fetches().any(|fetch| fetch.is_current(self))
+    }
+
     fn fetch_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.changes.fetch.is_some() {
+        if self.fetching_changes() {
             return;
         }
-        let Some((scope, session)) = self.changes.scope.as_ref().zip(self.session.as_ref()) else { return };
-        let Some(fetch) = &scope.fetch else { return };
-        let remote = &fetch.remote;
-        let source = &fetch.source;
-        let target = &fetch.target;
-        let cmd = git::git(&scope.root).args(["fetch", "--", remote, source, target]);
-        let runner = session.backend.runner.clone();
-        let git = self.standalone_git_action();
-        let revision = self.changes.revision;
-        self.changes.fetch = Some(cx.spawn_in(window, async move |desk, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    let runner = git.as_ref().map_or(runner.as_ref(), |git| git as &dyn hj_desk_core::run::Runner);
-                    runner.run_action(&cmd).and_then(|output| output.ok())
-                })
-                .await;
-            let _ = desk.update_in(cx, |desk, window, cx| {
-                if desk.changes.revision != revision {
+        let Some((scope, desk)) = self.changes.scope.as_ref().zip(self.desk()) else { return };
+        let Some((fetch, id)) = scope.fetch.as_ref().zip(scope.pr_id) else { return };
+        let Some(pr) = self.snapshot.pull_request(&scope.repo, id) else {
+            return self.action_error("This pull request is no longer available", window, cx);
+        };
+        let cmd = git::git(&scope.root).args(["fetch", "--", &fetch.remote, &fetch.source, &fetch.target]);
+        let request = Arc::new(FetchRequest { desk: desk.name.clone(), scope: scope.clone() });
+        let target = Target::PullRequest { repo: scope.repo.clone(), pr: pr.clone() };
+        let mut job = LocalAction::new(target, Lane::Repo(scope.repo.clone()), "pr.fetch-changes", format!("Fetch PR #{id}"));
+        job.fetch = Some(request.clone());
+        let queued = request.clone();
+        self.enqueue_local_task(
+            job,
+            move |desk, seq| {
+                let session = desk.session.as_ref().ok_or_else(|| anyhow!("No repository open"))?;
+                if !session.config.repo(&queued.scope.repo).is_some_and(|current| current.path == queued.scope.root) {
+                    bail!("The Repository changed. Reopen the pull request.");
+                }
+                let git = session.backend.git.for_action(queued.desk.clone(), seq);
+                Ok(move || git.run_action(&cmd)?.ok())
+            },
+            move |desk, result, window, cx| {
+                if !request.is_current(desk) {
                     return;
                 }
-                desk.changes.fetch = None;
+                let Some(scope) = &mut desk.changes.scope else { return };
                 match result {
                     Ok(_) => {
-                        if let Some(scope) = &mut desk.changes.scope
-                            && let Some(fetch) = &scope.fetch
-                        {
+                        if let Some(fetch) = &scope.fetch {
                             scope.source =
                                 Scope::Pr { source: format!("{}/{}", fetch.remote, fetch.source), target: format!("{}/{}", fetch.remote, fetch.target) };
                         }
@@ -708,10 +723,10 @@ impl HjDesk {
                     }
                     Err(error) => desk.action_error(&error, window, cx),
                 }
-                cx.notify();
-            });
-        }));
-        cx.notify();
+            },
+            window,
+            cx,
+        );
     }
 }
 

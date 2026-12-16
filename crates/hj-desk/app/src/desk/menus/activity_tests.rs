@@ -17,6 +17,36 @@ fn action(label: SharedString, started: Instant) -> Running {
     Running::new(Target::Repo { repo: "shop".into() }, "repo.fetch".into(), label, Lane::Repo("shop".into()), Task::ready(()), started)
 }
 
+impl HjDesk {
+    // DemoRunner finishes Git synchronously. Replay its actual action numbers
+    // while the owning launch/fetch is paused before processing the reply.
+    pub(in crate::desk) fn check_git_activities(&self) {
+        let logs = &self.session.as_ref().unwrap().backend.git.logs;
+        let runs = logs.list(SHOP, false).visible;
+        assert!(!runs.is_empty());
+        let replay = runs
+            .into_iter()
+            .map(|run| {
+                let scope = RunScope { desks: vec![SHOP.into()], repo: run.repo, cwd: run.cwd, action: run.action };
+                logs.begin(scope, &Cmd::new("git").arg("status"))
+            })
+            .collect::<Vec<_>>();
+        let ids = self
+            .activities()
+            .filter_map(|row| match row.state {
+                ActivityState::Running { seq, .. } => Some(seq),
+                ActivityState::Queued => None,
+            })
+            .collect::<BTreeSet<_>>();
+        for run in logs.list(SHOP, false).visible.iter().filter(|run| run.status == GitStatus::Running) {
+            assert!(ids.contains(&run.action.unwrap()), "live Git run without Activity: {run:?}");
+        }
+        for id in replay {
+            logs.finish(id, GitStatus::Exit(0));
+        }
+    }
+}
+
 #[gpui_kit::test]
 fn footer_clock_only_wakes_at_visible_boundaries_and_stops_on_completion(cx: &mut TestAppContext) {
     let (handle, desk) = open_demo(cx);
@@ -81,7 +111,7 @@ fn footer_includes_unprepared_fetches_and_preserves_the_timestamp(cx: &mut TestA
             for seq in 0..4 {
                 desk.menus.running.insert(seq, action("Fetch all remotes ".repeat(40).into(), start));
             }
-            desk.menus.queued_fetches.extend(["one".into(), "two".into(), "three".into()]);
+            desk.menus.queued_fetches.extend(["one", "two", "three"].map(|repo| (repo.into(), format!("Fetch · {repo}").into())));
             cx.notify();
         });
         window.render_frame(cx);

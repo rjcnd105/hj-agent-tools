@@ -495,9 +495,8 @@ impl AskComment {
         cx.notify();
         desk.update(cx, |desk, cx| {
             desk.enqueue_local_task(
-                (target, lane),
-                ("herdr.comment", "Ask in Herdr"),
-                move |desk| {
+                super::menus::LocalAction::new(target, lane, "herdr.comment", "Ask in Herdr"),
+                move |desk, _| {
                     const CHANGED: &str = "That destination changed. Reopen the dialog to choose it again.";
                     ensure!(desk.session.as_ref().is_some_and(|session| Arc::ptr_eq(&session.backend, &backend)), CHANGED);
                     let dispatch = match selected {
