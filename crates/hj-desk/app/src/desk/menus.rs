@@ -992,28 +992,43 @@ impl HjDesk {
             let git = origin.clone().map(|name| session.backend.git.for_action(name, seq));
             let operation = sync::Operation::capture(&item.id, &checked.target, &self.snapshot);
             let repo = view_repo.clone();
+            let show_steps = steps.len() > 1;
+            let phases: Arc<[SharedString]> = if show_steps { steps.iter().map(|step| exec::phase(step).into()).collect() } else { Arc::default() };
             let task = cx.spawn_in(window, async move |desk, cx| {
-                let (report, sync) = cx
-                    .background_spawn(async move {
-                        let mut report = match checked.validate_live(session.backend.runner.as_ref()) {
-                            Ok(()) => {
-                                let runner = git.as_ref().map_or(session.backend.runner.as_ref(), |git| git as &dyn Runner);
-                                exec::run(&steps, &session.backend.services_with(runner))
-                            }
-                            Err(error) => Report { failed: Some(("Check stash identity".into(), format!("{error:#}"))), ..Report::default() },
-                        };
-                        let sync = operation.and_then(|op| op.failure(&mut report, &steps, &session, origin.as_deref(), seq, repo.as_deref()));
-                        let mut result = report.done.join("; ");
-                        if let Some((step, error)) = &report.failed {
-                            if !result.is_empty() {
-                                result.push_str("; ");
-                            }
-                            result.push_str(&format!("Failed: {step}: {error}"));
+                let (tx, rx) = smol::channel::unbounded::<usize>();
+                let worker = cx.background_spawn(async move {
+                    let mut report = match checked.validate_live(session.backend.runner.as_ref()) {
+                        Ok(()) => {
+                            let runner = git.as_ref().map_or(session.backend.runner.as_ref(), |git| git as &dyn Runner);
+                            exec::run_observed(&steps, &session.backend.services_with(runner), &|index| {
+                                if show_steps {
+                                    let _ = tx.try_send(index);
+                                }
+                            })
                         }
-                        session.backend.audit.record("action", &audit_label, &result);
-                        (report, sync)
-                    })
-                    .await;
+                        Err(error) => Report { failed: Some(("Check stash identity".into(), format!("{error:#}"))), ..Report::default() },
+                    };
+                    let sync = operation.and_then(|op| op.failure(&mut report, &steps, &session, origin.as_deref(), seq, repo.as_deref()));
+                    let mut result = report.done.join("; ");
+                    if let Some((step, error)) = &report.failed {
+                        if !result.is_empty() {
+                            result.push_str("; ");
+                        }
+                        result.push_str(&format!("Failed: {step}: {error}"));
+                    }
+                    session.backend.audit.record("action", &audit_label, &result);
+                    (report, sync)
+                });
+                // The worker owns the only sender. Drain its updates before removing this action.
+                while let Ok(step) = rx.recv().await {
+                    let _ = desk.update(cx, |desk, cx| {
+                        if let Some(running) = desk.menus.running.get_mut(&seq) {
+                            running.phase = Some(step);
+                            cx.notify();
+                        }
+                    });
+                }
+                let (report, sync) = worker.await;
                 let completion = ActionCompletion { fetch_forge, view_repo, success_toast, sync, on_done: job.on_done };
                 let _ = desk.update_in(cx, |desk, window, cx| {
                     if report.failed.is_none() {
@@ -1029,9 +1044,11 @@ impl HjDesk {
                     desk.finish_action(seq, report, completion, window, cx);
                 });
             });
-            let mut running = Running::new(job.target.target, item.id, label, lane, task, cx.background_executor().now());
-            running.push_message = push_message;
-            self.menus.running.insert(seq, running);
+            // Reflog menu labels can include the full commit title. Use the bare toolbar
+            // verb for both live labels, keeping the original for completion and history.
+            let progress = super::TOOLBAR_HISTORY.iter().find(|cmd| cmd.action == item.id).map_or_else(|| label.clone(), |cmd| cmd.label.into());
+            let running = Running::new(job.target.target, item.id, progress, lane, task, cx.background_executor().now());
+            self.menus.running.insert(seq, Running { label, phases, push_message, ..running });
         }
     }
 

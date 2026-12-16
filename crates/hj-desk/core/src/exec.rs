@@ -10,6 +10,7 @@ use crate::workitem::WorkItem;
 use crate::{diff, git, herdr, packet, review, time};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::{fs, path::Path};
 
@@ -93,15 +94,103 @@ pub fn describe(step: &Step) -> String {
     }
 }
 
+/// A short running label. Unlike a preview, it must never include a command,
+/// its arguments, a commit message, comment body or Agent instructions.
+pub fn phase(step: &Step) -> Cow<'static, str> {
+    use git::operation::{Finish, IndexEdit};
+    let label = match step {
+        Step::Run(cmd) | Step::InWorktree { cmd, .. } => command_phase(cmd),
+        Step::GenerateMessage { .. } => "Generating commit message",
+        Step::ApplyHunk(_) => "Applying hunk",
+        Step::History(_) => "Updating local history",
+        Step::Index { edit, .. } => match edit {
+            IndexEdit::Stage(_) => "Staging changes",
+            IndexEdit::Unstage(_) => "Unstaging changes",
+            IndexEdit::MarkResolved(_) | IndexEdit::Resolve(_) | IndexEdit::TakeOurs(_) | IndexEdit::TakeTheirs(_) => "Resolving conflict",
+        },
+        Step::FinishOperation { operation, how, .. } => {
+            let verb = match how {
+                Finish::Abort => "Aborting",
+                Finish::Continue => "Continuing",
+            };
+            return format!("{verb} {}", operation.kind.name()).into();
+        }
+        Step::StartInHerdr(_) | Step::GitAgent(_) => "Starting Agent",
+        Step::StartAuto(_) => "Starting work",
+        Step::Ticket { op, .. } => {
+            return match op {
+                TicketOp::TransitionTo { key, status } => format!("Moving {key} to {status}"),
+                TicketOp::Transition { key, .. } => format!("Moving {key}"),
+                TicketOp::Comment { key, .. } => format!("Commenting on {key}"),
+                TicketOp::AssignToMe { key } => format!("Assigning {key}"),
+            }
+            .into();
+        }
+        Step::Forge { op, .. } => match op {
+            ForgeOp::Create(_) => "Opening pull request",
+            ForgeOp::Merge { .. } => "Merging pull request",
+            ForgeOp::Approve { .. } => "Approving pull request",
+            ForgeOp::Decline { .. } => "Declining pull request",
+            ForgeOp::Comment { .. } => "Commenting on pull request",
+        },
+        Step::View(_) => "Updating view",
+    };
+    Cow::Borrowed(label)
+}
+
+// Only recognize verbs in the positions used by the planner. In particular,
+// never search the argument list: a branch or message can itself be a verb.
+fn command_phase(cmd: &Cmd) -> &'static str {
+    let args = match cmd.args.as_slice() {
+        [flag, _, rest @ ..] if flag == "-C" => rest,
+        args => args,
+    };
+    let verb = args.first().map_or("", String::as_str);
+    let sub = args.get(1).map_or("", String::as_str);
+    match (cmd.program.as_str(), verb, sub) {
+        ("git", "commit", _) => "Committing",
+        ("git", "push", _) => "Pushing",
+        ("git", "fetch", _) => "Fetching",
+        ("git", "pull", _) => "Pulling",
+        ("git", "merge", _) => "Merging",
+        ("git", "rebase", _) => "Rebasing",
+        ("git", "cherry-pick", _) => "Cherry-picking",
+        ("git", "checkout" | "switch", _) => "Checking out branch",
+        ("git", "branch", "-D" | "-d") => "Deleting branch",
+        ("git", "branch", _) => "Updating branch",
+        ("git", "reset", _) => "Resetting",
+        ("git", "clean", _) => "Removing untracked files",
+        ("git", "remote", "add") => "Adding remote",
+        ("git", "stash", _) => "Updating stash",
+        ("git", "worktree", "add") | ("wt", "switch", _) => "Creating Worktree",
+        ("git", "worktree", "remove") | ("wt", "remove", _) => "Removing Worktree",
+        ("git", _, _) => "Running Git",
+        ("hc", "run", _) => "Starting Server",
+        ("hc", "send", _) => "Sending message",
+        ("hc", "kill", _) => "Stopping Terminal",
+        ("hc-team", "launch", _) => "Starting Agent",
+        ("hc" | "herdr-app", _, _) => "Opening Herdr",
+        ("pbcopy", _, _) => "Copying",
+        ("open", _, _) => "Opening",
+        _ => "Running command",
+    }
+}
+
 pub fn run(steps: &[Step], services: &Services) -> Report {
+    run_observed(steps, services, &|_| {})
+}
+
+/// Notify the caller immediately before each attempted step, including the one that fails.
+pub fn run_observed(steps: &[Step], services: &Services, on_step: &dyn Fn(usize)) -> Report {
     let mut report = Report::default();
     let mut worktrees = StartWorktrees::default();
-    for step in steps {
+    for (index, step) in steps.iter().enumerate() {
         // Share listings only across the uninterrupted Server/Agent phase. An earlier
         // or intervening step may create, move, or remove a Worktree.
         if !matches!(step, Step::InWorktree { .. } | Step::StartInHerdr(_)) {
             worktrees.0.clear();
         }
+        on_step(index);
         match run_one(step, services, &mut report, &mut worktrees) {
             Ok(()) => report.done.push(describe(step)),
             Err(err) => {

@@ -2043,6 +2043,93 @@ fn stash_run_rejects_a_selector_changed_after_the_snapshot(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn undo_and_redo_keep_commit_titles_in_the_menu_and_history_but_not_progress(cx: &mut TestAppContext) {
+    let (handle, desk) = crate::tests::open_demo(cx);
+    crate::tests::wait_for_first_snapshot(cx, &desk);
+    let title = "PRIVATE-COMMIT-SENTINEL";
+    cx.update_window(handle, |_, window, cx| {
+        desk.update(cx, |desk, cx| {
+            let session = desk.session.as_ref().unwrap();
+            let dir = &session.config.repo("shop").unwrap().path;
+            session.backend.runner.run(&git::git(dir).args(["commit", "--allow-empty", "-m", title])).unwrap().ok().unwrap();
+            desk.refresh(RefreshKind::Keep, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    for (id, verb) in [("repo.undo", "Undo"), ("repo.redo", "Redo")] {
+        let menu = format!("{verb} commit \"{title}\"");
+        cx.update_window(handle, |_, window, cx| {
+            desk.update(cx, |desk, cx| {
+                let target = Target::Repo { repo: "shop".into() };
+                assert_eq!(desk.action_item(&target, id).unwrap().label, menu);
+                desk.invoke(target, id, window, cx);
+                let running = desk.menus.running.values_mut().next().unwrap();
+                running.started = cx.background_executor().now() - Duration::from_millis(300);
+                assert_eq!(running.footer_label, format!("{verb} · shop"));
+                assert_eq!(running.git_label, format!("Show Git logs for {verb} in shop"));
+            });
+            window.render_frame(cx);
+            assert!(!window.find("footer-open-activity").label().unwrap().contains(title));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.read(|cx| assert_eq!(desk.read(cx).menus.activity.front().unwrap().label, menu));
+    }
+}
+
+#[gpui_kit::test]
+fn commit_footer_shows_only_the_steps_of_a_multi_step_action(cx: &mut TestAppContext) {
+    use std::{cell::RefCell, rc::Rc};
+
+    const MESSAGE: &str = "PRIVATE-COMMIT-SENTINEL";
+    let (handle, desk) = crate::tests::open_demo(cx);
+    crate::tests::wait_for_first_snapshot(cx, &desk);
+    let shown = Rc::new(RefCell::new(Vec::new()));
+    let _observe = cx.update(|cx| {
+        let shown = shown.clone();
+        cx.observe(&desk, move |desk, cx| {
+            if desk.read(cx).menus.running.values().any(|job| job.phase.is_some()) {
+                cx.update_window(handle, |_, window, cx| {
+                    window.render_frame(cx);
+                    let detail = window.find("footer-activity-detail");
+                    shown.borrow_mut().push(detail.label().unwrap().to_owned());
+                })
+                .unwrap();
+            }
+        })
+    });
+
+    for push in [false, true] {
+        cx.update_window(handle, |_, window, cx| {
+            desk.update(cx, |desk, cx| {
+                let session = desk.session.as_ref().unwrap();
+                let dir = session.config.repo("shop").unwrap().path.clone();
+                std::fs::write(dir.join("README.md"), format!("local change, push={push}")).unwrap();
+                session.backend.runner.run(&git::git(&dir).args(["add", "README.md"])).unwrap().ok().unwrap();
+                let answers = Answers::from([("message".into(), MESSAGE.into()), ("push".into(), push.to_string())]);
+                desk.invoke_with(Target::Changes { dir }, "changes.commit", answers, None, window, cx);
+                let job = desk.menus.running.values_mut().next().unwrap();
+                job.started = cx.background_executor().now() - Duration::from_millis(300);
+                assert!(job.phases.iter().all(|label| !label.contains(MESSAGE)));
+                assert_eq!(job.phases.is_empty(), !push);
+            });
+            window.render_frame(cx);
+            assert!(!window.find("footer-open-activity").label().unwrap().contains(MESSAGE));
+            assert!(window.try_find("footer-activity-detail").is_none());
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.read(|cx| assert!(desk.read(cx).menus.running.is_empty()));
+        if !push {
+            assert!(shown.borrow().is_empty());
+        }
+    }
+    shown.borrow_mut().dedup();
+    assert_eq!(*shown.borrow(), ["Committing", "Pushing"]);
+}
+
+#[gpui_kit::test]
 fn repo_actions_serialize_and_free_copy_runs_without_waiting(cx: &mut TestAppContext) {
     let (handle, desk) = crate::tests::open_demo(cx);
     crate::tests::wait_for_first_snapshot(cx, &desk);

@@ -278,6 +278,45 @@ fn remote(name: &str) -> RefTarget {
 }
 
 #[test]
+fn observed_steps_start_in_order_and_stop_at_the_first_failure() {
+    let runner = Recording::default();
+    let services = Services { runner: &runner, tickets: &Trackers::default(), forges: &BTreeMap::new() };
+    let copy = Step::Run(Cmd::new("pbcopy").stdin("data"));
+    let fail = Step::Run(Cmd::new("hc-team").arg("launch")); // no fixture response
+    for (second, expected) in [(copy.clone(), &[0, 1, 2][..]), (fail, &[0, 1][..])] {
+        runner.seen.lock().unwrap().clear();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let steps = [copy.clone(), second, copy.clone()];
+        let report = exec::run_observed(&steps, &services, &|index| {
+            assert_eq!(runner.seen.lock().unwrap().len(), index, "the next command has not run yet");
+            seen.borrow_mut().push(index);
+        });
+        assert_eq!(seen.into_inner(), expected);
+        assert_eq!(runner.seen.lock().unwrap().len(), expected.len());
+        assert_eq!(report, exec::run(&steps, &services));
+    }
+}
+
+#[test]
+fn action_phases_name_the_work_without_echoing_inputs() {
+    use hj_desk_core::{action::ForgeOp, git::operation::IndexEdit};
+    let private = "SENTINEL";
+    let git = git::git(Path::new(private));
+    for (step, label) in [
+        (Step::Run(git.clone().args(["commit", "-m", private])), "Committing"),
+        (Step::Run(git.args(["push", "origin", private])), "Pushing"),
+        (Step::Run(Cmd::new("wt").args(["-C", private, "switch", private])), "Creating Worktree"),
+        (Step::Run(Cmd::new(private).args(["commit", private])), "Running command"),
+        (Step::GenerateMessage { cmd: Cmd::new(private), key_prefix: private.into() }, "Generating commit message"),
+        (Step::Index { dir: private.into(), edit: IndexEdit::Stage(Some(private.into())) }, "Staging changes"),
+        (Step::Forge { repo: private.into(), op: ForgeOp::Comment { id: 1, body: private.into() } }, "Commenting on pull request"),
+        (Step::View(ViewOp::Hide(private.into())), "Updating view"),
+    ] {
+        assert_eq!(exec::phase(&step), label);
+    }
+}
+
+#[test]
 fn ticked_tickets_become_one_branch_with_worktree_server_and_agent() {
     let desk = TestDesk::new();
     let tickets: Vec<_> = ["ABC-134", "ABC-135", "ABC-136"].iter().map(|k| desk.tickets.ticket(&TicketKey::parse(k).unwrap()).unwrap()).collect();
@@ -449,7 +488,9 @@ fn parallel_start_in_herdr_probes_each_existing_pane_once_per_batch() {
         },
     )
     .unwrap();
-    let report = exec::run(&[Step::StartAuto(Box::new(work))], &Services { runner: &desk.runner, tickets: &Trackers::default(), forges: &desk.forges });
+    let step = Step::StartAuto(Box::new(work));
+    assert_eq!(exec::phase(&step), "Starting work");
+    let report = exec::run(&[step], &Services { runner: &desk.runner, tickets: &Trackers::default(), forges: &desk.forges });
     assert_eq!(report.failed, None);
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     let seen = desk.runner.seen.lock().unwrap();
@@ -506,6 +547,13 @@ fn tickets_of_two_projects_on_one_branch_each_move_to_their_own_status() {
     let items = menu(&target, &env);
     let form = &items.iter().find(|item| item.id == "work.start:app").unwrap().form;
     assert_eq!(form.iter().find(|field| field.key == "status").unwrap().label, "Move the tickets: ABC to 진행 중, PAY to QA");
+    let mut answers: Answers = form.iter().map(|field| (field.key.to_owned(), field.initial.clone())).collect();
+    answers.insert("agent".into(), "claude".into());
+    let steps = plan("work.start:app", &target, &answers, &env).unwrap();
+    assert_eq!(
+        steps.iter().map(exec::phase).collect::<Vec<_>>(),
+        ["Fetching", "Creating Worktree", "Moving ABC-134 to 진행 중", "Moving PAY-21 to QA", "Starting Server", "Starting Agent"]
+    );
     let all = items.iter().find(|item| item.id == "tickets.status").unwrap();
     assert_eq!(all.disabled.as_deref(), Some("tick tickets of one project"), "one status name cannot fit two workflows");
 
@@ -970,6 +1018,7 @@ fn dragging_a_branch_onto_another_can_start_a_pull_request_with_agent() {
     let steps = plan("drop.pr-agent:pi", &remote_target, &Answers::from([("target".into(), "main".into())]), &gh_env).unwrap();
     assert_eq!(success_class("drop.pr-agent:pi", &steps), Some(SuccessClass::SmallLocalStep));
     assert!(matches!(steps.as_slice(), [Step::GitAgent(_)]));
+    assert_eq!(exec::phase(&steps[0]), "Starting Agent");
 }
 
 #[test]
@@ -1211,6 +1260,7 @@ fn abort_recovers_the_starting_head_and_does_not_run_on_a_different_operation() 
         assert_eq!(desk.git("git status --short"), "");
         desk.git("git checkout -q main && git commit --allow-empty -qm newer && ! git merge topic -m merge");
         let step = Step::FinishOperation { dir: dir.clone(), operation: Box::new(op), how: Finish::Abort };
+        assert_eq!(exec::phase(&step), if rebase { "Aborting rebase" } else { "Aborting merge" });
         let before = desk.git("git ls-files -u");
         assert!(!exec::run(&[step], &Services { runner: &desk.runner, tickets: &Trackers::default(), forges: &desk.forges }).ok());
         assert_eq!(desk.git("git ls-files -u"), before);
@@ -1240,6 +1290,8 @@ fn a_hunk_round_trips_through_the_index_without_touching_another_edit() {
     };
     let hunks = targets(StageSide::Unstaged);
     assert_eq!(hunks.len(), 2);
+    let Target::Hunk(hunk) = &hunks[1] else { unreachable!() };
+    assert_eq!(exec::phase(&Step::ApplyHunk(hunk.clone())), "Applying hunk");
     desk.ok(&hunks[1], "file.stage-hunk", &[]);
     let staged = changes(StageSide::Staged);
     assert_eq!(diff::file_at(&System, &dir, &staged.new, path).unwrap(), FileText::Text(last.clone()));
@@ -2432,6 +2484,8 @@ fn ask_and_reply_type_only_into_the_named_terminal() {
     assert!(plan("agent.reply:other", &agent, &answers, &env).is_err());
     let [reply] = plan("agent.reply:t42", &agent, &answers, &env).unwrap().try_into().expect("one step");
     let Step::Run(ref cmd) = reply else { panic!("expected hc send") };
+    assert!(cmd.is_private());
+    assert_eq!(exec::phase(&reply), "Sending message");
     assert_eq!(cmd.argv(), ["hc", "send", "--force", "--", "t42", message]);
     let tickets = Trackers::default();
     let report = exec::run(&[reply], &Services { runner: &fixture.desk.runner, tickets: &tickets, forges: &fixture.desk.forges });
@@ -2492,6 +2546,8 @@ fn undo_and_redo_reverse_the_last_commit_from_the_repository_menu() {
         menu(&repo, &env).into_iter().find(|item| item.id == id).map(|item| item.label).unwrap()
     };
     assert_eq!(label("repo.undo"), "Undo commit \"Fix login\"");
+    let undo::Offer::Ready { plan, .. } = undo::offers(&System, &desk.repo).unwrap().undo else { panic!("expected undo") };
+    assert_eq!(exec::phase(&Step::History(plan)), "Updating local history");
     assert_eq!(desk.disabled(&repo, "repo.redo").as_deref(), Some("No recent undo to redo"));
     desk.ok(&repo, "repo.undo", &[]);
     assert_ne!(desk.git("git log -1 --format=%s"), "Fix login");
