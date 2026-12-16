@@ -29,6 +29,8 @@ mod palette;
 #[cfg(test)]
 mod palette_binding_tests;
 mod pull_requests;
+#[cfg(test)]
+mod refresh_status_tests;
 mod reviews;
 mod running_agents;
 mod settings;
@@ -603,7 +605,8 @@ pub struct HjDesk {
     desk_write: Option<Task<()>>,
     _subscriptions: [Subscription; 2],
     last_update: Option<i64>,
-    updated_text: String,
+    updated_text: SharedString,
+    updated_warning: bool,
     config_problem: Option<String>,
     blocked: Option<BTreeSet<String>>,
     zoom_level: i8,
@@ -897,7 +900,8 @@ impl HjDesk {
             desk_write: None,
             _subscriptions: [filter_sub, activation],
             last_update: None,
-            updated_text: String::new(),
+            updated_text: SharedString::default(),
+            updated_warning: false,
             config_problem: None,
             blocked: None,
             zoom_level,
@@ -905,7 +909,7 @@ impl HjDesk {
             zoom_state_dir,
             zoom_task: None,
         };
-        desk.refresh_queue.request(RefreshKind::Reload);
+        desk.refresh_queue.request(RefreshKind::Reload, cx.background_executor().now());
         desk.start_refresh(RefreshKind::Reload.into(), initial, window, cx);
         desk
     }
@@ -949,7 +953,7 @@ impl HjDesk {
         if let RefreshRequest::Git(changed) = &request {
             self.detail_refresh.git.extend(changed.iter().cloned());
         }
-        if let Some(request) = self.refresh_queue.request(request) {
+        if let Some(request) = self.refresh_queue.request(request, cx.background_executor().now()) {
             self.start_refresh(request, None, window, cx);
             cx.notify();
         }
@@ -1084,7 +1088,6 @@ impl HjDesk {
         self.cached_at = cache.map(|cache| cache.written_at);
         self.snapshot = cache.map(|cache| cache.data.clone()).unwrap_or_default();
         self.sync_inbox_merge_eligibility();
-        self.updated_text.clear();
         self.update_fetch_time();
     }
 
@@ -1128,7 +1131,7 @@ impl HjDesk {
                             self.graph.install_columns(session.backend.state_dir.clone(), columns);
                         }
                         self.install_session(session, window, cx);
-                        self.refresh_queue.request(RefreshKind::Fetch);
+                        self.refresh_queue.request(RefreshKind::Fetch, cx.background_executor().now());
                         self.summary_connected_snapshot(&snapshot, cold);
                     } else {
                         // Feed work can finish after this Keep/Fetch captured its previous Snapshot.
@@ -1157,11 +1160,11 @@ impl HjDesk {
             if kind == RefreshKind::Reload && revision >= self.backend_revision {
                 // A View-only change does not restart work, but an already running
                 // Reload must not replace the newer View settings with its old copy.
-                self.refresh_queue.request(RefreshKind::Reload);
+                self.refresh_queue.request(RefreshKind::Reload, cx.background_executor().now());
             }
         }
         self.watch_config(window, cx);
-        if let Some(request) = self.refresh_queue.complete() {
+        if let Some(request) = self.refresh_queue.complete(cx.background_executor().now()) {
             self.start_refresh(request, None, window, cx);
         }
         self.pump_summary(window, cx);
@@ -1642,10 +1645,14 @@ impl HjDesk {
     }
 
     fn update_fetch_time(&mut self) {
-        let Some(last_update) = self.cached_at.or(self.last_update) else { return };
+        self.updated_warning = self.snapshot.repos.iter().any(|repo| repo.error.is_some() || repo.pr_error.is_some());
+        let Some(last_update) = self.cached_at.or(self.last_update) else {
+            self.updated_text = SharedString::default();
+            return;
+        };
         let suffix = if self.cached_at.is_some() { " · cached" } else { "" };
         let clock = time::local_clock(last_update);
-        self.updated_text = format!("Fetched {}{suffix}", clock.get(..5).unwrap_or(&clock));
+        self.updated_text = format!("Fetched {}{suffix}", clock.get(..5).unwrap_or(&clock)).into();
     }
 
     fn invalidate_backend_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2490,7 +2497,7 @@ impl HjDesk {
         }
     }
 
-    fn render_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_toolbar(&self, refreshing: bool, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let width = window.viewport_size().width;
         let more = width < px(760.);
         let show_actions_label = width >= px(880.);
@@ -2747,12 +2754,25 @@ impl HjDesk {
                     .icon(IconName::RefreshCw)
                     .tooltip_with_action("Refresh", &Refresh, Some("Desk"))
                     .accessibility_label("Refresh")
-                    .loading(self.refresh_queue.running())
+                    .loading(refreshing)
+                    .disabled(refreshing)
                     .on_click(cx.listener(|this, _, window, cx| this.refresh_active_desk(window, cx))),
             )
     }
 
-    fn render_status(&mut self, cx: &Context<Self>) -> AnyElement {
+    fn render_updated(&self, refresh: Option<&'static str>, cx: &App) -> impl gpui_kit::Styled + IntoElement {
+        let label = refresh.map(SharedString::from).unwrap_or_else(|| self.updated_text.clone());
+        div()
+            .id("desk-updated")
+            .accessibility_id("desk-updated")
+            .test_support()
+            .role(Role::Label)
+            .aria_label(label.clone())
+            .when(refresh.is_none() && self.updated_warning, |text| text.text_color(cx.theme().warning))
+            .child(label)
+    }
+
+    fn render_status(&self, action_status: Option<AnyElement>, refresh: Option<&'static str>, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let problem = self
             .config_problem
@@ -2760,7 +2780,7 @@ impl HjDesk {
             .map(|err| format!("Settings: {err}"))
             .or_else(|| self.snapshot.herdr_error.as_ref().map(|err| format!("Herdr not reachable: {err}")))
             .or_else(|| self.deploy_problem.as_ref().map(|err| format!("Deploy watch: {err}")));
-        let left = self.render_action_status(cx).unwrap_or_else(|| {
+        let left = action_status.unwrap_or_else(|| {
             if let Some(menus::Status::Failed(failure)) = &self.menus.message {
                 Button::new("menu-action-failed")
                     .accessibility_id("menu-action-failed")
@@ -2853,18 +2873,7 @@ impl HjDesk {
                         .children(needs)
                         .child(self.render_activity_toggle(cx).size(FOOTER_ICON_BUTTON_H))
                         .children(self.render_ticket_view_age())
-                        .child(
-                            div()
-                                .id("desk-updated")
-                                .accessibility_id("desk-updated")
-                                .test_support()
-                                .role(Role::Label)
-                                .aria_label(self.updated_text.clone())
-                                .when(self.snapshot.repos.iter().any(|repo| repo.error.is_some() || repo.pr_error.is_some()), |text| {
-                                    text.text_color(theme.warning)
-                                })
-                                .child(self.updated_text.clone()),
-                        ),
+                        .child(self.render_updated(refresh, cx)),
                 ),
             )
             .into_any_element()
@@ -2974,6 +2983,10 @@ impl Render for HjDesk {
                 .max_w(gpui_kit::relative(0.85))
                 .child(self.render_summary(true, cx))
         });
+        // Arm the shared clock before sampling visibility so a boundary crossed
+        // during this frame cannot leave the indicator hidden without a wakeup.
+        let action_status = self.render_action_status(cx);
+        let refresh = self.refresh_queue.shown(cx.background_executor().now());
         v_flex()
             .id("desk-root")
             .test_support()
@@ -3039,11 +3052,11 @@ impl Render for HjDesk {
                 }
             }))
             .child(self.render_titlebar(summary_open, cx))
-            .child(self.render_toolbar(window, cx))
+            .child(self.render_toolbar(refresh.is_some(), window, cx))
             .children(operation)
             .child(div().relative().flex_1().min_h_0().child(panes).children(overlay))
             .children(self.render_activity(cx))
-            .child(self.render_status(cx))
+            .child(self.render_status(action_status, refresh, cx))
             .children(self.render_action_popup())
     }
 }

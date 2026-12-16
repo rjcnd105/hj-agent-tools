@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub struct Backend {
     pub runner: Arc<dyn Runner>,
@@ -909,20 +910,36 @@ impl From<RefreshKind> for RefreshRequest {
 /// One job at a time. Pending watch batches are unioned; a full refresh covers all of them.
 #[derive(Debug, Default)]
 pub struct RefreshQueue {
-    running: bool,
+    current: Option<(RefreshKind, Instant)>,
     next: Option<RefreshRequest>,
 }
 
 impl RefreshQueue {
-    /// The Footer owns the single wakeup shared by Activity and Refresh.
-    pub fn next_boundary(&self, _now: std::time::Instant) -> Option<std::time::Instant> {
-        None
+    fn indicator(&self) -> Option<(Instant, &'static str)> {
+        let (kind, started) = self.current?;
+        let (delay, label) = match kind {
+            RefreshKind::Reload => (Duration::from_millis(300), "Connecting…"),
+            RefreshKind::Fetch => (Duration::from_millis(300), "Refreshing…"),
+            RefreshKind::Keep => (Duration::from_secs(2), "Reading repositories…"),
+        };
+        Some((started + delay, label))
     }
 
-    pub fn request(&mut self, request: impl Into<RefreshRequest>) -> Option<RefreshRequest> {
+    pub fn shown(&self, now: Instant) -> Option<&'static str> {
+        let (at, label) = self.indicator()?;
+        (now >= at).then_some(label)
+    }
+
+    /// The Footer owns the single wakeup shared by Activity and Refresh.
+    pub fn next_boundary(&self, now: Instant) -> Option<Instant> {
+        let (at, _) = self.indicator()?;
+        (now < at).then_some(at)
+    }
+
+    pub fn request(&mut self, request: impl Into<RefreshRequest>, now: Instant) -> Option<RefreshRequest> {
         use RefreshRequest::{Full, Git};
         let request = request.into();
-        if self.running {
+        if self.running() {
             match (&mut self.next, request) {
                 (Some(Git(pending)), Git(changed)) => pending.extend(changed),
                 (Some(Full(pending)), Full(kind)) => *pending = (*pending).max(kind),
@@ -931,19 +948,26 @@ impl RefreshQueue {
             }
             None
         } else {
-            self.running = true;
+            self.current = Some((request.kind(), now));
             Some(request)
         }
     }
 
-    pub fn complete(&mut self) -> Option<RefreshRequest> {
+    pub fn complete(&mut self, now: Instant) -> Option<RefreshRequest> {
         let next = self.next.take();
-        self.running = next.is_some();
+        self.current = next.as_ref().map(|request| {
+            let kind = request.kind();
+            let started = match (self.current, kind) {
+                (Some((RefreshKind::Reload, started)), RefreshKind::Fetch) => started,
+                _ => now,
+            };
+            (kind, started)
+        });
         next
     }
 
     pub fn running(&self) -> bool {
-        self.running
+        self.current.is_some()
     }
 }
 
@@ -2103,45 +2127,89 @@ mod tests {
     #[test]
     fn refresh_has_one_trailing_rerun_and_a_sticky_fetch() {
         use RefreshKind::*;
+        let now = Instant::now();
         let mut queue = RefreshQueue::default();
-        assert_eq!(queue.request(Keep), Some(Keep.into()));
+        assert_eq!(queue.request(Keep, now), Some(Keep.into()));
         assert!(queue.running());
-        assert_eq!(queue.request(Keep), None);
-        assert_eq!(queue.request(Fetch), None);
-        assert_eq!(queue.request(Keep), None);
-        assert_eq!(queue.complete(), Some(Fetch.into()));
+        assert_eq!(queue.request(Keep, now), None);
+        assert_eq!(queue.request(Fetch, now), None);
+        assert_eq!(queue.request(Keep, now), None);
+        assert_eq!(queue.complete(now), Some(Fetch.into()));
         assert!(queue.running());
-        assert_eq!(queue.request(Keep), None);
-        assert_eq!(queue.request(Keep), None);
-        assert_eq!(queue.complete(), Some(Keep.into()));
-        assert_eq!(queue.complete(), None);
+        assert_eq!(queue.request(Keep, now), None);
+        assert_eq!(queue.request(Keep, now), None);
+        assert_eq!(queue.complete(now), Some(Keep.into()));
+        assert_eq!(queue.complete(now), None);
         assert!(!queue.running());
     }
 
     #[test]
     fn pending_git_refreshes_union_ids_and_full_refreshes_dominate() {
         let git = |ids: &[&str]| RefreshRequest::Git(ids.iter().map(|id| (*id).to_owned()).collect());
+        let now = Instant::now();
         let mut queue = RefreshQueue::default();
-        assert_eq!(queue.request(git(&["r1"])), Some(git(&["r1"])));
-        assert_eq!(queue.request(git(&["r2"])), None);
-        assert_eq!(queue.request(git(&["r2", "r3"])), None);
-        assert_eq!(queue.complete(), Some(git(&["r2", "r3"])));
-        assert_eq!(queue.request(git(&["r2"])), None);
-        assert_eq!(queue.request(RefreshKind::Keep), None);
-        assert_eq!(queue.request(git(&["r3"])), None);
-        assert_eq!(queue.complete(), Some(RefreshKind::Keep.into()));
-        assert_eq!(queue.complete(), None);
+        assert_eq!(queue.request(git(&["r1"]), now), Some(git(&["r1"])));
+        assert_eq!(queue.request(git(&["r2"]), now), None);
+        assert_eq!(queue.request(git(&["r2", "r3"]), now), None);
+        assert_eq!(queue.complete(now), Some(git(&["r2", "r3"])));
+        assert_eq!(queue.request(git(&["r2"]), now), None);
+        assert_eq!(queue.request(RefreshKind::Keep, now), None);
+        assert_eq!(queue.request(git(&["r3"]), now), None);
+        assert_eq!(queue.complete(now), Some(RefreshKind::Keep.into()));
+        assert_eq!(queue.complete(now), None);
     }
 
     #[test]
     fn config_reload_supersedes_queued_refreshes() {
         use RefreshKind::*;
+        let now = Instant::now();
         let mut queue = RefreshQueue::default();
-        assert_eq!(queue.request(Fetch), Some(Fetch.into()));
-        assert_eq!(queue.request(Reload), None);
-        assert_eq!(queue.request(Fetch), None);
-        assert_eq!(queue.complete(), Some(Reload.into()));
-        assert_eq!(queue.complete(), None);
+        assert_eq!(queue.request(Fetch, now), Some(Fetch.into()));
+        assert_eq!(queue.request(Reload, now), None);
+        assert_eq!(queue.request(Fetch, now), None);
+        assert_eq!(queue.complete(now), Some(Reload.into()));
+        assert_eq!(queue.complete(now), None);
+    }
+
+    #[test]
+    fn refresh_status_has_one_boundary_per_read_and_none_while_idle() {
+        use RefreshKind::*;
+        let now = Instant::now();
+        let mut queue = RefreshQueue::default();
+        for (request, delay, label) in [
+            (Reload.into(), 300, "Connecting…"),
+            (Fetch.into(), 300, "Refreshing…"),
+            (Keep.into(), 2000, "Reading repositories…"),
+            (RefreshRequest::Git(BTreeSet::from(["shop".into()])), 2000, "Reading repositories…"),
+        ] {
+            queue.request(request, now);
+            let at = now + Duration::from_millis(delay);
+            let before = at - Duration::from_millis(1);
+            assert_eq!(queue.shown(before), None);
+            assert_eq!(queue.next_boundary(before), Some(at));
+            assert_eq!(queue.shown(at), Some(label));
+            assert_eq!(queue.next_boundary(at), None);
+            queue.complete(at);
+            assert_eq!(queue.shown(at), None);
+            assert_eq!(queue.next_boundary(at), None);
+        }
+    }
+
+    #[test]
+    fn refresh_status_only_carries_the_reload_start_into_fetch() {
+        use RefreshKind::*;
+        let start = Instant::now();
+        let mut queue = RefreshQueue::default();
+        queue.request(Reload, start);
+        let handoff = start + Duration::from_millis(230);
+        queue.request(Fetch, handoff);
+        queue.complete(handoff);
+        assert_eq!(queue.next_boundary(handoff), Some(start + Duration::from_millis(300)));
+        let later = start + Duration::from_secs(3);
+        queue.request(Keep, later);
+        queue.complete(later);
+        assert_eq!(queue.shown(later), None);
+        assert_eq!(queue.next_boundary(later), Some(later + Duration::from_secs(2)));
     }
 
     #[test]
