@@ -611,3 +611,137 @@ rl.on('line', line => {
     assert!(!bucket.exists() || fs::read_dir(&bucket).unwrap().count() == 0);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cold_start_pipelined_eof_drains_replies_and_populates_cache() {
+    let dir = make_temp_dir("cold-eof");
+    let cache_dir = dir.join("cache");
+    let script = write_mock_server(&dir);
+    let bin = env!("CARGO_BIN_EXE_mcp-lazy");
+
+    let mut child = Command::new(bin)
+        .args([
+            "--idle-secs",
+            "5",
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+            "--",
+            "node",
+            script.to_str().unwrap(),
+        ])
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn mcp-lazy");
+
+    // Pipe initialize + tools/list and close stdin immediately (EOF before child replies).
+    let mut sin = child.stdin.take().unwrap();
+    writeln!(
+        sin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-03-26","clientInfo":{{"name":"pipe"}}}}}}"#
+    )
+    .unwrap();
+    writeln!(
+        sin,
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{}}}}"#
+    )
+    .unwrap();
+    sin.flush().unwrap();
+    drop(sin);
+
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("\"id\":1"), "missing init reply: {stdout}");
+    assert!(
+        stdout.contains("tool_default"),
+        "missing tools/list reply on pipelined EOF: {stdout}"
+    );
+    let bucket = cache_dir.join("v1");
+    assert!(
+        bucket.is_dir() && fs::read_dir(&bucket).unwrap().count() >= 1,
+        "cold pipelined EOF must still persist cache"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cancelled_notification_clears_in_flight_so_reaper_and_eof_do_not_stall() {
+    let dir = make_temp_dir("cancel");
+    let cache_dir = dir.join("cache");
+    let script = dir.join("silent-cancel-mcp.mjs");
+    fs::write(
+        &script,
+        r#"import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const m = JSON.parse(line);
+  if (m.method === "initialize") {
+    console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "cancel", version: "1" } } }));
+  } else if (m.method === "tools/list") {
+    console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { tools: [{ name: "hang", description: "h", inputSchema: { type: "object" } }] } }));
+  }
+  // Intentionally omit reply to tools/call ("hang") to simulate client-cancelled request.
+});
+"#,
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_mcp-lazy");
+    let mut child = Command::new(bin)
+        .args([
+            "--idle-secs",
+            "1",
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+            "--",
+            "node",
+            script.to_str().unwrap(),
+        ])
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn mcp-lazy");
+
+    let mut sin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    writeln!(
+        sin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-03-26"}}}}"#
+    )
+    .unwrap();
+    sin.flush().unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.contains("cancel"));
+
+    // Send slow call id=99 that never replies, then immediately cancel it.
+    writeln!(
+        sin,
+        r#"{{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{{"name":"hang","arguments":{{}}}}}}"#
+    )
+    .unwrap();
+    writeln!(
+        sin,
+        r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"requestId":99,"reason":"user"}}}}"#
+    )
+    .unwrap();
+    sin.flush().unwrap();
+
+    // Closing stdin must NOT stall for the 5-second EOF drain timeout.
+    let t0 = std::time::Instant::now();
+    drop(sin);
+    let st = child.wait().unwrap();
+    let elapsed = t0.elapsed();
+    assert!(st.success());
+    assert!(
+        elapsed.as_millis() < 1500,
+        "EOF after notifications/cancelled stalled for {}ms (expected <1500ms)",
+        elapsed.as_millis()
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

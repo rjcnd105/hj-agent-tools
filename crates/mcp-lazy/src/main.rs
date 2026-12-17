@@ -170,31 +170,62 @@ fn find_in_path(bin: &str) -> Option<PathBuf> {
     None
 }
 
+fn is_nix_store_file(canon: &Path) -> bool {
+    canon.starts_with("/nix/store") && canon != Path::new("/nix/store")
+}
+
 fn hash_file_identity(h: &mut Sha256, path: &Path) {
-    match fs::canonicalize(path) {
-        Ok(canon) => {
-            h.update_len_prefixed(b"canon");
-            h.update_len_prefixed(canon.to_string_lossy().as_bytes());
-            if let Ok(meta) = fs::metadata(&canon) {
-                if meta.is_file() {
-                    h.update(&meta.len().to_be_bytes());
-                    if let Ok(mut f) = fs::File::open(&canon) {
-                        let mut buf = [0u8; 65536];
-                        while let Ok(n) = f.read(&mut buf) {
-                            if n == 0 {
-                                break;
-                            }
-                            h.update(&buf[..n]);
-                        }
-                    }
-                }
+    let Ok(canon) = fs::canonicalize(path) else {
+        h.update_len_prefixed(b"missing");
+        h.update_len_prefixed(path.to_string_lossy().as_bytes());
+        return;
+    };
+    let file = fs::metadata(&canon).ok().filter(|meta| meta.is_file());
+    // Only the resolved store target is immutable; a symlink can point out of the store.
+    let immutable = file.is_some() && is_nix_store_file(&canon);
+    h.update_len_prefixed(if immutable { b"nix-store-canon" } else { b"canon" });
+    h.update_len_prefixed(canon.as_os_str().as_encoded_bytes());
+    let Some(meta) = file else { return };
+    h.update(&meta.len().to_be_bytes());
+    if immutable {
+        return;
+    }
+    if let Ok(mut f) = fs::File::open(&canon) {
+        let mut buf = [0u8; 65536];
+        while let Ok(n) = f.read(&mut buf) {
+            if n == 0 {
+                break;
             }
-        }
-        Err(_) => {
-            h.update_len_prefixed(b"missing");
-            h.update_len_prefixed(path.to_string_lossy().as_bytes());
+            h.update(&buf[..n]);
         }
     }
+}
+
+#[test]
+fn nix_store_requires_an_absolute_component_boundary() {
+    assert!(is_nix_store_file(Path::new("/nix/store/hash-name/bin/tool")));
+    for path in ["/nix/store", "/nix/store-copy/file", "nix/store/file", "/tmp/nix/store/file"] {
+        assert!(!is_nix_store_file(Path::new(path)));
+    }
+}
+
+#[test]
+fn mutable_identity_changes_even_with_same_size_and_mtime() {
+    let path = env::temp_dir().join(format!("mcp-lazy-identity-{}", process::id()));
+    let mut file = fs::File::create_new(&path).unwrap();
+    let identity = || {
+        let mut h = Sha256::new();
+        hash_file_identity(&mut h, &path);
+        h.finish_hex()
+    };
+    file.write_all(b"old").unwrap();
+    let mtime = file.metadata().unwrap().modified().unwrap();
+    let before = identity();
+    fs::write(&path, b"new").unwrap();
+    file.set_modified(mtime).unwrap();
+    let after = identity();
+    fs::remove_file(path).unwrap();
+    assert_ne!(before, after);
 }
 
 fn compute_cache_key(cfg: &Config, init_params_raw: &str) -> String {
@@ -213,7 +244,7 @@ fn compute_cache_key(cfg: &Config, init_params_raw: &str) -> String {
     for arg in &cfg.args {
         h.update_len_prefixed(arg.as_bytes());
         // If an argument looks like an existing file path (e.g. Nix symlink to mcp-server.js),
-        // bind its canonical target and content hash (never mtime, which is 1 in /nix/store).
+        // bind its canonical target and, outside the immutable store, its content hash.
         if arg.contains('/') || arg.ends_with(".js") || arg.ends_with(".mjs") || arg.ends_with(".ts") {
             let p = expand_tilde(arg);
             if p.exists() {
@@ -516,6 +547,7 @@ struct SharedState {
     in_flight: HashSet<String>,
     server_in_flight: HashSet<String>,
     pending_methods: HashMap<String, String>,
+    flushing_replies: usize,
     last_activity: Instant,
     client_framing: Framing,
     // Handshake state captured from client for replay on lazy spawn.
@@ -596,6 +628,7 @@ impl Proxy {
                 in_flight: HashSet::new(),
                 server_in_flight: HashSet::new(),
                 pending_methods: HashMap::new(),
+                flushing_replies: 0,
                 last_activity: Instant::now(),
                 client_framing: Framing::Ndjson,
                 init_params_raw: None,
@@ -648,6 +681,7 @@ impl Proxy {
             stdin: Arc::clone(&stdin),
         });
         st.last_activity = Instant::now();
+        self.cvar.notify_all();
 
         let proxy = Arc::clone(self);
         thread::spawn(move || proxy.child_reader_loop(gen, stdout));
@@ -826,6 +860,9 @@ impl Proxy {
                 return true;
             }
             st.in_flight.remove(id);
+            if st.in_flight.is_empty() {
+                self.cvar.notify_all();
+            }
             let pending = st.pending_methods.remove(id);
             let is_paginated_tools = pending.as_deref() == Some("tools/list")
                 && result_raw
@@ -870,8 +907,14 @@ impl Proxy {
             } else if self.record_child_object(&mut st, raw_msg) {
                 return;
             }
+            st.flushing_replies += 1;
         }
         write_framed_stdout(&self.stdout, framing, raw_msg);
+        let mut st = self.state.lock().unwrap();
+        st.flushing_replies = st.flushing_replies.saturating_sub(1);
+        if st.flushing_replies == 0 && st.in_flight.is_empty() {
+            self.cvar.notify_all();
+        }
     }
 
     fn handle_client_batch(self: &Arc<Self>, raw_msg: &str, items: Vec<&str>, framing: Framing) {
@@ -934,6 +977,9 @@ impl Proxy {
             for (id, _) in &tracked {
                 st.in_flight.remove(id);
                 st.pending_methods.remove(id);
+            }
+            if st.in_flight.is_empty() {
+                self.cvar.notify_all();
             }
             drop(st);
             if !tracked.is_empty() {
@@ -1065,6 +1111,32 @@ impl Proxy {
                 self.forward_to_child(raw_msg, Some(id_raw), track_method, framing);
             }
             (Some(other_method), id_opt) => {
+                // MCP `notifications/cancelled` allows backend servers to omit a response for
+                // the cancelled requestId. Drop it from `in_flight` immediately so neither the
+                // idle reaper nor EOF shutdown drain stalls forever waiting for a reply.
+                if id_opt.is_none() && other_method == "notifications/cancelled" {
+                    let cancel_id = obj
+                        .get_raw("params")
+                        .and_then(parse_top_object)
+                        .and_then(|p| p.get_raw("requestId"))
+                        .map(str::to_string);
+                    let is_running = {
+                        let mut st = self.state.lock().unwrap();
+                        if let Some(cid) = cancel_id.as_deref() {
+                            st.in_flight.remove(cid);
+                            st.pending_methods.remove(cid);
+                            if st.in_flight.is_empty() {
+                                self.cvar.notify_all();
+                            }
+                        }
+                        st.running.is_some()
+                    };
+                    if !is_running {
+                        return;
+                    }
+                    self.forward_to_child(raw_msg, None, Some(other_method), framing);
+                    return;
+                }
                 // Any real call (tools/call, resources/*, prompts/*) or notification:
                 // Notifications when child is asleep (e.g. roots/list_changed) are ignored unless child is running.
                 if id_opt.is_none() && other_method.starts_with("notifications/") {
@@ -1090,6 +1162,9 @@ impl Proxy {
                 let is_running = {
                     let mut st = self.state.lock().unwrap();
                     st.server_in_flight.remove(id_raw);
+                    if st.server_in_flight.is_empty() {
+                        self.cvar.notify_all();
+                    }
                     st.running.is_some()
                 };
                 if is_running {
@@ -1128,6 +1203,9 @@ impl Proxy {
                 let mut st = self.state.lock().unwrap();
                 st.in_flight.remove(id);
                 st.pending_methods.remove(id);
+                if st.in_flight.is_empty() {
+                    self.cvar.notify_all();
+                }
             }
             if let Some(id) = track_id {
                 let err = format!(
@@ -1144,33 +1222,50 @@ impl Proxy {
             return;
         }
         let timeout = Duration::from_secs(self.cfg.idle_secs);
-        let poll = Duration::from_millis(500).min(timeout);
         let mut st = self.state.lock().unwrap();
         while !self.stopping.load(Ordering::Acquire) {
-            let (guard, _) = self.cvar.wait_timeout(st, poll).unwrap();
-            st = guard;
-            if self.stopping.load(Ordering::Acquire) {
-                break;
-            }
-            if st.running.is_some()
+            let can_reap = st.running.is_some()
                 && st.in_flight.is_empty()
                 && st.server_in_flight.is_empty()
-                && st.replay_init_id.is_none()
-                && st.last_activity.elapsed() >= timeout
-            {
+                && st.replay_init_id.is_none();
+            if !can_reap {
+                // Zero-poll indefinite sleep until a child spawns, in-flight RPCs drain, or shutdown.
+                st = self.cvar.wait(st).unwrap();
+                continue;
+            }
+            let elapsed = st.last_activity.elapsed();
+            if elapsed >= timeout {
                 if let Some(r) = st.running.take() {
                     drop(st);
                     terminate_child(r);
                     st = self.state.lock().unwrap();
                 }
+                continue;
             }
+            let rem = timeout - elapsed;
+            let (guard, _) = self.cvar.wait_timeout(st, rem).unwrap();
+            st = guard;
         }
     }
 
     fn shutdown(&self) {
-        self.stopping.store(true, Ordering::Release);
+        // Drain any in-flight responses (e.g. cold-start pipelined initialize + tools/list
+        // followed immediately by stdin EOF) before tearing down the child.
+        let drain_deadline = Instant::now() + Duration::from_secs(5);
         let to_kill = {
             let mut st = self.state.lock().unwrap();
+            while (st.running.is_some()
+                && (!st.in_flight.is_empty() || st.replay_init_id.is_some()))
+                || st.flushing_replies > 0
+            {
+                let now = Instant::now();
+                if now >= drain_deadline {
+                    break;
+                }
+                let (guard, _) = self.cvar.wait_timeout(st, drain_deadline - now).unwrap();
+                st = guard;
+            }
+            self.stopping.store(true, Ordering::Release);
             self.cvar.notify_all();
             st.running.take()
         };
