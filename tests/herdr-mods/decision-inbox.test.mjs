@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAgentNotices } from "../../herdr/lib/agent-notice.js";
 import { test } from "node:test";
-import { createDecisionInbox, resolveHcTeam } from "../../herdr/lib/decision-inbox.js";
+import { createDecisionInbox, resolveHjTeam } from "../../herdr/lib/decision-inbox.js";
 import { answerCommand, answerSummary, cardsForParent, groupCards, mergeLinked, parseCards, recipientFor } from "../../herdr/lib/decision-card.js";
 import * as agent from "../../herdr/lib/agent-delivery.js";
 const { recipientKey, deliveryActionState } = agent;
@@ -13,7 +13,7 @@ const { recipientKey, deliveryActionState } = agent;
 const fixture = JSON.parse(readFileSync(new URL("../fixtures/decision-cards.json", import.meta.url)));
 const [ade, hc, action, form] = fixture.cards;
 const home = () => "/fake/.home";
-const store = home() + "/.local/share/ade", inbox = home() + "/.local/state/hc-team/inbox";
+const store = home() + "/.local/share/ade", inbox = home() + "/.local/state/hj-team/inbox";
 const notices = home() + "/.local/state/herdr/agent-notices";
 const locations = { ade: { cli: "ade", store } };
 const live = (recipient, status = "idle") => ({ ...recipient, state: "live", status });
@@ -62,7 +62,7 @@ async function harness(cards = [], peer, coordinated = false) {
   }
   async function exec(bin, args) {
     calls.push([bin, ...args]);
-    if (bin === "which") return db.absent ? fail("missing") : ok("hc-team\n");
+    if (bin === "which") return db.absent ? fail("missing") : ok("hj-team\n");
     if (bin === "/bin/sh") { db.sends.push(args.slice(-2)); return ok(); }
     if (bin === "python3") {
       if (db.noticeExec) return db.noticeExec(bin, args);
@@ -77,7 +77,7 @@ async function harness(cards = [], peer, coordinated = false) {
       if (op === "finish" || op === "discard") db.notices.delete(value);
       return ok();
     }
-    const isAde = bin === "ade", owner = isAde ? "ade" : "hc-team";
+    const isAde = bin === "ade", owner = isAde ? "ade" : "hj-team";
     if (db.offline === owner || db.absent && !isAde) return fail("unavailable\nextra");
     if (db.statusOffline && args.includes("status")) return fail("unavailable");
     const argv = isAde ? args.slice(2) : args.slice(1);
@@ -234,14 +234,14 @@ test("concurrent list requests coalesce; failure preserves the last good source,
   const snapshot = await h.client.load(h.cx);
   assert.deepEqual(snapshot.cards, [ade, open]);
   assert.deepEqual(snapshot.errors, ["ade: unavailable"]);
-  h.db.offline = "hc-team";
+  h.db.offline = "hj-team";
   assert.deepEqual((await h.client.load(h.cx)).cards, [open]);
   const other = await harness([ade]);
   other.db.absent = true;
-  assert.equal(await resolveHcTeam({ exec: other.exec, home }), home() + "/.local/bin/hc-team");
+  assert.equal(await resolveHjTeam({ exec: other.exec, home }), home() + "/.local/bin/hj-team");
   const partial = await other.client.load(other.cx);
   assert.deepEqual(partial.cards, [ade]);
-  assert.deepEqual(partial.errors, ["hc-team: unavailable"]);
+  assert.deepEqual(partial.errors, ["hj-team: unavailable"]);
 });
 
 test("revision-scoped read/snooze survives rerender and expires without another list process", async t => {
@@ -268,7 +268,7 @@ test("linked ADE answer saved before exit: one batched mirror and one delivery o
   h.db.pointers = [pointer, { ...pointer, id: "other.H1" }].map(p => ({ ...p }));
   await h.client.load(h.cx);
   assert.equal(h.calls.length, 4);
-  assert.deepEqual(h.calls.at(-1), ["hc-team", "human", "mirror", "08c7b6.H2=report.1", "other.H1=report.1", "--json"]);
+  assert.deepEqual(h.calls.at(-1), ["hj-team", "human", "mirror", "08c7b6.H2=report.1", "other.H1=report.1", "--json"]);
   await h.flush();
   assert.deepEqual(h.db.sends, [["t5mf", "Decision: report.1"]]);
   const copy = await harness([], h);
@@ -288,7 +288,7 @@ test("double click and simultaneous independent clients only dispatch the accept
   await Promise.all([h.flush(), peer.flush()]);
   assert.deepEqual(h.db.sends, [["t6fr", "Decision: 08c7b6.H1-1"]]);
   const claim = h.calls.find(call => call.includes("claim"));
-  assert.deepEqual(claim.slice(0, 7), ["hc-team", "human", "deliver", "claim", "08c7b6.H1-1", "--route", "hc-send"]);
+  assert.deepEqual(claim.slice(0, 7), ["hj-team", "human", "deliver", "claim", "08c7b6.H1-1", "--route", "hc-send"]);
   assert.equal(JSON.parse(claim.at(-1)).created_ms, hc.recipient.created_ms);
   assert.equal(h.db.cards[0].answer.delivery.state, "delivered");
   await peer.client.answer(h.db.cards[0], { text: "다른 답", replace: "08c7b6.H1-1" }, peer.cx);
@@ -384,7 +384,7 @@ test("sent notice adopts recorded alternate recipient; drained hook is observed 
   h.client.stop();
 });
 
-test("ADE and hc-team wake independently when idle; working without hooks costs zero processes", async () => {
+test("ADE and hj-team wake independently when idle; working without hooks costs zero processes", async () => {
   const h = await harness([answered(hc, receipt("unclaimed")), answered(ade, receipt("unclaimed"))]);
   h.db.terminals.forEach(t => t.status = "working");
   await h.client.load(h.cx);
@@ -395,12 +395,12 @@ test("ADE and hc-team wake independently when idle; working without hooks costs 
   await h.tick(5000);
   await h.tick(5000);
   assert.deepEqual(h.db.sends.map(s => s[0]).sort(), ["t5mf", "t6fr"]);
-  assert.ok(h.db.shared.has("hj-decisions.delivery:hc-team"));
+  assert.ok(h.db.shared.has("hj-decisions.delivery:hj-team"));
   assert.ok(h.db.shared.has("hj-decisions.delivery:ade"));
   assert.equal(h.db.shared.has("hj-artifacts.delivery:" + store), false);
 });
 
-test("working hc-team recipient takes a passive notice; loser retries once after the dead owner's lease", async t => {
+test("working hj-team recipient takes a passive notice; loser retries once after the dead owner's lease", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const h = await harness([answered(hc, receipt("unclaimed"))]);
   h.db.terminals[1].status = "working";
@@ -440,7 +440,7 @@ test("expiry status outage cannot spin; recovery after the retry is still claim-
 test("warm sent journal still completes an HC receipt after its terminal has ended", async () => {
   const h = await harness([answered(hc, receipt("sent"))]);
   h.db.terminals = [];
-  h.delivery["hc-team"].put("hc-team", {
+  h.delivery["hj-team"].put("hj-team", {
     id: hc.answer.delivery_id, state: "sent", claimed: true, recipient: hc.recipient,
     claimToken: hc.answer.delivery.token, route: "hc-send",
   });
@@ -460,7 +460,7 @@ test("form delivery accepts an alternate target and never re-sends the same subm
   assert.equal(h.calls.filter(call => call.includes("deliver-form")).length, 2);
 });
 
-test("stale hc-team JSON errors surface the reason and preserve the previous snapshot", async () => {
+test("stale hj-team JSON errors surface the reason and preserve the previous snapshot", async () => {
   const h = await harness([open]);
   const snapshot = await h.client.load(h.cx);
   h.db.stale = true;
@@ -537,7 +537,7 @@ test("linked pointer provenance survives author exit and distinguishes reused PO
   assert.deepEqual(cardsForParent(cards, { parent: null }), []);
 });
 
-for (const [kind, owner, target] of [["decision", "hc-team", hc], ["form", "ade", form]]) {
+for (const [kind, owner, target] of [["decision", "hj-team", hc], ["form", "ade", form]]) {
   for (const state of ["unclaimed", "claimed"]) {
     test(kind + " with dead " + state + " recipient becomes retryable once, without polling", async () => {
       const card = answered(target, receipt(state, target.recipient, "hc-send", 61000));
@@ -546,7 +546,7 @@ for (const [kind, owner, target] of [["decision", "hc-team", hc], ["form", "ade"
       h.db.terminals = [live({ ...target.recipient, created_ms: 10 }), alternate];
       const id = card.answer.delivery_id;
       const delivery = h.delivery[owner];
-      const location = owner === "hc-team" ? { cli: owner, store: owner, protocol: owner } : locations.ade;
+      const location = owner === "hj-team" ? { cli: owner, store: owner, protocol: owner } : locations.ade;
       for (let i = 0; i < 2; i++) {
         delivery.adopt(location, [card], h.cx);
         await h.flush();
@@ -577,7 +577,7 @@ test("live queue stops checking when recipient dies while waiting for idle or a 
     h.db.terminals = [];
     await h.tick(5000);
     assert.deepEqual(h.timers, []);
-    const item = h.delivery["hc-team"].read("hc-team")[hc.answer.delivery_id];
+    const item = h.delivery["hj-team"].read("hj-team")[hc.answer.delivery_id];
     const ui = deliveryActionState(h.db.cards[0], [], item);
     assert.equal(ui.retry, state === "sent" ? "resend" : "select");
     assert.deepEqual(h.db.sends, []);
@@ -590,7 +590,7 @@ test("dead passive notice recipient has no timer and retains the original receip
   await h.client.load(h.cx);
   await h.flush();
   assert.equal(h.timers.length, 0);
-  assert.equal(h.delivery["hc-team"].read("hc-team")[hc.answer.delivery_id].state, "sent");
+  assert.equal(h.delivery["hj-team"].read("hj-team")[hc.answer.delivery_id].state, "sent");
   assert.equal(h.db.sends.length, 0);
 });
 

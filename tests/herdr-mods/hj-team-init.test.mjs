@@ -25,24 +25,24 @@ test("Team Init Action lists only existing overrides from one CLI call", async (
     { id: "old", label: "Needs update", state: "stale" },
     { id: "current", label: "Ready", state: "done" },
   ]);
-  assert.deepEqual(calls, [["hc-team", ["preset", "list", "--cwd", project.cwd, "--json"], { timeout: 8_000 }]]);
+  assert.deepEqual(calls, [["hj-team", ["preset", "list", "--cwd", project.cwd, "--json"], { timeout: 8_000 }]]);
 });
 
 test("Team Init Action updates a stale override and has nothing to run otherwise", () => {
   const target = (state) => ({ id: "web-feature-squad", label: "Web feature", state });
   assert.deepEqual(action.command(target("stale"), project), {
-    cmd: "hc-team", args: ["update-project", "web-feature-squad", "--cwd", project.cwd], timeout: 8_000,
+    cmd: "hj-team", args: ["update-project", "web-feature-squad", "--cwd", project.cwd], timeout: 8_000,
   });
   assert.throws(() => action.command(target("done"), project), /already up to date/);
 });
 
 test("Team Init Action reports CLI failures and doesn't mark a broken overlay ready", async () => {
   const run = (exec) => action.targets({ exec }, project);
-  await assert.rejects(run(async () => { throw new Error("cannot start hc-team"); }), /cannot start hc-team/);
+  await assert.rejects(run(async () => { throw new Error("cannot start hj-team"); }), /cannot start hj-team/);
   await assert.rejects(run(async () => ({ code: 2, stderr: "invalid config\n" })), { message: "invalid config" });
   await assert.rejects(run(async () => ({ code: 1, stdout: '{"error":{"message":"unknown preset directory"}}', stderr: "" })),
     { message: "unknown preset directory" });
-  await assert.rejects(run(async () => ({ code: 1, stderr: "" })), /hc-team preset list exited 1/);
+  await assert.rejects(run(async () => ({ code: 1, stderr: "" })), /hj-team preset list exited 1/);
   await assert.rejects(run(async () => ({ code: 0, stdout: "{}" })), /did not return a presets array/);
   const presets = [{ id: "broken", name: "Broken", overlay: { state: "broken", error: { message: "invalid overlay JSON" } } }];
   await assert.rejects(run(async () => ({ code: 0, stdout: JSON.stringify({ presets }) })), /invalid overlay JSON/);
@@ -64,6 +64,6 @@ test("Team Init Action asks the agent to use guarded overlay commands only", () 
   assert.match(prompt, /overlay save .* --merged --stdin --expected-global-sha/);
   assert.match(prompt, /--update --expected-sha/);
   assert.match(prompt, /only the settings this project still needs to differ from the global preset/);
-  assert.match(prompt, /hc-team update-project <id> --cwd <cwd>/);
+  assert.match(prompt, /hj-team update-project <id> --cwd <cwd>/);
   assert.match(prompt, /Do not edit files directly or change the global preset/);
 });

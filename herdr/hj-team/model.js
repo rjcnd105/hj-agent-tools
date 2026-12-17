@@ -1,4 +1,4 @@
-// Herdr snapshots and hc-team CLI argv, with no UI or process dependencies.
+// Herdr snapshots and hj-team CLI argv, with no UI or process dependencies.
 
 export {
   MAX_ROLE_INSTANCES,
@@ -15,6 +15,7 @@ export {
   roleActivity,
   findAfterCycle,
   wouldCreateAfterCycle,
+  isLooperRole,
   isReportRole,
   describeIntake,
   describeFlow,
@@ -30,6 +31,7 @@ export {
   parseTerminalFooterModel,
   collectSubDescendants,
   parentRunsToFlowGraph,
+  formatFailNote,
   HUMAN_CATEGORY_META,
   describeRoleCommand,
   parseCommandInput,
@@ -37,6 +39,7 @@ export {
 export {
   deriveHumanItems,
   deriveSliceBoard,
+  eventMatchesRole,
   groupRunsByParent,
   buildLaunchNotice,
   groupRuns,

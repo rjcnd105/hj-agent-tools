@@ -374,7 +374,7 @@ for (const [id, count, setup] of [
 ]) test(`${count} independent mod runtimes paste one sent notice once: ${id} / ${setup}`, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "notice-takeover-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const location = id.startsWith("report.") ? opts : { cli: "hc-team", protocol: "hc-team", store: "hc-team" };
+  const location = id.startsWith("report.") ? opts : { cli: "hj-team", protocol: "hj-team", store: "hj-team" };
   const sent = { ...beginDelivery(id, idle), state: "sent", route: "notice-file", claimToken: "token" };
   const record = { state: "sent", token: "token", route: "notice-file", claimed_ms: 1, age_ms: 1,
     comment: { exists: true, resolved: false, outdated: false } };

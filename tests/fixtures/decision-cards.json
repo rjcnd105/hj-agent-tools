@@ -74,7 +74,7 @@
     {
       "v": 1,
       "key": "hc:08c7b6:H1",
-      "owner": "hc-team",
+      "owner": "hj-team",
       "kind": "decision",
       "category": "decision",
       "state": "answered",
@@ -157,7 +157,7 @@
     {
       "v": 1,
       "key": "hc:inbox:H7",
-      "owner": "hc-team",
+      "owner": "hj-team",
       "kind": "action",
       "category": "auth",
       "state": "open",

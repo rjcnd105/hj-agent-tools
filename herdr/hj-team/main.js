@@ -2,18 +2,20 @@
 //   { "id": "teams", "type": "block", "content": { "mod": "hj-team" } }
 // The hj-tabs bar then adds Teams beside Files and Changes; leave workspace.panels alone.
 import { View, div, image, svg } from "gpui-kit";
-import { h_flex, v_flex, Button, HoverCard, InputState, Input, EditorState, Editor, Scrollbar } from "gpui-base";
+import { h_flex, v_flex, Button, HoverCard, Popover, InputState, Input, EditorState, Editor, Scrollbar } from "gpui-base";
 import {
   checking, closeOverlay, exec, focused, hc, home, layout, openOverlay, panes, props, readTextFile, run,
   setShared, settings, shared, spaces, terminals, theme, watchFolder, window as herdrWindow,
 } from "herdr";
 import {
   MAX_ROLE_INSTANCES, MAX_TOTAL_ROLES, ROLE_CARDINALITIES,
+  eventMatchesRole, formatFailNote,
   FLOW_PO, availableParents, buildLaunchArgs, buildLaunchNotice, buildMachineSetupPrompt, buildModelSyncPrompt, buildOnboardingPrompt, buildPresetEditPrompt, buildTabLookup, collectSubDescendants, deriveSliceBoard, describeFlow, describeRoleCommand, describeRoleFlowSentence, describeTerminalHarness, formatCommandInput, formatValidationError, formDraftToPreset, groupRuns, groupRunsByParent, newPresetSkeleton,
   defaultEditScope, nextScaledRoleId, normalizePresetFromEdit, overlayBadge, overlayDocChips, overlayOf, overlayRemoveArgs, overlaySummaryChips, overlayVersionChip, pairAnchorOf, pairBundleOf, parentRunsToFlowGraph, parseTerminalFooterModel, pickDefaultParent, pickFocusedParent, preparePresetForEdit, presetSaveArgs, presetToFlowGraph, presetToFormDraft, projectFormPreset, removedOverlayRoles, resolveSpaceCwd, roleActivity, roleCardinality, roleLaunchUnits, roleLiveInstances, roleOverlayMark, sortPresets, splitModelEffort, terminalDisplayName, updateProjectNoticeLines, wouldCreateAfterCycle,
 } from "./model.js";
-// Copied from skills/hc-team/scripts/model-pool.mjs by `just herdr-mods`.
-import { buildLaunchModalCatalog, extractCommandIdentity, modelKeyOf, previewLaunchModels } from "./model-pool.js";
+// Copied from skills/hj-team/scripts/model-pool.mjs by `just herdr-mods`.
+import { buildLaunchModalCatalog, clampEffort, formatRoleModelOverrides, previewLaunchModels } from "./model-pool.js";
+import { renderModelEffortPicker } from "./model-picker.js";
 // Copied from herdr/lib/mod-config.js by `just herdr-mods`.
 import { createModConfig, SETTINGS_REV } from "./mod-config.js";
 import { projectLocation } from "./mod-project.js";
@@ -22,7 +24,7 @@ import declaration from "./settings.js";
 import { shownIn } from "./shown.js";
 // Copied from herdr/lib/flow-canvas.js (and its flow-layout.js) by `just herdr-mods`.
 import { createFlowCanvas, flowGlyph, flowTheme } from "./flow-canvas.js";
-import { resolveHcTeam } from "./decision-inbox.js";
+import { resolveHjTeam } from "./decision-inbox.js";
 import { recipientFor } from "./decision-card.js";
 import { InboxView } from "./inbox-view.js";
 
@@ -72,7 +74,7 @@ async function team(args, timeout) {
   if (checking() || !canPoll()) return;
   const effectiveTimeout = timeout ?? PRESET_TIMEOUT_MS;
   // Resolve before running anything that mutates state; never retry a timed-out launch.
-  const command = await resolveHcTeam({ exec, home });
+  const command = await resolveHjTeam({ exec, home });
   if (canPoll()) return exec(command, args, { timeout: effectiveTimeout });
 }
 
@@ -151,7 +153,7 @@ function statusMark(t, status) {
     .when(status === "done", el => el.bg(t.done));
 }
 
-const runsDir = () => `${home()}/.local/state/hc-team/runs`;
+const runsDir = () => `${home()}/.local/state/hj-team/runs`;
 const baseName = path => (typeof path === "string" ? path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() : "");
 
 // One read per run of its events.jsonl. A missing or unreadable file leaves that run out, so a
@@ -313,6 +315,12 @@ export default class Team extends View {
         this.launchEnabledHarnesses = new Set(harnesses.map(h => h.id));
         this.launchEnabledModels = new Set(Object.keys(catalog));
         this.launchDynamicModels = true;
+        this.launchRoleOverrides = {};
+        this.launchRolePickerId = null;
+        this.launchRolePickerHarness = null;
+        this.launchRolePickerKey = null;
+        this.launchSoloHarness = null;
+        this.launchEffortDragId = null;
         this.focusHandle = cx?.focus_handle?.() ?? null;
         if (!checking() && this.focusHandle) {
           this.focusHandle.focus();
@@ -370,6 +378,7 @@ export default class Team extends View {
   async close() {
     this.focusTimer?.cancel?.();
     this.focusTimer = null;
+    this.launchEffortDragId = null;
     if (this.watchesDialogConfig) {
       this.watchesDialogConfig = false;
       dialogViews--;
@@ -1313,7 +1322,7 @@ export default class Team extends View {
     const parentTerm = parent ? (allTerminals ?? terminals()).find(t => t.address === parent) : null;
     const parentLabel = parent ? [terminalDisplayName(parentTerm, tabLookup), parent].filter(Boolean).join(" · ") : "None";
     openOverlay({
-      mod: "hj-team", kind: "dialog", modal: true, width: 660, height: soloRoles ? 540 : 700,
+      mod: "hj-team", kind: "dialog", modal: true, width: 660, height: soloRoles ? 580 : 700,
       props: {
         dialog: "launch", solo: Boolean(soloRoles),
         presetId: item.id,
@@ -1331,21 +1340,129 @@ export default class Team extends View {
     });
   }
 
+  materializeSoloInitialOverride(p, skipRoleId) {
+    if (!p?.solo || !this.launchInitialModel) return {};
+    const seeded = {};
+    for (const id of p.selectedRoles ?? []) {
+      if (id !== skipRoleId && !Object.hasOwn(this.launchRoleOverrides ?? {}, id)) {
+        seeded[id] = { key: this.launchInitialModel };
+      }
+    }
+    this.launchInitialModel = null;
+    return seeded;
+  }
+
+  openLaunchRolePicker(entry, harnesses, catalog, _p, cx) {
+    const roleId = entry.role.id;
+    const currentKey = this.launchRoleOverrides?.[roleId]?.key ?? entry.resolvedKey ?? null;
+    const def = currentKey ? catalog[currentKey] : null;
+    this.launchRolePickerId = roleId;
+    this.launchRolePickerKey = def?.key ?? null;
+    this.launchRolePickerHarness = def?.harness
+      ?? harnesses.find(h => !entry.enforceReadOnly || h.models.some(m => m.readOnlyArgs?.length))?.id
+      ?? harnesses[0]?.id ?? null;
+    this.launchEffortDragId = null;
+    cx.notify();
+  }
+
+  closeLaunchRolePicker(cx) {
+    this.launchRolePickerId = null;
+    this.launchRolePickerHarness = null;
+    this.launchRolePickerKey = null;
+    this.launchEffortDragId = null;
+    cx?.notify?.();
+  }
+
+  selectLaunchRoleModel(roleId, modelDef, currentEffort, p, cx) {
+    const efforts = modelDef.efforts ?? [];
+    const effort = clampEffort(currentEffort ?? "high", efforts);
+    const seeded = this.materializeSoloInitialOverride(p, roleId);
+    this.launchRoleOverrides = { ...seeded, ...(this.launchRoleOverrides ?? {}), [roleId]: { key: modelDef.key, ...(effort ? { effort } : {}) } };
+    this.launchRolePickerKey = modelDef.key;
+    this.launchRolePickerHarness = modelDef.harness;
+    this.error = null;
+    cx.notify();
+  }
+
+  setLaunchRoleEffort(roleId, effort, p, cx) {
+    const key = this.launchRoleOverrides?.[roleId]?.key ?? this.launchRolePickerKey;
+    if (!key) return;
+    if (this.launchRoleOverrides?.[roleId]?.key === key && this.launchRoleOverrides?.[roleId]?.effort === effort) return;
+    const seeded = this.materializeSoloInitialOverride(p, roleId);
+    this.launchRoleOverrides = { ...seeded, ...(this.launchRoleOverrides ?? {}), [roleId]: { key, effort } };
+    this.error = null;
+    cx.notify();
+  }
+
+  selectSoloModel(modelDef, activeEffort, preview, p, cx) {
+    this.launchSoloHarness = modelDef.harness;
+    if (this.launchRolePickerId) this.closeLaunchRolePicker();
+    const hasOverrides = Object.keys(this.launchRoleOverrides ?? {}).length > 0;
+    if (hasOverrides) {
+      const effort = modelDef.efforts?.length ? clampEffort(activeEffort ?? "high", modelDef.efforts) : null;
+      const next = {};
+      for (const entry of preview.entries) {
+        next[entry.role.id] = { key: modelDef.key, ...(effort ? { effort } : {}) };
+      }
+      this.launchInitialModel = null;
+      this.launchRoleOverrides = next;
+    } else {
+      this.launchInitialModel = modelDef.key;
+      this.launchRoleOverrides = {};
+    }
+    this.error = null;
+    cx.notify();
+  }
+
+  setSoloEffort(effort, preview, cx) {
+    const next = { ...(this.launchRoleOverrides ?? {}) };
+    let changed = false;
+    for (const entry of preview.entries) {
+      const roleId = entry.role.id;
+      const key = next[roleId]?.key ?? this.launchInitialModel ?? entry.resolvedKey;
+      if (!key) continue;
+      const def = this.launchCatalog?.[key];
+      const clamped = def?.efforts?.length ? clampEffort(effort, def.efforts) : effort;
+      if (next[roleId]?.key !== key || next[roleId]?.effort !== clamped) {
+        next[roleId] = { key, ...(clamped ? { effort: clamped } : {}) };
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    this.launchInitialModel = null;
+    this.launchRoleOverrides = next;
+    this.error = null;
+    cx.notify();
+  }
+
+  resetLaunchRoleOverride(roleId, cx) {
+    if (this.launchRoleOverrides && Object.hasOwn(this.launchRoleOverrides, roleId)) {
+      const next = { ...this.launchRoleOverrides };
+      delete next[roleId];
+      this.launchRoleOverrides = next;
+    }
+    this.error = null;
+    this.closeLaunchRolePicker(cx);
+  }
+
   confirmLaunchInDialog(p, preview, cx) {
-    if (checking() || this.busy || !preview.hasValidPool || preview.errorCount > 0) return;
+    const canLaunchPool = preview.hasValidPool || (preview.entries.length > 0 && preview.manualOverrideCount === preview.entries.length);
+    if (checking() || this.busy || !canLaunchPool || preview.errorCount > 0) return;
     if (p.parent && !availableParents(spaces().find(s => s.active), panes(), terminals()).some(t => t.address === p.parent)) {
       this.error = "That parent is no longer available. Close and choose a parent again.";
       cx.notify();
       return;
     }
+    const roleModels = formatRoleModelOverrides(this.launchRoleOverrides);
     const args = buildLaunchArgs({
       presetId: p.presetId, cwd: p.cwd, parent: p.parent,
       selectedRoles: p.selectedRoles, roleCounts: p.roleCounts,
       task: "", withServers: Boolean(p.withServers), notifyParent: Boolean(p.parent),
       noPair: Boolean(p.noPair),
-      initialModel: p.solo ? this.launchInitialModel : null,
+      initialModel: p.solo && !roleModels ? this.launchInitialModel : null,
       allowHarnesses: !p.solo && preview.isRestricted ? preview.allowHarnesses : null,
       allowModels: !p.solo && preview.isRestricted ? preview.allowModels : null,
+      roleModels,
       dynamicModels: this.launchDynamicModels,
     });
     this.busy = true;
@@ -1516,7 +1633,7 @@ export default class Team extends View {
             route: fallbackRoute,
             commandText: fallbackRoute ? formatCommandInput(routes[fallbackRoute]?.command ?? []) : "pi",
             default: true,
-            instructions: "Complete the assigned task and report via hc-team send.",
+            instructions: "Complete the assigned task and report via hj-team send.",
           }));
           this.expandedRoles.add(nextIdx);
           this.confirmDelRoleIdx = null;
@@ -1672,7 +1789,7 @@ export default class Team extends View {
                       role.verify = false;
                       cx.notify();
                     }).child("작업"),
-                  "슬라이스를 받아 코드나 산출물(계획·분석·스펙)을 만들고 hc-team ready로 넘깁니다."))
+                  "슬라이스를 받아 코드나 산출물(계획·분석·스펙)을 만들고 hj-team ready로 넘깁니다."))
                   .child(hoverTip(t, `form-kind-verify-${idx}`, Button.new(`form-kind-verify-${idx}`).flex().h(22).px(10).items_center().rounded(5)
                     .bg(role.verify ? t.selected : t.chrome).text_size(11.5).text_color(role.verify ? t.ansi6 : t.muted)
                     .when(role.verify, b => b.font_semibold()).cursor_pointer().hover(s => s.bg(role.verify ? t.selected : t.hover))
@@ -1801,7 +1918,7 @@ export default class Team extends View {
     const graph = presetToFlowGraph(preset);
     const ft = flowTheme(t);
     const { compactModel, bold, mono, long } = this.flowBits(t, ft);
-    const kindTag = { work: "작업", artifact: "산출물", verify: "검토", intake: "분석", loose: "슬라이스", report: "자동 보고" };
+    const kindTag = { work: "작업", artifact: "산출물", verify: "검토", intake: "분석", loose: "슬라이스", report: "자동 보고", looper: "상시 루퍼" };
     const canvas = this.flow.render(cx, {
       graph, options: { nodeW: 228, nodeH: 85, pad: 12 }, theme: t, selectionLabels: true, fallbackWidth: PRESET_FLOW_WIDTH - 32, fallbackHeight: FLOW_HEIGHT - 134,
       lane: l => ({ label: l.data?.label ?? "", kind: l.kind, fillBg: l.kind !== "dock", stack: Boolean(l.stacked), stackDashed: Boolean(l.data?.stackDashed) }),
@@ -1823,7 +1940,7 @@ export default class Team extends View {
           stack: !n.lane && Boolean(role.scalable),
         };
       },
-      edge: e => ({ emphasis: ["manual", "report", "split"].includes(e.data?.kind) ? "soft" : "quiet", label: e.data?.label ?? null }),
+      edge: e => ({ emphasis: ["manual", "report", "split", "looper"].includes(e.data?.kind) ? "soft" : "quiet", label: e.data?.label ?? null }),
     });
     const sel = this.flow.selected();
     const role = sel?.data?.role ?? null;
@@ -1850,15 +1967,16 @@ export default class Team extends View {
       const roots = graph.edges.filter(e => e.from === FLOW_PO && e.data?.kind === "dispatch").map(e => e.to);
       const direct = graph.edges.filter(e => e.from === FLOW_PO && e.data?.kind === "manual").map(e => e.to);
       const reports = graph.edges.filter(e => e.from === FLOW_PO && e.data?.kind === "report").map(e => e.to);
+      const loopers = graph.edges.filter(e => e.from === FLOW_PO && e.data?.kind === "looper").map(e => e.to);
       const intakeHead = graph.edges.filter(e => e.from === FLOW_PO && e.data?.kind === "intake").map(e => e.to);
       const splits = graph.edges.filter(e => e.data?.kind === "split").map(e => e.to);
       line1 = [bold("PO"), div().text_size(11.5).text_color(t.muted).child("슬라이스를 나눠 보내고 결과를 확인합니다")];
-      line2 = [long("flow-insp-po", [intakeHead.length && `새 작업 → ${intakeHead.join(", ")}`, splits.length && `분석 결과 분할 → ${splits.join(", ")}`, roots.length && `슬라이스 → ${roots.join(", ")}`, direct.length && `슬라이스 → ${direct.join(", ")}`, reports.length && `자동 보고 → ${reports.join(", ")}`].filter(Boolean).join(" · ") || "연결된 역할이 없습니다")];
+      line2 = [long("flow-insp-po", [intakeHead.length && `새 작업 → ${intakeHead.join(", ")}`, splits.length && `분석 결과 분할 → ${splits.join(", ")}`, roots.length && `슬라이스 → ${roots.join(", ")}`, direct.length && `슬라이스 → ${direct.join(", ")}`, reports.length && `자동 보고 → ${reports.join(", ")}`, loopers.length && `상시 루퍼 → ${loopers.join(", ")}`].filter(Boolean).join(" · ") || "연결된 역할이 없습니다")];
     } else {
       const kinds = graph.nodes.map(n => n.data?.kind);
       const count = kind => kinds.filter(k => k === kind).length;
       line1 = [div().text_size(11.5).text_color(t.foreground).child(
-        [count("intake") && `${count("intake")} 분석`, `${count("work") + count("artifact")} 작업`, `${count("verify")} 검토`, count("loose") && `${count("loose")} 단독`, count("report") && `${count("report")} 보고`].filter(Boolean).join(" · "))];
+        [count("intake") && `${count("intake")} 분석`, `${count("work") + count("artifact")} 작업`, `${count("verify")} 검토`, count("loose") && `${count("loose")} 단독`, count("report") && `${count("report")} 보고`, count("looper") && `${count("looper")} 루퍼`].filter(Boolean).join(" · "))];
       const hasBundle = (graph.lanes ?? []).some(l => l.kind === "bundle");
       line2 = [div().text_size(11).text_color(t.dim).child(
         `── 이어받기 · ┄ 슬라이스·분할·보고 · 1~N 탭+겹침 = 복제 · 붙은 카드 = 1:1 전담${hasBundle ? " · 점선 테두리 = 함께 복제(선후 없음)" : ""} · 떨어진 검토 = 단독/공용`)];
@@ -1996,7 +2114,7 @@ export default class Team extends View {
 
   decisionCard(card, runs, graph) {
     const run = runs.find(r => r.runId === card.source.run);
-    const owner = card.owner === "hc-team" && run?.roles.find(r => r.id === card.source.from);
+    const owner = card.owner === "hj-team" && run?.roles.find(r => r.id === card.source.from);
     // A run role is identified by labels; the report author by the terminal's birth stamp.
     const target = () => owner ? terminals().find(term => term.state === "live" && term.address === owner.address &&
       term.labels?.["hc.team.run"] === run.runId && term.labels?.["hc.team.role"] === owner.id)
@@ -2137,7 +2255,7 @@ export default class Team extends View {
         const sp = splitModelEffort(harness);
         const roleTag = d.dedicated ? "전담" : d.sharedN1 ? "공용" : null;
         return {
-          eyebrow: [roleTag, sp.model || "hc-team"].filter(Boolean).join(" · "),
+          eyebrow: [roleTag, sp.model || "hj-team"].filter(Boolean).join(" · "),
           address: d.address,
           effort: sp.effort,
           title: d.roleId,
@@ -2213,7 +2331,7 @@ export default class Team extends View {
         slice?.phase === "needs-human" && (slice.blockedReason === "round-cap" ? "라운드 상한 도달" : slice.blockedReason || "검토자 없음 — 사람 확인"),
         slice?.accept && `accept: ${slice.accept}`,
       ].filter(Boolean).join("  ·  ");
-      const roleEvList = sortEventsDesc((board?.recentEvents ?? []).filter(ev => ev.from === d.roleId || ev.to === d.roleId));
+      const roleEvList = sortEventsDesc((board?.recentEvents ?? []).filter(ev => eventMatchesRole(ev, d.roleId)));
       const roleEvents = roleEvList.slice(0, 2).map(fmtEvent).join("   |   ");
       const ioLine = roleEvents || [
         d.entry?.task && `in ← ${d.entry.task.from}: ${d.entry.task.summary}`,
@@ -2251,7 +2369,7 @@ export default class Team extends View {
     } else if (d?.kind === "server") {
       const term = liveByAddr.get(d.address);
       line1 = [
-        flowGlyph(ft, d.status, 0.9), bold(d.serverId), mono(d.address), mono("hc-team server", t.dim),
+        flowGlyph(ft, d.status, 0.9), bold(d.serverId), mono(d.address), mono("hj-team server", t.dim),
         term?.cwd && mono(shortPath(term.cwd), t.dim), div().flex_1(),
         chip("run-flow-focus", "포커스 ↗", () => focus(d.address), `${d.serverId} (${d.address}) 서버 터미널로 이동`),
         d.url && chip("run-flow-preview", "열기 ↗", () => openTarget(d.url), d.url),
@@ -2518,6 +2636,49 @@ export default class Team extends View {
       });
   }
 
+  renderLaunchRolePopover(t, entry, harnesses, catalog, p) {
+    const { role, result, enforceReadOnly, resolvedKey, resolvedEffort } = entry;
+    const currentKey = this.launchRoleOverrides?.[role.id]?.key ?? resolvedKey ?? null;
+    const activeDef = currentKey ? catalog[currentKey] : null;
+    const efforts = activeDef?.efforts ?? [];
+    const activeEffort = efforts.length ? clampEffort(this.launchRoleOverrides?.[role.id]?.effort ?? resolvedEffort ?? "high", efforts) : null;
+    const dragId = `role:${role.id}`;
+    return v_flex().id(`launch-role-popover-${role.id}`).w(324).p(10).gap(8)
+      .rounded(8).bg(t.popover).border_1().border_color(t.input).shadow_lg().text_color(t.foreground).text_size(12)
+      .child(h_flex().gap(6).items_center().min_w(0)
+        .child(div().flex_none().font_semibold().text_size(12).child(role.id))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(role.title || ""))
+        .when(Boolean(result.manualOverride), el => el.child(miniButton(t, `launch-role-reset-${role.id}`, "기본값 복원",
+          (_e, cx) => this.resetLaunchRoleOverride(role.id, cx), { disabled: Boolean(this.busy) }))))
+      .child(renderModelEffortPicker({
+        t, harnesses,
+        activeHarnessId: this.launchRolePickerHarness,
+        selectedKey: currentKey,
+        activeDef,
+        activeEffort,
+        enforceReadOnly,
+        disabled: Boolean(this.busy),
+        listId: `launch-role-models-${role.id}`,
+        listMaxHeight: 168,
+        rowBg: t.popover,
+        tabId: h => `launch-role-tab-${role.id}-${h.id}`,
+        modelId: (_h, m) => `launch-role-opt-${role.id}-${m.key}`,
+        sliderId: `launch-role-effort-slider-${role.id}`,
+        thumbId: `launch-role-effort-thumb-${role.id}`,
+        effortButtonId: eff => `launch-role-effort-${role.id}-${eff}`,
+        isDragging: () => this.launchEffortDragId === dragId,
+        onDragStart: () => { this.launchEffortDragId = dragId; },
+        onDragEnd: () => { if (this.launchEffortDragId === dragId) this.launchEffortDragId = null; },
+        onSelectHarness: (h, cx) => {
+          this.launchRolePickerHarness = h.id;
+          cx.notify();
+        },
+        onSelectModel: (m, cx) => this.selectLaunchRoleModel(role.id, m, activeEffort, p, cx),
+        onSelectEffort: (eff, cx) => this.setLaunchRoleEffort(role.id, eff, p, cx),
+        harnessIcon, caption,
+      }));
+  }
+
   renderLaunchDialog(t, p, cx) {
     const selectedSet = new Set(p.selectedRoles ?? []);
     const presetRoles = (p.preset?.roles ?? []).filter(r => selectedSet.has(r.id));
@@ -2527,32 +2688,53 @@ export default class Team extends View {
     const picked = p.solo && catalog[this.launchInitialModel];
     const enabledH = picked ? new Set([picked.harness]) : this.launchEnabledHarnesses;
     const enabledM = picked ? new Set([picked.key]) : this.launchEnabledModels;
-    const original = extractCommandIdentity(presetRoles[0]?.command);
-    const current = picked || (presetRoles.length === 1 && catalog[modelKeyOf(original.harness, original.model)]);
-    const runner = harnesses.find(h => h.id === (current?.harness ?? original.harness)) ?? harnesses[0];
-    const pick = (key, cx) => {
-      this.launchInitialModel = key;
+    const preview = previewLaunchModels({
+      roles: presetRoles, allRoles: p.preset?.roles ?? [], routesDoc: p.routesDoc, catalog,
+      enabledHarnesses: enabledH, enabledModels: enabledM, roleOverrides: this.launchRoleOverrides, describeCommand: describeRoleCommand,
+    });
+    const soloEntries = p.solo ? preview.entries : [];
+    const soloKeys = [...new Set(soloEntries.map(e => e.resolvedKey).filter(Boolean))];
+    const soloSelectedKey = soloKeys.length === 1 ? soloKeys[0] : (picked ? picked.key : null);
+    const soloActiveDef = (soloSelectedKey ? catalog[soloSelectedKey] : null) ?? (soloEntries[0]?.resolvedKey ? catalog[soloEntries[0].resolvedKey] : null);
+    const soloEfforts = [...new Set(soloEntries.map(e => e.resolvedEffort).filter(Boolean))];
+    const soloActiveEffort = soloEfforts.length === 1 ? soloEfforts[0] : (soloEntries[0]?.resolvedEffort ?? "high");
+    const soloEnforceReadOnly = soloEntries.some(e => e.enforceReadOnly);
+    const soloHarnessId = this.launchSoloHarness ?? soloActiveDef?.harness ?? harnesses[0]?.id ?? null;
+    const runner = harnesses.find(h => h.id === (picked?.harness ?? soloActiveDef?.harness)) ?? harnesses[0];
+    const resetSolo = cx => {
+      this.launchInitialModel = null;
+      this.launchRoleOverrides = {};
+      this.launchSoloHarness = null;
+      this.launchEffortDragId = null;
+      if (this.launchRolePickerId) this.closeLaunchRolePicker();
       this.error = null;
       cx.notify();
     };
-    const preview = previewLaunchModels({
-      roles: presetRoles, allRoles: p.preset?.roles ?? [], routesDoc: p.routesDoc, catalog,
-      enabledHarnesses: enabledH, enabledModels: enabledM, describeCommand: describeRoleCommand,
-    });
     const countOf = role => {
       const anchor = pairAnchorOf(role);
       if (anchor && selectedSet.has(anchor)) return Number(roleCounts[anchor] ?? 1);
       return Number(roleCounts[role.id] ?? 1);
     };
     const totalInstances = presetRoles.reduce((sum, r) => sum + countOf(r), 0);
-    const canConfirm = !this.busy && preview.hasValidPool && preview.errorCount === 0 && presetRoles.length > 0;
+    const canLaunchPool = preview.hasValidPool || (preview.entries.length > 0 && preview.manualOverrideCount === preview.entries.length);
+    const canConfirm = !this.busy && canLaunchPool && preview.errorCount === 0 && presetRoles.length > 0;
     const modelChipText = h => {
       const sp = splitModelEffort(h);
       return [sp.model, sp.effort].filter(Boolean).join(" ") || h.name;
     };
+    const canReset = p.solo ? (Boolean(picked) || preview.manualOverrideCount > 0) : (preview.isRestricted || preview.manualOverrideCount > 0);
+    const footerSummary = preview.errorCount > 0 ? "대체 불가 역할이 있습니다."
+      : preview.manualOverrideCount > 0 && preview.fallbackCount > 0 ? `${preview.manualOverrideCount}개 역할 개별 지정 · ${preview.fallbackCount}개 임시 fallback`
+      : preview.manualOverrideCount > 0 ? `${preview.manualOverrideCount}개 역할이 개별 지정 모델로 실행됩니다.`
+      : picked ? `${runner.label} · ${picked.id}로 시작합니다.`
+      : preview.changedCount > 0 ? `${preview.changedCount}개 역할이 임시 fallback 모델로 실행됩니다.`
+      : "기본 모델 그대로 실행됩니다.";
     return v_flex().id("launch-modal").when(Boolean(this.focusHandle), el => el.track_focus(this.focusHandle))
-      .on_key_down(e => {
-        if (e.key === "escape" && !this.busy) closeOverlay(p.overlay);
+      .on_key_down((e, cx) => {
+        if (e.key === "escape" && !this.busy) {
+          if (this.launchRolePickerId) { this.closeLaunchRolePicker(cx); return; }
+          closeOverlay(p.overlay);
+        }
       })
       .size_full().min_h(0).p(16).gap(10).bg(t.popover).text_color(t.foreground).text_size(13)
       .child(h_flex().gap(8).items_center().flex_none()
@@ -2560,23 +2742,45 @@ export default class Team extends View {
           .child(div().text_size(15).font_semibold().truncate().child(p.solo ? `실행 · ${p.selectedRoles.join(" ↔ ")}` : `Launch · ${p.presetName || p.presetId}`))
           .child(div().text_size(11).text_color(t.dim).truncate().child(
             `${totalInstances} ${totalInstances === 1 ? "role" : "roles"}${p.parentLabel ? ` · Parent: ${p.parentLabel}` : ""}${p.withServers ? " · +Servers" : ""}`)))
-        .when(p.solo ? Boolean(picked) : preview.isRestricted, el => el.child(action(t, "launch-reset-models", p.solo ? "기본값 복원" : "전체 선택", (_e, cx) => {
-          if (p.solo) return pick(null, cx);
+        .when(canReset, el => el.child(action(t, "launch-reset-models", p.solo || !preview.isRestricted ? "기본값 복원" : "전체 선택", (_e, cx) => {
+          if (p.solo) return resetSolo(cx);
           this.launchEnabledHarnesses = new Set(harnesses.map(h => h.id));
           this.launchEnabledModels = new Set(Object.keys(catalog));
+          this.launchRoleOverrides = {};
+          this.launchEffortDragId = null;
+          if (this.launchRolePickerId) this.closeLaunchRolePicker();
           this.error = null;
           cx.notify();
         }, { disabled: Boolean(this.busy) }))))
-      .when(p.solo && Boolean(runner), box => box.child(card(t).flex_1().flex_basis(100).min_h(0).p(10)
-        .child(caption(t, "하네스 · 이번 실행에만 적용"))
-        .child(chips().gap(6).children(harnesses.map(h =>
-          action(t, `launch-harness-${h.id}`, h.label, (_e, cx) => {
-            if (h !== runner) pick(h.models[0].key, cx);
-          }, { selected: h === runner, disabled: Boolean(this.busy) }))))
-        .child(caption(t, "시작 모델"))
-        .child(launchList("launch-models-list", [chips().gap(6).children(runner.models.map(m =>
-          action(t, `launch-model-${runner.id}-${m.id}`, m.id, (_e, cx) => pick(m.key, cx),
-            { selected: m === current, disabled: Boolean(this.busy) }).flex_none()))]))))
+      .when(p.solo && harnesses.length > 0, box => box.child(card(t).flex_none().p(10).gap(8)
+        .child(caption(t, "하네스 · 모델 · effort · 이번 실행에만 적용"))
+        .child(renderModelEffortPicker({
+          t, harnesses,
+          activeHarnessId: soloHarnessId,
+          selectedKey: soloSelectedKey,
+          activeDef: soloActiveDef,
+          activeEffort: soloActiveEffort,
+          enforceReadOnly: soloEnforceReadOnly,
+          disabled: Boolean(this.busy),
+          listId: "launch-models-list",
+          listMaxHeight: 152,
+          rowBg: t.chrome,
+          tabId: h => `launch-harness-${h.id}`,
+          modelId: (h, m) => `launch-model-${h.id}-${m.id}`,
+          sliderId: "launch-solo-effort-slider",
+          thumbId: "launch-solo-effort-thumb",
+          effortButtonId: eff => `launch-solo-effort-${eff}`,
+          isDragging: () => this.launchEffortDragId === "solo",
+          onDragStart: () => { this.launchEffortDragId = "solo"; },
+          onDragEnd: () => { if (this.launchEffortDragId === "solo") this.launchEffortDragId = null; },
+          onSelectHarness: (h, cx) => {
+            this.launchSoloHarness = h.id;
+            cx.notify();
+          },
+          onSelectModel: (m, cx) => this.selectSoloModel(m, soloActiveEffort, preview, p, cx),
+          onSelectEffort: (eff, cx) => this.setSoloEffort(eff, preview, cx),
+          harnessIcon, caption,
+        }))))
       .when(!p.solo && harnesses.length > 0, box => box
         .child(card(t).flex_1().flex_basis(112).min_h(0).p(10).gap(8)
           .child(h_flex().gap(6).items_center()
@@ -2621,7 +2825,7 @@ export default class Team extends View {
                   }, null, Boolean(this.busy || !hOn), MODEL_CHECKBOX);
                 })));
           })))
-          .when(!preview.hasValidPool, el => el.child(div().text_size(11).text_color(t.ansi1).child("최소 1개 이상의 Runner와 Model을 선택하세요.")))))
+          .when(!canLaunchPool, el => el.child(div().text_size(11).text_color(t.ansi1).child("최소 1개 이상의 Runner와 Model을 선택하거나 역할별로 모델을 지정하세요.")))))
       .child(h_flex().flex_none().px(10).py(7).rounded(8).bg(t.chrome).border_1().border_color(t.border).items_center().gap(6)
         .child(checkbox(t, "launch-dynamic-models", "Dynamic models", this.launchDynamicModels, (_e, cx) => {
           this.launchDynamicModels = !this.launchDynamicModels;
@@ -2632,37 +2836,55 @@ export default class Team extends View {
       .child(v_flex().id("launch-role-area").flex_1().min_h(p.solo ? 84 : 156).gap(5)
         .child(h_flex().gap(6).items_center().flex_none()
           .child(caption(t, `실행 예정 역할 (${preview.entries.length})`))
-          .when(!p.solo && preview.changedCount > 0, el => el.child(badge(t, `임시 대체 ${preview.changedCount}`, t.ansi4))))
-        .child(launchList("launch-role-preview", preview.entries.map(({ role, result, originalHarness, resolvedHarness }) => {
+          .when(preview.manualOverrideCount > 0, el => el.child(badge(t, `개별 지정 ${preview.manualOverrideCount}`, t.ansi4)))
+          .when(!p.solo && preview.fallbackCount > 0, el => el.child(badge(t, `임시 대체 ${preview.fallbackCount}`, t.ansi4)))
+          .child(div().flex_1())
+          .when(harnesses.length > 0, el => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child("모델 클릭으로 개별 지정"))))
+        .child(launchList("launch-role-preview", preview.entries.map(entry => {
+            const { role, result, originalHarness, resolvedHarness } = entry;
             const cnt = countOf(role);
             const origText = modelChipText(originalHarness);
             const nextText = modelChipText(resolvedHarness);
+            const isOpen = this.launchRolePickerId === role.id;
+            const activePill = result.manualOverride || result.replaced || isOpen;
+            const pillIcon = result.error ? null : (result.replaced || result.manualOverride ? resolvedHarness.icon : originalHarness.icon);
+            const pillText = result.error ? "모델 선택" : (result.replaced || result.manualOverride ? nextText : origText);
+            const trigger = h_flex().id(`launch-role-picker-trigger-${role.id}`)
+              .flex_none().items_center().gap(4).h(24).px(7).rounded(6).border_1()
+              .border_color(isOpen || result.manualOverride ? t.ansi4 : result.error ? t.ansi1 : result.replaced ? t.input : t.border)
+              .bg(activePill ? t.selected : t.background)
+              .role("button").tooltip("클릭하여 하네스·모델·effort 개별 지정")
+              .when(!this.busy && harnesses.length > 0, el => el.cursor_pointer().hover(s => s.bg(t.hover).border_color(t.input)))
+              .when(Boolean(pillIcon), i => i.child(harnessIcon(pillIcon, 11, activePill ? t.foreground : t.muted)))
+              .child(div().text_size(11).when(activePill, d => d.font_semibold())
+                .text_color(result.error ? t.ansi1 : activePill ? t.foreground : t.muted).child(pillText))
+              .when(harnesses.length > 0, el => el.child(div().text_size(9.5)
+                .text_color(isOpen || result.manualOverride ? t.ansi4 : t.dim).child(isOpen ? "▴" : "▾")));
+            const picker = harnesses.length > 0
+              ? Popover.new(`launch-role-picker-${role.id}`).open(isOpen).anchor("top_right").trigger(trigger)
+                .on_open_change((open, innerCx) => {
+                  if (this.busy) return;
+                  if (open) this.openLaunchRolePicker(entry, harnesses, catalog, p, innerCx);
+                  else if (this.launchRolePickerId === role.id) this.closeLaunchRolePicker(innerCx);
+                })
+                .when(isOpen, el => el.content(this.renderLaunchRolePopover(t, entry, harnesses, catalog, p)))
+              : trigger;
             return v_flex().gap(2).px(8).py(6).rounded(6).bg(t.chrome).border_1()
-              .border_color(result.error ? t.ansi1 : result.replaced ? t.input : t.border)
+              .border_color(result.error ? t.ansi1 : result.manualOverride ? t.ansi4 : result.replaced ? t.input : t.border)
               .child(h_flex().gap(6).items_center().min_w(0)
                 .child(div().flex_none().font_semibold().text_size(12).child(cnt > 1 ? `${role.id} ×${cnt}` : role.id))
                 .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(role.title || ""))
                 .when(Boolean(result.error), el => el.child(badge(t, result.error, t.ansi1)))
                 .when(!result.error && result.replaced, el => el
                   .child(div().flex_none().text_size(10.5).text_color(t.dim).child(origText))
-                  .child(div().flex_none().text_size(10.5).text_color(t.ansi4).child("→"))
-                  .child(h_flex().flex_none().items_center().gap(4).rounded(6).px(6).py(1).bg(t.selected)
-                    .when(Boolean(resolvedHarness.icon), i => i.child(harnessIcon(resolvedHarness.icon, 11, t.foreground)))
-                    .child(div().text_size(11).font_semibold().text_color(t.foreground).child(nextText))))
-                .when(!result.error && !result.replaced, el => el
-                  .child(h_flex().flex_none().items_center().gap(4).rounded(6).px(6).py(1).bg(t.background)
-                    .when(Boolean(originalHarness.icon), i => i.child(harnessIcon(originalHarness.icon, 11, t.muted)))
-                    .child(div().text_size(11).text_color(t.muted).child(origText)))))
+                  .child(div().flex_none().text_size(10.5).text_color(t.ansi4).child("→")))
+                .child(picker))
               .when(Boolean(result.note), el => el.child(div().text_size(10.5).text_color(t.ansi3).child(`⚠ ${result.note}`)));
           }))))
       .when(Boolean(this.error), el => el.child(v_flex().id("launch-modal-errors").flex_none().max_h(64).overflow_y_scrollbar().gap(2)
         .children(this.error.split("\n").map(line => div().text_size(11.5).text_color(t.ansi1).child(line)))))
       .child(h_flex().gap(8).items_center().flex_none()
-        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(
-          preview.errorCount > 0 ? "대체 불가 역할이 있습니다."
-            : picked ? `${runner.label} · ${picked.id}로 시작합니다.`
-            : preview.changedCount > 0 ? `${preview.changedCount}개 역할이 임시 fallback 모델로 실행됩니다.`
-              : "기본 모델 그대로 실행됩니다."))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(footerSummary))
         .child(action(t, "launch-cancel", "Cancel", () => closeOverlay(p.overlay), { disabled: Boolean(this.busy) }))
         .child(action(t, "launch-confirm", this.busy ? "Launching…" : (totalInstances > 1 ? `Launch (${totalInstances})` : "Launch"),
           (_e, cx) => this.confirmLaunchInDialog(p, preview, cx), { primary: true, disabled: !canConfirm })));
@@ -2735,7 +2957,7 @@ export default class Team extends View {
     const title = routes ? "Models" : edit ? (p.isNew ? "New preset" : this.scope === "project" ? "Edit preset · Project" : "Edit preset") : stop ? `Stop run #${p.id}?` : `Delete ${p.id}?`;
     const detail = collected
       ? "수집된 모델 프로파일(_models.md). 아래 입력으로 포커스된 에이전트에게 새 모델 조사·동기화를 바로 요청할 수 있습니다."
-      : machine ? `이 컴퓨터 전용 로컬 설정(${p.machinePath || "~/.config/hc-team/machine.json"}). 에이전트 실행 경로·환경을 머신별로 분리합니다.`
+      : machine ? `이 컴퓨터 전용 로컬 설정(${p.machinePath || "~/.config/hj-team/machine.json"}). 에이전트 실행 경로·환경을 머신별로 분리합니다.`
         : routes ? "프리셋 역할들이 공통으로 참조하는 에이전트별 모델 라우팅(_routes.json)."
           : edit && this.scope === "project" ? `프로젝트 오버라이드 편집 · 전역과 다른 부분만 docs/agent-presets/${this.origId}/preset.json에 저장`
             : editForm ? `전역 프리셋 편집 · 역할별 모델과 병렬/Worktree/서버 옵션을 체크박스로 설정합니다. (owns·checkpoints 등 고급 필드는 JSON 탭)${p.overlay?.state === "config" ? ` 이 프로젝트는 override ${p.overlay.summary?.count ?? 0}건이 우선 적용됩니다.` : ""}`
@@ -2776,7 +2998,7 @@ export default class Team extends View {
       .when(editJson && Object.keys(p.routes ?? {}).length > 0, el => el.child(chips().items_center().flex_none()
         .child(div().text_size(10.5).text_color(t.dim).child("routes:"))
         .children(Object.keys(p.routes).sort().map(name => badge(t, name)))))
-      .when(routes && !collected && !machine && !p.routesSha, el => el.child(meta(t, "Run hc-team seed to create _routes.json, then reopen Models.")))
+      .when(routes && !collected && !machine && !p.routesSha, el => el.child(meta(t, "Run hj-team seed to create _routes.json, then reopen Models.")))
       .when(collected, el => el.child(card(t).p(10).gap(6).flex_none()
         .child(h_flex().gap(8).items_center().min_w(0)
           .child(caption(t, "에이전트 모델 Sync"))
@@ -3204,7 +3426,7 @@ export default class Team extends View {
           .when(!isAttention && isAwaitingPo, r => r.child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.ansi4)
             .child(`검토자 복구 대기 (${(slice.missingReviewers ?? []).join(", ")})`)))
           .when(!isAttention && !isAwaitingPo && Boolean(slice.failNote), r => r.child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.ansi1)
-            .child(`✗ ${slice.failNote.by}${slice.failNote.summary ? ` "${slice.failNote.summary}"` : ""}`)))
+            .child(formatFailNote(slice.failNote))))
           .when(!isAttention && !isAwaitingPo && !slice.failNote && slice.checks.length > 0, r => r.children(slice.checks.map(c =>
             badge(t, `${c.id} ${c.verdict === "pass" ? "✓" : c.verdict === "fail" ? "✗" : "…"}`,
               c.verdict === "pass" ? t.ansi2 : c.verdict === "fail" ? t.ansi1 : t.muted))))
@@ -3400,7 +3622,7 @@ export default class Team extends View {
                   const canRun = canSummon && overlayOf(entry).state !== "broken";
                   const describe = ({ role, harness }) => [grouped ? `${role.id}: ${role.title}` : role.title,
                     harness.error || [harness.name, harness.model].filter(Boolean).join(" · ")].filter(Boolean).join(" · ");
-                  const tip = [entry.name, grouped && "1:1 그룹 — 함께 실행", canRun && "우클릭: 하네스·모델 선택",
+                  const tip = [entry.name, grouped && "1:1 그룹 — 함께 실행", canRun && "우클릭: 하네스·모델·effort 선택",
                     overlayOf(entry).state === "broken" ? "프로젝트 override 오류 — 수정하거나 제거 후 실행" : members.map(describe).join(" / ")].filter(Boolean).join(" · ");
                   const roleRow = ({ role, harness }) => h_flex().w_full().min_w(0).h(grouped ? 24 : 26).gap(6).items_center()
                     .child(div().flex_none().font_semibold().child(role.id))

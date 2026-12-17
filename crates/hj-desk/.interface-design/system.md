@@ -635,7 +635,7 @@ No pane derives its own colour.
        branch.
   3. `Move the tickets to {status}` (14 px `.small()` checkbox, 12 px label).
   4. `Start in Herdr` agent/preset choice row (same primary-fill selection as
-     single-repo). When an `hc-team` preset is selected and more than one
+     single-repo). When an `hj-team` preset is selected and more than one
      Repository has `Agent` checked, show inline 10 / warning text
      `"Select Agent for only one repository."` directly under the table, also as
      the accessible status and the description of the disabled `Start` button.

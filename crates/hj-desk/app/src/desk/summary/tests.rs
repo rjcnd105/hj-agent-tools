@@ -146,7 +146,7 @@ fn summary_refresh_bypasses_fingerprint_in_this_desk_without_git_or_herdr(cx: &m
         assert_eq!(new.len(), 1, "only the active Desk gets the refreshed comment");
         assert_eq!(new[0].desk, desk.desk().unwrap().name);
     });
-    assert!(runner.commands()[before..].iter().all(|command| !matches!(command.program.as_str(), "git" | "hc" | "hc-team")));
+    assert!(runner.commands()[before..].iter().all(|command| !matches!(command.program.as_str(), "git" | "hc" | "hj-team")));
 }
 
 #[gpui_kit::test]
@@ -191,7 +191,7 @@ fn summary_rules_save_and_refresh_watched_status_without_disabled_events(cx: &mu
     assert_eq!(rules.extra_jql(), Some("project = ABC"));
     assert!(rules.include_watched_tickets && rules.ticket_status_changes);
     assert!(!rules.include_assigned_tickets && !rules.ticket_comments && !rules.pr_build_failures);
-    assert!(runner.commands()[before..].iter().all(|command| !matches!(command.program.as_str(), "git" | "hc" | "hc-team")));
+    assert!(runner.commands()[before..].iter().all(|command| !matches!(command.program.as_str(), "git" | "hc" | "hj-team")));
     cx.read(|cx| {
         let desk = desk.read(cx);
         assert_eq!(desk.session.as_ref().unwrap().config.summary, rules);

@@ -13,7 +13,7 @@ import * as decisions from "../../herdr/lib/decision-card.js";
 import * as deliveryModel from "../../herdr/lib/agent-delivery.js";
 import * as artifactLinks from "../../herdr/hj-artifacts/links.js";
 const { recipientKey } = deliveryModel;
-import { resolveHcTeam } from "../../herdr/lib/decision-inbox.js";
+import { resolveHjTeam } from "../../herdr/lib/decision-inbox.js";
 
 const { cards: [reportCard, question, action] } = JSON.parse(await readFile(new URL("../fixtures/decision-cards.json", import.meta.url)));
 function runCard(base, id, run = "run001", parent = "tpo") {
@@ -22,10 +22,10 @@ function runCard(base, id, run = "run001", parent = "tpo") {
 }
 
 import * as teamModel from "../../herdr/hj-team/model.js";
-const modelPool = await import("../../skills/hc-team/scripts/model-pool.mjs");
+const modelPool = await import("../../skills/hj-team/scripts/model-pool.mjs");
 const { buildLaunchModalCatalog, previewLaunchModels } = modelPool;
 const {
-  FLOW_PO, availableParents, buildLaunchArgs, buildLaunchNotice, buildMachineSetupPrompt, buildModelSyncPrompt, buildOnboardingPrompt, buildPresetEditPrompt, buildTabLookup, deriveSliceBoard, describeFlow, describeRoleCommand, describeRoleFlowSentence, describeTerminalHarness, extractTerminalUrl, findAfterCycle, formatCommandInput, formatValidationError, formDraftToPreset, groupRuns, groupRunsByParent, newPresetSkeleton,
+  FLOW_PO, availableParents, buildLaunchArgs, buildLaunchNotice, buildMachineSetupPrompt, buildModelSyncPrompt, buildOnboardingPrompt, buildPresetEditPrompt, buildTabLookup, deriveSliceBoard, describeFlow, describeRoleCommand, describeRoleFlowSentence, describeTerminalHarness, extractTerminalUrl, findAfterCycle, formatCommandInput, formatValidationError, formDraftToPreset, groupRuns, groupRunsByParent, isLooperRole, newPresetSkeleton,
   defaultEditScope, nextScaledRoleId, normalizePresetFromEdit, overlayBadge, overlayDocChips, overlayOf, overlayRemoveArgs, overlaySummaryChips, overlayVersionChip, parentRunsToFlowGraph, parseCommandInput, parseTerminalFooterModel, pickDefaultParent, pickFocusedParent, preparePresetForEdit, presetSaveArgs, presetToFlowGraph, presetToFormDraft, projectFormPreset, removedOverlayRoles, resolveSpaceCwd, roleActivity, roleCardinality, roleLaunchUnits, roleLiveInstances, roleOverlayMark, sortPresets, splitModelEffort, terminalDisplayName, updateProjectNoticeLines, wouldCreateAfterCycle,
 } = teamModel;
 
@@ -197,7 +197,7 @@ test("overlayVersionChip and updateProjectNoticeLines keep the override and glob
     stale: { roles: ["reviewer"], servers: ["mock"] }, orphanDocs: ["roles/reviewer.md"] };
   assert.deepEqual(updateProjectNoticeLines(result), [
     "v1.2 → v3.1",
-    "전역에 없는 override: role reviewer, server mock · 정리하려면 hc-team update-project web --prune",
+    "전역에 없는 override: role reviewer, server mock · 정리하려면 hj-team update-project web --prune",
     "역할이 없는 문서(유지): roles/reviewer.md",
   ]);
   assert.deepEqual(updateProjectNoticeLines({ ...result, changed: false, stale: { roles: [], servers: [] }, orphanDocs: [] }),
@@ -318,7 +318,7 @@ test("extracts stderr or stdout validation issues by JSON Pointer and keeps plai
   assert.equal(formatValidationError("", '{"error":{"message":"Already exists"}}'), "Already exists");
   assert.equal(formatValidationError(" not installed\n", ""), "not installed");
   assert.equal(formatValidationError("", " missing overlay \n"), "missing overlay");
-  assert.equal(formatValidationError("", ""), "hc-team failed without diagnostics.");
+  assert.equal(formatValidationError("", ""), "hj-team failed without diagnostics.");
 });
 
 test("builds a model sync prompt for the focused agent and ignores empty input", () => {
@@ -343,7 +343,7 @@ test("buildPresetEditPrompt confines global edits and ignores empty input", () =
   assert.match(prompt, /Bugfix Triage \(bugfix-triage\)/);
   assert.match(prompt, /\/tmp\/hj-team\/bugfix-triage\.json/);
   assert.match(prompt, /\/work\/my app\/docs\/agent-presets\/bugfix-triage/);
-  assert.match(prompt, /hc-team preset save --stdin --update --expected-id bugfix-triage --expected-sha <globalSha>/);
+  assert.match(prompt, /hj-team preset save --stdin --update --expected-id bugfix-triage --expected-sha <globalSha>/);
   assert.match(prompt, /--cwd '\/work\/my app'/);
   assert.doesNotMatch(prompt, /overlay save/);
   assert.doesNotMatch(buildPresetEditPrompt({ ...params, overlayState: "none" }), /overlay show/);
@@ -370,15 +370,15 @@ test("buildPresetEditPrompt preserves existing project overrides, including brok
 test("agent edit commands bind the panel store even when the receiving shell has a different store", async t => {
   const bin = await mkdtemp(join(tmpdir(), "team-prompt-"));
   t.after(() => rm(bin, { recursive: true, force: true }));
-  await writeFile(join(bin, "hc-team"), "#!/bin/sh\nprintf '%s\\n' \"$HERDR_MOD_HJ_TEAM_DIR\" \"$@\"\n", { mode: 0o700 });
+  await writeFile(join(bin, "hj-team"), "#!/bin/sh\nprintf '%s\\n' \"$HERDR_MOD_HJ_TEAM_DIR\" \"$@\"\n", { mode: 0o700 });
   const presetsDir = "/tmp/panel's custom presets", projectRoot = "/work/Dev's project";
-  const env = { ...process.env, PATH: bin, HERDR_MOD_HJ_TEAM_DIR: "/tmp/agent-presets", HC_TEAM_PRESETS_DIR: "/tmp/legacy-presets" };
+  const env = { ...process.env, PATH: bin, HERDR_MOD_HJ_TEAM_DIR: "/tmp/agent-presets", HJ_TEAM_PRESETS_DIR: "/tmp/legacy-presets" };
   for (const [scope, overlayState] of [["global", "config"], ["project", "none"], ["project", "broken"]]) {
     const params = { presetId: "example", scope, request: "rename", presetsDir, projectRoot, overlayState };
     assert.equal(buildPresetEditPrompt({ ...params, presetsDir: null }), null);
     const prompt = buildPresetEditPrompt(params);
     // Run each generated CLI snippet in a new POSIX shell, like independent agent tool calls.
-    const commands = [...prompt.matchAll(/`([^`]*?\bhc-team [^`]+)`/g)].map(m => m[1]);
+    const commands = [...prompt.matchAll(/`([^`]*?\bhj-team [^`]+)`/g)].map(m => m[1]);
     assert.ok(commands.length >= 3);
     for (const command of commands) {
       const output = execFileSync("/bin/sh", ["-c", command.replace(/<(globalSha|overlaySha)>/g, "reviewed-sha")], { env, encoding: "utf8" });
@@ -392,8 +392,8 @@ test("agent edit commands bind the panel store even when the receiving shell has
 test("builds a machine setup prompt pointing to machine.json", () => {
   const prompt = buildMachineSetupPrompt({ machinePath: "/tmp/machine.json", presetsDir: "/tmp/presets" });
   assert.match(prompt, /\/tmp\/machine\.json/);
-  assert.match(prompt, /hc-team machine show --json/);
-  assert.match(prompt, /hc-team machine save --stdin/);
+  assert.match(prompt, /hj-team machine show --json/);
+  assert.match(prompt, /hj-team machine save --stdin/);
 });
 
 test("builds an onboarding prompt pointing to user presets dir and machine.json", () => {
@@ -401,7 +401,7 @@ test("builds an onboarding prompt pointing to user presets dir and machine.json"
   assert.match(prompt, /\/tmp\/hj-team/);
   assert.match(prompt, /\/tmp\/machine\.json/);
   assert.match(prompt, /_tools\.md/);
-  assert.match(prompt, /hc-team routes save --stdin/);
+  assert.match(prompt, /hj-team routes save --stdin/);
 });
 
 test("expands route commands for Edit JSON and normalizes untouched vs customized roles on save", () => {
@@ -527,6 +527,41 @@ test("round-trips form draft with boolean options, servers, multiline commands, 
       },
     ],
   });
+});
+
+test("role events match each merged ready recipient, not a scaled sibling", () => {
+  const board = deriveSliceBoard(["qa", "rev"].map(to => JSON.stringify({
+    ts: "2026-11-27T01:00:05Z", from: "dev", to, kind: "ready", slice: "S1", round: 1,
+  })).join("\n"));
+  assert.equal(board.recentEvents.length, 1);
+  const [ready] = board.recentEvents;
+  for (const role of ["dev", "qa", "rev"]) {
+    assert.ok(teamModel.eventMatchesRole(ready, role));
+    assert.ok(teamModel.eventMatchesRole({ ...ready, to: ["qa", "rev"] }, role));
+  }
+  assert.equal(teamModel.eventMatchesRole({ ...ready, to: "qa-2" }, "qa"), false);
+});
+
+test("failure summaries count expanded checks without merging opposite votes at the same location", () => {
+  for (const count of [2, 1, 3]) {
+    const roles = ["qa", "rev", "ops"].slice(0, count).concat("audit");
+    const events = [
+      ...roles.map(to => ({ kind: "ready", from: "dev", to })),
+      ...roles.map(from => ({ kind: "review", from, to: "dev", verdict: from === "audit" ? "pass" : "fail", summary: "app.js:42" })),
+    ];
+    const board = deriveSliceBoard(events.map(e => JSON.stringify({ slice: "S1", round: 1, ...e })).join("\n"));
+    const { checks, failNote } = board.slices[0];
+    assert.deepEqual(checks.map(c => [c.id, c.verdict, c.summary]),
+      roles.map(id => [id, id === "audit" ? "pass" : "fail", "app.js:42"]));
+    assert.equal(failNote.failCount, checks.filter(c => c.verdict === "fail").length);
+    const graph = parentRunsToFlowGraph({
+      parent: "tpo", runs: [{ runId: "r1", roles: [{ id: "dev", address: "td", status: "working" }] }],
+      sliceBoards: new Map([["r1", board]]),
+    });
+    const label = count === 1 ? "✗ qa" : `✗ qa +${count - 1}`;
+    assert.equal(graph.nodes.find(n => n.data.roleId === "dev").data.metric, label);
+    assert.equal(graph.dock.find(row => row.title === "dev").text, `${label} "app.js:42"`);
+  }
 });
 
 test("deriveSliceBoard summarizes open slices up to cap, collapses settled slices, and exposes latest preview URL", () => {
@@ -849,7 +884,7 @@ test("passively parses PO/sub-session harness, splits model & effort, includes p
   });
   assert.equal(extractTerminalUrl(subScript), "http://localhost:5173");
 
-  // Parent with ONLY plain hc sub-sessions (0 hc-team runs) still appears in groupRunsByParent!
+  // Parent with ONLY plain hc sub-sessions (0 hj-team runs) still appears in groupRunsByParent!
   const plainSub = terminal("t11", {
     parent: "t10", status: "working", name: "researcher",
     program: { key: "pi", name: "Pi", agent: true },
@@ -903,7 +938,7 @@ test("passively parses PO/sub-session harness, splits model & effort, includes p
   const piSub = terminal("tbp", {
     program: { key: "pi", name: "Pi", agent: true },
     foreground: { argv: ["pi", "", "", ""] },
-    argv: ["/bin/zsh", "-ilc", 'exec "$@"', "hc-team", "/opt/bin/pi", "--provider", "openai", "--model", "gpt-6.2-astra", "--thinking", "xhigh"],
+    argv: ["/bin/zsh", "-ilc", 'exec "$@"', "hj-team", "/opt/bin/pi", "--provider", "openai", "--model", "gpt-6.2-astra", "--thinking", "xhigh"],
   });
   assert.deepEqual(splitModelEffort(describeTerminalHarness(piSub)), { model: "gpt-6.2-astra", effort: "xhigh" });
 
@@ -1115,12 +1150,33 @@ async function mockTeamView() {
       if (["h", "min_h", "size", "gap", "text_size"].includes(key)) return value => { state[key] = value; return proxy; };
       if (["overflow_y_scroll", "flex_none", "flex_wrap"].includes(key)) return () => { state[key] = true; return proxy; };
       if (key === "on_mouse_down") return (button, fn) => { state[button] = fn; return proxy; };
+      if (key === "on_window_mouse_move") return fn => { state.windowMouseMove = fn; return proxy; };
+      if (key === "on_window_mouse_up") return (button, fn) => { state[`windowMouseUp_${button}`] = fn; return proxy; };
       if (key === "border_1") return () => { state.border = true; return proxy; };
       if (key === "disabled") return value => { state.disabled = value; return proxy; };
       if (key === "on_click") return callback => { state.click = callback; return proxy; };
+      if (key === "on_key_down") return callback => { state.keyDown = callback; return proxy; };
+      if (key === "on_open_change") return callback => { state.openChange = callback; return proxy; };
+      if (key === "open") return value => { state.open = value; return proxy; };
+      if (key === "trigger") return value => { state.trigger = value; return proxy; };
+      if (key === "content") return value => { state.content = value; return proxy; };
       return () => proxy;
     } });
     return proxy;
+  };
+  const sliderState = class {
+    static new({ min = 0, max = 100, step = 1, value = min } = {}) { return new this({ min, max, step, value }); }
+    constructor({ min, max, step, value }) {
+      this.min = min; this.max = max; this.step = step; this.current = value; this.handlers = {}; this.released = false;
+    }
+    value() { return this.current; }
+    set_value(next) { this.current = next; }
+    min_value() { return this.min; }
+    max_value() { return this.max; }
+    step_value() { return this.step; }
+    on(event, fn) { this.handlers[event] = fn; return true; }
+    emitChange(next, cx) { this.current = next; this.handlers.change?.(next, cx); }
+    release() { this.released = true; return true; }
   };
   const inputState = class {
     static new({ value = "" } = {}) { return new this(value); }
@@ -1137,11 +1193,14 @@ async function mockTeamView() {
   const mocks = {
     kit: { View: class {}, div: () => node(), image: () => node(), svg: () => node() },
     base: { h_flex: () => node(), v_flex: () => node(), Button: { new: id => node(id) },
-      HoverCard: { new: id => node(id) }, Popup: { new: id => node(id) }, InputState: inputState, EditorState: inputState,
+      HoverCard: { new: id => node(id) }, Popover: { new: id => node(id) }, Popup: { new: id => node(id) },
+      SliderState: sliderState, Slider: { new: () => node() }, SliderTrack: { new: () => node() },
+      SliderIndicator: { new: () => node() }, SliderThumb: { new: () => node() },
+      InputState: inputState, EditorState: inputState,
       Input: { new: () => node() }, Editor: { new: () => node() }, Scrollbar: { vertical: () => node() } },
     herdr: { checking: () => false, closeOverlay: id => closed.push(id),
       exec: async (bin, args) => {
-        if (bin === "which" && args[0] === "hc-team") return { code: 0, stdout: "/hc-team\n" };
+        if (bin === "which" && args[0] === "hj-team") return { code: 0, stdout: "/hj-team\n" };
         calls.push({ bin, args });
         return responder(args);
       },
@@ -1166,10 +1225,11 @@ async function mockTeamView() {
       { ...mocks.kit, ...mocks.base, ...mocks.herdr, ...decisions, ...deliveryModel, ...artifactLinks, ...extra });
   };
   const renderDecisionCard = await load("lib/decision-view", "renderDecisionCard");
-  mocks.inbox = { resolveHcTeam, InboxView: await load("hj-inbox/view", "InboxView", {
+  mocks.modelPicker = await load("hj-team/model-picker", "({ STEP_TRACK_INSET, splitCatalogModelLabel, stepIndexFromPointer, stepEffortFromPointer, resolveEffortStepState, renderSteppedEffortSlider, renderModelEffortPicker })", modelPool);
+  mocks.inbox = { resolveHjTeam, InboxView: await load("hj-inbox/view", "InboxView", {
     createModConfig: () => ({}), declaration: {}, renderDecisionCard,
   }) };
-  const modules = { "gpui-kit": "kit", "gpui-base": "base", herdr: "herdr", "./model.js": "model", "./model-pool.js": "modelPool",
+  const modules = { "gpui-kit": "kit", "gpui-base": "base", herdr: "herdr", "./model.js": "model", "./model-pool.js": "modelPool", "./model-picker.js": "modelPicker",
     "./decision-card.js": "decisions", "./inbox-view.js": "inbox", "./decision-inbox.js": "inbox", "./mod-config.js": "config", "./mod-project.js": "project", "./mod-settings.js": "engine", "./shown.js": "shown", "./flow-canvas.js": "flow" };
   const transformed = main.replace(/import\s*\{([^}]+)\}\s*from\s*"([^"]+)";/g, (_match, names, path) => {
     assert.ok(modules[path], `unknown import ${path}`);
@@ -1449,7 +1509,7 @@ test("Team config-only conflict does not close or silently adopt a new fingerpri
 });
 
 test("roleLaunchUnits launches each flow 1:1 group as one unit and leaves other roles single", async () => {
-  const { parseRoleSelection } = await import("../../skills/hc-team/scripts/hc-team.mjs");
+  const { parseRoleSelection } = await import("../../skills/hj-team/scripts/hj-team.mjs");
   const role = (id, fields = {}) => ({ id, title: id.toUpperCase(), command: ["pi"], instructions: id, ...fields });
   const preset = { schemaVersion: 1, id: "mixed", name: "Mixed", roles: [
     role("planner"),
@@ -1743,7 +1803,292 @@ test("Launch modal filters models by checked providers, previews role fallbacks,
   assert.deepEqual(ui.closed, ["launch-ov"]);
   assert.equal(ui.store.get("hj-team.launch-result").success, true);
   assert.ok(buildLaunchArgs({ presetId: "squad", cwd: "/p", parent: "tpo", dynamicModels: true }).includes("--dynamic-models"));
+  assert.deepEqual(
+    buildLaunchArgs({
+      presetId: "squad", cwd: "/p", parent: "tpo",
+      roleModels: { "web-qa": { key: "agy:gemini-4-neon", effort: "high" }, dev: { key: "claude:claude-fable-5-2", effort: "xhigh" } },
+    }).slice(-2),
+    ["--role-models", "dev=claude:claude-fable-5-2@xhigh,web-qa=agy:gemini-4-neon@high"],
+  );
   delete globalThis.__teamTestMocks;
+});
+
+test("Launch modal per-role harness/model dropdown + effort slider overrides individual roles cleanly", async () => {
+  const routesDoc = {
+    models: {
+      "claude-fable-5-2": { harness: "claude", command: ["claude", "--model", "claude-fable-5-2"], effortFlag: "--effort", efforts: ["low", "medium", "high", "xhigh"], tier: 3 },
+      "claude-opus-5-6": { harness: "claude", command: ["claude", "--model", "claude-opus-5-6"], effortFlag: "--effort", efforts: ["low", "medium", "high", "xhigh"], tier: 3 },
+      "claude-haiku-5-5": { harness: "claude", command: ["claude", "--model", "claude-haiku-5-5"], effortFlag: "--effort", efforts: ["low", "medium", "high"], tier: 1 },
+      "openai/gpt-6.3-astra": { harness: "pi", command: ["pi", "--provider", "openai", "--model", "gpt-6.3-astra"], effortFlag: "--thinking", efforts: ["low", "medium", "high", "xhigh", "max"], tier: 3 },
+      "openai/gpt-6.2-sol": { harness: "pi", command: ["pi", "--provider", "openai", "--model", "gpt-6.2-sol"], effortFlag: "--thinking", efforts: ["low", "medium", "high", "xhigh"], tier: 2 },
+      "gemini-4-neon": { harness: "agy", command: ["agy", "--model", "gemini-4-neon-{effort}"], efforts: ["low", "medium", "high", "xhigh"], readOnlyArgs: [], tier: 3 },
+    },
+    routes: {
+      implement: { command: ["pi", "--provider", "openai", "--model", "gpt-6.3-astra", "--thinking", "medium"] },
+      review: { command: ["pi", "--provider", "openai", "--model", "gpt-6.2-sol", "--thinking", "high", "--exclude-tools", "edit,write"], readOnly: true },
+      "browser-qa": { command: ["agy", "--model", "gemini-4-neon-medium"] },
+    },
+  };
+  const preset = {
+    id: "squad", name: "Squad",
+    roles: [
+      { id: "dev", title: "Developer", route: "implement", command: routesDoc.routes.implement.command },
+      { id: "reviewer", title: "Reviewer", route: "review", readOnly: true, verify: true, command: routesDoc.routes.review.command },
+      { id: "web-qa", title: "Web QA", route: "browser-qa", readOnly: true, verify: true, command: routesDoc.routes["browser-qa"].command },
+    ],
+  };
+
+  // Pure parse/format + previewLaunchModels checks.
+  const formatted = modelPool.formatRoleModelOverrides({ "web-qa": { key: "agy:gemini-4-neon", effort: "xhigh" }, dev: { key: "pi:openai/gpt-6.3-astra", effort: "max" } });
+  assert.equal(formatted, "dev=pi:openai/gpt-6.3-astra@max,web-qa=agy:gemini-4-neon@xhigh");
+  assert.deepEqual(modelPool.parseRoleModelOverrides(formatted), {
+    dev: { key: "pi:openai/gpt-6.3-astra", effort: "max" },
+    "web-qa": { key: "agy:gemini-4-neon", effort: "xhigh" },
+  });
+  assert.throws(() => modelPool.parseRoleModelOverrides("dev=pi:openai/gpt-6.3-astra@ultra"), /Invalid effort/);
+  assert.throws(() => modelPool.parseRoleModelOverrides("dev=claude:claude-opus-5-6,dev=pi:openai/gpt-6.2-sol"), /Duplicate role/);
+
+  const { catalog } = buildLaunchModalCatalog({ routesDoc, preset });
+  const overridden = previewLaunchModels({
+    roles: preset.roles, allRoles: preset.roles, routesDoc, catalog,
+    enabledHarnesses: new Set(["pi"]),
+    enabledModels: new Set(Object.keys(catalog)),
+    roleOverrides: {
+      dev: { key: "claude:claude-opus-5-6", effort: "xhigh" },
+      "web-qa": { key: "agy:gemini-4-neon", effort: "xhigh" },
+    },
+    describeCommand: describeRoleCommand,
+  });
+  assert.equal(overridden.manualOverrideCount, 2);
+  assert.equal(overridden.fallbackCount, 0);
+  const byId = Object.fromEntries(overridden.entries.map(e => [e.role.id, e]));
+  assert.deepEqual(byId.dev.result.command, ["claude", "--model", "claude-opus-5-6", "--effort", "xhigh"]);
+  assert.equal(byId.dev.result.reason, "manual-override");
+  assert.deepEqual(byId["web-qa"].result.command, ["agy", "--model", "gemini-4-neon-xhigh"]);
+  assert.equal(byId["web-qa"].result.replaced, true);
+  assert.equal(byId.reviewer.enforceReadOnly, true);
+
+  // Effort-only override on default model counts as replaced manual-override.
+  const effortOnly = previewLaunchModels({
+    roles: [preset.roles[0]], allRoles: preset.roles, routesDoc, catalog,
+    enabledHarnesses: new Set(["claude", "pi", "agy"]),
+    enabledModels: new Set(Object.keys(catalog)),
+    roleOverrides: { dev: { key: "pi:openai/gpt-6.3-astra", effort: "max" } },
+  });
+  assert.equal(effortOnly.entries[0].result.replaced, true);
+  assert.equal(effortOnly.entries[0].result.manualOverride, true);
+  assert.deepEqual(effortOnly.entries[0].result.command, ["pi", "--provider", "openai", "--model", "gpt-6.3-astra", "--thinking", "max"]);
+
+  // UI interaction: open dev popover -> drag astra slider to max -> switch to Claude Opus 5.6 (clamps to xhigh) -> check RO block on reviewer -> launch.
+  const ui = await mockTeamView();
+  ui.setResponder(() => ({ code: 0, stdout: JSON.stringify({ runId: "r99", roles: [{ id: "dev", sent: true }], servers: [] }) }));
+  const dialogProps = {
+    dialog: "launch", solo: false, presetId: "squad", presetName: "Squad", preset,
+    cwd: "/p", parent: null, parentLabel: "None", selectedRoles: ["dev", "reviewer", "web-qa"],
+    roleCounts: {}, withServers: false, noPair: false, routesDoc, overlay: "launch-ov-2",
+  };
+  ui.setProps(dialogProps);
+  const modal = new ui.Team();
+  modal.init(null, ui.cx);
+  ui.nodes.length = 0;
+  modal.dialog(ui.theme, dialogProps, ui.cx);
+
+  // Open dev popover via Popover.on_open_change (starts on pi:openai/gpt-6.3-astra with 5 efforts low..max).
+  ui.nodes.find(n => n.id === "launch-role-picker-dev").openChange(true, ui.cx);
+  assert.equal(modal.launchRolePickerId, "dev");
+  assert.equal(modal.launchRolePickerHarness, "pi");
+  ui.nodes.length = 0;
+  modal.dialog(ui.theme, dialogProps, ui.cx);
+  // All 5 discrete steps (low..max) render as effort buttons and step markers on the stepped track.
+  for (const eff of ["low", "medium", "high", "xhigh", "max"]) {
+    assert.ok(ui.nodes.some(n => n.id === `launch-role-effort-dev-${eff}`), `missing effort stop ${eff}`);
+  }
+  const devTrack = ui.nodes.find(n => n.id === "launch-role-effort-slider-dev");
+  assert.ok(devTrack, "stepped effort track renders");
+  // Dragging across the stepped track snaps discretely by step (e.g. near end -> max, mid -> high) and stops on mouse up.
+  devTrack.left({ local_position: { x: 107 }, bounds: { x: 0, y: 0, width: 214, height: 24 } }, ui.cx);
+  assert.equal(modal.launchEffortDragId, "role:dev");
+  assert.deepEqual(modal.launchRoleOverrides.dev, { key: "pi:openai/gpt-6.3-astra", effort: "high" });
+  devTrack.windowMouseMove({ pressed_button: "left", local_position: { x: 207 }, bounds: { x: 0, y: 0, width: 214, height: 24 } }, ui.cx);
+  assert.deepEqual(modal.launchRoleOverrides.dev, { key: "pi:openai/gpt-6.3-astra", effort: "max" });
+  devTrack.windowMouseUp_left({}, ui.cx);
+  assert.equal(modal.launchEffortDragId, null);
+
+  // Switch harness tab to Claude and select claude-opus-5-6 (efforts: low..xhigh) — max clamps cleanly to xhigh.
+  ui.nodes.length = 0;
+  modal.dialog(ui.theme, dialogProps, ui.cx);
+  ui.nodes.find(n => n.id === "launch-role-tab-dev-claude").click(null, ui.cx);
+  ui.nodes.length = 0;
+  modal.dialog(ui.theme, dialogProps, ui.cx);
+  ui.nodes.find(n => n.id === "launch-role-opt-dev-claude:claude-opus-5-6").click(null, ui.cx);
+  assert.deepEqual(modal.launchRoleOverrides.dev, { key: "claude:claude-opus-5-6", effort: "xhigh" });
+
+  // Clicking an effort stop button jumps override to that exact step (and max is absent for opus-5-6).
+  ui.nodes.length = 0;
+  modal.dialog(ui.theme, dialogProps, ui.cx);
+  assert.equal(ui.nodes.some(n => n.id === "launch-role-effort-dev-max"), false);
+  ui.nodes.find(n => n.id === "launch-role-effort-dev-high").click(null, ui.cx);
+  assert.deepEqual(modal.launchRoleOverrides.dev, { key: "claude:claude-opus-5-6", effort: "high" });
+
+  // Escape while popover is open closes ONLY the popover, not the Launch modal.
+  ui.nodes.find(n => n.id === "launch-modal").keyDown({ key: "escape" }, ui.cx);
+  assert.equal(modal.launchRolePickerId, null);
+  assert.equal(modal.launchEffortDragId, null);
+  assert.deepEqual(ui.closed, []);
+
+  // Open reviewer popover (enforceReadOnly=true) -> agy model is disabled!
+  ui.nodes.length = 0;
+  modal.dialog(ui.theme, dialogProps, ui.cx);
+  ui.nodes.find(n => n.id === "launch-role-picker-reviewer").openChange(true, ui.cx);
+  ui.nodes.length = 0;
+  modal.dialog(ui.theme, dialogProps, ui.cx);
+  ui.nodes.find(n => n.id === "launch-role-tab-reviewer-agy").click(null, ui.cx);
+  ui.nodes.length = 0;
+  modal.dialog(ui.theme, dialogProps, ui.cx);
+  assert.equal(ui.nodes.find(n => n.id === "launch-role-opt-reviewer-agy:gemini-4-neon").disabled, true);
+  // Close reviewer popover and open web-qa -> drag effort track to xhigh without changing model.
+  ui.nodes.find(n => n.id === "launch-role-picker-web-qa").openChange(true, ui.cx);
+  ui.nodes.length = 0;
+  modal.dialog(ui.theme, dialogProps, ui.cx);
+  ui.nodes.find(n => n.id === "launch-role-effort-slider-web-qa")
+    .left({ local_position: { x: 207 }, bounds: { x: 0, y: 0, width: 214, height: 24 } }, ui.cx);
+  assert.deepEqual(modal.launchRoleOverrides["web-qa"], { key: "agy:gemini-4-neon", effort: "xhigh" });
+
+  // Restrict global pool to Pi only; dev (Claude) & web-qa (agy) manual overrides still win on Launch!
+  ui.nodes.length = 0;
+  modal.dialog(ui.theme, dialogProps, ui.cx);
+  ui.nodes.find(n => n.id === "launch-harness-claude").click(null, ui.cx);
+  ui.nodes.find(n => n.id === "launch-harness-agy").click(null, ui.cx);
+  ui.nodes.length = 0;
+  modal.dialog(ui.theme, dialogProps, ui.cx);
+  ui.nodes.find(n => n.id === "launch-confirm").click(null, ui.cx);
+  await ui.flush();
+
+  const launchCall = ui.calls.at(-1).args;
+  assert.equal(launchCall[launchCall.indexOf("--allow-harnesses") + 1], "pi");
+  assert.equal(launchCall[launchCall.indexOf("--role-models") + 1], "dev=claude:claude-opus-5-6@high,web-qa=agy:gemini-4-neon@xhigh");
+  assert.deepEqual(ui.closed, ["launch-ov-2"]);
+
+  // Solo right-click mode uses the exact same shared model+stepped-effort picker inline!
+  const soloProps = { ...dialogProps, solo: true, selectedRoles: ["dev"], overlay: "solo-ov" };
+  ui.setProps(soloProps);
+  const soloModal = new ui.Team();
+  soloModal.init(null, ui.cx);
+  ui.nodes.length = 0;
+  soloModal.dialog(ui.theme, soloProps, ui.cx);
+  // Inline stepped effort slider renders immediately in solo mode with all 5 steps including max.
+  assert.ok(ui.nodes.some(n => n.id === "launch-solo-effort-max"), "solo inline picker exposes max for gpt-6.3-astra");
+  const soloTrack = ui.nodes.find(n => n.id === "launch-solo-effort-slider");
+  assert.ok(soloTrack, "solo inline stepped track renders");
+  soloTrack.left({ local_position: { x: 207 }, bounds: { x: 0, y: 0, width: 214, height: 24 } }, ui.cx);
+  assert.equal(soloModal.launchEffortDragId, "solo");
+  assert.deepEqual(soloModal.launchRoleOverrides.dev, { key: "pi:openai/gpt-6.3-astra", effort: "max" });
+  soloTrack.windowMouseUp_left({}, ui.cx);
+  assert.equal(soloModal.launchEffortDragId, null);
+  // Switching solo model after effort override preserves & clamps effort cleanly, and emits --role-models (no --initial-model).
+  ui.nodes.length = 0;
+  soloModal.dialog(ui.theme, soloProps, ui.cx);
+  ui.nodes.find(n => n.id === "launch-model-pi-openai/gpt-6.2-sol").click(null, ui.cx);
+  assert.equal(soloModal.launchInitialModel, null);
+  assert.deepEqual(soloModal.launchRoleOverrides.dev, { key: "pi:openai/gpt-6.2-sol", effort: "xhigh" });
+  ui.nodes.length = 0;
+  soloModal.dialog(ui.theme, soloProps, ui.cx);
+  ui.nodes.find(n => n.id === "launch-confirm").click(null, ui.cx);
+  await ui.flush();
+  const soloCall = ui.calls.at(-1).args;
+  assert.equal(soloCall.includes("--initial-model"), false);
+  assert.equal(soloCall[soloCall.indexOf("--role-models") + 1], "dev=pi:openai/gpt-6.2-sol@xhigh");
+
+  // Solo right-click on a readOnly role enforces RO blocking on the shared inline picker too.
+  const soloRoProps = { ...dialogProps, solo: true, selectedRoles: ["reviewer"], overlay: "solo-ro-ov" };
+  ui.setProps(soloRoProps);
+  const soloRoModal = new ui.Team();
+  soloRoModal.init(null, ui.cx);
+  ui.nodes.length = 0;
+  soloRoModal.dialog(ui.theme, soloRoProps, ui.cx);
+  ui.nodes.find(n => n.id === "launch-harness-agy").click(null, ui.cx);
+  ui.nodes.length = 0;
+  soloRoModal.dialog(ui.theme, soloRoProps, ui.cx);
+  assert.equal(ui.nodes.find(n => n.id === "launch-model-agy-gemini-4-neon").disabled, true);
+  delete globalThis.__teamTestMocks;
+});
+
+test("syncedModelsFrom derives max and exact Pi efforts from models-store.json and Claude defaults, while honoring declared overrides", () => {
+  const pi = {
+    enabledModels: [
+      "openai-codex/gpt-6.1-terra",
+      "openai-codex/gpt-6.3-astra",
+      "google-ai-ultra/gemini-helium",
+      "google-ai-ultra/gemini-4-neon",
+      "openrouter/deepseek/deepseek-v4.1-flash-1214",
+    ],
+  };
+  const piModelsStore = {
+    "openai-codex": {
+      models: [
+        { id: "gpt-6.1-terra", reasoning: true, thinkingLevelMap: { off: "none", minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" } },
+        { id: "gpt-6.3-astra", reasoning: true, thinkingLevelMap: { off: null, minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" } },
+      ],
+    },
+    "google-ai-ultra": {
+      models: [
+        { id: "gemini-helium", reasoning: true, thinkingLevelMap: { off: null, minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: null } },
+        { id: "gemini-4-neon", reasoning: true, thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: null } },
+      ],
+    },
+    openrouter: {
+      models: [
+        { id: "deepseek/deepseek-v4.1-flash-1214", reasoning: true, thinkingLevelMap: { off: "none", minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" } },
+      ],
+    },
+  };
+  const claude = {
+    modelSettings: { "claude-fable-5-2": {}, "claude-opus-5-6": {} },
+    fallbackModel: ["claude-haiku-5-5"],
+  };
+  const syncedModels = modelPool.syncedModelsFrom({ pi, claude, piModelsStore });
+  assert.deepEqual(syncedModels["openai-codex/gpt-6.1-terra"].efforts, ["low", "medium", "high", "xhigh", "max"]);
+  assert.deepEqual(syncedModels["openai-codex/gpt-6.3-astra"].efforts, ["low", "medium", "high", "xhigh", "max"]);
+  assert.deepEqual(syncedModels["google-ai-ultra/gemini-helium"].efforts, ["minimal", "low", "medium", "high", "xhigh"]);
+  assert.deepEqual(syncedModels["google-ai-ultra/gemini-4-neon"].efforts, ["low", "medium", "high", "xhigh"]);
+  assert.deepEqual(syncedModels["openrouter/deepseek/deepseek-v4.1-flash-1214"].efforts, ["low", "high", "max"]);
+  assert.deepEqual(syncedModels["claude-fable-5-2"].efforts, ["low", "medium", "high", "xhigh", "max"]);
+  assert.deepEqual(syncedModels["claude-opus-5-6"].efforts, ["low", "medium", "high", "xhigh", "max"]);
+  assert.deepEqual(syncedModels["claude-haiku-5-5"].efforts, ["low", "medium", "high"]);
+
+  // Explicit _routes.json models override can still intentionally cap a model (e.g. opus-5-6 at xhigh).
+  const { catalog } = buildLaunchModalCatalog({
+    routesDoc: {
+      syncedModels,
+      models: {
+        "claude-opus-5-6": { harness: "claude", command: ["claude", "--model", "claude-opus-5-6"], effortFlag: "--effort", efforts: ["low", "medium", "high", "xhigh"], tier: 3 },
+      },
+      routes: {},
+    },
+  });
+  assert.deepEqual(catalog["claude:claude-fable-5-2"].efforts, ["low", "medium", "high", "xhigh", "max"]);
+  assert.deepEqual(catalog["claude:claude-opus-5-6"].efforts, ["low", "medium", "high", "xhigh"]);
+  assert.deepEqual(catalog["pi:openai-codex/gpt-6.1-terra"].efforts, ["low", "medium", "high", "xhigh", "max"]);
+  assert.deepEqual(catalog["pi:openrouter/deepseek/deepseek-v4.1-flash-1214"].efforts, ["low", "high", "max"]);
+});
+
+test("stepIndexFromPointer snaps clicks and drags to exact discrete effort stops across track widths", async () => {
+  const ui = await mockTeamView();
+  const { stepIndexFromPointer, stepEffortFromPointer } = globalThis.__teamTestMocks.modelPicker;
+  // Width 214 with inset 7 -> usable 200px, 5 stops at x = 7, 57, 107, 157, 207 (midpoints 32, 82, 132, 182).
+  assert.equal(stepIndexFromPointer(-10, 214, 5, 7), 0);
+  assert.equal(stepIndexFromPointer(7, 214, 5, 7), 0);
+  assert.equal(stepIndexFromPointer(31, 214, 5, 7), 0);
+  assert.equal(stepIndexFromPointer(33, 214, 5, 7), 1);
+  assert.equal(stepIndexFromPointer(107, 214, 5, 7), 2);
+  assert.equal(stepIndexFromPointer(183, 214, 5, 7), 4);
+  assert.equal(stepIndexFromPointer(300, 214, 5, 7), 4);
+  const hit = stepEffortFromPointer(157, 214, ["low", "medium", "high", "xhigh", "max"]);
+  assert.deepEqual({ ...hit }, { index: 3, effort: "xhigh" });
+  assert.equal(stepIndexFromPointer(10, 0, 5, 7), null);
+  assert.equal(stepIndexFromPointer(10, 200, 1, 7), 0);
+  delete globalThis.__teamTestMocks;
+  void ui;
 });
 
 test("deriveSliceBoard preserves parallel rework, handles awaiting-po & explicit close, and Flow right sidebar + Runs UI show live & ended human items", async () => {
@@ -2239,4 +2584,24 @@ test("an ADE pointer is enough to find a finished run's PO after the author has 
   const [group] = groupRunsByParent([], null, null, [], null, { ...scope, cards: unowned.cards });
   assert.equal(group.parent, null);
   assert.equal(group.cards.length, 1);
+});
+
+test("looper role sits in band 2 as kind looper, skips implicit reviewer edges, and renders dedicated flow sentence", () => {
+  const roles = [
+    { id: "dev", title: "Dev", route: "implement", default: true, readOnly: false, verify: false },
+    { id: "web-qa", title: "Web QA", route: "browser-qa", default: true, readOnly: true, verify: true },
+    { id: "looper", title: "System Looper", route: "looper", default: false, readOnly: false, verify: false },
+  ];
+  assert.equal(isLooperRole(roles[2]), true);
+  assert.equal(isLooperRole(roles[0]), false);
+  const flow = describeFlow(roles);
+  assert.deepEqual(flow.loopers, [{ id: "looper", default: false }]);
+  assert.equal(flow.intake.head, null);
+  const graph = presetToFlowGraph({ id: "web", name: "Web", roles });
+  const looperNode = graph.nodes.find(n => n.id === "looper");
+  assert.equal(looperNode.band, 2);
+  assert.equal(looperNode.data.kind, "looper");
+  assert.ok(graph.edges.some(e => e.from === FLOW_PO && e.to === "looper" && e.data.kind === "looper"));
+  assert.ok(!graph.edges.some(e => e.from === "looper" && e.to === "web-qa"));
+  assert.match(describeRoleFlowSentence(roles[2], roles), /SIM 원장/);
 });

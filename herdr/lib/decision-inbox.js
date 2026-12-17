@@ -3,11 +3,11 @@ import { deliveryActionState, recipientKey } from "./agent-delivery.js";
 import { createDecisionWatch } from "./decision-watch.js";
 
 const TRIAGE = "hj-inbox.triage";
-const HC = "hc-team";
+const HC = "hj-team";
 const binaries = new WeakMap();
-export function resolveHcTeam({ exec, home }) {
+export function resolveHjTeam({ exec, home }) {
   if (!binaries.has(exec)) {
-    const fallback = `${home()}/.local/bin/hc-team`;
+    const fallback = `${home()}/.local/bin/hj-team`;
     binaries.set(exec, Promise.resolve().then(() => exec("which", [HC], { timeout: 8000 }))
       .then(out => out.code === 0 && out.stdout.trim() || fallback).catch(() => fallback));
   }
@@ -85,7 +85,7 @@ export function createDecisionInbox({ exec, home, terminals, shared, setShared, 
   async function command(owner, args) {
     if (checking()) throw new Error("Decision inbox disabled during check");
     if (owner === HC && !where[HC]) {
-      const cli = await resolveHcTeam({ exec, home });
+      const cli = await resolveHjTeam({ exec, home });
       where[HC] ??= { cli, store: HC, protocol: HC };
     }
     const location = where[owner];
@@ -158,7 +158,7 @@ export function createDecisionInbox({ exec, home, terminals, shared, setShared, 
     }
     if (owns() && active && rearmAfterLoad) {
       rearmAfterLoad = false;
-      const dir = `${home()}/.local/state/hc-team/inbox`;
+      const dir = `${home()}/.local/state/hj-team/inbox`;
       if (!watches.has(dir)) {
         watch(dir, cx);
         if (watches.has(dir)) refresh(cx);
@@ -246,7 +246,7 @@ export function createDecisionInbox({ exec, home, terminals, shared, setShared, 
   function arm(cx) {
     rearmAfterLoad = true;
     if (where.ade?.store) watch(where.ade.store, cx);
-    watch(`${home()}/.local/state/hc-team/inbox`, cx);
+    watch(`${home()}/.local/state/hj-team/inbox`, cx);
     watch(delivery[HC].service.noticeFolder(), cx, true);
   }
 

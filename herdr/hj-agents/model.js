@@ -288,7 +288,7 @@ export function buildShellServerGroups(allTerminals, listedAgentAddrs, spacesLis
     for (const t of children.get(addr) ?? []) listed.add(t.address);
   }
 
-  // hc-team scans only this machine. Don't match its folders to remote spaces.
+  // hj-team scans only this machine. Don't match its folders to remote spaces.
   const spaces = spacesList.filter((s) => !s.machine);
   const byId = new Map(spaces.map((s) => [s.id, s]));
   const longestFirst = (a, b) => b[1].length - a[1].length || b[2] - a[2];

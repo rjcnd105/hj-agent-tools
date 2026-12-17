@@ -15,7 +15,7 @@ export function createDecisionDeliveries() {
   const create = owner => new CommentDelivery(null, {
     journal: "hj-decisions.delivery:" + owner, history: false, recordRecipient: true,
   });
-  return { ade: create("ade"), "hc-team": create("hc-team") };
+  return { ade: create("ade"), "hj-team": create("hj-team") };
 }
 export { canRetryDelivery, deliveryRecoveryAt, needsDeliveryStatus };
 

@@ -34,7 +34,7 @@ export function updateProjectNoticeLines(result) {
     result.changed
       ? `${overrideVersionLabel(result.previousBaseVersion, result.previousVersion)} → ${overrideVersionLabel(result.globalVersion, result.version)}`
       : `${overrideVersionLabel(result.globalVersion, result.version)} · 최신`,
-    ...(stale.length ? [`전역에 없는 override: ${stale.join(", ")} · 정리하려면 hc-team update-project ${result.id} --prune`] : []),
+    ...(stale.length ? [`전역에 없는 override: ${stale.join(", ")} · 정리하려면 hj-team update-project ${result.id} --prune`] : []),
     ...(result.orphanDocs.length ? [`역할이 없는 문서(유지): ${result.orphanDocs.join(", ")}`] : []),
   ];
 }
@@ -104,11 +104,20 @@ export function sortPresets(presets, lastUsedMap = {}) {
     || a.name.localeCompare(b.name));
 }
 
-export function buildLaunchArgs({ presetId, cwd, parent, selectedRoles, roleCounts, task, withServers, runId, notifyParent, noPair = false, initialModel = null, allowHarnesses = null, allowModels = null, dynamicModels = undefined }) {
+export function buildLaunchArgs({ presetId, cwd, parent, selectedRoles, roleCounts, task, withServers, runId, notifyParent, noPair = false, initialModel = null, allowHarnesses = null, allowModels = null, roleModels = null, dynamicModels = undefined }) {
   const roleTokens = (selectedRoles ?? []).map(id => {
     const count = Number(roleCounts?.[id] ?? 1);
     return count > 1 ? `${id}=${count}` : id;
   });
+  const roleModelSpec = typeof roleModels === "string"
+    ? roleModels.trim()
+    : roleModels && typeof roleModels === "object"
+      ? Object.entries(roleModels)
+          .filter(([id, spec]) => id && spec?.key)
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([id, spec]) => `${id}=${spec.key}${spec.effort ? `@${spec.effort}` : ""}`)
+          .join(",")
+      : "";
   return [
     "launch", presetId, "--json", "--cwd", cwd,
     ...(runId ? ["--run", runId] : parent ? ["--parent", parent] : ["--no-parent"]),
@@ -118,6 +127,7 @@ export function buildLaunchArgs({ presetId, cwd, parent, selectedRoles, roleCoun
     ...(initialModel ? ["--initial-model", initialModel] : []),
     ...(allowHarnesses?.length ? ["--allow-harnesses", allowHarnesses.join(",")] : []),
     ...(allowModels?.length ? ["--allow-models", allowModels.join(",")] : []),
+    ...(roleModelSpec ? ["--role-models", roleModelSpec] : []),
     ...(dynamicModels == null ? [] : [dynamicModels ? "--dynamic-models" : "--no-dynamic-models"]),
     ...(notifyParent ? ["--notify-parent"] : []),
   ];
@@ -312,14 +322,14 @@ export function buildModelSyncPrompt({ request, modelsPath, routesPath }) {
   const trimmed = String(request ?? "").trim();
   if (!trimmed) return null;
   return [
-    `[hc-team model sync] 요청: ${trimmed}`,
+    `[hj-team model sync] 요청: ${trimmed}`,
     `대상 파일:`,
     `- 수집된 모델 프로파일: ${modelsPath || "~/.herdr/hj-team/_models.md"}`,
     `- 공통 역할 모델 라우팅: ${routesPath || "~/.herdr/hj-team/_routes.json"}`,
     `절차:`,
-    `1. 로컬 CLI(pi --list-models, agy models, claude/codex --help 등)로 실제 사용 가능한 모델과 플래그를 확인한다. Pi enabledModels와 Claude Code settings.json의 모델은 카탈로그에 자동으로 들어오므로(hc-team routes --json의 syncedModels), _routes.json models에는 덮어쓸 항목이나 어느 하네스 설정에도 없는 모델만 적는다.`,
+    `1. 로컬 CLI(pi --list-models, agy models, claude/codex --help 등)로 실제 사용 가능한 모델과 플래그를 확인한다. Pi enabledModels와 Claude Code settings.json의 모델은 카탈로그에 자동으로 들어오므로(hj-team routes --json의 syncedModels), _routes.json models에는 덮어쓸 항목이나 어느 하네스 설정에도 없는 모델만 적는다.`,
     `2. 웹 검색으로 최신 커뮤니티 평가·강점·약점을 날짜와 함께 조사해 _models.md에 추가 또는 갱신한다.`,
-    `3. 공통 역할 라우팅(_routes.json) 변경이 필요하면 models 카탈로그와 route별 command·fallbacks의 이전->이후 변경안 및 영향 역할(hc-team routes)을 제안하고, 승인 후 hc-team routes save로 저장한다.`,
+    `3. 공통 역할 라우팅(_routes.json) 변경이 필요하면 models 카탈로그와 route별 command·fallbacks의 이전->이후 변경안 및 영향 역할(hj-team routes)을 제안하고, 승인 후 hj-team routes save로 저장한다.`,
   ].join("\n");
 }
 
@@ -330,7 +340,7 @@ export function buildPresetEditPrompt({ presetId, presetName, presetsDir, overla
   const dir = overlayDir || (projectRoot ? `${projectRoot.replace(/\/+$/, "")}/docs/agent-presets/${presetId}` : null);
   const quote = value => "'" + value.replace(/'/g, "'\\''") + "'";
   // Each agent command may run in a fresh shell with a different global store.
-  const cli = `HERDR_MOD_HJ_TEAM_DIR=${quote(presetsDir)} hc-team`;
+  const cli = `HERDR_MOD_HJ_TEAM_DIR=${quote(presetsDir)} hj-team`;
   const cwd = projectRoot ? quote(projectRoot) : null;
   const name = presetName ? `${presetName} (${presetId})` : presetId;
   if (scope === "project") {
@@ -338,7 +348,7 @@ export function buildPresetEditPrompt({ presetId, presetName, presetsDir, overla
       ? `현재 preset.json이 깨져 있다: ${overlayError?.message ?? overlayError ?? "오류"}. overlay show의 overlayPreset 전체(파싱도 안 되면 파일 원문)를 읽어 오류와 요청 부분만 고친 전체 객체를 \`${cli} overlay save ${presetId} --cwd ${cwd} --stdin --update --expected-sha <overlaySha>\`로 저장한다. 기존 항목을 빼지 않는다.`
       : `설정 변경(역할·서버·route·description·po·preview)은 mergedPreset 전체에서 요청한 부분만 고친 전체 JSON을 \`${cli} overlay save ${presetId} --cwd ${cwd} --merged --stdin --expected-global-sha <globalSha>\`로 저장한다. overlaySha가 null이 아니면 \`--update --expected-sha <overlaySha>\`를 덧붙인다. 저장은 preset.json 전체 교체이고 CLI가 전역과 다른 부분만 기록하므로 mergedPreset의 나머지 내용은 그대로 둬야 기존 오버라이드가 보존된다. 일부만 담은 JSON을 저장하지 않는다.`;
     return [
-      `[hc-team preset edit · project] 프리셋: ${name}`,
+      `[hj-team preset edit · project] 프리셋: ${name}`,
       `요청: ${trimmed}`,
       `수정 대상: 프로젝트 오버레이 ${dir} (이 프로젝트에만 적용)${overlayState === "none" ? " · 새로 생성" : ""}`,
       `절차:`,
@@ -350,7 +360,7 @@ export function buildPresetEditPrompt({ presetId, presetName, presetsDir, overla
     ].join("\n");
   }
   return [
-    `[hc-team preset edit · global] 프리셋: ${name}`,
+    `[hj-team preset edit · global] 프리셋: ${name}`,
     `요청: ${trimmed}`,
     `수정 대상: 전역 프리셋 ${globalPath} (모든 프로젝트에 적용)`,
     `절차:`,
@@ -363,28 +373,28 @@ export function buildPresetEditPrompt({ presetId, presetName, presetsDir, overla
 
 export function buildMachineSetupPrompt({ machinePath, presetsDir } = {}) {
   return [
-    `[hc-team machine setup] 이 컴퓨터의 hc-team 머신별 로컬 설정을 점검하고 세팅해줘.`,
+    `[hj-team machine setup] 이 컴퓨터의 hj-team 머신별 로컬 설정을 점검하고 세팅해줘.`,
     `대상 파일:`,
-    `- 머신 로컬 설정(동기화 제외): ${machinePath || "~/.config/hc-team/machine.json"}`,
+    `- 머신 로컬 설정(동기화 제외): ${machinePath || "~/.config/hj-team/machine.json"}`,
     `- 전역 프리셋/라우트: ${presetsDir || "~/.herdr/hj-team"}`,
     `절차:`,
-    `1. \`hc-team machine show --json\`으로 현재 라우트·프리셋이 참조하는 실행 파일과 누락 항목을 확인한다.`,
+    `1. \`hj-team machine show --json\`으로 현재 라우트·프리셋이 참조하는 실행 파일과 누락 항목을 확인한다.`,
     `2. 이 컴퓨터에 실제 설치된 에이전트 바이너리 경로(claude, codex, pi, agy, hc 등)를 확인한다. 가능하면 mise/asdf 심보다 실제 설치 바이너리 경로를 우선 잡는다.`,
     `3. 비로그인 GUI(Herdr/launchd/systemd) 환경에서 필요한 필수 환경변수가 있다면 \`env\`에 기록한다.`,
-    `4. \`hc-team machine save --stdin\`(또는 \`hc-team machine detect --write\`)으로 저장하고, 최소 PATH 환경(\`PATH=/usr/bin:/bin hc-team launch <preset> --dry-run --json\`)으로 정상 해석되는지 검증한다.`,
+    `4. \`hj-team machine save --stdin\`(또는 \`hj-team machine detect --write\`)으로 저장하고, 최소 PATH 환경(\`PATH=/usr/bin:/bin hj-team launch <preset> --dry-run --json\`)으로 정상 해석되는지 검증한다.`,
   ].join("\n");
 }
 
 export function buildOnboardingPrompt({ presetsDir, machinePath } = {}) {
   const dir = presetsDir || "~/.herdr/hj-team";
   return [
-    `[hc-team onboarding] 내 환경과 워크플로우에 맞게 ${dir} 의 팀 프리셋·모델 라우팅·도구 플레이북을 초기 세팅해줘.`,
+    `[hj-team onboarding] 내 환경과 워크플로우에 맞게 ${dir} 의 팀 프리셋·모델 라우팅·도구 플레이북을 초기 세팅해줘.`,
     `대상 경로:`,
     `- 사용자 팀 설정 폴더: ${dir} (_routes.json, _models.md, _tools.md, <preset>.json)`,
-    `- 머신 로컬 실행 경로 설정: ${machinePath || "~/.config/hc-team/machine.json"}`,
+    `- 머신 로컬 실행 경로 설정: ${machinePath || "~/.config/hj-team/machine.json"}`,
     `절차:`,
     `1. 이 컴퓨터에 실제 설치된 에이전트 CLI(claude, codex, pi, agy 등)와 주요 로컬 도구·스킬(브라우저 QA, PR CLI, VCS 등)을 먼저 확인한다.`,
     `2. 나에게 주로 하는 작업 유형, 선호하는 에이전트·모델 조합, 자주 쓰는 CLI/스크립트를 짧게 확인한다.`,
-    `3. 설치된 에이전트만으로 \`_routes.json\`(\`hc-team routes save --stdin\`)과 맞춤 프리셋(\`hc-team preset save --stdin\`), 반복 시행착오 방지용 \`_tools.md\`, 그리고 \`hc-team machine detect --write\`를 구성하고 \`--dry-run\`으로 검증한다.`,
+    `3. 설치된 에이전트만으로 \`_routes.json\`(\`hj-team routes save --stdin\`)과 맞춤 프리셋(\`hj-team preset save --stdin\`), 반복 시행착오 방지용 \`_tools.md\`, 그리고 \`hj-team machine detect --write\`를 구성하고 \`--dry-run\`으로 검증한다.`,
   ].join("\n");
 }

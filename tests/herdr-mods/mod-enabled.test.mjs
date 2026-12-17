@@ -8,7 +8,7 @@ import { defaultsOf, resolve } from "../../herdr/lib/mod-settings.js";
 import { shownIn } from "../../herdr/lib/shown.js";
 import * as changesModel from "../../herdr/hj-changes/model.js";
 import * as teamModel from "../../herdr/hj-team/model.js";
-import { resolveHcTeam } from "../../herdr/lib/decision-inbox.js";
+import { resolveHjTeam } from "../../herdr/lib/decision-inbox.js";
 import * as usageModel from "../../herdr/hj-usage/model.js";
 
 async function panel(mod, { settings = { enabled: false }, rawSettings = JSON.stringify(settings), props = {},
@@ -55,7 +55,7 @@ async function panel(mod, { settings = { enabled: false }, rawSettings = JSON.st
     PROVIDERS: usageModel.PROVIDERS.filter(({ id }) => id === "opencode"),
     createModConfig, defaultsOf, expandHome, declaration, shownIn, projectLocation, SETTINGS_REV, resolve,
     Scroller, TextareaState: fields, Textarea: { new: element },
-    createFlowCanvas: () => ({ dispose() {} }), resolveHcTeam,
+    createFlowCanvas: () => ({ dispose() {} }), resolveHjTeam,
     InboxView: class {
       sync() { this.active = true; }
       stop() { this.active = false; }
@@ -85,9 +85,9 @@ async function panel(mod, { settings = { enabled: false }, rawSettings = JSON.st
       const override = onExec?.(command, args, options);
       if (override !== undefined) return override;
       if (command === "git" && args[0] === "rev-parse") return { code: 0, stdout: "/repo\n" };
-      if (command === "which" && args[0] === "hc-team") return { code: 0, stdout: "/hc-team\n" };
+      if (command === "which" && args[0] === "hj-team") return { code: 0, stdout: "/hj-team\n" };
       if (args[0] === "preset" && args[1] === "list") return { code: 0, stdout: JSON.stringify({ presets: [], presetsDir: configDir }) };
-      if (command.endsWith("hc-team") || command === "opencode") return { code: 0, stdout: "{}" };
+      if (command.endsWith("hj-team") || command === "opencode") return { code: 0, stdout: "{}" };
       return { code: 0, stdout: "", stderr: "" };
     },
     hc: async (args) => { commands.push(["hc", ...args]); return onHc?.(args) ?? { code: 0, stdout: "" }; },
@@ -324,8 +324,8 @@ test("Usage keeps its gauge and accepts an open request before Project settings 
 test("Team ignores legacy Project and Global executable paths and timeouts", async () => {
   const presetLists = [];
   const m = await panel("team", {
-    settings: { hcTeamBin: "/global/hc-team", presetTimeoutMs: 3_000 },
-    projects: new Map([["/repo", { hcTeamBin: "/project/hc-team", presetTimeoutMs: 2_000 }]]),
+    settings: { hjTeamBin: "/global/hj-team", presetTimeoutMs: 3_000 },
+    projects: new Map([["/repo", { hjTeamBin: "/project/hj-team", presetTimeoutMs: 2_000 }]]),
     onExec(bin, [cmd, op], options) {
       if (cmd === "preset" && op === "list") presetLists.push([bin, options.timeout]);
     },
@@ -333,7 +333,7 @@ test("Team ignores legacy Project and Global executable paths and timeouts", asy
   m.view.init(null, m.cx);
   await m.flush();
   assert.ok((await m.render()).includes("Presets"));
-  assert.deepEqual(presetLists, [["/hc-team", 8_000]]);
+  assert.deepEqual(presetLists, [["/hj-team", 8_000]]);
   await m.view.close();
 });
 
@@ -389,21 +389,21 @@ test("Changes starts no metadata reads after being disabled during subagent disc
 });
 
 test("Team keeps reading settings while disabled and stops refreshing presets", async () => {
-  const m = await panel("team", { settings: { enabled: false, hcTeamBin: "/hc-team" } });
+  const m = await panel("team", { settings: { enabled: false, hjTeamBin: "/hj-team" } });
   m.view.init(null, m.cx);
   await m.flush();
   assert.ok((await m.render()).includes("Team is disabled."));
   assert.equal(m.commands.length, 0);
   assert.equal(m.activeTimers().length, 0);
-  await m.edit({ hcTeamBin: "/hc-team" });
+  await m.edit({ hjTeamBin: "/hj-team" });
   assert.ok((await m.render()).includes("Presets"));
-  assert.ok(m.commands.some(([bin, action, op]) => bin === "/hc-team" && action === "preset" && op === "list"));
+  assert.ok(m.commands.some(([bin, action, op]) => bin === "/hj-team" && action === "preset" && op === "list"));
   assert.equal(m.configWatchCount(), 1, "presets and settings share one watch when stored together");
   const beforePresetWrite = m.commands.length;
-  await m.edit({ hcTeamBin: "/hc-team" }, m.configPath.replace("_config.json", "example.json"));
+  await m.edit({ hjTeamBin: "/hj-team" }, m.configPath.replace("_config.json", "example.json"));
   assert.ok(m.commands.slice(beforePresetWrite).some(([, action, op]) => action === "preset" && op === "list"),
     "editing a preset still refreshes the list when settings are unchanged");
-  await m.edit({ hcTeamBin: "/hc-team", enabled: false });
+  await m.edit({ hjTeamBin: "/hj-team", enabled: false });
   assert.ok((await m.render()).includes("Team is disabled."));
   const commandCount = m.commands.length;
   m.view.refresh(m.cx);

@@ -686,7 +686,7 @@ fn folder_items(menu: &mut Menu, env: &Env, dir: &Path) {
     menu.add("copy.path", "Copy path");
 }
 
-/// The agents that lead a Ticket's work: the root of each live chain. hc-team members can run
+/// The agents that lead a Ticket's work: the root of each live chain. hj-team members can run
 /// without a parent link; while an agent outside the team works there, it leads them.
 fn ticket_parent_agents<'a>(agents: impl Iterator<Item = &'a Terminal> + Clone, all_terminals: &'a [Terminal]) -> Vec<&'a Terminal> {
     let mut roots = root_agents(agents, all_terminals);
@@ -1962,7 +1962,7 @@ pub fn dispatch_comment_herdr(
                     started.map_err(|_| anyhow!("Could not start {} in Herdr; check Herdr before retrying", spec.name))?;
                 }
                 StartAgent::Preset(preset) => {
-                    ensure!(valid_team_preset(preset), "Invalid hc-team preset ID");
+                    ensure!(valid_team_preset(preset), "Invalid hj-team preset ID");
                     let trees = crate::git::worktrees(runner, repository).unwrap_or_default();
                     let main = trees.iter().find(|tree| tree.is_main).map_or(repository, |tree| tree.path.as_path());
                     let roots = herdr::RepositoryWorktrees { main, trees: &trees };
@@ -2732,14 +2732,14 @@ fn start_work(env: &Env, repo: &str, tickets: &[Ticket], answers: &Answers) -> R
         name if name.starts_with("preset:") => {
             let preset = &name["preset:".len()..];
             if !valid_team_preset(preset) {
-                bail!("Invalid hc-team preset ID");
+                bail!("Invalid hj-team preset ID");
             }
             Some(StartAgent::Preset(preset.to_owned()))
         }
         name => Some(StartAgent::Single(env.config.agents.iter().find(|a| a.name == name).cloned().ok_or_else(|| anyhow!("no agent {name:?}"))?)),
     };
     if matches!(agent, Some(StartAgent::Preset(_))) && choices.iter().filter(|choice| choice.agent).count() != 1 {
-        bail!("An hc-team preset needs the Agent checked in exactly one Repository");
+        bail!("An hj-team preset needs the Agent checked in exactly one Repository");
     }
     let mut steps = Vec::new();
     for choice in &choices {

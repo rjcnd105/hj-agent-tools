@@ -13,7 +13,8 @@ test('Fetch stays visible and leaves Work and Filter usable until completion or 
   await expect(progress).toHaveAccessibleName(/Show Git logs for Fetch.*shop/);
   await progress.tap();
   await expect(logs).toBeVisible();
-  const running = logs.getByRole('button', /fetch --all.*Running$/);
+  // AccessKit exposes the selectable log rows as switches on macOS.
+  const running = logs.getByRole('switch', /fetch --all.*Running$/);
   await expect(running).toBeVisible();
 
   const work = screen.getByRole('list', 'Work items and refs');
@@ -28,14 +29,15 @@ test('Fetch stays visible and leaves Work and Filter usable until completion or 
   await expect(running).toBeVisible();
   await expect(progress).toBeVisible();
 
-  await expect(logs.getByRole('button', /fetch --all.*Exit 0/)).toBeVisible({ timeout: 15_000 });
+  await expect(logs.getByRole('switch', /fetch --all.*Exit 0/)).toBeVisible({ timeout: 15_000 });
   await expect(progress).toHaveCount(0);
   await expect(stop).toHaveCount(0);
 
   await fetch.tap();
   await expect(running).toBeVisible();
   await stop.tap();
-  await expect(logs.getByRole('button', /fetch --all.*Cancelled/)).toBeVisible();
+  // Stop allows five seconds for the process group to exit before escalating.
+  await expect(logs.getByRole('switch', /fetch --all.*Cancelled/)).toBeVisible({ timeout: 10_000 });
   await expect(progress).toHaveCount(0);
   await expect(stop).toHaveCount(0);
 });

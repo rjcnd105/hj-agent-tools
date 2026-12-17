@@ -455,8 +455,8 @@ mod tests {
                 ["git", "-C", CHECKOUT, "symbolic-ref", "--quiet", "HEAD"] => (0, "refs/heads/main\n", ""),
                 ["git", "-C", CHECKOUT, "--no-optional-locks", "worktree", "list", "--porcelain"] => (0, "", ""),
                 ["git", "-C", CHECKOUT, "worktree", "add", ..] if self.fail_create => (1, "", "branch already exists"),
-                ["hc-team", "launch", ..] if self.fail_agent => (1, "", "team start refused"),
-                ["hc-team", "launch", ..] => (0, r#"{"runId":"fixture","roles":[{"id":"dev","address":"t7","sent":true,"started":true}]}"#, ""),
+                ["hj-team", "launch", ..] if self.fail_agent => (1, "", "team start refused"),
+                ["hj-team", "launch", ..] => (0, r#"{"runId":"fixture","roles":[{"id":"dev","address":"t7","sent":true,"started":true}]}"#, ""),
                 ["herdr-app", "ls"] => (2, "", "herdr-app: no Herdr window (fixture)"),
                 ["hc", "label", ..] => (0, "", ""),
                 ["hc", "run", ..] => (1, "", "port already in use"),
@@ -485,7 +485,7 @@ mod tests {
             } else {
                 assert!(report.ok(), "{report:?}");
                 let server = server.expect("the requested server must run");
-                let agent = commands.iter().position(|cmd| cmd.program == "hc-team").unwrap();
+                let agent = commands.iter().position(|cmd| cmd.program == "hj-team").unwrap();
                 assert!(server > agent);
                 assert_eq!(commands[agent].cwd.as_deref(), Some(Path::new(CHECKOUT)));
                 let server = commands[server].argv();

@@ -83,6 +83,14 @@ export function deriveHumanItems(events = []) {
   return [...map.values()];
 }
 
+function eventRecipients(to) {
+  return String(to ?? "").split(",").map(id => id.trim()).filter(Boolean);
+}
+
+export function eventMatchesRole(event, roleId) {
+  return Boolean(roleId) && (event.from === roleId || eventRecipients(event.to).includes(roleId));
+}
+
 export function deriveSliceBoard(jsonlText, maxVisibleOrOpts = 3, extraOpts = {}) {
   const opts = maxVisibleOrOpts && typeof maxVisibleOrOpts === "object"
     ? maxVisibleOrOpts
@@ -109,8 +117,7 @@ export function deriveSliceBoard(jsonlText, maxVisibleOrOpts = 3, extraOpts = {}
       const prev = recentEvents.at(-1);
       if (prev && ev.ts && prev.ts === ev.ts && prev.from === ev.from && prev.kind === ev.kind
         && prev.slice === ev.slice && prev.round === ev.round && prev.verdict === ev.verdict && ev.to) {
-        const targets = prev.to ? prev.to.split(",") : [];
-        if (!targets.includes(ev.to)) prev.to = [...targets, ev.to].join(",");
+        prev.to = [...new Set([...eventRecipients(prev.to), ...eventRecipients(ev.to)])].join(",");
       } else {
         recentEvents.push(ev);
       }
@@ -259,8 +266,8 @@ export function deriveSliceBoard(jsonlText, maxVisibleOrOpts = 3, extraOpts = {}
         slice.settledRound = Math.max(slice.settledRound, r);
       }
       slice.large = Boolean(event.large);
-      if (event.to && event.to !== "parent" && !slice.verifiers.includes(event.to)) {
-        slice.verifiers.push(event.to);
+      for (const id of eventRecipients(event.to)) {
+        if (id !== "parent" && !slice.verifiers.includes(id)) slice.verifiers.push(id);
       }
       continue;
     }
@@ -337,7 +344,8 @@ export function deriveSliceBoard(jsonlText, maxVisibleOrOpts = 3, extraOpts = {}
   };
   const slices = all.map(s => {
     const checks = s.verifiers.map(v => ({ id: v, verdict: s.verdicts[v]?.verdict ?? null, summary: s.verdicts[v]?.summary ?? "" }));
-    const failCheck = s.closed ? null : (checks.find(c => c.verdict === "fail") ?? null);
+    const failures = s.closed ? [] : checks.filter(c => c.verdict === "fail");
+    const [failCheck] = failures;
     return {
       id: s.id,
       owner: s.owner,
@@ -361,7 +369,7 @@ export function deriveSliceBoard(jsonlText, maxVisibleOrOpts = 3, extraOpts = {}
       large: s.large,
       verdicts: Object.fromEntries(Object.entries(s.verdicts).map(([k, v]) => [k, v.verdict])),
       checks,
-      failNote: failCheck ? { by: failCheck.id, summary: failCheck.summary } : null,
+      failNote: failCheck ? { by: failCheck.id, summary: failCheck.summary, failCount: failures.length } : null,
     };
   });
   const openRaw = slices.filter(s => s.phase !== "done");
@@ -661,5 +669,5 @@ export function formatValidationError(stderr, stdout) {
       return [error.message, ...issues.map(issue => `${issue.path || "/"}: ${issue.message}`)].join("\n");
     } catch { /* Non-JSON diagnostics are used below. */ }
   }
-  return stderr?.trim() || stdout?.trim() || "hc-team failed without diagnostics.";
+  return stderr?.trim() || stdout?.trim() || "hj-team failed without diagnostics.";
 }

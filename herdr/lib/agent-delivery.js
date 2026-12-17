@@ -226,7 +226,7 @@ export function createAgentDelivery({ home, readTextFile, exec, hc, terminals })
   }
 
   function command({ cli, store, protocol }, group, ...args) {
-    const argv = protocol === "hc-team"
+    const argv = protocol === "hj-team"
       ? ["human", ...(group === "comment" ? [] : [group]), ...args]
       : [...(store ? ["--store", store] : []), group, ...args];
     return exec(cli, argv, { timeout: 5000 });

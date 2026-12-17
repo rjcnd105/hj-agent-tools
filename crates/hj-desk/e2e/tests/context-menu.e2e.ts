@@ -27,8 +27,9 @@ test('the Work row menu keeps everyday commands direct and groups alternatives',
   await desktop.keyboard.press('Enter');
 
   const menu = screen.getByRole('menu');
-  await expect(menu.getByText('Agent & Workspace', { exact: true })).toBeVisible();
-  const actions = menu.getByRole('menuitem', /^(?!Agent & Workspace$|Git$|Destructive$).+/);
+  // Section labels are presentational. GPUI tests check their layout; AX exposes the actions.
+  await expect(menu).toBeVisible();
+  const actions = menu.getByRole('menuitem');
   await expect(actions.first()).toHaveAccessibleName('Go to agent (pi, blocked)');
   for (const label of ['Start with Agent…', 'Copy branch name', 'Compare with current branch', 'Pull (fast-forward only)', 'Push']) {
     await expect(menu.getByRole('menuitem', label, { exact: true })).toBeVisible();

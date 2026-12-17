@@ -66,7 +66,7 @@ fn launches(runner: &DemoRunner) -> Vec<hj_desk_core::run::Cmd> {
         .commands()
         .into_iter()
         .filter(|cmd| {
-            (cmd.program == "hc-team" && cmd.args[0] == "launch") || (cmd.program == "herdr-app" && cmd.args.starts_with(&["do".into(), "tab.new".into()]))
+            (cmd.program == "hj-team" && cmd.args[0] == "launch") || (cmd.program == "herdr-app" && cmd.args.starts_with(&["do".into(), "tab.new".into()]))
         })
         .collect()
 }
@@ -203,7 +203,7 @@ fn auto_start_combined_creates_one_multi_ticket_branch_and_starts_a_team(cx: &mu
     assert_eq!(new_branches(&runner, &repo), ["feature/ABC-241,ABC-448-tweak-copy"]);
     let jobs = launches(&runner);
     assert_eq!(jobs.len(), 1);
-    assert_eq!(jobs[0].program, "hc-team");
+    assert_eq!(jobs[0].program, "hj-team");
     assert_eq!(jobs[0].args[1], "jira-ticket-delivery");
     assert!(jobs[0].args.last().unwrap().contains("shared branch `feature/ABC-241,ABC-448-tweak-copy`"));
     assert_ne!(jobs[0].cwd.as_ref(), Some(&repo.path));
@@ -436,7 +436,7 @@ fn auto_start_parallel_uses_per_ticket_branch_and_staffing(cx: &mut TestAppConte
     let job = tab(&jobs[0]);
     let prompt = job["task"].as_str().unwrap();
     assert!(prompt.contains("[ABC-241]") && !prompt.contains("ABC-448"));
-    assert_eq!(jobs[1].program, "hc-team");
+    assert_eq!(jobs[1].program, "hj-team");
     assert_eq!(jobs[1].args[1], "bugfix-triage");
     let prompt = jobs[1].args.last().unwrap();
     assert!(prompt.contains("[ABC-448]") && !prompt.contains("ABC-241"));
@@ -559,7 +559,7 @@ fn auto_start_existing_branch_blocks_create_and_switches_to_existing_branch_or_r
     );
     let jobs = launches(&runner);
     assert_eq!(jobs.len(), 1);
-    assert_eq!(jobs[0].program, "hc-team");
+    assert_eq!(jobs[0].program, "hj-team");
     assert_eq!(jobs[0].args[1], "jira-ticket-delivery");
     assert_eq!(jobs[0].cwd.as_deref(), Some(existing_tree.as_path()));
     assert!(jobs[0].args.last().unwrap().contains("Reuse the existing worktree."));

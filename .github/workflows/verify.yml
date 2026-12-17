@@ -15,7 +15,7 @@ jobs:
       - run: brew install ripgrep
       - run: node scripts/check-structure.mjs
       - run: node --test tests/verify-inbox.test.mjs tests/herdr-mods/hj-artifacts.test.mjs
-      - run: node --test --test-name-pattern 'a waiver covers|pure helpers|sparse verifyWhen' tests/hc-team-v2.test.mjs
+      - run: node --test --test-name-pattern 'a waiver covers|pure helpers|sparse verifyWhen' tests/hj-team-v2.test.mjs
       - run: mkdir -p "$RUNNER_TEMP/evidence" && VERIFY_OUT="$RUNNER_TEMP/evidence" just verify inbox
       - uses: actions/upload-artifact@v4
         if: always()

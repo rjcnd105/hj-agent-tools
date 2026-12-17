@@ -15,7 +15,7 @@ import tempfile
 
 CRATE = Path(__file__).resolve().parents[1]
 FIXTURES = CRATE / 'tests/fixtures'
-SKILL = CRATE.parents[1] / 'skills/ade-artifact'
+SKILL = CRATE.parents[1] / 'skills/hj-artifact'
 # Replay set before the two extended contract examples (all-kinds-v2 and final).
 REPLAY = ('A-ade', 'A-ade1', 'A-ade2', 'B-ade2', 'C-ade2', 'D-ade2',
           'skill-s15', 'skill-s18')

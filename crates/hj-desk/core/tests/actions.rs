@@ -43,7 +43,7 @@ impl Runner for Recording {
             return System.run(cmd);
         }
         self.seen.lock().unwrap().push(cmd.clone());
-        if cmd.program == "hc-team" && cmd.args.first().is_some_and(|arg| arg == "launch") {
+        if cmd.program == "hj-team" && cmd.args.first().is_some_and(|arg| arg == "launch") {
             return self.preset_launch.clone().ok_or_else(|| anyhow::anyhow!("no fixture response for preset launch"));
         }
         if cmd.program == "hc"
@@ -282,7 +282,7 @@ fn observed_steps_start_in_order_and_stop_at_the_first_failure() {
     let runner = Recording::default();
     let services = Services { runner: &runner, tickets: &Trackers::default(), forges: &BTreeMap::new() };
     let copy = Step::Run(Cmd::new("pbcopy").stdin("data"));
-    let fail = Step::Run(Cmd::new("hc-team").arg("launch")); // no fixture response
+    let fail = Step::Run(Cmd::new("hj-team").arg("launch")); // no fixture response
     for (second, expected) in [(copy.clone(), &[0, 1, 2][..]), (fail, &[0, 1][..])] {
         runner.seen.lock().unwrap().clear();
         let seen = std::cell::RefCell::new(Vec::new());
@@ -755,7 +755,7 @@ fn a_preset_role_label_error_is_reported_without_failing_or_skipping_other_roles
     let ticket = desk.tickets.ticket(&TicketKey::parse("ABC-140").unwrap()).unwrap();
     let target = Target::Ticket { ticket, transitions: Vec::new() };
     let report = desk.ok(&target, "work.start:app", &[("server", "false"), ("status", "false"), ("agent", "preset:feature-team")]);
-    assert_eq!(report.warnings, ["Could not label hc-team role dev (t10): terminal no longer exists (exit 3)"]);
+    assert_eq!(report.warnings, ["Could not label hj-team role dev (t10): terminal no longer exists (exit 3)"]);
     assert!(desk.runner.lines().iter().any(|line| line.starts_with("hc label -- t11 ")));
 }
 

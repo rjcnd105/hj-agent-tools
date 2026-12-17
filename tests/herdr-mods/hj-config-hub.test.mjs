@@ -546,10 +546,10 @@ test("hub lists only user-facing settings and ignores old keys already in files"
       "azure.credentialsFile", "azure.subscriptionId", "azure.scope", "azure.services"],
   };
   const legacy = {
-    "hj-agents": { serverPollMs: "bad", serverRefreshMs: "bad", narrowSidebarPx: "bad", hcTeamBin: 42 },
+    "hj-agents": { serverPollMs: "bad", serverRefreshMs: "bad", narrowSidebarPx: "bad", hjTeamBin: 42 },
     "hj-changes": { pollMs: "bad", statusJobs: "bad", claudeDir: 42, menuMod: 42, reviewMod: 42, maxWorktrees: 8 },
     "hj-files": { pollMs: "bad", perFolderLimit: "bad", totalLimit: "bad", menuMod: 42, enabled: true },
-    "hj-team": { hcTeamBin: 42, presetTimeoutMs: "bad", stopTimeoutMs: "bad", launchTimeoutMs: "bad", visiblePresetRows: "bad" },
+    "hj-team": { hjTeamBin: 42, presetTimeoutMs: "bad", stopTimeoutMs: "bad", launchTimeoutMs: "bad", visiblePresetRows: "bad" },
     "hj-usage": { antigravity: { command: 42 }, opencode: { command: 42 }, codex: { authFile: 42 }, azure: { command: 42 } },
   };
   const files = Object.entries(legacy).map(([mod, json]) => [
@@ -674,8 +674,8 @@ async function openTeam(h, project = true) {
 }
 
 const teamAction = "project-overlays";
-const teamBin = "hc-team";
-const teamFile = ["/case-home/.herdr/hj-team/_config.json", '{"hcTeamBin":"~/bin/hc-team","presetTimeoutMs":9234}'];
+const teamBin = "hj-team";
+const teamFile = ["/case-home/.herdr/hj-team/_config.json", '{"hjTeamBin":"~/bin/hj-team","presetTimeoutMs":9234}'];
 
 function presetResult(overlays) {
   return { code: 0, stdout: JSON.stringify({ presets: Object.entries(overlays).map(([id, overlay]) => ({ id, name: id, overlay })) }) };
@@ -733,7 +733,7 @@ test("an in-flight Team Init stays locked across tabs and refreshes once when vi
     let ready = false, lists = 0, runs = 0;
     const h = harness({}, [HJ_CONFIG.settings, teamDeclaration], { location: worktree,
       onExec(cmd, args) {
-        if (cmd !== "hc-team") return;
+        if (cmd !== "hj-team") return;
         if (args[0] === "preset") {
           lists++;
           return presetResult({ target: { state: "docs", outdated: !ready } });
@@ -781,7 +781,7 @@ test("Run init and Ask agent refuse a pinned worktree replaced by another Git re
   const h = harness({}, [HJ_CONFIG.settings, teamDeclaration], { location: worktree, agent: opening.address, liveTerminals: [opening],
     onExec(cmd, args) {
       if (cmd === "git" && args[1] === worktree && args[2] === "-c") return { code: 0, stdout: [root, "", "0"].join("\0") };
-      if (cmd === "hc-team") {
+      if (cmd === "hj-team") {
         cli.push(args[0]);
         return presetResult({ target: { state: "docs", outdated: true } });
       }
@@ -803,7 +803,7 @@ test("Run init and Ask agent refuse a pinned worktree replaced by another Git re
 test("Team Init Actions send once to the opening agent, not the newly focused one", async () => {
   const opening = { address: "t1", cwd: repo, state: "live", program: { agent: true, name: "Pi" } };
   const h = harness({}, [HJ_CONFIG.settings, teamDeclaration], { location: worktree, agent: opening.address, liveTerminals: [opening],
-    onExec(cmd, args) { if (cmd === "hc-team" && args[0] === "preset") return presetResult({ target: { state: "docs", outdated: true } }); },
+    onExec(cmd, args) { if (cmd === "hj-team" && args[0] === "preset") return presetResult({ target: { state: "docs", outdated: true } }); },
   });
   h.view.init(null, h.cx);
   h.focusAgent("t2");
@@ -820,9 +820,9 @@ test("Team Init Actions send once to the opening agent, not the newly focused on
   assert.equal(h.sends.length, 1);
   assert.deepEqual([...h.sends[0].slice(0, 2)], ["send", opening.address]);
   assert.ok(h.sends[0][2].includes(worktree));
-  assert.ok(h.sends[0][2].includes("hc-team overlay save"));
+  assert.ok(h.sends[0][2].includes("hj-team overlay save"));
   assert.ok(h.strings().includes("Sent setup prompt to Pi (t1). Click Refresh when done."));
-  assert.equal(h.commands.filter(([cmd]) => cmd === "hc-team").length, 1, "agent work is not polled");
+  assert.equal(h.commands.filter(([cmd]) => cmd === "hj-team").length, 1, "agent work is not polled");
 
   opening.cwd = "/different-repo";
   assert.equal(h.byId(button).props.disabled, true, "a moved agent is disabled before clicking");
@@ -845,7 +845,7 @@ test("an opening agent in another Git root cannot receive an Init Action", async
   const h = harness({}, [HJ_CONFIG.settings, teamDeclaration], { location: worktree, agent: opening.address, liveTerminals: [opening],
     onExec(cmd, args) {
       if (cmd === "git" && args[1] === opening.cwd) return { code: 0, stdout: `${opening.cwd}\0\0${0}` };
-      if (cmd === "hc-team") return presetResult({ target: { state: "docs", outdated: true } });
+      if (cmd === "hj-team") return presetResult({ target: { state: "docs", outdated: true } });
     },
   });
   await openTeam(h);
@@ -862,7 +862,7 @@ test("Init Action target errors retain the explanation and can be retried", asyn
     onExec(cmd, args) {
       if (cmd === "git" && args[2] === "rev-parse") return { code: 0, stdout: `${worktree}\n` };
       if (cmd === "git" && args[2] === "check-ignore") return { code: 0 };
-      if (cmd !== "hc-team") return;
+      if (cmd !== "hj-team") return;
       if (++reads === 1) return { code: 1, stderr: "preset storage unavailable" };
       return presetResult({});
     },
@@ -891,7 +891,7 @@ test("Init Actions do not call out from remote, tracked or non-Git contexts", as
       await h.settle();
     }
     assert.equal(h.byId(`hj-config-init-refresh-${teamAction}`), undefined);
-    assert.ok(!h.commands.some(([command]) => command === "hc-team"));
+    assert.ok(!h.commands.some(([command]) => command === "hj-team"));
     assert.deepEqual(h.sends, []);
   }
 });

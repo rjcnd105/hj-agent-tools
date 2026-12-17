@@ -5,7 +5,7 @@ import { createDecisionInbox } from '../../herdr/lib/decision-inbox.js';
 
 const fixture = JSON.parse(readFileSync(new URL('../fixtures/decision-cards.json', import.meta.url)));
 const store = '/test/.local/share/ade';
-const inbox = '/test/.local/state/hc-team/inbox';
+const inbox = '/test/.local/state/hj-team/inbox';
 const notices = '/test/notices';
 
 function setup() {
@@ -45,8 +45,8 @@ function setup() {
       adopt() { db.adopts++; }, stop() {}, sync(location) { db.syncs.push(location.store); } });
     return createDecisionInbox({ coordinated: true, history: false, home: () => '/test', exec, watchFolder,
       shared: key => shared.get(key), setShared: (key, value) => shared.set(key, value), terminals: () => [],
-      locations: { ade: { store, cli: 'ade' }, 'hc-team': { store: 'hc-team', cli: 'hc-team' } },
-      delivery: { ade: service(), 'hc-team': service() } });
+      locations: { ade: { store, cli: 'ade' }, 'hj-team': { store: 'hj-team', cli: 'hj-team' } },
+      delivery: { ade: service(), 'hj-team': service() } });
   }
   return { window, cx, db, calls, watchers, shared, flush, tick, timers };
 }
@@ -98,7 +98,7 @@ test('a hidden owner notices a changed delivery journal on its heartbeat without
   a.start(h.cx); await h.flush();
   h.db.journal = {};
   await h.tick(15000);
-  assert.deepEqual(h.db.syncs, [store, 'hc-team']);
+  assert.deepEqual(h.db.syncs, [store, 'hj-team']);
   await h.tick(15000);
   assert.equal(h.db.syncs.length, 2);
   assert.equal(h.calls.length, 2);

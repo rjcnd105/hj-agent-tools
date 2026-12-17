@@ -345,7 +345,8 @@ pub struct CommitSettings {
 
 impl Default for CommitSettings {
     fn default() -> Self {
-        Self { template: "{keys} ".into(), instructions: String::new(), generator: vec!["claude".into(), "-p".into()], push_after: false, skip_hooks: false }
+        let generator = CLAUDE_ONESHOT.iter().map(|word| (*word).to_owned()).collect();
+        Self { template: "{keys} ".into(), instructions: String::new(), generator, push_after: false, skip_hooks: false }
     }
 }
 
@@ -869,6 +870,7 @@ mod tests {
         let config = Config::load(&dir.path().join("config.json")).unwrap();
         let claude = config.agents.iter().find(|agent| agent.name == "claude").unwrap();
         assert_eq!(claude.oneshot, ["claude", "-p", "--tools", "", "--strict-mcp-config"]);
+        assert_eq!(config.commit.generator, claude.oneshot);
     }
 
     #[test]

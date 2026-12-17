@@ -163,6 +163,9 @@ fn work_rules(tickets: &[Ticket], mode: WorkMode, branch: &str, create_worktree:
 
 const READ_ONLY: &str = "Jira, Bitbucket and other remote services are read-only. Work locally only: do not change ticket status, add comments, push, or create or modify pull requests.";
 
+/// How much of each description a started agent gets in its first prompt.
+const EXCERPT_CHARS: usize = 360;
+
 /// Empty without Tickets: a branch started without them takes its task from the prompt alone.
 pub fn ticket_context(tickets: &[Ticket]) -> String {
     if tickets.is_empty() {
@@ -173,8 +176,12 @@ pub fn ticket_context(tickets: &[Ticket]) -> String {
         let title = ticket.title.split_whitespace().collect::<Vec<_>>().join(" ");
         let description = ticket.description.plain_text();
         let excerpt = description.split_whitespace().collect::<Vec<_>>().join(" ");
-        let end = excerpt.char_indices().nth(360).map_or(excerpt.len(), |(index, _)| index);
-        let excerpt = if excerpt.is_empty() { "Not in the snapshot; consult the linked ticket if needed." } else { &excerpt[..end] };
+        let cut = excerpt.char_indices().nth(EXCERPT_CHARS).map(|(index, _)| index);
+        let excerpt = match cut {
+            _ if excerpt.is_empty() => "Not in the snapshot; consult the linked ticket if needed.".to_owned(),
+            Some(end) => format!("{}… (cut; the full description is in the ticket)", &excerpt[..end]),
+            None => excerpt,
+        };
         let kind = if ticket.kind.is_empty() { "Unknown type" } else { &ticket.kind };
         let link = if ticket.url.is_empty() { "No link" } else { &ticket.url };
         let _ = writeln!(prompt, "- **{}**: {title}\n  {kind} · {} · {link}\n  {excerpt}", ticket.key, ticket.status.name);
@@ -380,6 +387,17 @@ mod tests {
         for text in ["## GMN-3402\nTitle: FE 작업\nType: Task", "쿠폰 목록에 필터 추가", "## GMN-3403"] {
             assert!(stdin.contains(text), "missing {text}: {stdin}");
         }
+    }
+
+    #[test]
+    fn a_cut_description_says_so() {
+        let described = |text: String| {
+            let mut one = ticket("ABC-241", "Tweak copy", "To do", None);
+            one.description = TicketBody { blocks: vec![BodyBlock::Paragraph { spans: vec![BodySpan::Text { text }] }] };
+            ticket_context(&[one])
+        };
+        assert!(described("가".repeat(EXCERPT_CHARS + 1)).contains(&format!("{}… (cut;", "가".repeat(EXCERPT_CHARS))));
+        assert!(!described("가".repeat(EXCERPT_CHARS)).contains("(cut;"));
     }
 
     #[test]

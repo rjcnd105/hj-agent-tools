@@ -9,7 +9,7 @@ bin_dir := env("HOME") / ".local/bin"
 link_dirs := env("HOME") / ".cursor/skills " + env("HOME") / ".gemini/skills " + env("HOME") / ".config/opencode/skills"
 
 # Build the tools and register the plugin with every agent
-install: build register link hc-team herdr-mods
+install: build register link hj-team herdr-mods
 
 # Pull the published plugin into every agent and rebuild the tools
 update:
@@ -20,7 +20,7 @@ update:
     claude plugin update {{plugin}}@{{plugin}}
     codex plugin marketplace upgrade {{plugin}}
     just link
-    just hc-team
+    just hj-team
     just herdr-mods
 
 # Pull upstream changes for one tool: just tool-pull simple-pr
@@ -46,6 +46,8 @@ build:
     tmp="$(mktemp "{{bin_dir}}/.ade.XXXXXX")" && install -m 755 crates/ade/target/release/ade "$tmp" && mv -f "$tmp" "{{bin_dir}}/ade"
     cargo build --release --manifest-path crates/mcp-lazy/Cargo.toml
     tmp="$(mktemp "{{bin_dir}}/.mcp-lazy.XXXXXX")" && install -m 755 crates/mcp-lazy/target/release/mcp-lazy "$tmp" && mv -f "$tmp" "{{bin_dir}}/mcp-lazy"
+    cargo build --release --manifest-path crates/hj-guard/Cargo.toml
+    tmp="$(mktemp "{{bin_dir}}/.hj-guard.XXXXXX")" && install -m 755 crates/hj-guard/target/release/hj-guard "$tmp" && mv -f "$tmp" "{{bin_dir}}/hj-guard"
     cargo build --release --manifest-path external/chrome-extensions/ego-recorder/Cargo.toml
     install -m 755 external/chrome-extensions/ego-recorder/target/release/ego-rec "{{bin_dir}}/ego-rec.tmp"
     mv -f "{{bin_dir}}/ego-rec.tmp" "{{bin_dir}}/ego-rec"
@@ -64,50 +66,50 @@ hj-desk-perf:
 e2e-ego-recorder:
     node external/chrome-extensions/ego-recorder/e2e/run.mjs
 
-# Install the hc-team CLI (direct Rust Mach-O frontdoor + ultra-compact hc-teamd daemon + Node fallback)
-hc-team:
+# Install the hj-team CLI (direct Rust Mach-O frontdoor + ultra-compact hj-teamd daemon + Node fallback)
+hj-team:
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p "{{bin_dir}}"
-    chmod +x "$PWD/skills/hc-team/scripts/hc-team.mjs"
+    chmod +x "$PWD/skills/hj-team/scripts/hj-team.mjs"
     NODE_BIN="$(command -v node || true)"
-    if [ -z "$NODE_BIN" ]; then echo "node (>= 22) is required to install hc-team" >&2; exit 1; fi
+    if [ -z "$NODE_BIN" ]; then echo "node (>= 22) is required to install hj-team" >&2; exit 1; fi
     # Ask mise once here: its shim resolves the whole environment again on every call (about 30-60 ms).
     # The answer is the per-major path (installs/node/26/bin/node), so minor updates need no reinstall.
-    # If that major is removed, hc-team falls back to the shim at run time.
+    # If that major is removed, hj-team falls back to the shim at run time.
     FALLBACK_NODE_BIN="$(mise -C "$HOME" which node 2>/dev/null || true)"
     if [ ! -x "$FALLBACK_NODE_BIN" ]; then FALLBACK_NODE_BIN="$NODE_BIN"; fi
     if [ "$(uname -s)" = "Darwin" ]; then
       if ! command -v rustc >/dev/null 2>&1; then
-        echo "hc-team: rustc is required on Darwin to keep hc-teamd, hc-team-fast, and hc-team at the same revision" >&2
+        echo "hj-team: rustc is required on Darwin to keep hj-teamd, hj-team-fast, and hj-team at the same revision" >&2
         exit 1
       fi
-      # Refresh embedded MCP tool schema from hc-team-mcp.mjs before compiling hc-team frontdoor.
-      "$NODE_BIN" -e 'import("./skills/hc-team/scripts/hc-team-mcp.mjs").then(({MCP_TOOLS})=>require("node:fs").writeFileSync("skills/hc-team/scripts/hc_team_mcp_tools.json",JSON.stringify(MCP_TOOLS)))'
+      # Refresh embedded MCP tool schema from hj-team-mcp.mjs before compiling hj-team frontdoor.
+      "$NODE_BIN" -e 'import("./skills/hj-team/scripts/hj-team-mcp.mjs").then(({MCP_TOOLS})=>require("node:fs").writeFileSync("skills/hj-team/scripts/hj_team_mcp_tools.json",JSON.stringify(MCP_TOOLS)))'
 
       rustc --edition 2021 -C opt-level=z -C lto=fat -C codegen-units=1 -C panic=abort -C strip=symbols -lsqlite3 \
-        "$PWD/skills/hc-team/scripts/hc-teamd.rs" -o "{{bin_dir}}/hc-teamd.tmp"
-      chmod 755 "{{bin_dir}}/hc-teamd.tmp"
-      mv -f "{{bin_dir}}/hc-teamd.tmp" "{{bin_dir}}/hc-teamd"
+        "$PWD/skills/hj-team/scripts/hj-teamd.rs" -o "{{bin_dir}}/hj-teamd.tmp"
+      chmod 755 "{{bin_dir}}/hj-teamd.tmp"
+      mv -f "{{bin_dir}}/hj-teamd.tmp" "{{bin_dir}}/hj-teamd"
 
       rustc --edition 2021 -C opt-level=z -C lto=fat -C codegen-units=1 -C panic=abort -C strip=symbols \
-        "$PWD/skills/hc-team/scripts/hc-team-fast.rs" -o "{{bin_dir}}/hc-team-fast.tmp"
-      chmod 755 "{{bin_dir}}/hc-team-fast.tmp"
-      mv -f "{{bin_dir}}/hc-team-fast.tmp" "{{bin_dir}}/hc-team-fast"
+        "$PWD/skills/hj-team/scripts/hj-team-fast.rs" -o "{{bin_dir}}/hj-team-fast.tmp"
+      chmod 755 "{{bin_dir}}/hj-team-fast.tmp"
+      mv -f "{{bin_dir}}/hj-team-fast.tmp" "{{bin_dir}}/hj-team-fast"
 
-      HC_TEAM_BUILD_FALLBACK_SCRIPT="$PWD/skills/hc-team/scripts/hc-team.mjs" \
-      HC_TEAM_BUILD_NODE_BIN="$FALLBACK_NODE_BIN" \
+      HJ_TEAM_BUILD_FALLBACK_SCRIPT="$PWD/skills/hj-team/scripts/hj-team.mjs" \
+      HJ_TEAM_BUILD_NODE_BIN="$FALLBACK_NODE_BIN" \
         rustc --edition 2021 -C opt-level=z -C lto=fat -C codegen-units=1 -C panic=abort -C strip=symbols \
-        "$PWD/skills/hc-team/scripts/hc-team-fast.rs" -o "{{bin_dir}}/hc-team.tmp"
-      chmod 755 "{{bin_dir}}/hc-team.tmp"
-      mv -f "{{bin_dir}}/hc-team.tmp" "{{bin_dir}}/hc-team"
+        "$PWD/skills/hj-team/scripts/hj-team-fast.rs" -o "{{bin_dir}}/hj-team.tmp"
+      chmod 755 "{{bin_dir}}/hj-team.tmp"
+      mv -f "{{bin_dir}}/hj-team.tmp" "{{bin_dir}}/hj-team"
 
-      # Restart launchd hc-teamd daemon cleanly if installed so binary upgrades take effect immediately.
-      if launchctl print "gui/$(id -u)/com.hj.hc-teamd" >/dev/null 2>&1; then
-        launchctl kickstart -k "gui/$(id -u)/com.hj.hc-teamd" >/dev/null 2>&1 || true
+      # Restart launchd hj-teamd daemon cleanly if installed so binary upgrades take effect immediately.
+      if launchctl print "gui/$(id -u)/com.hj.hj-teamd" >/dev/null 2>&1; then
+        launchctl kickstart -k "gui/$(id -u)/com.hj.hj-teamd" >/dev/null 2>&1 || true
       fi
     else
-      cat > "{{bin_dir}}/hc-team.tmp" <<EOF
+      cat > "{{bin_dir}}/hj-team.tmp" <<EOF
     #!/usr/bin/env bash
     set -euo pipefail
     NODE_BIN="\$(command -v node 2>/dev/null || true)"
@@ -115,13 +117,13 @@ hc-team:
       NODE_BIN="$FALLBACK_NODE_BIN"
     fi
     if [ -z "\$NODE_BIN" ]; then
-      echo "hc-team: node not found; reinstall with \`just hc-team\`" >&2
+      echo "hj-team: node not found; reinstall with \`just hj-team\`" >&2
       exit 127
     fi
-    exec "\$NODE_BIN" "$PWD/skills/hc-team/scripts/hc-team.mjs" "\$@"
+    exec "\$NODE_BIN" "$PWD/skills/hj-team/scripts/hj-team.mjs" "\$@"
     EOF
-      chmod 755 "{{bin_dir}}/hc-team.tmp"
-      mv -f "{{bin_dir}}/hc-team.tmp" "{{bin_dir}}/hc-team"
+      chmod 755 "{{bin_dir}}/hj-team.tmp"
+      mv -f "{{bin_dir}}/hj-team.tmp" "{{bin_dir}}/hj-team"
     fi
 
 mod verify 'verify.just'
@@ -177,7 +179,7 @@ herdr-mods:
       if [ "$mod" = herdr/hj-team/ ]; then
         cmp -s herdr/hj-inbox/view.js "$dest/inbox-view.js" || cp -f herdr/hj-inbox/view.js "$dest/inbox-view.js"
         libs+=("--exclude=inbox-view.js")
-        cmp -s skills/hc-team/scripts/model-pool.mjs "$dest/model-pool.js" || cp -f skills/hc-team/scripts/model-pool.mjs "$dest/model-pool.js"
+        cmp -s skills/hj-team/scripts/model-pool.mjs "$dest/model-pool.js" || cp -f skills/hj-team/scripts/model-pool.mjs "$dest/model-pool.js"
         libs+=("--exclude=model-pool.js")
       fi
       rsync -a --delete --exclude=gpui-kit.d.ts --exclude=jsconfig.json "${libs[@]}" "$mod" "$dest/"

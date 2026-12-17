@@ -170,7 +170,7 @@ fn tickets_refresh_reloads_only_the_active_view_and_disables_while_loading(cx: &
     });
     assert_eq!(forge.0.load(std::sync::atomic::Ordering::Relaxed), forge_calls, "Tickets refresh cannot query the Forge");
     let unexpected: Vec<_> =
-        runner.commands()[commands..].iter().filter(|cmd| matches!(cmd.program.as_str(), "git" | "hc" | "hc-team")).map(|cmd| cmd.display()).collect();
+        runner.commands()[commands..].iter().filter(|cmd| matches!(cmd.program.as_str(), "git" | "hc" | "hj-team")).map(|cmd| cmd.display()).collect();
     assert!(unexpected.is_empty(), "Tickets refresh ran unexpected commands: {unexpected:#?}");
 }
 

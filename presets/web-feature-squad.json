@@ -3,7 +3,7 @@
   "id": "web-feature-squad",
   "version": 3,
   "name": "Web Feature Squad",
-  "description": "범용 웹 기능을 작은 슬라이스로 구현하고 브라우저 QA·코드 리뷰·성능 점검을 병렬 비동기로 돌릴 때. 기본: 프론트엔드 개발(implement), Web QA(browser-qa), 코드 리뷰어(deep-review). 선택: 성능 리뷰어(light-review), 디자이너(ux-ideate).",
+  "description": "범용 웹 기능을 작은 슬라이스로 구현하고 브라우저 QA·코드 리뷰·성능 점검을 병렬 비동기로 돌릴 때. 기본: 프론트엔드 개발(implement), Web QA(browser-qa), 코드 리뷰어(deep-review). 선택: 성능 리뷰어(light-review), 디자이너(ux-ideate), 시스템 루퍼(looper).",
   "poNotify": "digest",
   "peerDelivery": "mailbox",
   "hindsightWorkers": "off",
@@ -66,6 +66,21 @@
       "talksTo": ["dev", "web-qa"],
       "checkpoints": ["Describe the intended hierarchy, interaction states, and responsive behavior."],
       "instructions": "Specify the UI behavior and edge states for the feature. Share reviewable notes with dev and web-qa."
+    },
+    {
+      "id": "looper",
+      "title": "Team Lead (Looper) · System Optimizer",
+      "route": "looper",
+      "default": false,
+      "worktree": true,
+      "skills": ["looper"],
+      "tools": ["@project-checks"],
+      "talksTo": ["dev", "web-qa", "reviewer", "perf-reviewer", "designer"],
+      "checkpoints": [
+        "Eliminated the top measured bottleneck hands-on and verified before/after metrics on the same workload.",
+        "Encoded a permanent guardrail (check/lint/script/type/fact) and recorded keep/revert in the SIM ledger."
+      ],
+      "instructions": "Team Lead (Looper). Follow the `looper` skill in your isolated worktree: fix the #1 measured bottleneck hands-on, lock out regressions permanently, record measured SIM ledger deltas, and report wave/meta findings to the PO."
     }
   ]
 }

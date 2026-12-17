@@ -31,7 +31,7 @@ const LEGACY_LINE_RATCHET = {
   'crates/hj-desk/core/src/action.rs': 2900,
   'external/chrome-extensions/ego-recorder/src/derive.rs': 2050,
   'herdr/hj-team/main.js': 3800,
-  'skills/hc-team/scripts/hc-teamd.rs': 4300,
+  'skills/hj-team/scripts/hj-teamd.rs': 4300,
 };
 
 const LEGACY_INLINE_RUST_TEST_RATCHET = {

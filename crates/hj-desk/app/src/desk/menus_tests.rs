@@ -433,7 +433,7 @@ fn start_form_remembers_the_agent_and_none_disables_task(cx: &mut TestAppContext
     let backend = cx.read(|cx| desk.read(cx).session.as_ref().unwrap().backend.clone());
     assert_eq!(Config::load(&backend.config_path).unwrap().last_start_agent.as_deref(), Some("preset:bugfix-triage"));
     let commands = backend.demo_runner.as_ref().unwrap().commands();
-    let teams: Vec<_> = commands.iter().filter(|cmd| cmd.program == "hc-team").collect();
+    let teams: Vec<_> = commands.iter().filter(|cmd| cmd.program == "hj-team").collect();
     assert_eq!(teams.len(), 2, "one preset read per form, then one launch");
     assert_eq!(teams[0].args, ["preset", "list", "--json"]);
     assert_eq!(&teams[1].args[..4], ["launch", "bugfix-triage", "--no-parent", "--json"]);
@@ -538,7 +538,7 @@ fn start_team_picker_reaches_the_last_preset_with_the_keyboard(cx: &mut TestAppC
         assert_eq!(window.find("menu-field-team").checked(), Some(true));
     })
     .unwrap();
-    assert_eq!(runner.commands().iter().filter(|cmd| cmd.program == "hc-team").count(), 1);
+    assert_eq!(runner.commands().iter().filter(|cmd| cmd.program == "hj-team").count(), 1);
 }
 
 #[gpui_kit::test]
@@ -930,7 +930,7 @@ fn multi_start_dialog_submits_per_repo_answers_and_guards_presets(cx: &mut TestA
             assert_eq!(answers[key], value, "{key}");
         }
         let backend = &desk.session.as_ref().unwrap().backend;
-        assert!(backend.demo_runner.as_ref().unwrap().commands().iter().any(|cmd| cmd.program == "hc-team" && cmd.args[0] == "launch"));
+        assert!(backend.demo_runner.as_ref().unwrap().commands().iter().any(|cmd| cmd.program == "hj-team" && cmd.args[0] == "launch"));
     });
     assert_eq!(Config::load(&path).unwrap().last_start_repos["ABC"], ["pay", "shop"]);
 }

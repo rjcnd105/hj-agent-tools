@@ -69,11 +69,11 @@ test("Live needs identity, not merely the address; include unplaced agents but n
   assert.deepEqual([...identities.keys()], [liveKey]);
   assert.equal(identities.get(liveKey).status, "done");
   assert.equal(liveAuthors([], [remote], []).get("vps/t3@42").pane, null);
-  const titled = { ...author, state: "live", title: "ade-artifact 스킬로 checkout.txt 정리" };
+  const titled = { ...author, state: "live", title: "hj-artifact 스킬로 checkout.txt 정리" };
   const named = (agent) => liveAuthors([{ address: titled.address, pane: "p3", status: "done", ...agent }], [titled], []).get(authorKey(titled)).name;
   assert.equal(named({ tab_name: "작성자 A · 결제" }), "작성자 A · 결제", "the owner's tab name wins over the agent's own session title");
   assert.equal(named({ tab_name: "작성자 A · 결제", pane_name: "결제" }), "결제");
-  assert.equal(named({}), "ade-artifact 스킬로 checkout.txt 정리");
+  assert.equal(named({}), "hj-artifact 스킬로 checkout.txt 정리");
   assert.equal(authorKey({ ...remote, address: "t3" }), "vps/t3@42");
   const local = all[0];
   const reused = { ...local, id: "other", author: { ...author, created_ms: 41 } };
@@ -267,7 +267,7 @@ async function gridHarness() {
         state.options = options;
         return { start: () => state.starts++, stop: () => state.stops++, snapshot: () => state.snapshot };
       };`),
-    "./comment-delivery.js": data("export class CommentDelivery {} export const createDecisionDeliveries = () => ({ade:{},'hc-team':{}});") };
+    "./comment-delivery.js": data("export class CommentDelivery {} export const createDecisionDeliveries = () => ({ade:{},'hj-team':{}});") };
   const compile = url => data(readFileSync(url, "utf8").replace(/from "([^"]+)"/g, (_import, name) =>
     `from ${JSON.stringify(paths[name] ?? (name.startsWith("./")
       ? new URL(["./mod-config.js", "./shown.js"].includes(name) ? `../lib/${name.slice(2)}` : name, source).href
@@ -405,7 +405,7 @@ test("the report button updates Dock and toasts while hidden and keeps decision 
   const button = make(), cx = { notify() { assert.fail("no hidden repaint"); } };
   button.render(cx);
   assert.equal(state.starts, 1);
-  assert.notEqual(state.options.delivery.ade, state.options.delivery["hc-team"]);
+  assert.notEqual(state.options.delivery.ade, state.options.delivery["hj-team"]);
   state.options.onChange(snapshot, cx);
   state.options.onChange(snapshot, cx);
   assert.deepEqual(state.badges, ["2"]);

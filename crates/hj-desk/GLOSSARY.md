@@ -91,7 +91,7 @@ One program that Herdr runs and reports on. It is an **Agent** when it reports a
 _Avoid_: Pane, process, session, shell
 
 **Agent**:
-A coding agent at work in a **Worktree**. Herdr runs it and shows it; hj-desk asks for it and follows its status. A member of an hc-team run works for the **Agent** that leads it, so a **Ticket** offers only the leading **Agent**.
+A coding agent at work in a **Worktree**. Herdr runs it and shows it; hj-desk asks for it and follows its status. A member of an hj-team run works for the **Agent** that leads it, so a **Ticket** offers only the leading **Agent**.
 _Avoid_: Bot, assistant, worker, session
 
 **Server**:

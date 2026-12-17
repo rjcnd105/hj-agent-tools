@@ -78,7 +78,7 @@ fn ticket_second_comment_and_custom_request_start_a_team_without_tracker_writes(
     let offset = runner.commands().len();
     frame(cx, handle, |window, cx| window.click(SUBMIT, cx));
     frame(cx, handle, |window, _| assert!(window.try_find(FORM).is_none()));
-    let launch = command(&runner.commands()[offset..], "hc-team", "launch");
+    let launch = command(&runner.commands()[offset..], "hj-team", "launch");
     assert_eq!(&launch.args[..4], ["launch", "bugfix-triage", "--no-parent", "--json"]);
     let packet = launch.args[4].strip_prefix("--task=").unwrap();
     assert_eq!(packet, herdr::ticket_comment_context_packet(&before.0, &before.1, 1, "Explain the staging difference"));

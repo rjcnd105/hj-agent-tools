@@ -8,7 +8,7 @@ import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { dispatchToolCall } from '../skills/hc-team/scripts/hc-team-mcp.mjs';
+import { dispatchToolCall } from '../skills/hj-team/scripts/hj-team-mcp.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const ade = resolve(process.env.ADE_INBOX_TEST_BIN || join(root, 'crates/ade/target/debug/ade'));
@@ -36,10 +36,10 @@ function sandbox(t) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const store = join(dir, 'reports');
   symlinkSync(ade, join(dir, 'ade'));
-  const team = join(dir, 'hc-team');
+  const team = join(dir, 'hj-team');
   // An installed front door may point at a mise shim; the isolated HOME deliberately has no mise config.
-  const env = { HOME: dir, PATH: `${dir}:/usr/bin:/bin`, HC_TEAM_NODE_BIN: process.execPath,
-    HC_TEAM_NO_BROKER: '1', HC_TEAM_NO_LOGIN_SHELL: '1', ADE_STORE: store };
+  const env = { HOME: dir, PATH: `${dir}:/usr/bin:/bin`, HJ_TEAM_NODE_BIN: process.execPath,
+    HJ_TEAM_NO_BROKER: '1', HJ_TEAM_NO_LOGIN_SHELL: '1', ADE_STORE: store };
   const author = { address: 't101', created_ms: 123456, name: 'planner', state: 'live', cwd: dir, labels: {}, status: { app: 'pi', state: 'idle' } };
   const log = join(dir, 'sent.jsonl');
   writeFileSync(log, '');
@@ -56,9 +56,9 @@ else if (cmd === 'connect') {
   console.log('{}');
 } else process.exit(1);
 `, { mode: 0o755 });
-  if (process.env.HC_TEAM_INBOX_TEST_BIN) symlinkSync(resolve(process.env.HC_TEAM_INBOX_TEST_BIN), team);
-  else writeFileSync(team, `#!/bin/sh\nexec "${process.execPath}" "${join(root, 'skills/hc-team/scripts/hc-team.mjs')}" "$@"\n`, { mode: 0o755 });
-  const runDir = join(dir, '.local/state/hc-team/runs', run);
+  if (process.env.HJ_TEAM_INBOX_TEST_BIN) symlinkSync(resolve(process.env.HJ_TEAM_INBOX_TEST_BIN), team);
+  else writeFileSync(team, `#!/bin/sh\nexec "${process.execPath}" "${join(root, 'skills/hj-team/scripts/hj-team.mjs')}" "$@"\n`, { mode: 0o755 });
+  const runDir = join(dir, '.local/state/hj-team/runs', run);
   mkdirSync(runDir, { recursive: true });
   writeFileSync(join(runDir, 'meta.json'), JSON.stringify({ runId: run, parent: author.address, projectRoot: dir, presetId: 'example' }));
   const call = async (bin, args, asAuthor = false) => (await invoke(bin, args, {
@@ -105,7 +105,7 @@ export function setup(api) { ({ exec, home, shared, setShared, terminals, readTe
   const { createDecisionDeliveries } = await module('comment-delivery.js');
   const { createDecisionInbox } = await module('decision-inbox.js');
   const client = createDecisionInbox({ ...api,
-    locations: { ade: { cli: ade, store: box.store }, 'hc-team': { cli: box.team, store: 'hc-team', protocol: 'hc-team' } },
+    locations: { ade: { cli: ade, store: box.store }, 'hj-team': { cli: box.team, store: 'hj-team', protocol: 'hj-team' } },
     delivery: createDecisionDeliveries(),
   });
   const tasks = [];
@@ -217,13 +217,13 @@ test('two independent windows pick up a pending notice when the author becomes i
 });
 
 // Recreate durable crash boundaries without restarting the user's app or daemon.
-test('ADE and hc-team fence superseded answers and expired claims across two windows', { skip }, async t => {
+test('ADE and hj-team fence superseded answers and expired claims across two windows', { skip }, async t => {
   const box = sandbox(t);
   const report = await box.publish();
   const [card] = (await box.json(ade, 'decision', 'list')).cards;
   const key = `${report}:${card.report.block}`;
   await box.json(box.team, 'human', 'add', 'Choose', '--standalone');
-  const log = join(box.dir, '.local/state/hc-team/inbox/events.jsonl');
+  const log = join(box.dir, '.local/state/hj-team/inbox/events.jsonl');
   const ledgers = [
     {
       answer: (choice, ...flags) => box.json(ade, 'decision', 'answer', key, '--rev', card.rev, '--choice', choice, ...flags),
@@ -314,7 +314,7 @@ for (const phase of ['saved', 'claimed', 'expired', 'sent', 'reused address']) {
 }
 
 for (const scope of ['run', 'standalone']) {
-  test(`hc-team ${scope}: two windows race a choice, blank journal does not replay it`, { skip }, async t => {
+  test(`hj-team ${scope}: two windows race a choice, blank journal does not replay it`, { skip }, async t => {
     const box = sandbox(t);
     const question = { question: '첫 화면을 고르세요', reason: 'preference',
       options: [{ id: 'A', label: '목록' }, { id: 'B', label: '달력' }] };

@@ -10,7 +10,7 @@ const validAnswer = (a) => a && optionalText(a.choice) && optionalText(a.text) &
   (a.delivery === null || (a.delivery_id !== null && validDeliveryStatus(a.delivery)));
 
 function validCard(card) {
-  return card?.v === 1 && (card.owner === "ade" ? adeKey.test(card.key) : card.owner === "hc-team" && hcKey.test(card.key)) &&
+  return card?.v === 1 && (card.owner === "ade" ? adeKey.test(card.key) : card.owner === "hj-team" && hcKey.test(card.key)) &&
     ["decision", "action", "form"].includes(card.kind) && ["open", "answered", "dismissed", "done"].includes(card.state) &&
     ["hold", "proceed"].includes(card.while_pending) && text(card.rev) && text(card.question) &&
     Number.isSafeInteger(card.created_ms) && Number.isSafeInteger(card.updated_ms) &&
@@ -132,7 +132,7 @@ export function answerCommand(card, { choice, text: note, replace, dismiss = fal
   const { owner, key, rev } = card;
   if (card.missing || card.kind === "form") throw new Error("보고서에서 확인하세요.");
   const ade = owner === "ade";
-  if (!(ade ? adeKey.test(key) : owner === "hc-team" && hcKey.test(key))) throw new Error("Invalid decision key");
+  if (!(ade ? adeKey.test(key) : owner === "hj-team" && hcKey.test(key))) throw new Error("Invalid decision key");
   if (choice != null && !card.options.some(o => o.id === choice)) throw new Error("Invalid choice");
   if (!dismiss && card.kind === "decision" && choice == null && !text(note)) throw new Error("답변을 입력하세요.");
   const [, run, id] = key.split(":");

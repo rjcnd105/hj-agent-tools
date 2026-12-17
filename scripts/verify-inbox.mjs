@@ -4,7 +4,7 @@ import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writ
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { MCP_TOOLS } from '../skills/hc-team/scripts/hc-team-mcp.mjs';
+import { MCP_TOOLS } from '../skills/hj-team/scripts/hj-team-mcp.mjs';
 import { checkCases } from './inbox-evidence.mjs';
 
 process.chdir(fileURLToPath(new URL('../', import.meta.url)));
@@ -14,17 +14,17 @@ const scratch = mkdtempSync(join(tmpdir(), 'inbox-build-'));
 const result = { ok: false, node: process.version, platform: process.platform, builds: {}, staged: {}, tests: {} };
 const hash = file => createHash('sha256').update(readFileSync(file)).digest('hex');
 const required = [
-  'ADE and hc-team fence superseded answers and expired claims across two windows',
+  'ADE and hj-team fence superseded answers and expired claims across two windows',
   'one linked report, three windows, one durable answer and one notification',
   'MCP reads the report at the configured location, suppresses a later push, but does not finish the work',
   'two independent windows pick up a pending notice when the author becomes idle',
   ...['saved', 'claimed', 'expired', 'sent', 'reused address'].map(phase => 'report recovery with no journal after ' + phase),
-  ...['run', 'standalone'].map(scope => 'hc-team ' + scope + ': two windows race a choice, blank journal does not replay it'),
+  ...['run', 'standalone'].map(scope => 'hj-team ' + scope + ': two windows race a choice, blank journal does not replay it'),
 ];
 
 function run(name, bin, args, overrides = {}) {
   const env = { ...process.env };
-  for (const key of ['HC_TEAM_INBOX_TEST_BIN', 'HC_TEAM_FALLBACK_SCRIPT', 'ADE_INBOX_LEGACY_BIN', 'NODE_TEST_CONTEXT']) delete env[key];
+  for (const key of ['HJ_TEAM_INBOX_TEST_BIN', 'HJ_TEAM_FALLBACK_SCRIPT', 'ADE_INBOX_LEGACY_BIN', 'NODE_TEST_CONTEXT']) delete env[key];
   const log = join(out, name + '.log');
   const fd = openSync(log, 'wx', 0o600);
   try {
@@ -58,7 +58,7 @@ try {
     'hj-inbox/artifacts-settings.js': 'herdr/hj-artifacts/settings.js',
     'hj-inbox/artifact-links.js': 'herdr/hj-artifacts/links.js',
     'hj-team/inbox-view.js': 'herdr/hj-inbox/view.js',
-    'hj-team/model-pool.js': 'skills/hc-team/scripts/model-pool.mjs',
+    'hj-team/model-pool.js': 'skills/hj-team/scripts/model-pool.mjs',
     'hj-config/settings-hj-artifacts.js': 'herdr/hj-artifacts/settings.js',
   })) {
     const digest = hash(join(home, 'mods', dest));
@@ -70,17 +70,17 @@ try {
   result.staged['hj-config/settings-index.js'] = hash(registry);
 
   const suite = 'tests/decision-inbox.e2e.test.mjs';
-  const cli = resolve('skills/hc-team/scripts/hc-team.mjs');
+  const cli = resolve('skills/hj-team/scripts/hj-team.mjs');
   result.builds.cli = hash(cli);
   test('node', suite, required, { ADE_INBOX_TEST_BIN: ade });
   if (process.platform === 'darwin') {
-    const native = join(scratch, 'hc-team');
-    if (readFileSync('skills/hc-team/scripts/hc_team_mcp_tools.json', 'utf8') !== JSON.stringify(MCP_TOOLS))
+    const native = join(scratch, 'hj-team');
+    if (readFileSync('skills/hj-team/scripts/hj_team_mcp_tools.json', 'utf8') !== JSON.stringify(MCP_TOOLS))
       throw Error('stale embedded MCP tools');
-    run('build-hc-team', 'rustc', ['--edition', '2021', 'skills/hc-team/scripts/hc-team-fast.rs', '-o', native],
-      { HC_TEAM_BUILD_NODE_BIN: process.execPath, HC_TEAM_BUILD_FALLBACK_SCRIPT: cli });
+    run('build-hj-team', 'rustc', ['--edition', '2021', 'skills/hj-team/scripts/hj-team-fast.rs', '-o', native],
+      { HJ_TEAM_BUILD_NODE_BIN: process.execPath, HJ_TEAM_BUILD_FALLBACK_SCRIPT: cli });
     result.builds.native = hash(native);
-    test('native', suite, required, { ADE_INBOX_TEST_BIN: ade, HC_TEAM_INBOX_TEST_BIN: native });
+    test('native', suite, required, { ADE_INBOX_TEST_BIN: ade, HJ_TEAM_INBOX_TEST_BIN: native });
   }
   test('recovery', 'tests/herdr-mods/hj-artifacts-delivery.test.mjs',
     ['M13 × M14: every persisted cut resumes from the ADE ledger'], { ADE_DELIVERY_TEST_BIN: ade });

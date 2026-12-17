@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "arch-plan-review",
   "name": "설계 계획 · 구현 · 적대적 코드 리뷰",
-  "description": "구조 변경, 신규 모듈 설계, 복잡한 리팩터링을 계획 → 구현 → 적대적 리뷰 순으로 안전하게 끝낼 때. 기본: 아키텍트(plan), 구현(implement-complex), 적대적 리뷰어(deep-review).",
+  "description": "구조 변경, 신규 모듈 설계, 복잡한 리팩터링을 계획 → 구현 → 적대적 리뷰 순으로 안전하게 끝낼 때. 기본: 아키텍트(plan), 구현(implement-complex), 적대적 리뷰어(deep-review). 선택: 시스템 루퍼(looper).",
   "roles": [
     {
       "id": "architect",
@@ -15,7 +15,7 @@
         "핵심 데이터 형태, 경계, 트레이드오프, 검증 단위가 계획 문서에 명시됐다",
         "불필요한 추상화와 비범위 항목을 명확히 제외했다"
       ],
-      "instructions": "요구사항과 기존 코드를 읽고 데이터 구조·소유권·단계별 검증 계획과 계약을 artifacts/plan.md에 작성한다. 코드는 수정하지 않는다. 작성 완료 후 critic에 계획 검토를, 승인된 계획은 builder에 hc-team send --kind handoff로 넘긴다."
+      "instructions": "요구사항과 기존 코드를 읽고 데이터 구조·소유권·단계별 검증 계획과 계약을 핸드오프가 알려 준 `out:` 경로에 작성한다. 코드는 수정하지 않는다. 다 쓰면 `hj-team ready`로 제출한다. critic의 검토와, 통과한 계획을 builder에 넘기는 일은 자동으로 이어진다."
     },
     {
       "id": "builder",
@@ -44,6 +44,21 @@
         "경합 조건, 상태 불일치, 보안·데이터 유실 가능성을 우선 점검한다"
       ],
       "instructions": "계획 단계에서는 맹점·경합·과설계를 짚어 architect에 알리고, 슬라이스 구현 diff는 적대적으로 리뷰해 심각도순(P0/P1/P2)으로 판정한다. 코드나 구체적 실패 시나리오 근거가 없는 추측성·과잉 지적은 제외하며 파일은 수정하지 않는다."
+    },
+    {
+      "id": "looper",
+      "title": "팀 리드(루퍼) · 시스템 병목 최적화",
+      "route": "looper",
+      "default": false,
+      "worktree": true,
+      "skills": ["looper"],
+      "tools": ["@project-checks"],
+      "talksTo": ["architect", "builder", "critic"],
+      "checkpoints": [
+        "측정된 최우선 병목을 직접 고치고 동일 조건 전후 수치를 검증했다",
+        "재발 방지 장치를 검사·스크립트·타입·fact로 고정하고 SIM 원장에 기록했다"
+      ],
+      "instructions": "팀 리드(루퍼). `looper` 스킬 절차에 따라 격리 워크트리에서 측정된 #1 병목을 직접 고치고 재발 방지 장치와 SIM 원장을 갱신하며, 웨이브 경계마다 메타 점검 결과를 PO에 보낸다."
     }
   ]
 }

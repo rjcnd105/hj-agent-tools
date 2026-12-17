@@ -191,16 +191,19 @@ export function wouldCreateAfterCycle(roles = [], roleId, targetId) {
   return Boolean(findAfterCycle(simulated));
 }
 
-// Mirrors hc-team's isReportRole: the CLI hands a live report role every finished slice.
+// Mirrors hj-team's isReportRole: the CLI hands a live report role every finished slice.
 export const isReportRole = role => Boolean(role) && !role.verify && (role.route === "report" || String(role.id ?? "").trim() === "reporter");
 
-// Mirrors hc-team's defaultWorkflow (the CLI applies it to the launched roles): read-only roles that
+// Mirrors hj-team's isLooperRole: continuous bottleneck optimizer running alongside the team.
+export const isLooperRole = role => Boolean(role) && !role.verify && (role.route === "looper" || String(role.id ?? "").trim() === "looper");
+
+// Mirrors hj-team's defaultWorkflow (the CLI applies it to the launched roles): read-only roles that
 // no `after`, review, or bundle connects form the analysis stage, in preset order. New work starts at
 // the first (`head`), or the stage follows a read-only pipeline lead; each passes its result to the
 // next, and the last returns to the PO, who splits it into slices for the `entry` roles.
 export function describeIntake(roles = []) {
   const g = presetRoleGraph(roles);
-  const work = g.workRoles.filter(r => !isReportRole(r));
+  const work = g.workRoles.filter(r => !isReportRole(r) && !isLooperRole(r));
   const intake = work.filter(r => {
     const id = r.id.trim();
     return r.readOnly && !r.adhoc && !r.paired && !g.upstreamOf(id).length && !g.downstreamOf(id).length && !g.reviewersOf(id).length;
@@ -243,14 +246,16 @@ export function describeFlow(roles = []) {
       }
     }
   }
-  const workRoles = clean.filter(r => !r.verify && !isReportRole(r));
+  const workRoles = clean.filter(r => !r.verify && !isReportRole(r) && !isLooperRole(r));
   const reporters = clean.filter(isReportRole).map(r => ({ id: r.id.trim(), default: r.default !== false }));
+  const loopers = clean.filter(isLooperRole).map(r => ({ id: r.id.trim(), default: r.default !== false }));
   const reviewersOf = id => {
     const spec = byId.get(id);
     return clean
       .filter(r => r.verify && r.id.trim() !== id)
       .filter(r => {
         const list = eff(r);
+        if (isLooperRole(spec)) return list.includes(id);
         return list.length > 0 ? list.includes(id) : !spec?.readOnly;
       })
       .map(r => ({ id: r.id.trim(), default: r.default !== false, paired: Boolean(r.paired) }));
@@ -299,7 +304,7 @@ export function describeFlow(roles = []) {
     leads: stage.leads,
     steps: stage.intake.map((id, i) => ({ id, default: byId.get(id)?.default !== false, reviewers: [], arrow: i < stage.intake.length - 1 ? "→" : null })),
   };
-  return { chains, loose: loose.filter(l => !stage.intake.includes(l.id)), intake, reporters, errors };
+  return { chains, loose: loose.filter(l => !stage.intake.includes(l.id)), intake, reporters, ...(loopers.length ? { loopers } : {}), errors };
 }
 
 export function describeRoleFlowSentence(role, roles = []) {
@@ -310,6 +315,9 @@ export function describeRoleFlowSentence(role, roles = []) {
   const eff = r => (r?.after ?? []).filter(x => allIds.has(x) && x !== r.id.trim());
   if (isReportRole(role)) {
     return "끝난 슬라이스(검토 통과 또는 검토 없는 ready)를 자동으로 받아 run 보고서를 갱신하고 링크를 PO에 돌려줍니다.";
+  }
+  if (isLooperRole(role)) {
+    return "런 상태·텔레메트리·체크를 반복 스캔해 병목을 직접 고치고 재발 방지 장치와 SIM 원장을 갱신합니다.";
   }
   if (role?.verify) {
     const targets = eff(role).filter(x => !byId.get(x)?.verify);
@@ -342,7 +350,7 @@ export function describeRoleFlowSentence(role, roles = []) {
     const list = eff(r);
     return list.length > 0 ? list.includes(id) : !role?.readOnly;
   })()).map(r => r.id.trim());
-  const downs = clean.filter(r => !r.verify && !isReportRole(r) && r.id.trim() !== id && eff(r).includes(id)).map(r => r.id.trim());
+  const downs = clean.filter(r => !r.verify && !isReportRole(r) && !isLooperRole(r) && r.id.trim() !== id && eff(r).includes(id)).map(r => r.id.trim());
   const stage = describeIntake(clean);
   const at = stage.intake.indexOf(id);
   if (at >= 0) {
@@ -394,16 +402,17 @@ export function presetRoleGraph(roles = []) {
     const spec = byId.get(id);
     return verifyRoles.filter(r => {
       const list = eff(r);
+      if (isLooperRole(spec)) return list.includes(id);
       return list.length > 0 ? list.includes(id) : !spec?.readOnly;
     }).map(r => r.id.trim());
   };
   const reviewedBy = rev => {
     const list = eff(rev).filter(id => !byId.get(id)?.verify);
     if (list.length > 0) return list;
-    return workRoles.filter(w => !w.readOnly).map(w => w.id.trim());
+    return workRoles.filter(w => !w.readOnly && !isLooperRole(w)).map(w => w.id.trim());
   };
   const upstreamOf = id => eff(byId.get(id)).filter(dep => !byId.get(dep)?.verify);
-  const downstreamOf = id => workRoles.filter(w => !isReportRole(w) && w.id.trim() !== id && upstreamOf(w.id.trim()).includes(id)).map(w => w.id.trim());
+  const downstreamOf = id => workRoles.filter(w => !isReportRole(w) && !isLooperRole(w) && w.id.trim() !== id && upstreamOf(w.id.trim()).includes(id)).map(w => w.id.trim());
   return { clean, byId, workRoles, verifyRoles, reviewersOf, reviewedBy, upstreamOf, downstreamOf };
 }
 
@@ -565,8 +574,9 @@ export function presetToFlowGraph(preset) {
   const inStage = new Set(stage.intake);
   const lastStage = stage.head ? stage.intake.at(-1) : null;
   const reporters = g.workRoles.filter(isReportRole);
-  const pipeline = g.workRoles.filter(r => !isReportRole(r) && !inStage.has(r.id.trim()) && isPipeline(r.id.trim()));
-  const loose = g.workRoles.filter(r => !isReportRole(r) && !inStage.has(r.id.trim()) && !isPipeline(r.id.trim()));
+  const loopers = g.workRoles.filter(isLooperRole);
+  const pipeline = g.workRoles.filter(r => !isReportRole(r) && !isLooperRole(r) && !inStage.has(r.id.trim()) && isPipeline(r.id.trim()));
+  const loose = g.workRoles.filter(r => !isReportRole(r) && !isLooperRole(r) && !inStage.has(r.id.trim()) && !isPipeline(r.id.trim()));
   const chainByRoot = new Map(paired.chains.map(ch => [ch.rootId, ch]));
   const bundleByRoot = new Map(peerBundles.bundles.map(b => [b.rootId, b]));
   for (const role of pipeline) {
@@ -676,6 +686,9 @@ export function presetToFlowGraph(preset) {
   for (const role of reporters) {
     add(role.id.trim(), { band: 2, data: { kind: "report", role } });
   }
+  for (const role of loopers) {
+    add(role.id.trim(), { band: 2, ...(role.scalable ? { stack: true } : {}), data: { kind: "looper", role } });
+  }
   const inPipeline = new Set(pipeline.map(r => r.id.trim()));
   for (const role of pipeline) {
     const id = role.id.trim();
@@ -737,6 +750,13 @@ export function presetToFlowGraph(preset) {
     edges.push({
       id: `report>${id}`, from: FLOW_PO, to: id,
       rank: false, data: { kind: "report", label: "끝난 슬라이스 자동 보고" },
+    });
+  }
+  for (const role of loopers) {
+    const id = role.id.trim();
+    edges.push({
+      id: `looper>${id}`, from: FLOW_PO, to: id,
+      rank: false, data: { kind: "looper", label: "상시 병목 측정·최적화 루프" },
     });
   }
   return { nodes, edges, groups: [], lanes, errors };

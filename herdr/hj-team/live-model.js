@@ -287,8 +287,13 @@ export function collectSubDescendants(rootAddrs, allTerminals = []) {
   return out;
 }
 
+export function formatFailNote({ by, summary, failCount }, { compact = false } = {}) {
+  const more = failCount > 1 ? ` +${failCount - 1}` : "";
+  return `✗ ${by}${more}${!compact && summary ? ` "${summary}"` : ""}`;
+}
+
 /**
- * Live operations map for one PO: a framed region per hc-team run (structure from the preset,
+ * Live operations map for one PO: a framed region per hj-team run (structure from the preset,
  * color from terminals and events.jsonl slices), plus a SUB-AGENTS · DIRECT region for the PO's
  * own child agents, servers and scripts. Reads only what it is given; `now` dates the "정체?" check.
  */
@@ -568,7 +573,7 @@ export function parentRunsToFlowGraph({ parent, parentTerm = null, runs = [], su
       );
       const isVerifierView = Boolean(template?.verify) || (mine.length === 0 && revHist.length > 0);
       let metric = needs && current?.phase === "needs-human" ? "⏸ 확인 필요"
-        : fixing && current?.failNote ? `✗ ${current.failNote.by}`
+        : fixing && current?.failNote ? formatFailNote(current.failNote, { compact: true })
           : current ? sliceTag(current)
             : reviewingNow ? `${sliceTag(reviewingNow)}${reviewingList.length > 1 ? ` +${reviewingList.length - 1}` : ""}` : null;
       if (!metric && isVerifierView && revHist.length > 0) {
@@ -618,7 +623,7 @@ export function parentRunsToFlowGraph({ parent, parentTerm = null, runs = [], su
         dock.push({ id: inst.nodeId, status: "blocked", title: entry.id, tag: `#${runId}`, text: "정체? (2분+ 무응답)", rank: 0.5 });
       } else if (fixing) {
         dock.push({ id: inst.nodeId, status: termStatus(entry.status) === "working" ? "working" : "error", title: entry.id, tag: `#${runId}`,
-          text: current?.failNote ? `✗ ${current.failNote.by}${current.failNote.summary ? ` "${current.failNote.summary}"` : ""}` : "수정 중", rank: 1 });
+          text: current?.failNote ? formatFailNote(current.failNote) : "수정 중", rank: 1 });
       } else if (status === "working") {
         dock.push({ id: inst.nodeId, status, title: entry.id, tag: `#${runId}`, text: activity ?? phase ?? "", rank: 2 });
       }

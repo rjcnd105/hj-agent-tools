@@ -31,7 +31,7 @@ function liveAgents(card) {
 function questionAgent(card) {
   const { run, from } = card.source;
   const agents = liveAgents(card);
-  if (card.owner !== "hc-team" || !run || !from || from === "parent") {
+  if (card.owner !== "hj-team" || !run || !from || from === "parent") {
     return recipientFor(card, agents)?.recipient;
   }
   const matches = agents.filter(term => term.labels?.["hc.team.run"] === run &&

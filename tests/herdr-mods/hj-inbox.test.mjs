@@ -101,7 +101,7 @@ async function windowFor(initial = cards, props = { role: "inbox", overlay: "win
         sync() {}, read: () => ({}), stop() {}, send(...args) { outputs.push(args); },
         async sendAndWait(...args) { outputs.push(args); },
       });
-      return { ade: make(), "hc-team": make() };
+      return { ade: make(), "hj-team": make() };
     },
     async exec(bin, argv) {
       calls.push([bin, ...argv]);
@@ -113,8 +113,8 @@ async function windowFor(initial = cards, props = { role: "inbox", overlay: "win
           file.endsWith("/executable.md") ? "Regular File|100755" : "Regular File|100644" };
       }
       if (bin === "/usr/bin/open") return { code: 0 };
-      if (bin === "which") return { code: 0, stdout: "/hc-team" };
-      const owner = bin === "/ade" ? "ade" : "hc-team";
+      if (bin === "which") return { code: 0, stdout: "/hj-team" };
+      const owner = bin === "/ade" ? "ade" : "hj-team";
       const args = bin === "/ade" ? argv.slice(2) : argv;
       if (args[1] === "list") return { code: 0, stdout: JSON.stringify({ v: 1, cards: data.filter(c => c.owner === owner) }) };
       if (failure) return { code: 1, stderr: failure };
@@ -174,7 +174,7 @@ test("keyboard and pointer share a preview; Enter answers once and advances with
   const ui = await windowFor([ade, proceed, action]);
   assert.ok(ui.focus() > 0);
   assert.equal(ui.inbox.cursor, ade.key);
-  assert.deepEqual(ui.adopters, ["/reports", "hc-team", "/reports", "hc-team"]);
+  assert.deepEqual(ui.adopters, ["/reports", "hj-team", "/reports", "hj-team"]);
   assert.equal(ui.calls.length, 5);
   for (let i = 0; i < 10; i++) ui.render();
   ui.key("j");

@@ -170,7 +170,7 @@ fn command_phase(cmd: &Cmd) -> &'static str {
         ("hc", "run", _) => "Starting Server",
         ("hc", "send", _) => "Sending message",
         ("hc", "kill", _) => "Stopping Terminal",
-        ("hc-team", "launch", _) => "Starting Agent",
+        ("hj-team", "launch", _) => "Starting Agent",
         ("hc" | "herdr-app", _, _) => "Opening Herdr",
         ("pbcopy", _, _) => "Copying",
         ("open", _, _) => "Opening",
@@ -630,11 +630,11 @@ pub(crate) fn start_preset_in(
     task: &str,
     warnings: &mut Vec<String>,
 ) -> Result<String> {
-    let cmd = Cmd::new("hc-team")
+    let cmd = Cmd::new("hj-team")
         .args(["launch", preset, "--no-parent", "--json"])
         .arg(format!("--task={task}"))
         .cwd(cwd)
-        .display_as(format!("start hc-team preset {preset}"))
+        .display_as(format!("start hj-team preset {preset}"))
         .private_output();
     let output = runner.run_action(&cmd)?;
     // The launcher may return exit 0 with only some tasks delivered, or exit 1
@@ -642,10 +642,10 @@ pub(crate) fn start_preset_in(
     let launch: PresetLaunch = match serde_json::from_str(&output.stdout) {
         Ok(launch) => launch,
         Err(_) if output.code != 0 => return output.ok(),
-        Err(error) => return Err(error).context("Could not read the hc-team launch result; roles may already be running"),
+        Err(error) => return Err(error).context("Could not read the hj-team launch result; roles may already be running"),
     };
     let PresetLaunch { run_id, roles } = launch;
-    ensure!(!roles.is_empty(), "hc-team run {run_id} returned no roles");
+    ensure!(!roles.is_empty(), "hj-team run {run_id} returned no roles");
     let herdr_space = match space.resolve(runner, repo, repo_name, cwd) {
         Ok(space) => space,
         Err(error) => {
@@ -658,14 +658,14 @@ pub(crate) fn start_preset_in(
         if let Some(address) = role.address()
             && let Err(error) = herdr::label_preset_terminal(runner, address, item, herdr_space)
         {
-            warnings.push(format!("Could not label hc-team role {} ({address}): {error:#}", role.id));
+            warnings.push(format!("Could not label hj-team role {} ({address}): {error:#}", role.id));
         }
         if let Some(error) = role.delivery_error() {
             failures.push(format!("{}: {error}", role.id));
         }
     }
     if !failures.is_empty() {
-        bail!("hc-team run {run_id}: task started in {}/{} roles\n{}", roles.len() - failures.len(), roles.len(), failures.join("\n"));
+        bail!("hj-team run {run_id}: task started in {}/{} roles\n{}", roles.len() - failures.len(), roles.len(), failures.join("\n"));
     }
     output.ok()
 }

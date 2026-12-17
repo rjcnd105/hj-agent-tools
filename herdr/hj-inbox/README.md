@@ -2,11 +2,11 @@
 
 **요청함** collects every decision that waits for you: questions agents queued with `team_human`, in a run or not, and `::decision` and `::form` blocks in ADE reports. Answer in the inbox, the report viewer or the team flow window; all three show the same answer, and the agent gets it once.
 
-The inbox needs current `ade` and `hc-team` commands as well as the mod. From the repository root:
+The inbox needs current `ade` and `hj-team` commands as well as the mod. From the repository root:
 
 ```sh
 just build       # ade and the other tools in this repository (needs cargo and bun)
-just hc-team     # the hc-team CLI and daemon
+just hj-team     # the hj-team CLI and daemon
 just herdr-mods  # all hj-* mods; a running Herdr loads them at once
 ```
 
@@ -95,16 +95,16 @@ An answer is saved even when its agent has ended. Open **전달 대기** and do 
 
 One open screen at a time (the 요청함 button or window, the 보고서 button, or a team screen) watches the stores and finishes deliveries left over from earlier; the others reload when it signals a change. When it closes, another takes over within 30 seconds. If Herdr closes before delivery, the next of these screens finishes it from the saved answer. Several open screens still send once. The one exception is a message that was sent but whose receipt was never recorded, for example because Herdr stopped in between: the agent can then get the same message twice, with the same `Decision:` id.
 
-The inbox reads the ADE store and the `ade` path from the 보고서 settings and finds `hc-team` on `PATH` or in `~/.local/bin`. If one of them fails, its last cards stay on screen with an error line, and the other keeps working.
+The inbox reads the ADE store and the `ade` path from the 보고서 settings and finds `hj-team` on `PATH` or in `~/.local/bin`. If one of them fails, its last cards stay on screen with an error line, and the other keeps working.
 
-Card format and delivery rules: [contracts §5](../../skills/hc-team/references/contracts.md#5-decision-card-v1).
+Card format and delivery rules: [contracts §5](../../skills/hj-team/references/contracts.md#5-decision-card-v1).
 
 ## QA
 
 ```sh
 node --test tests/herdr-mods/hj-inbox.test.mjs tests/herdr-mods/decision-*.test.mjs
 
-# End to end, with a real ade, the hc-team script and a fake hc in temporary folders
+# End to end, with a real ade, the hj-team script and a fake hc in temporary folders
 cargo build --locked --manifest-path crates/ade/Cargo.toml
 node --test tests/decision-inbox.e2e.test.mjs
 

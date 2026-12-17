@@ -111,7 +111,7 @@ async function pollServers(cx, force = false) {
     // Pass it so the scanner doesn't filter out detached listeners we can place.
     const folders = spaces().filter((s) => !s.machine && s.folder).map((s) => s.folder);
     if (folders.length) args.push("--spaces", JSON.stringify([...new Set(folders)]));
-    const commands = ["hc-team", `${home()}/.local/bin/hc-team`];
+    const commands = ["hj-team", `${home()}/.local/bin/hj-team`];
     for (const command of commands) {
       let stdout, next;
       try {

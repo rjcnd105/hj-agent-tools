@@ -382,7 +382,7 @@ test("resolveParentAgent finds direct agent, walks up through server terminals, 
   assert.equal(resolveParentAgent(null, all, agentList), null);
 });
 
-test("buildStopServerPlan never kills an agent process, kills dedicated hc-team server terminals, and builds minimal notices", () => {
+test("buildStopServerPlan never kills an agent process, kills dedicated hj-team server terminals, and builds minimal notices", () => {
   const all = [
     terminal("t260", { pid: 71095, program: { agent: true, name: "Claude Code" } }),
     terminal("t-srv", { pid: 72000, parent: "t260", labels: { "hc.team.server": "web" } }),
@@ -409,7 +409,7 @@ test("buildStopServerPlan never kills an agent process, kills dedicated hc-team 
   );
   assert.equal(samePidAsAgent.kill, null);
 
-  // Dedicated hc-team server terminal directly parented by t260: kill terminal, mark hc send redundant.
+  // Dedicated hj-team server terminal directly parented by t260: kill terminal, mark hc send redundant.
   const dedicated = buildStopServerPlan(
     { ownerAddr: "t-srv", srv: server(3000, { pid: 72005 }) },
     { agents: agentList, terminals: all },
@@ -418,7 +418,7 @@ test("buildStopServerPlan never kills an agent process, kills dedicated hc-team 
   assert.equal(dedicated.parentAgent, "t260");
   assert.equal(dedicated.redundantHcSend, true);
 
-  // Reparented hc-team server terminal: parentAgent differs from process parent, so fallback send is not redundant.
+  // Reparented hj-team server terminal: parentAgent differs from process parent, so fallback send is not redundant.
   const reparented = buildStopServerPlan(
     { ownerAddr: "t-reparented", srv: server(3001, { pid: 72105 }) },
     { agents: agentList, terminals: all },

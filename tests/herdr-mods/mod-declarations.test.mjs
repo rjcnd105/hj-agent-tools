@@ -32,10 +32,10 @@ const fixtures = {
   "hj-agents": {
     defaults: { serversEnabled: true },
     valid: [
-      { serverPollMs: "5000.8", serverRefreshMs: 750, narrowSidebarPx: 44, serversEnabled: false, hcTeamBin: " ~/bin/hc-team " },
+      { serverPollMs: "5000.8", serverRefreshMs: 750, narrowSidebarPx: 44, serversEnabled: false, hjTeamBin: " ~/bin/hj-team " },
       { serversEnabled: false },
     ],
-    invalid: { serverPollMs: 1999.9, serverRefreshMs: "fast", narrowSidebarPx: 43, serversEnabled: "false", hcTeamBin: "   " },
+    invalid: { serverPollMs: 1999.9, serverRefreshMs: "fast", narrowSidebarPx: 43, serversEnabled: "false", hjTeamBin: "   " },
     globalOnly: [],
   },
   "hj-changes": {
@@ -85,13 +85,13 @@ const fixtures = {
   },
   "hj-team": {
     file: "_config.json",
-    envVars: ["HERDR_MOD_HJ_TEAM_DIR", "HC_TEAM_PRESETS_DIR"],
+    envVars: ["HERDR_MOD_HJ_TEAM_DIR", "HJ_TEAM_PRESETS_DIR"],
     defaults: {},
     valid: [
-      { hcTeamBin: " ~/bin/hc-team ", presetTimeoutMs: "1000.9", stopTimeoutMs: 5120, launchTimeoutMs: 11000, visiblePresetRows: "18.9" },
+      { hjTeamBin: " ~/bin/hj-team ", presetTimeoutMs: "1000.9", stopTimeoutMs: 5120, launchTimeoutMs: 11000, visiblePresetRows: "18.9" },
       {},
     ],
-    invalid: { hcTeamBin: "   ", presetTimeoutMs: "fast", stopTimeoutMs: 4999, launchTimeoutMs: 9999, visiblePresetRows: 0.9 },
+    invalid: { hjTeamBin: "   ", presetTimeoutMs: "fast", stopTimeoutMs: 4999, launchTimeoutMs: 9999, visiblePresetRows: 0.9 },
     globalOnly: [],
   },
   "hj-usage": {

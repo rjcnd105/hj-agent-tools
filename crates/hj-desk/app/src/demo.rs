@@ -451,7 +451,7 @@ impl Runner for DemoRunner {
         {
             return Ok(output);
         }
-        if cmd.program == "hc-team" {
+        if cmd.program == "hj-team" {
             let args: Vec<_> = cmd.args.iter().map(String::as_str).collect();
             let stdout = match args.as_slice() {
                 ["preset", "list", "--json"] => {
@@ -479,7 +479,7 @@ impl Runner for DemoRunner {
                     );
                     json!({"runId":run_id,"roles":[{"id":"dev","address":address,"sent":true,"started":true,"reason":null}]})
                 }
-                _ => bail!("unknown demo hc-team command"),
+                _ => bail!("unknown demo hj-team command"),
             };
             return Ok(Output { code: 0, stdout: stdout.to_string(), stderr: String::new() });
         }

@@ -230,7 +230,7 @@ fn korean_warnings_do_not_block_publish() {
 
 #[test]
 fn spec_example_has_no_errors() {
-    let spec = include_str!("../../../skills/ade-artifact/SPEC.md");
+    let spec = include_str!("../../../skills/hj-artifact/SPEC.md");
     let (_, rest) = spec.split_once("## Example\n```\n").unwrap();
     let (example, _) = rest.split_once("\n```").unwrap();
     let temp = tempfile::tempdir().unwrap();

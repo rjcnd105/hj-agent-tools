@@ -842,8 +842,8 @@ test("explicit retry sends the existing unclaimed form to the chosen agent, with
       return { code: 0, stdout: JSON.stringify(result) };
     },
     shared: () => ({}), terminals: () => [],
-    delivery: { ade: owner, "hc-team": owner },
-    locations: { ade: h.opts.location, "hc-team": { cli: "hc-team", store: "hc-team" } },
+    delivery: { ade: owner, "hj-team": owner },
+    locations: { ade: h.opts.location, "hj-team": { cli: "hj-team", store: "hj-team" } },
   });
   const v = new Viewer({ id: model.id }, { width: 1000, height: 700 }, { ...h.opts, inbox });
   v.data = { model };
@@ -908,8 +908,8 @@ test("viewer uses the common CLI client for replacement and delivers a submitted
       return { code: 0, stdout: JSON.stringify(result) };
     },
     shared: () => ({}), terminals: () => [{ ...specimen.recipient, state: "live" }],
-    delivery: { ade: owner, "hc-team": owner },
-    locations: { ade: h.opts.location, "hc-team": { cli: "hc-team", store: "hc-team" } },
+    delivery: { ade: owner, "hj-team": owner },
+    locations: { ade: h.opts.location, "hj-team": { cli: "hj-team", store: "hj-team" } },
   });
   const viewer = new Viewer({ id: model.id }, { width: 1000, height: 700 }, { ...h.opts, inbox });
   viewer.data = { model };

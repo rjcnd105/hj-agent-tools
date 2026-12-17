@@ -23,12 +23,12 @@ async function harness(t, terminal = "solo-1") {
     async start(reason) { await h.emit("session_start", { reason }); },
     hookCalls() { return calls.filter(call => call.args[0] === "human"); },
   };
-  const vars = { HOME: home, HC_TERMINAL_ID: terminal, HC_TEAM_RUN_ID: "", HC_TEAM_ROLE: "" };
+  const vars = { HOME: home, HC_TERMINAL_ID: terminal, HJ_TEAM_RUN_ID: "", HJ_TEAM_ROLE: "" };
   const saved = Object.keys(vars).map(key => [key, process.env[key]]);
   try {
     Object.assign(process.env, vars);
     assert.equal(homedir(), home, "never register notice markers under the real HOME");
-    const { default: register } = await import(`../extensions/hc-team-po.ts?home=${encodeURIComponent(home)}`);
+    const { default: register } = await import(`../extensions/hj-team-po.ts?home=${encodeURIComponent(home)}`);
     register({
       on(type, callback) { assert.ok(!handlers.has(type)); handlers.set(type, callback); },
       async exec(bin, args, options) {
@@ -66,7 +66,7 @@ test("Pi restores a standalone Herdr session once per lifecycle, not per prompt 
     }
     assert.equal(h.hookCalls().length, index + 1);
     const { bin, args, options } = h.hookCalls().at(-1);
-    assert.equal(bin, "hc-team");
+    assert.equal(bin, "hj-team");
     assert.deepEqual(args, ["human", "hook", "--hook", "plain"]);
     assert.equal(options.cwd, h.ctx.cwd);
     assert.ok(options.timeout > 0 && options.timeout <= 10000);
@@ -138,7 +138,7 @@ test("PO brief caching and one-shot file notices remain independent of decision 
   writeFileSync(queue, '{"text":"latest"}\n');
   const sections = { other: "preserve" };
   await h.emit("before_agent_start", { systemPromptOptions: { sections } });
-  assert.deepEqual(sections, { other: "preserve", hc_team_po: "PO anchor", herdr_notices: "latest" });
+  assert.deepEqual(sections, { other: "preserve", hj_team_po: "PO anchor", herdr_notices: "latest" });
   assert.ok(!existsSync(queue));
   assert.deepEqual(await h.request(), history);
   const plain = await h.emit("before_agent_start", { systemPrompt: "base" });
