@@ -412,13 +412,14 @@ export class InboxView {
     return row.child(h_flex().h(1).my(3).bg(t.border)).child(button("cancel", "취소", cx => this.cancel(cx), "x", "Esc"));
   }
 
-  render(card, surface, { sourceAgent, onNode } = {}) {
+  render(card, surface, { sourceAgent, onNode, split = false } = {}) {
     const t = theme(), prefix = `${surface}-${card.key}`;
     const draft = sameQuestion(this.draft?.card, card) ? this.draft : null;
     const picker = sameQuestion(this.contactPicker?.card, card) ? this.contactPicker : null;
     const menu = picker ? (picker.explain ? "explain" : "terminal") : draft?.type === "action" ? "done" : draft?.type;
     const jumpKey = !card.missing && recipientKey(questionAgent(card));
     const body = renderDecisionCard(card, {
+      split,
       onJump: jumpKey && (() => {
         const current = questionAgent(card);
         if (recipientKey(current) === jumpKey) this.focusChat(current);
@@ -442,7 +443,9 @@ export class InboxView {
       onExplain: !card.missing && card.kind === "decision" && ((card, cx) => this.discuss(card, true, cx, sourceAgent)),
       onUrl: (card, cx) => this.openLink(card, false, cx), onArtifact: (card, cx) => this.openLink(card, true, cx),
     });
-    return v_flex().id(`${prefix}-row`).flex_none().min_w(0).gap(5).text_size(12)
+    return v_flex().id(`${prefix}-row`).min_w(0).gap(5).text_size(12)
+      .when(split, el => el.flex_1().h_full().min_h(0))
+      .when(!split, el => el.flex_none())
       .when(Boolean(onNode), row => row.child(control(t, `${prefix}-node`, card.source.from ? `${card.source.from} · 노드로 이동` : "노드로 이동", onNode)))
       .child(body);
   }

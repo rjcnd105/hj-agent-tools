@@ -35,7 +35,7 @@ Add this block after `teams` in the `panel-body` stack inside `panel`:
 }
 ```
 
-The button toggles the panel. The command palette, notification and team flow open that same panel. Click a question or press Enter to read the full card. Use **‹ 목록**, the mouse back button or Esc to return to the list without changing filters. Back closes a picker or editor first. Esc also cancels a preview first. To use ⌘[ in this panel, add `"mod:hj-inbox": { "cmd-[": "hj-inbox.leave" }` to `keys.json`. From the list, ⌘[ keeps Herdr’s previous-agent action. In layouts without the panel, the command opens a separate window.
+The button toggles the panel. The command palette, notification and team flow open that same panel. Use the small expand icon in the panel header to open the inbox in the larger floating window without losing your current tab, filters or selection. Click a question or press Enter to read the full card. Use **‹ 목록**, the mouse back button or Esc to return to the list without changing filters. Back closes a picker or editor first. Esc also cancels a preview first. To use ⌘[ in this panel, add `"mod:hj-inbox": { "cmd-[": "hj-inbox.leave" }` to `keys.json`. From the list, ⌘[ keeps Herdr’s previous-agent action. In layouts without the panel, the command opens a separate window.
 
 For a shortcut, add `"<chord>": "mod.open:hj-inbox"` with a free chord to `keys.json` under `global`.
 

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { createAgentNotices } from "../../herdr/lib/agent-notice.js";
 import { test } from "node:test";
 import { createDecisionInbox, resolveHcTeam } from "../../herdr/lib/decision-inbox.js";
-import { answerCommand, cardsForParent, groupCards, mergeLinked, parseCards, recipientFor } from "../../herdr/lib/decision-card.js";
+import { answerCommand, answerSummary, cardsForParent, groupCards, mergeLinked, parseCards, recipientFor } from "../../herdr/lib/decision-card.js";
 import * as agent from "../../herdr/lib/agent-delivery.js";
 const { recipientKey, deliveryActionState } = agent;
 
@@ -737,7 +737,7 @@ test("the shared card shows the recovery action and failed-attempt reason, never
   }
   const render = runInNewContext(src + "\nrenderDecisionCard", {
     Button: { new: element }, div: element, h_flex: element, v_flex: element,
-    terminals: () => [], theme: () => ({}), deliveryActionState,
+    terminals: () => [], theme: () => ({}), deliveryActionState, answerSummary,
   });
   const draw = (record, deliveryItem) => {
     labels.length = 0;

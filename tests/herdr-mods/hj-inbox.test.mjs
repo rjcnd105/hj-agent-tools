@@ -30,6 +30,8 @@ async function windowFor(initial = cards, props = { role: "inbox", overlay: "win
         if (key === "id") nodes.set(args[0], node);
         if (key === "border_1") node.border = true;
         if (key === "w") node.width = args[0];
+        if (key === "size") node.size = args[0];
+        if (key === "overflow_y_scrollbar") node.scrollY = true;
         if (key === "child" && typeof args[0] === "string") nodes.set("text:" + args[0], node);
         if (key === "when" && args[0]) args[1](proxy);
         if (key === "on_click") node.click = args[0];
@@ -148,7 +150,7 @@ test("palette launcher closes once, opens one focusable window and starts no cli
   const ui = await windowFor([], { overlay: "popup" });
   ui.render();
   assert.deepEqual(ui.closed, ["popup"]);
-  assert.deepEqual(ui.opened, [{ mod: "hj-inbox", kind: "window", key: "hj-inbox", width: 900, height: 640, props: { role: "inbox" } }]);
+  assert.deepEqual(ui.opened, [{ mod: "hj-inbox", kind: "window", key: "hj-inbox", width: 0.74, height: 0.72, props: { role: "inbox" } }]);
   assert.deepEqual(ui.calls, []);
 });
 
@@ -760,4 +762,105 @@ test("optional button uses visible count and unread dot, not its own Dock badge"
   ui.click("hj-inbox-open");
   assert.deepEqual(ui.runs.at(-1), ["mod.open", { name: "hj-inbox" }]);
   ui.inbox.close();
+});
+
+test("panel header expand icon opens the full popup window with current tab, filters and card", async () => {
+  const panel = { id: "panel", hidden: false, children: [{ id: "panel-body", type: "stack", active: "inbox", children: [
+    { id: "inbox", content: { mod: "hj-inbox", props: { role: "panel" } } },
+  ] }] };
+  const tree = { children: [panel] };
+  const ui = await windowFor([ade, proceed, done, received], { role: "panel" }, tree);
+  const btn = ui.nodes.get("inbox-popup");
+  assert.equal(btn.size, 22);
+  assert.equal(btn.tooltip, "팝업으로 크게 보기");
+  assert.equal(btn.accessibility_label, "팝업으로 크게 보기");
+  assert.equal(ui.nodes.get("mods/hj-inbox/expand.svg")?.size, 12);
+  ui.click("answered");
+  await ui.flush();
+  ui.click("filter-project");
+  ui.click(`project-${received.source.project_root}`);
+  ui.click(`item-${received.key}`);
+  assert.ok(ui.nodes.has("inbox-back"));
+  assert.ok(ui.nodes.has("inbox-popup"));
+  ui.inbox.view.busy = received.key;
+  ui.click("inbox-popup");
+  assert.deepEqual(ui.opened, [], "busy state blocks opening a duplicate popup");
+  ui.inbox.view.busy = null;
+  ui.click("inbox-popup");
+  assert.equal(ui.opened.length, 1);
+  assert.deepEqual(ui.opened[0], {
+    mod: "hj-inbox", kind: "window", key: "hj-inbox", width: 0.74, height: 0.72,
+    props: {
+      role: "inbox", popup: true, tab: "answered", cursor: received.key,
+      project: received.source.project_root, run: null, expanded: false,
+    },
+  });
+  assert.deepEqual(ui.runs, [], "opening the popup keeps the side panel untouched");
+  assert.ok(!ui.nodes.has(`full-${received.key}-choices`), "narrow panel keeps single-column detail layout");
+
+  const popup = await windowFor([ade, proceed, done, received], { ...ui.opened[0].props, overlay: "win" }, tree);
+  assert.deepEqual(popup.closed, [], "popup: true stays open even when the side panel exists");
+  assert.equal(popup.inbox.tab, "answered");
+  assert.equal(popup.inbox.project, received.source.project_root);
+  assert.equal(popup.inbox.cursor, received.key);
+  assert.ok(popup.nodes.has("inbox-rows"));
+  assert.ok(popup.nodes.has(`detail-${received.key}`));
+  assert.ok(!popup.nodes.get(`detail-${received.key}`).scrollY, "popup detail delegates scrolling to each split pane");
+  assert.ok(popup.nodes.get(`full-${received.key}-body`)?.scrollY, "body pane scrolls independently");
+  assert.equal(popup.nodes.get(`full-${received.key}-choices`)?.width, 380, "choices sit in a fixed right column");
+  assert.ok(popup.nodes.get(`full-${received.key}-options`)?.scrollY, "options list scrolls independently inside the right pane");
+  assert.ok(popup.nodes.has(`full-${received.key}-actions`), "actions stay pinned at the bottom of the right pane");
+  assert.ok(!popup.nodes.has("inbox-popup"), "the full window does not render the panel popout icon");
+  assert.ok(popup.calls.some(args => args.includes("list") && args.includes("all")));
+  popup.key("escape");
+  assert.deepEqual(popup.closed, ["win"]);
+});
+
+test("processed items show the chosen option and note in both list rows and the detail card", async () => {
+  const dupText = {
+    ...done,
+    key: "hc:08c7b6:H9",
+    answer: { ...done.answer, choice: "B", text: "B: 합니다체" },
+  };
+  const chatDismissed = {
+    ...done,
+    key: "hc:08c7b6:H10",
+    state: "dismissed",
+    answer: { ...done.answer, choice: null, text: "채팅에서 PR 생성까지만 진행하기로 결정" },
+  };
+  const plainDismissed = {
+    ...done,
+    key: "hc:08c7b6:H11",
+    state: "dismissed",
+    answer: { ...done.answer, choice: null, text: "dismissed" },
+  };
+  assert.deepEqual(decisions.answerSummary(dupText), {
+    choiceId: "B", choiceNumber: 2, choiceLabel: "합니다체", note: null, dismissed: false, text: "합니다체",
+  });
+  assert.deepEqual(decisions.answerSummary(chatDismissed), {
+    choiceId: null, choiceNumber: null, choiceLabel: null,
+    note: "채팅에서 PR 생성까지만 진행하기로 결정", dismissed: true,
+    text: "채팅에서 PR 생성까지만 진행하기로 결정",
+  });
+  assert.equal(decisions.answerSummary(plainDismissed).text, null);
+
+  const ui = await windowFor([done, dupText, chatDismissed, plainDismissed]);
+  ui.click("answered");
+  await ui.flush();
+  assert.ok(ui.nodes.get(`item-answer-${done.key}`)?.children.includes("✓ 합니다체 · 공지와 맞춰 주세요"));
+  assert.ok(ui.nodes.get(`item-answer-${dupText.key}`)?.children.includes("✓ 합니다체"));
+  assert.ok(ui.nodes.get(`item-answer-${chatDismissed.key}`)?.children.includes("채팅에서 PR 생성까지만 진행하기로 결정"));
+  assert.ok(!ui.nodes.has(`item-answer-${plainDismissed.key}`));
+
+  ui.click(`item-${done.key}`);
+  assert.ok(ui.nodes.has(`full-${done.key}-answer`));
+  assert.ok(ui.nodes.has("text:내 선택"));
+  assert.ok(ui.nodes.has("text:2. 합니다체"));
+  assert.ok(ui.nodes.has("text:공지와 맞춰 주세요"));
+  assert.ok(ui.nodes.has(`full-${done.key}-chosen-B`), "chosen option gets a visible 선택함 badge");
+  assert.ok(!ui.nodes.has(`full-${done.key}-chosen-A`));
+
+  ui.click(`item-${chatDismissed.key}`);
+  assert.ok(ui.nodes.has(`full-${chatDismissed.key}-answer`));
+  assert.ok(ui.nodes.has("text:채팅에서 PR 생성까지만 진행하기로 결정"));
 });

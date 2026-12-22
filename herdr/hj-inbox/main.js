@@ -2,11 +2,12 @@ import { View, div, svg } from "gpui-kit";
 import { Button, h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { checking, closeOverlay, layout, nextCommand, openOverlay, props, run, terminals, theme } from "herdr";
 import { deliveryActionState } from "./agent-delivery.js";
-import { isUnread } from "./decision-card.js";
+import { answerSummary, isUnread } from "./decision-card.js";
 import { InboxView } from "./view.js";
 import { inboxRows, scopeChoices, scopedGroups, selection, sourceLabel, stateLabel } from "./model.js";
 
 const stop = (_e, cx) => cx.stop_propagation();
+const WINDOW_OVERLAY = { mod: "hj-inbox", kind: "window", key: "hj-inbox", width: 0.74, height: 0.72 };
 
 // null: a layout without the optional side panel keeps the standalone window.
 function inboxPanel(node, visible = true) {
@@ -32,15 +33,20 @@ export default class Inbox extends View {
     const p = props() ?? {};
     this.role = p.role ?? (p.overlay ? "launcher" : "inbox");
     this.panel = this.role === "panel";
-    if (this.role === "launcher" || (p.overlay && inboxPanel(layout()) !== null)) {
+    if (this.role === "launcher" || (p.overlay && !p.popup && inboxPanel(layout()) !== null)) {
       if (!checking()) {
         closeOverlay(p.overlay);
         if (inboxPanel(layout()) !== null) showPanel();
-        else openOverlay({ mod: "hj-inbox", kind: "window", key: "hj-inbox", width: 900, height: 640, props: { role: "inbox" } });
+        else openOverlay({ ...WINDOW_OVERLAY, props: { role: "inbox" } });
       }
       return;
     }
-    this.tab = "open";
+    this.tab = ["open", "outbox", "answered"].includes(p.tab) ? p.tab : "open";
+    this.cursor = p.cursor || undefined;
+    this.pendingScroll = Boolean(this.cursor);
+    this.project = p.project || null;
+    this.run = p.run || null;
+    this.expanded = Boolean(p.expanded);
     this.view = new InboxView({
       onChange: (snapshot, cx) => {
         const draft = this.view.draft;
@@ -90,7 +96,7 @@ export default class Inbox extends View {
         this.focusTimer = cx.timer.after(60, () => { if (!this.view.draft) this.handle.focus(); });
       }
     }
-    if (!this.panel) this.view.sync(cx);
+    if (!this.panel) this.view.sync(cx, this.tab === "answered");
   }
 
   close() {
@@ -141,6 +147,7 @@ export default class Inbox extends View {
   select(key, cx) {
     const { card, row, index } = selection(this.rows(), key);
     this.cursor = card?.key;
+    this.pendingScroll = false;
     this.index = index;
     this.view.clear();
     if (card) {
@@ -149,6 +156,23 @@ export default class Inbox extends View {
     }
     this.handle.focus();
     cx.notify();
+  }
+
+  openPopup(cx) {
+    if (checking() || this.view.busy) return;
+    if (this.filter) { this.filter = null; cx.notify(); }
+    openOverlay({
+      ...WINDOW_OVERLAY,
+      props: {
+        role: "inbox",
+        popup: true,
+        tab: this.tab,
+        cursor: this.cursor ?? null,
+        project: this.project ?? null,
+        run: this.run ?? null,
+        expanded: Boolean(this.expanded),
+      },
+    });
   }
 
   key(e, cx) {
@@ -201,6 +225,7 @@ export default class Inbox extends View {
 
   row(t, { card, section }, active, triage) {
     const unread = isUnread(card, triage);
+    const chosen = answerSummary(card);
     return v_flex().id(`item-${card.key}`).flex_none().min_w(0).gap(5).px(11).py(9)
       .border_l(3).border_color(active ? t.working : t.chrome).bg(active ? t.selected : t.chrome)
       .cursor_pointer().hover(s => s.bg(active ? t.selected : t.hover))
@@ -214,7 +239,10 @@ export default class Inbox extends View {
         .child(div().flex_1().min_w(0).truncate().child(sourceLabel(card)))
         .child(div().flex_none().child(stateLabel(card, section))))
       .child(div().min_w(0).text_size(13).when(this.panel, el => el.whitespace_normal())
-        .when(!this.panel, el => el.truncate()).when(unread || active, el => el.font_semibold()).child(card.question));
+        .when(!this.panel, el => el.truncate()).when(unread || active, el => el.font_semibold()).child(card.question))
+      .when(Boolean(chosen?.text), el => el.child(div().id(`item-answer-${card.key}`).min_w(0).truncate()
+        .text_size(11).text_color(chosen.dismissed ? t.muted : t.ansi2)
+        .child(chosen.dismissed ? chosen.text : `✓ ${chosen.text}`)));
   }
 
   render(cx) {
@@ -246,9 +274,16 @@ export default class Inbox extends View {
     }
     const groups = this.groups(), rows = this.rows(groups);
     const editing = this.view.draft?.card;
-    const { card, index } = selection(rows, this.cursor, this.index);
+    const { card, row, index } = selection(rows, this.cursor, this.index);
+    const waiting = !snapshot || (this.tab === "answered" && !snapshot.historyLoaded && Boolean(this.cursor) && card?.key !== this.cursor);
     this.index = index;
-    if (!editing || editing.key === card?.key) this.cursor = card?.key;
+    if (!waiting) {
+      if (this.pendingScroll) {
+        if (row >= 0) this.scroll.scroll_to_item(row);
+        this.pendingScroll = false;
+      }
+      if (!editing || editing.key === card?.key) this.cursor = card?.key;
+    }
     const chip = (id, label, selected, click) => Button.new(id).flex().min_w(0).h(26).px(this.panel ? 6 : 9).rounded(5).items_center()
       .bg(selected ? t.selected : t.chrome).cursor_pointer().hover(s => s.bg(t.hover))
       .on_mouse_down("left", (e, cx) => this.view.press(id, e, cx))
@@ -285,9 +320,14 @@ export default class Inbox extends View {
       .child(filter("project", "프로젝트 ▾")).child(filter("run", "런 ▾"))
       .when(Boolean(this.project || this.run), el => el.child(chip("filter-reset", "초기화", false, cx => this.changeScope(null, null, cx))));
     if (this.panel) {
-      root.child(h_flex().id("inbox-panel-header").h(36).px(10).flex_none().items_center().bg(t.chrome)
+      const expand = Button.new("inbox-popup").flex().flex_none().size(22).items_center().justify_center().rounded(5)
+        .bg(t.chrome).text_color(t.muted).accessibility_label("팝업으로 크게 보기").tooltip("팝업으로 크게 보기")
+        .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground)).on_mouse_down("left", stop)
+        .on_click((_e, cx) => this.openPopup(cx))
+        .child(svg("mods/hj-inbox/expand.svg").size(12));
+      root.child(h_flex().id("inbox-panel-header").h(36).px(10).gap(2).flex_none().items_center().bg(t.chrome)
         .child(detail ? chip("inbox-back", "‹ 목록", false, cx => this.back(cx)) : tabs)
-        .child(div().flex_1()).child(chip("close", "×", false, () => run("layout.hide", { id: "panel" })).tooltip("요청함 닫기")));
+        .child(div().flex_1()).child(expand).child(chip("close", "×", false, () => run("layout.hide", { id: "panel" })).tooltip("요청함 닫기")));
       if (!detail) root.child(filters.h(32).px(10).flex_none().bg(t.chrome).border_b(1).border_color(t.border));
     } else {
       root.child(h_flex().flex_none().h(44).px(14).gap(8).items_center().bg(t.chrome).border_b(1).border_color(t.border)
@@ -298,12 +338,15 @@ export default class Inbox extends View {
       .whitespace_normal().child(error || this.view.notice));
     const body = h_flex().flex_1().min_h(0).min_w(0).on_mouse_down("left", stop);
     if (!this.panel || !detail) body.child(v_flex().id("inbox-rows").min_w(0).min_h(0).bg(t.chrome)
-      .when(this.panel, el => el.flex_1()).when(!this.panel, el => el.w(294).flex_none().border_r(1).border_color(t.border))
+      .when(this.panel, el => el.flex_1()).when(!this.panel, el => el.w(240).flex_none().border_r(1).border_color(t.border))
       .overflow_y_scrollbar().track_scroll(this.scroll)
       .children(rows.map(row => row.card ? this.row(t, row, row.card === card, snapshot.triage) : this.section(t, row)))
       .when(this.panel && !card, el => el.child(div().p(14).text_color(t.muted).child(empty))));
-    if (detail) body.child(v_flex().id(`detail-${card?.key ?? "empty"}`).flex_1().min_w(0).min_h(0).overflow_y_scrollbar().p(this.panel ? 10 : 18)
-      .child(card ? this.view.render(card, "full") : div().text_color(t.muted).child(empty)));
+    if (detail) body.child(v_flex().id(`detail-${card?.key ?? "empty"}`).flex_1().min_w(0).min_h(0)
+      .when(this.panel, el => el.overflow_y_scrollbar().p(10))
+      .when(!this.panel, el => el.h_full())
+      .child(card ? this.view.render(card, "full", { split: !this.panel })
+        : div().when(!this.panel, el => el.p(24)).text_color(t.muted).child(empty)));
     const hint = this.panel ? (detail ? "A 추천안   1–9 선택   R 답변   Esc 목록" : "↑↓ 이동   Enter 열기   Esc 닫기")
       : "↑↓ 이동    A 추천안    1–9 미리보기    Enter 확정·폼 열기    R 직접 답변    S 미루기    X 제외    O 보고서    T 질문 보내고 대화    Esc 취소·닫기";
     return root.child(body).child(div().flex_none().px(12).py(7).text_size(11).text_color(t.muted)

@@ -60,6 +60,31 @@ export const triageKey = (card) => `${card.key}@${card.rev}`;
 export const isUnread = (card, triage = {}) => card.state === "open" && !triage[triageKey(card)]?.seen;
 const snoozed = (card, triage, now) => triage[triageKey(card)]?.until > now;
 
+export function answerSummary(card) {
+  const answer = card?.answer;
+  if (!answer) return null;
+  const optionIndex = answer.choice != null ? (card.options?.findIndex(o => o.id === answer.choice) ?? -1) : -1;
+  const option = optionIndex >= 0 ? card.options[optionIndex] : null;
+  const choiceLabel = option?.label ?? (answer.choice != null ? String(answer.choice) : null);
+  const dismissed = card.state === "dismissed";
+  let note = typeof answer.text === "string" ? answer.text.trim() : "";
+  if (dismissed && /^dismissed$/i.test(note)) note = "";
+  if (choiceLabel && note) {
+    // hj-team records "<choiceId>: <label>" as answer.text when resolved by choice.
+    const dupes = [choiceLabel, `${answer.choice}: ${choiceLabel}`, `${answer.choice} · ${choiceLabel}`];
+    if (dupes.includes(note)) note = "";
+  }
+  const parts = [choiceLabel, note].filter(Boolean);
+  return {
+    choiceId: answer.choice ?? null,
+    choiceNumber: optionIndex >= 0 ? optionIndex + 1 : null,
+    choiceLabel,
+    note: note || null,
+    dismissed,
+    text: parts.join(" · ") || null,
+  };
+}
+
 export function groupCards(cards, triage = {}, now = Date.now()) {
   const groups = { hold: [], proceed: [], action: [], snoozed: [], answered: [] };
   for (const card of cards) {
